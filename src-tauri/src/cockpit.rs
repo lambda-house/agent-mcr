@@ -36,7 +36,7 @@ const RISKS: [&str; 3] = ["reversible", "irreversible", "spend"];
 const URGENCIES: [&str; 3] = ["now", "today", "whenever"];
 /// Fields the service writes. They are taken out of what a session sends, so
 /// a document that was read can be published back.
-const STAMPS: [&str; 13] = ["updated", "since", "by", "live", "trackMissing", "ownerTyped", "sessionEnded", "unclickable", "closed", "guarded", "attach", "need", "fromAction"];
+const STAMPS: [&str; 15] = ["updated", "since", "by", "live", "trackMissing", "ownerTyped", "sessionEnded", "unclickable", "closed", "guarded", "attach", "need", "fromAction", "repeats", "answerFrom"];
 /// What a session asks of the operator through `report` (MCR-124)
 const NEED_KINDS: [&str; 6] = ["decision", "go", "question", "secret_step", "live_check", "external"];
 /// What the harness builds from its own facts: never declared by a session
@@ -74,6 +74,10 @@ const WRITE_WINDOW_MS: u64 = 600_000;
 
 fn zero(n: &u64) -> bool {
     *n == 0
+}
+
+fn never(repeats: &u32) -> bool {
+    *repeats == 0
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -269,11 +273,31 @@ pub struct Need {
     /// Every declaration is a new one: a click names this stamp
     #[serde(skip_serializing_if = "zero")]
     pub updated: u64,
+    /// How often it was asked again while it was open (MCR-702)
+    #[serde(skip_serializing_if = "never")]
+    pub repeats: u32,
+    /// `someone_else`, or empty: the operator (`ANSWER_FROM`)
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub answer_from: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub closed: Option<Closed>,
 }
 
 impl Need {
+    /// A plain report's question, to compare with a need's.
+    pub fn plain(text: &str, answer_from: &str) -> Need {
+        Need { ask: "question".into(), text: text.into(), answer_from: answer_from.into(), ..Need::default() }
+    }
+
+    /// Whether both ask the operator the same thing (MCR-702): everything that
+    /// is asked, may be answered or says what it is about. Not how urgent it
+    /// is, what it holds up or where it is shown.
+    pub fn same_question(&self, other: &Need) -> bool {
+        let asked = |n: &Need| (n.ask.clone(), n.text.clone(), n.options.clone(), n.word.clone(), n.exact, n.actor.clone());
+        let about = |n: &Need| (n.place.clone(), n.why.clone(), n.detail.clone(), n.refs.clone(), n.answer_from.clone());
+        asked(self) == asked(other) && about(self) == about(other)
+    }
+
     /// An answer that is the owner's own word, or a choice that risks more
     /// than a step back: a click never places it in this slice (MCR-124 S1)
     pub fn guarded(&self) -> bool {
@@ -382,8 +406,11 @@ pub struct Fact {
     /// That line is the harness's own text, not sent because a permission
     /// prompt opened (MCR-339)
     pub unsent: bool,
-    /// Its open `needs_human` report: id, text, when
+    /// Its open `needs_human` report: id, text, since when the question stands
     pub needs_human: Option<(String, String, u64)>,
+    /// How often that report repeats an earlier one, and who has its answer (MCR-702)
+    pub repeats: u32,
+    pub answer_from: String,
     /// Its open `done` report: id, text, when
     pub done: Option<(String, String, u64)>,
     pub waits: Vec<FactWait>,
@@ -463,7 +490,7 @@ pub struct Who<'a> {
 }
 
 impl Who<'_> {
-    fn key(&self) -> &str {
+    pub fn key(&self) -> &str {
         if self.root { ROOT } else { self.id }
     }
 }
@@ -478,6 +505,12 @@ fn refuse<T>(path: &str, why: impl std::fmt::Display) -> Result<T, String> {
 /// reasons say what they found missing in words, without the caller's value,
 /// so no text a check let through comes back in an error.
 pub use crate::secret_shape::looks_secret;
+
+/// A name or an id the caller sent, for a refusal that quotes it before any
+/// check of its text: not shown when it looks like a credential (MCR-445).
+fn shown(name: &str) -> &str {
+    if looks_secret(name) { "(name not shown)" } else { name }
+}
 
 const SECRET: &str = "holds what looks like a credential (a token or a private key). Cockpit text is shown and kept on disk: never put a secret in it";
 
@@ -753,9 +786,16 @@ fn required(path: &str, s: &str, max: usize) -> Result<(), String> {
     text(path, s, max, false)
 }
 
-fn ident(path: &str, s: &str) -> Result<(), String> {
+/// A new id must not look like a credential either: a token in lower case has
+/// the form of one. An id the caller's stored part (`old`) holds stays, or
+/// nothing else of that part could be changed (MCR-737).
+fn ident(path: &str, s: &str, old: Option<&Part>) -> Result<(), String> {
     let ok = !s.is_empty() && s.len() <= 40 && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-') && !s.starts_with(['_', '-']);
-    if ok { Ok(()) } else { refuse(path, "must be 1 to 40 of a-z, 0-9, - and _, starting with a letter or digit") }
+    if !ok {
+        return refuse(path, "must be 1 to 40 of a-z, 0-9, - and _, starting with a letter or digit");
+    }
+    let stored = |o: &Part| o.actions.iter().any(|a| a.id == s) || o.tracks.iter().any(|t| t.id == s || t.items.iter().any(|i| i.id == s));
+    if looks_secret(s) && !old.is_some_and(stored) { refuse(path, SECRET) } else { Ok(()) }
 }
 
 fn one_of(path: &str, s: &str, allowed: &[&str]) -> Result<(), String> {
@@ -772,7 +812,7 @@ fn list(path: &str, all: &[String], most: usize, max: usize) -> Result<(), Strin
 /// A session id that names a tracked session that has not ended.
 fn session<'a>(path: &str, id: &str, facts: &'a Facts) -> Result<&'a Fact, String> {
     match facts.sessions.get(id) {
-        None => refuse(path, format!("names {id:?}, which is not a session the harness tracks")),
+        None => refuse(path, format!("names {:?}, which is not a session the harness tracks", shown(id))),
         Some(f) if f.ended => refuse(path, format!("names session {id}, which has ended")),
         Some(f) => Ok(f),
     }
@@ -786,7 +826,7 @@ fn mention(path: &str, id: &str, facts: &Facts, kept: &BTreeSet<&str>) -> Result
     if facts.sessions.contains_key(id) || kept.contains(id) {
         Ok(())
     } else {
-        refuse(path, format!("names {id:?}, which is not a session the harness tracks"))
+        refuse(path, format!("names {:?}, which is not a session the harness tracks", shown(id)))
     }
 }
 
@@ -802,7 +842,7 @@ fn reach(path: &str, id: &str, who: &Who, facts: &Facts) -> Result<(), String> {
 }
 
 fn check_track(path: &str, t: &Track, old: Option<&Part>, kept: &BTreeSet<&str>, who: &Who, facts: &Facts) -> Result<(), String> {
-    ident(&format!("{path}.id"), &t.id)?;
+    ident(&format!("{path}.id"), &t.id, old)?;
     required(&format!("{path}.title"), &t.title, MAX_TITLE)?;
     // A lead is checked when it is given or changed: a track whose lead has
     // ended since keeps it, or nothing else of the part could be changed
@@ -818,9 +858,9 @@ fn check_track(path: &str, t: &Track, old: Option<&Part>, kept: &BTreeSet<&str>,
     let mut ids = BTreeSet::new();
     for (i, item) in t.items.iter().enumerate() {
         let path = format!("{path}.items[{i}]");
-        ident(&format!("{path}.id"), &item.id)?;
+        ident(&format!("{path}.id"), &item.id, old)?;
         if !ids.insert(item.id.as_str()) {
-            return refuse(&format!("{path}.id"), format!("{:?} is used twice in this track", item.id));
+            return refuse(&format!("{path}.id"), format!("{:?} is used twice in this track", shown(&item.id)));
         }
         required(&format!("{path}.title"), &item.title, MAX_TITLE)?;
         text(&format!("{path}.ref"), &item.reference, MAX_REF, false)?;
@@ -846,7 +886,7 @@ fn check_track(path: &str, t: &Track, old: Option<&Part>, kept: &BTreeSet<&str>,
 }
 
 fn check_action(path: &str, a: &Action, part: &Part, old: Option<&Part>, who: &Who, facts: &Facts, others: &BTreeMap<String, Part>) -> Result<(), String> {
-    ident(&format!("{path}.id"), &a.id)?;
+    ident(&format!("{path}.id"), &a.id, old)?;
     required(&format!("{path}.title"), &a.title, MAX_TITLE)?;
     if DERIVED_KINDS.contains(&a.kind.as_str()) {
         return refuse(&format!("{path}.kind"), format!("{:?} is built by the harness from the session's own prompt or report and cannot be published", a.kind));
@@ -870,18 +910,18 @@ fn check_action(path: &str, a: &Action, part: &Part, old: Option<&Part>, who: &W
         let tracks = if foreign { others.get(&a.track_by).map(|p| p.tracks.as_slice()).unwrap_or(&[]) } else { part.tracks.as_slice() };
         match tracks.iter().find(|t| t.id == a.track) {
             Some(t) => Some(t),
-            None => return refuse(&format!("{path}.track"), format!("names {:?}, which is not a published track there", a.track)),
+            None => return refuse(&format!("{path}.track"), format!("names {:?}, which is not a published track there", shown(&a.track))),
         }
     };
     let has = |item: &str| track.is_some_and(|t| t.items.iter().any(|i| i.id == item));
     if !a.item.is_empty() && !has(&a.item) {
-        return refuse(&format!("{path}.item"), format!("names {:?}, which is not an item of that track", a.item));
+        return refuse(&format!("{path}.item"), format!("names {:?}, which is not an item of that track", shown(&a.item)));
     }
     if a.blocks.len() > MAX_LIST {
         return refuse(&format!("{path}.blocks"), format!("has more than {MAX_LIST} entries"));
     }
     if let Some((i, missing)) = a.blocks.iter().enumerate().find(|(_, b)| !has(b)) {
-        return refuse(&format!("{path}.blocks[{i}]"), format!("names {missing:?}, which is not an item of that track"));
+        return refuse(&format!("{path}.blocks[{i}]"), format!("names {:?}, which is not an item of that track", shown(missing)));
     }
     // Like a lead: checked when given or changed. The click checks it again (MCR-97)
     // An unchanged target is passed without it only when that session has
@@ -944,7 +984,7 @@ fn check_action(path: &str, a: &Action, part: &Part, old: Option<&Part>, who: &W
                 // What a click places is the whole line with the service's frame: it must fit too,
                 // or the option would get a button that always refuses
                 if decision_line(&a.id, option).chars().count() > MAX_PLACED {
-                    return refuse(&format!("{path}.options[{i}]"), format!("is too long: with \"Decision {}: \" before it the line may hold {MAX_PLACED} characters", a.id));
+                    return refuse(&format!("{path}.options[{i}]"), format!("is too long: with \"Decision {}: \" before it the line may hold {MAX_PLACED} characters", shown(&a.id)));
                 }
             }
             if !a.recommended.is_empty() && !a.options.contains(&a.recommended) {
@@ -987,17 +1027,17 @@ fn check_part(part: &Part, old: Option<&Part>, who: &Who, facts: &Facts, others:
     for (i, t) in part.tracks.iter().enumerate() {
         check_track(&format!("tracks[{i}]"), t, old, &kept, who, facts)?;
         if !ids.insert(t.id.as_str()) {
-            return refuse(&format!("tracks[{i}].id"), format!("{:?} is used twice", t.id));
+            return refuse(&format!("tracks[{i}].id"), format!("{:?} is used twice", shown(&t.id)));
         }
     }
     let mut ids = BTreeSet::new();
     for (i, a) in part.actions.iter().enumerate() {
         check_action(&format!("actions[{i}]"), a, part, old, who, facts, others)?;
         if part.needs.iter().any(|n| n.id == a.id) {
-            return refuse(&format!("actions[{i}].id"), format!("{:?} is the id of a need you asked with report", a.id));
+            return refuse(&format!("actions[{i}].id"), format!("{:?} is the id of a need you asked with report", shown(&a.id)));
         }
         if !ids.insert(a.id.as_str()) {
-            return refuse(&format!("actions[{i}].id"), format!("{:?} is used twice", a.id));
+            return refuse(&format!("actions[{i}].id"), format!("{:?} is used twice", shown(&a.id)));
         }
     }
     let size = serde_json::to_vec(part).map(|b| b.len()).unwrap_or(usize::MAX);
@@ -1035,7 +1075,7 @@ fn need_ref(r: &str) -> Option<(&str, &str)> {
 /// Whether a need may stand as a session declares it (MCR-124). `part` is
 /// the publisher's part as it is now, `all` every part.
 fn check_need(path: &str, n: &Need, key: &str, part: &Part, who: &Who, facts: &Facts, all: &BTreeMap<String, Part>) -> Result<(), String> {
-    ident(&format!("{path}.id"), &n.id)?;
+    ident(&format!("{path}.id"), &n.id, None)?;
     if part.actions.iter().any(|a| a.id == n.id) {
         return refuse(&format!("{path}.id"), "is the id of one of your cockpit actions");
     }
@@ -1070,7 +1110,7 @@ fn check_need(path: &str, n: &Need, key: &str, part: &Part, who: &Who, facts: &F
     let mut ids = BTreeSet::new();
     for (i, o) in n.options.iter().enumerate() {
         let at = format!("{path}.options[{i}]");
-        ident(&format!("{at}.id"), &o.id)?;
+        ident(&format!("{at}.id"), &o.id, None)?;
         if !ids.insert(o.id.as_str()) {
             return refuse(&format!("{at}.id"), format!("{:?} is used twice", o.id));
         }
@@ -1222,7 +1262,7 @@ const ORDER_FIELDS: [&str; 2] = ["by", "id"];
 /// file, which must load whatever a later build wrote (`load`).
 fn known(path: &str, value: &Value, fields: &[&str]) -> Result<(), String> {
     match value.as_object().into_iter().flatten().map(|(key, _)| key).find(|key| !fields.contains(&key.as_str())) {
-        Some(key) => refuse(path, format!("has no field {key:?}; it has: {}", fields.join(", "))),
+        Some(key) => refuse(path, format!("has no field {:?}; it has: {}", shown(key), fields.join(", "))),
         None => Ok(()),
     }
 }
@@ -1254,7 +1294,7 @@ fn parse<T: serde::de::DeserializeOwned>(path: &str, mut value: Value, shape: fn
         Value::Array(all) => all.iter().enumerate().try_for_each(|(i, entry)| shape(&format!("{path}[{i}]"), entry))?,
         one => shape(path, one)?,
     }
-    serde_json::from_value(value).map_err(|e| format!("Refused: {path} does not fit the schema: {e}"))
+    T::deserialize(&value).map_err(|_| format!("Refused: {}", crate::secret_shape::misfit::<T>(path, &value)))
 }
 
 /// The service's stamps on a part that is about to replace `old`: an entry
@@ -1341,7 +1381,7 @@ impl Cockpit {
     pub fn publish(&mut self, who: &Who, facts: &Facts, args: &Value, now: u64) -> Result<Value, String> {
         self.may_write(who, facts, now)?;
         if let Some(extra) = args.as_object().into_iter().flatten().map(|(k, _)| k).find(|k| !matches!(k.as_str(), "tracks" | "actions" | "order")) {
-            return refuse(extra, "is not a field of cockpit_publish (tracks, actions, order)");
+            return refuse(shown(extra), "is not a field of cockpit_publish (tracks, actions, order)");
         }
         let field = |name: &str| args.get(name).filter(|v| !v.is_null()).cloned().unwrap_or_else(|| json!([]));
         // Needs come through `report`, not here: they stay as they are
@@ -1358,14 +1398,14 @@ impl Cockpit {
             // Not through `parse`: `by` is a field here, and a stamp everywhere else
             Some(given) => {
                 given.as_array().into_iter().flatten().enumerate().try_for_each(|(i, entry)| known_order(&format!("order[{i}]"), entry))?;
-                Some(serde_json::from_value(given.clone()).map_err(|e| format!("Refused: order does not fit the schema: {e}"))?)
+                Some(Vec::<TrackRef>::deserialize(given).map_err(|_| format!("Refused: {}", crate::secret_shape::misfit::<Vec<TrackRef>>("order", given)))?)
             }
         };
         if let Some(order) = &order {
             for (i, r) in order.iter().enumerate() {
                 let tracks = if r.by == ROOT { Some(&part.tracks) } else { others.get(&r.by).map(|p| &p.tracks) };
                 if !tracks.is_some_and(|all| all.iter().any(|t| t.id == r.id)) {
-                    return refuse(&format!("order[{i}]"), format!("names track {:?} of {:?}, which is not published", r.id, r.by));
+                    return refuse(&format!("order[{i}]"), format!("names track {:?} of {:?}, which is not published", shown(&r.id), shown(&r.by)));
                 }
                 if order[..i].contains(r) {
                     return refuse(&format!("order[{i}]"), "is named twice");
@@ -1383,7 +1423,7 @@ impl Cockpit {
     pub fn patch(&mut self, who: &Who, facts: &Facts, args: &Value, now: u64) -> Result<Value, String> {
         self.may_write(who, facts, now)?;
         if let Some(extra) = args.as_object().into_iter().flatten().map(|(k, _)| k).find(|k| !matches!(k.as_str(), "track" | "item" | "action" | "of" | "remove" | "id" | "by")) {
-            return refuse(extra, "is not a field of cockpit_patch");
+            return refuse(shown(extra), "is not a field of cockpit_patch");
         }
         let given: Vec<&str> = ["track", "item", "action", "remove"].into_iter().filter(|k| args.get(*k).is_some_and(|v| !v.is_null())).collect();
         let [what] = given[..] else {
@@ -1397,7 +1437,7 @@ impl Cockpit {
                 return refuse("by", "names another session's part; only the Supervisor may, and only to remove a track or an action");
             }
             let id = word("id").ok_or("Refused: id is required")?;
-            let part = self.parts.get_mut(by).ok_or_else(|| format!("Refused: by names {by:?}, which published nothing"))?;
+            let part = self.parts.get_mut(by).ok_or_else(|| format!("Refused: by names {:?}, which published nothing", shown(by)))?;
             let before = (part.tracks.len(), part.actions.len());
             match args["remove"].as_str() {
                 Some("track") => {
@@ -1408,7 +1448,7 @@ impl Cockpit {
                 _ => return refuse("remove", "must be track or action for another session's part"),
             }
             if before == (part.tracks.len(), part.actions.len()) {
-                return refuse("id", format!("names {id:?}, which is not there"));
+                return refuse("id", format!("names {:?}, which is not there", shown(id)));
             }
             part.updated = now;
             if part.is_empty() {
@@ -1420,7 +1460,7 @@ impl Cockpit {
         let entry = |value: &Value| value.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned).ok_or_else(|| format!("Refused: {what}.id is required"));
         let own_track = |part: &Part| -> Result<usize, String> {
             let of = word("of").ok_or("Refused: of is required: the id of the track the item is in")?;
-            part.tracks.iter().position(|t| t.id == of).ok_or_else(|| format!("Refused: of names {of:?}, which is not one of your tracks"))
+            part.tracks.iter().position(|t| t.id == of).ok_or_else(|| format!("Refused: of names {:?}, which is not one of your tracks", shown(of)))
         };
         match what {
             "track" => {
@@ -1468,7 +1508,7 @@ impl Cockpit {
                     _ => return refuse("remove", "must be track, item or action"),
                 }
                 if before == (part.tracks.len(), part.actions.len(), part.tracks.iter().map(|t| t.items.len()).sum::<usize>()) {
-                    return refuse("id", format!("names {id:?}, which is not there"));
+                    return refuse("id", format!("names {:?}, which is not there", shown(id)));
                 }
             }
         }
@@ -1481,20 +1521,28 @@ impl Cockpit {
     /// the same id is replaced, and every declaration is a new one (`updated`).
     /// `text` is the report's text, the question. Checked on its own: the
     /// report is recorded only after this passed, and named with `cite`.
-    pub fn declare(&mut self, who: &Who, facts: &Facts, need: &Value, said: &str, now: u64) -> Result<Value, String> {
+    /// `answer_from` is the report's word, not the need's.
+    pub fn declare_for(&mut self, who: &Who, facts: &Facts, need: &Value, said: &str, answer_from: &str, now: u64) -> Result<Value, String> {
         self.may_write(who, facts, now)?;
         if !need.is_object() {
             return refuse("need", "must be an object: id, ask and what goes with it");
         }
+        // Not dropped as a stamp is: without it the question would change hands
+        if need.get("answerFrom").is_some() {
+            return refuse("need", "has no field \"answerFrom\": it goes beside need, not in it");
+        }
         let mut n: Need = parse("need", need.clone(), known_need)?;
         n.text = said.trim().to_string();
+        n.answer_from = answer_from.to_string();
         let key = who.key().to_string();
         let mut part = self.parts.get(&key).cloned().unwrap_or_default();
         part.needs.retain(|x| x.open() || now.saturating_sub(x.closed.as_ref().map_or(0, |c| c.at)) < CLOSED_KEPT_MS);
         check_need("need", &n, &key, &part, who, facts, &self.parts)?;
         let before = part.needs.iter().position(|x| x.id == n.id);
-        n.since = before.map(|i| &part.needs[i]).filter(|x| x.open()).map_or(now, |x| x.since);
-        n.updated = now;
+        let open = before.map(|i| &part.needs[i]).filter(|x| x.open());
+        (n.since, n.repeats) = open.map_or((now, 0), |x| (x.since, x.repeats.saturating_add(1)));
+        // A click names one asking of it, also when two share a millisecond
+        n.updated = before.map_or(now, |i| now.max(part.needs[i].updated + 1));
         match before {
             Some(i) => part.needs[i] = n,
             None => part.needs.push(n),
@@ -1511,11 +1559,63 @@ impl Cockpit {
         Ok(self.wrote(who.id, now))
     }
 
+    #[cfg(test)]
+    pub fn declare(&mut self, who: &Who, facts: &Facts, need: &Value, said: &str, now: u64) -> Result<Value, String> {
+        self.declare_for(who, facts, need, said, "", now)
+    }
+
     /// The report a declared need comes from: its first cause, so that the
     /// need stands for that report and no second row is shown for it.
     pub fn cite(&mut self, who: &Who, id: &str, report: &str) {
         if let Some(n) = self.parts.get_mut(who.key()).and_then(|p| p.needs.iter_mut().find(|n| n.id == id && n.open())) {
             n.cause.insert(0, format!("report:{report}"));
+        }
+    }
+
+    /// The need `id` of the caller as it was last asked, open or closed.
+    pub fn need(&self, who: &Who, id: &str) -> Option<&Need> {
+        self.parts.get(who.key())?.needs.iter().find(|n| n.id == id)
+    }
+
+    /// The stamp of the open need `id` of a part: which asking of it stands.
+    pub fn asking(&self, part: &str, id: &str) -> Option<u64> {
+        self.parts.get(part)?.needs.iter().find(|n| n.id == id && n.open()).map(|n| n.updated)
+    }
+
+    /// The open need of the caller that stands for a report: asked with it
+    /// (`cite`), or, when `named` (the report is known to be the caller's own
+    /// open one), naming it as a cause.
+    pub fn need_for(&self, who: &Who, report: &str, named: bool) -> Option<&Need> {
+        let is = |c: &String| c.strip_prefix("report:") == Some(report);
+        self.parts.get(who.key())?.needs.iter().filter(|n| n.open()).find(|n| n.cause.first().is_some_and(is) || (named && n.cause.iter().any(is)))
+    }
+
+    /// Whether a need of any session was asked with that report.
+    pub fn asked_with(&self, report: &str) -> bool {
+        self.parts.values().any(|p| p.needs.iter().any(|n| n.cause.first().is_some_and(|c| c.strip_prefix("report:") == Some(report))))
+    }
+
+    /// Whether the open need `id` of the caller still waits for the operator:
+    /// since it was asked they typed neither where its answer goes nor in the
+    /// caller's own terminal. Unlike `outdated` this counts for the Supervisor
+    /// too: here a line too many costs one notification, not a wrong mark.
+    pub fn waits(&self, who: &Who, id: &str, facts: &Facts) -> bool {
+        let Some(n) = self.need(who, id).filter(|n| n.open()) else { return false };
+        let typed = facts.sessions.get(who.id).and_then(|f| f.typed).is_some_and(|at| at > n.updated);
+        !typed && !self.outdated(facts).iter().any(|o| o.need && o.by == who.key() && o.id == id)
+    }
+
+    /// Another open need of the caller on exactly the references of `id` (MCR-702).
+    pub fn same_refs(&self, who: &Who, id: &str) -> Option<&Need> {
+        let set = |n: &Need| n.refs.iter().cloned().collect::<BTreeSet<String>>();
+        let refs = set(self.need(who, id)?);
+        self.parts.get(who.key())?.needs.iter().find(|n| n.open() && n.id != id && !refs.is_empty() && set(n) == refs)
+    }
+
+    /// A need takes over the place of the plain report it replaces (MCR-702).
+    pub fn carry(&mut self, who: &Who, id: &str, since: u64, repeats: u32) {
+        if let Some(n) = self.parts.get_mut(who.key()).and_then(|p| p.needs.iter_mut().find(|n| n.id == id && n.open())) {
+            (n.since, n.repeats) = (since, repeats);
         }
     }
 
@@ -1998,10 +2098,12 @@ impl Cockpit {
             }
             if let Some((report, said, since)) = fact.needs_human.as_ref().filter(|(report, ..)| !cited.contains(report.as_str())) {
                 live.insert("report".into(), json!({ "id": report, "since": since, "text": said }));
-                rows.push(json!({
+                let mut row = json!({
                     "id": format!("report:{report}"), "kind": "report", "derived": "report", "where": { "session": id }, "since": since, "source": [report],
                     "title": format!("{who} needs you"), "detail": said,
-                }));
+                });
+                asked_as(&mut row, fact.repeats, &fact.answer_from);
+                rows.push(row);
             }
             let late: Vec<&FactWait> = fact.waits.iter().filter(|w| w.overdue && w.kind == "human").collect();
             if !late.is_empty() {
@@ -2135,6 +2237,7 @@ fn compat_action(key: &str, n: &Need, facts: &Facts) -> Value {
     if let Some(o) = n.options.iter().find(|o| o.risk == "spend") {
         out["amount"] = json!(o.amount);
     }
+    asked_as(&mut out, n.repeats, &n.answer_from);
     for (field, value) in [("why", &n.why), ("detail", &n.detail), ("urgency", &n.urgency), ("track", &n.track), ("item", &n.item)] {
         if !value.is_empty() {
             out[field] = json!(value);
@@ -2156,10 +2259,23 @@ fn fact_need(a: &Value) -> Value {
         "urgency": if ask == "prompt" { "now" } else { "today" },
         "cause": a["source"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|r| format!("report:{r}")).collect::<Vec<_>>(),
     });
-    if let Some(d) = a.get("detail") {
-        out["detail"] = d.clone();
+    for field in ["detail", "repeats", "answerFrom"] {
+        if let Some(v) = a.get(field) {
+            out[field] = v.clone();
+        }
     }
     out
+}
+
+/// How often a question was asked again and who has its answer, on a row:
+/// both missing on one asked once, for the operator (MCR-702).
+fn asked_as(row: &mut Value, repeats: u32, answer_from: &str) {
+    if repeats > 0 {
+        row["repeats"] = json!(repeats);
+    }
+    if !answer_from.is_empty() {
+        row["answerFrom"] = json!(answer_from);
+    }
 }
 
 /// A published action as a need of the one view: the same entry, in the
@@ -3221,6 +3337,56 @@ mod tests {
             }
             let e = Cockpit::default().declare(&SUP, &facts(), &need(json!({})), &format!("Use {secret}?"), NOW).unwrap_err();
             assert!(e.contains("credential") && !e.contains(&secret), "{e}");
+            // In a field of another type, where the parser meets it first (MCR-445)
+            for (field, value) in [("refs", json!(secret)), ("exact", json!(secret)), ("options", json!([{ "id": "a", "recommended": secret }])), ("where", json!(secret)), ("checkBy", json!(secret))] {
+                let mut more = json!({});
+                more[field] = value;
+                let e = Cockpit::default().declare(&SUP, &facts(), &need(more), "Which one?", NOW).unwrap_err();
+                assert!(e.contains(&format!("need.{field}")) && !e.contains(&secret), "{field}: {e}");
+            }
+            for (args, place) in [
+                (json!({ "tracks": secret }), "tracks "),
+                (json!({ "tracks": [{ "id": "t1", "items": [{ "id": "i1", "waitsOn": secret }] }] }), "tracks[0].items[0].waitsOn "),
+                (json!({ "actions": [{ "id": "a1", "blocks": secret }] }), "actions[0].blocks "),
+                (json!({ "order": secret }), "order "),
+                (json!({ "order": [{ "by": "supervisor", "id": [secret] }] }), "order[0].id "),
+            ] {
+                let e = Cockpit::default().publish(&ROOT_WHO, &facts(), &args, NOW).unwrap_err();
+                assert!(e.starts_with(&format!("Refused: {place}")) && !e.contains(&secret), "{e}");
+            }
+            for what in ["track", "action"] {
+                let e = published().patch(&SUP, &facts(), &json!({ what: { "id": "n9", "title": [secret] } }), NOW).unwrap_err();
+                assert!(e.contains(&format!("{what}.title ")) && !e.contains(&secret), "{e}");
+            }
+            // A name no field has, and an id nothing has (MCR-445)
+            let named = |name: &str| json!({ name: 1 });
+            for args in [
+                named(&secret),
+                json!({ "tracks": [named(&secret)] }),
+                json!({ "actions": [{ "id": "a1", "where": named(&secret) }] }),
+                json!({ "actions": [{ "id": "a1", "title": "T", "kind": "decision", "track": secret }] }),
+                json!({ "actions": [{ "id": "a1", "title": "T", "kind": "decision", "track": "t1", "trackBy": "sup", "item": secret }] }),
+                json!({ "actions": [{ "id": "a1", "title": "T", "kind": "decision", "track": "t1", "trackBy": "sup", "blocks": [secret] }] }),
+                json!({ "tracks": [{ "id": "t9", "title": "T", "state": "moving", "lead": secret }] }),
+                json!({ "tracks": [{ "id": "t9", "title": "T", "state": "moving", "lead": "sup", "items": [{ "id": "i1", "title": "T", "owner": secret, "state": "doing" }] }] }),
+                json!({ "order": [named(&secret)] }),
+                json!({ "order": [{ "by": secret, "id": "t1" }] }),
+                json!({ "order": [{ "by": "sup", "id": secret }] }),
+            ] {
+                let e = published().publish(&ROOT_WHO, &facts(), &args, NOW).unwrap_err();
+                assert!(e.contains("(name not shown)") && !e.contains(&secret), "{e}");
+            }
+            for (who, args) in [
+                (&SUP, named(&secret)),
+                (&SUP, json!({ "track": { "id": "t1", secret.as_str(): 1 } })),
+                (&SUP, json!({ "item": { "id": "i1" }, "of": secret })),
+                (&SUP, json!({ "remove": "track", "id": secret })),
+                (&ROOT_WHO, json!({ "remove": "track", "by": secret, "id": "t1" })),
+                (&ROOT_WHO, json!({ "remove": "track", "by": "sup", "id": secret })),
+            ] {
+                let e = published().patch(who, &facts(), &args, NOW).unwrap_err();
+                assert!(e.contains("(name not shown)") && !e.contains(&secret), "{e}");
+            }
             // The same for what cockpit_publish takes, and again at the click (`placeable`)
             assert!(with_action(action("live_check", json!({ "detail": format!("run with {secret}") }))).unwrap_err().contains("credential"));
             assert!(placeable(&format!("use {secret}")).unwrap_err().contains("credential"), "{secret}");
@@ -3232,6 +3398,61 @@ mod tests {
         }
         for fine in ["the ghp_ prefix of a token", "ask-anthropic", "AKIA keys rotate", "a Bearer token", "risk-free", "task-antelope-1234567890123456789"] {
             assert!(!looks_secret(fine), "{fine}");
+        }
+    }
+
+    /// MCR-737: a token in lower case has the form of an id
+    #[test]
+    fn an_id_that_looks_like_a_credential_is_refused_when_new_and_stays_when_stored() {
+        for secret in [["gh", "p_", "abcdefghijklmnop0123"].concat(), ["sk", "-", "abcdefghijklmnopqrstuv"].concat()] {
+            let named = |at: &str| {
+                let (mut t, mut a) = (track(), action("live_check", json!({})));
+                match at {
+                    "tracks[0].id" => t["id"] = json!(secret),
+                    "tracks[0].items[1].id" => t["items"][1]["id"] = json!(secret),
+                    _ => a["id"] = json!(secret),
+                }
+                (t, a)
+            };
+            for at in ["tracks[0].id", "tracks[0].items[1].id", "actions[0].id"] {
+                let (t, a) = named(at);
+                let actions = if at == "actions[0].id" { json!([a]) } else { json!([]) };
+                let e = Cockpit::default().publish(&SUP, &facts(), &json!({ "tracks": [t], "actions": actions }), NOW).unwrap_err();
+                assert!(e.starts_with(&format!("Refused: {at} ")) && e.contains("credential") && !e.contains(&secret), "{e}");
+            }
+            let e = published().patch(&SUP, &facts(), &json!({ "item": { "id": secret, "title": "T", "owner": "human", "state": "doing" }, "of": "t1" }), NOW).unwrap_err();
+            assert!(e.contains("credential") && !e.contains(&secret), "{e}");
+            for (at, more) in [("need.id", json!({ "id": secret })), ("need.options[0].id", json!({ "options": [{ "id": secret, "label": "Yes", "risk": "reversible" }, { "id": "b", "label": "No", "risk": "reversible" }] }))] {
+                let e = Cockpit::default().declare(&SUP, &facts(), &need(more), "Which one?", NOW).unwrap_err();
+                assert!(e.contains(&format!("{at} ")) && e.contains("credential") && !e.contains(&secret), "{e}");
+            }
+
+            // One an earlier build stored: still read, and it blocks no other change of its part
+            let mut stored = published();
+            {
+                let part = stored.parts.get_mut("sup").unwrap();
+                part.tracks[0].id = secret.clone();
+                part.tracks[0].items[1].id = secret.clone();
+                part.actions[0].id = secret.clone();
+                part.actions[0].track = secret.clone();
+                part.actions[0].blocks = vec![secret.clone()];
+            }
+            let mut c: Cockpit = serde_json::from_value(serde_json::to_value(&stored).unwrap()).unwrap();
+            let read = c.read(&facts(), None);
+            assert_eq!(read["tracks"][0]["id"], secret);
+            c.patch(&SUP, &facts(), &json!({ "item": { "id": "i1", "state": "done" }, "of": secret }), NOW + 1).unwrap();
+            c.publish(&SUP, &facts(), &json!({ "tracks": read["tracks"], "actions": read["actions"] }), NOW + 2).unwrap();
+            // Named twice it is refused, and still not repeated
+            for args in [
+                json!({ "tracks": [read["tracks"][0], read["tracks"][0]] }),
+                json!({ "tracks": read["tracks"], "actions": [read["actions"][0], read["actions"][0]] }),
+                json!({ "tracks": [{ "id": secret, "title": "T", "state": "moving", "items": [read["tracks"][0]["items"][1], read["tracks"][0]["items"][1]] }] }),
+            ] {
+                let e = c.publish(&SUP, &facts(), &args, NOW + 3).unwrap_err();
+                assert!(e.contains("(name not shown)") && e.contains("used twice") && !e.contains(&secret), "{e}");
+            }
+            c.patch(&SUP, &facts(), &json!({ "remove": "action", "id": secret }), NOW + 4).unwrap();
+            c.patch(&SUP, &facts(), &json!({ "remove": "track", "id": secret }), NOW + 5).unwrap();
         }
     }
 

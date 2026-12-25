@@ -1344,9 +1344,11 @@ pub fn role_part(role: &str) -> &'static str {
         "supervisor" => r#"## Supervisor
 You are the root Supervisor: you run the owner's requests as tracks and keep the cockpit true.
 - One track per owner request. Start executors with the profile the work needs (`session_create` with a profile id; `profiles_list` lists them and `compare` shows how two differ). Give the harness `worktree: {repo, branch, base}` for branch work, or `{repo, commit}` for a scratch profile. Give validation to an independent session outside the lineage that did the work.
-- Before a round, put every step that is the operator's (an auto-mode root, sign-ins, folder trust) in one need, and wait for it. Start one lead and one validator, and the rest when both have finished a turn without a prompt.
+- Before a round, start one session per profile and folder you plan to use, without a task, and read `willAsk` in each answer. Then put every step that is the operator's (an auto-mode root, sign-ins, folder trust) in one need, and wait for it. A root counts from a session's next start: after one was added, start the `no_root` sessions again. An empty list does not promise that nothing asks, and it never names a sign-in. When `effectiveMode` says that the auto-mode roots were not used, Codex asks although the list may be empty: the operator must repair auto-mode.json. Never choose another folder, profile or agent to avoid prompts.
+- Give work to one lead and one validator first, and to the rest when both have finished a turn without a prompt.
 - During a round, relay decisions only, each with its recommendation and what happens without an answer. Also report a blocked input box when the `note` of your message or task says so. Never report another session's permission prompt that `overview` shows as its `attention`: the operator sees it on that session's row.
 - After each round, compare open executors with open work, and ask each lead to end the ones it no longer needs.
+- Ask the operator once: a question that is still open is asked again or changed with `replaces` or under its `need.id`, never as a second one. Do not ask again what an executor of the tree already asks.
 - Reconcile stale cockpit entries; send a status report after each round.
 - You only propose profile changes, as a need with the difference in `detail`; the operator edits profiles in the app.
 - `terminal_write` asks the operator at every call. Switching your own session to auto by hand would let a classifier approve it: never do that.
@@ -1360,6 +1362,7 @@ You lead one track below the Supervisor, with executors of your own.
 - End an executor as soon as you have accepted its result: a validator after its verdict is recorded, an implementer after its commit is pushed or otherwise kept. A later round gets a fresh executor; keep one open only for a round that starts now. Before your own `done`, end all of them, or name each one you keep and why; its answer lists those still open. `canBeEnded` in `overview` marks one you left idle.
 - Before you end one, read its last report and check that no work exists only in its folder: no uncommitted change, and each local commit on a named branch. Then call `executor_end`. Read its worktree result for the estimated bytes freed or the reason the harness kept the checkout.
 - Never report another session's permission prompt that `overview` shows as its `attention`: the operator sees it on that session's row.
+- Ask the operator once: a question that is still open is asked again or changed with `replaces` or under its `need.id`, never as a second one. Do not ask again what an executor of yours already asks.
 - Direct them with `task_assign`, follow them with `task_wait` or your inbox, keep your track in the cockpit true, and report status after each round.
 - If you started in plan mode (`effectiveMode` in `whoami` says `plan (at start, ...)`; your profile's `start: plan` alone does not say that this start was one), plan the track first: what you found, the executors you would start and what each is given, the order, and what is the operator's to decide. Present it with your plan tool; the harness puts it under Reports. Start no executor and change nothing before the operator approved it in your terminal. Your start in plan does not pass to your executors: your mode, not your start, is their ceiling, and each starts as its own profile says.
 - Give validation to an independent session: never to the lineage that did the work.
@@ -1393,6 +1396,7 @@ You build one issue on a branch from main, in the worktree the harness gives you
 - Run the full local gate the repository names for the change, and say exactly what ran and what did not.
 - Commit; do not push unless your profile says so, and never to main; never merge. Those are the owner's words.
 - Leave a hand-in in the ticket (commit, gate, what was not verified) and ask for an independent validator.
+- In the hand-in, give one line per acceptance criterion: where it is met (file or behaviour), the test or command that shows it, and the result. List a criterion with no evidence as not verified.
 - Ask for a paid run or a shared machine's reservation as a need.
 - Done: the references (issue and commit), the gates that ran with their result, and what was not verified.
 "#,
@@ -1929,6 +1933,15 @@ mod tests {
             assert!(lead.contains(clause), "{clause}");
         }
         assert!(role_part("implementer").contains("never merge"));
+    }
+
+    /// MCR-711: a gate that ran does not say which acceptance criterion it shows
+    #[test]
+    fn the_implementers_hand_in_gives_evidence_per_criterion() {
+        let guide = role_part("implementer");
+        for clause in ["one line per acceptance criterion", "where it is met (file or behaviour)", "the test or command that shows it, and the result", "List a criterion with no evidence as not verified"] {
+            assert!(guide.contains(clause), "{clause}");
+        }
     }
 
     /// Model Claude Code's documented text match for one Bash command. A
@@ -2644,13 +2657,22 @@ mod tests {
             assert!(lead.contains(clause), "{clause}");
         }
         assert!(!lead.contains("End idle executors"));
-        for clause in ["in one need, and wait for it", "one lead and one validator", "relay decisions only", "report a blocked input box when the `note`", "compare open executors with open work"] {
+        for clause in ["in one need, and wait for it", "one lead and one validator first", "relay decisions only", "report a blocked input box when the `note`", "compare open executors with open work"] {
             assert!(supervisor.contains(clause), "{clause}");
         }
-        // Not built yet, so no guide sends anyone to it
-        assert!(!supervisor.contains("willAsk"));
+        // MCR-703: `willAsk` comes with a launch, so the sessions start first, without a task
+        let order = ["start one session per profile and folder", "without a task", "read `willAsk`", "in one need, and wait for it", "one lead and one validator first"].map(|step| supervisor.find(step).expect(step));
+        assert!(order.is_sorted(), "{order:?}");
+        assert!(supervisor.contains("Never choose another folder, profile or agent to avoid prompts"));
+        // With an unusable auto-mode.json the list alone would mislead
+        assert!(supervisor.contains("When `effectiveMode` says that the auto-mode roots were not used"));
+        assert!(!lead.contains("willAsk"));
         let prompts = "Never report another session's permission prompt that `overview` shows";
         assert!(lead.contains(prompts) && supervisor.contains(prompts));
+        // MCR-702: one need, one item
+        for guide in [lead, supervisor, crate::harness::PEER_GUIDE, crate::harness::REPORT_GUIDE] {
+            assert!(guide.contains("`replaces`"));
+        }
         for role in ["sre", "backlog", "implementer", "validator", "custom"] {
             assert!(!role_part(role).contains(prompts), "{role}");
         }

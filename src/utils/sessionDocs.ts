@@ -119,12 +119,14 @@ export const memoryTypeLabel = (e: SessionDoc) => MEMORY_TYPES.find((t) => t.typ
 
 const fileName = (path: string) => path.split(/[\\/]/).pop() ?? '';
 /** The memory folder a note lies in: `…/projects/<project>/memory`; the file's own folder when it is not below one. */
-const memoryFolder = (path: string) => /^(.*[\\/]projects[\\/][^\\/]+[\\/]memory)[\\/]/.exec(path)?.[1] ?? path.replace(/[\\/][^\\/]*$/, '');
+export const memoryFolder = (path: string) => /^(.*[\\/]projects[\\/][^\\/]+[\\/]memory)[\\/]/.exec(path)?.[1] ?? path.replace(/[\\/][^\\/]*$/, '');
 const AGENT_NAMES: Record<string, string> = { claude: 'Claude Code', codex: 'Codex', gemini: 'Gemini CLI', qwen: 'Qwen Code' };
 const agentOf = (path: string) => AGENT_NAMES[AGENT_HOME.exec(norm(path))?.[2] ?? ''] ?? '';
 
-/** Whether a memory file is its folder's index, not a note. */
+/** Whether a memory file is an index, not a note: its folder's own, or one of a folder below it. */
 export const isMemoryIndex = (e: AgentEntry) => e.kind === 'memory' && fileName(e.path) === 'MEMORY.md';
+/** Whether it is the memory folder's own index, the one every session of the project is given. */
+export const isFolderIndex = (e: AgentEntry) => isMemoryIndex(e) && e.path.length === memoryFolder(e.path).length + '/MEMORY.md'.length;
 
 export interface MemoryStore {
   /** The memory folder its files lie in. */
@@ -135,11 +137,15 @@ export interface MemoryStore {
   about: string;
   /** How a session in the folder asked for comes to read it: it is about that folder, shared with it, or about a folder below it. */
   reads: 'own' | 'shared' | 'below';
-  /** `MEMORY.md`, when it has one. */
+  /** Every file listed in it, an index of a folder below it included. */
+  files: SessionDoc[];
+  /** Its own `MEMORY.md`, when it has one: not that of a folder below it. */
   index: SessionDoc | null;
+  /** The indexes of folders below it (`archive/MEMORY.md`): no session is given one, and none is a note. */
+  below: SessionDoc[];
   /** The notes by type, each newest first; types with none are left out. */
   groups: { type: string; label: string; about: string; entries: SessionDoc[] }[];
-  /** How many notes, the index not counted. */
+  /** How many notes, no index counted. */
   count: number;
 }
 
@@ -168,7 +174,9 @@ export function memoryOf(entries: SessionDoc[], folder: string): MemoryStore[] {
       agent: agentOf(first.path),
       about: first.group,
       reads: first.folder != null && norm(first.folder) === norm(folder) ? 'own' : sharedWith(first, folder) ? 'shared' : 'below',
-      index: files.find(isMemoryIndex) ?? null,
+      files,
+      index: files.find(isFolderIndex) ?? null,
+      below: files.filter((e) => isMemoryIndex(e) && !isFolderIndex(e)),
       groups: [...MEMORY_TYPES, UNTYPED].map((t) => ({ ...t, entries: notes.filter((e) => typeOf(e) === t.type) })).filter((g) => g.entries.length > 0),
       count: notes.length,
     };
@@ -181,13 +189,17 @@ export function noteSession(content: string): string {
   return /^[ \t]+originSessionId:[ \t]*["']?([A-Za-z0-9-]+)["']?[ \t]*\r?$/m.exec(header)?.[1] ?? '';
 }
 
-/** The way from one file to another in the same memory folder, as a link writes it. */
+/**
+ * The way from one file to another in the same memory folder, as a link
+ * writes it: `#`, `?` and `%` encoded, or the reader would cut the name there
+ * or decode it into another.
+ */
 function wayTo(from: string, to: string): string {
   const a = norm(from).split('/'), b = norm(to).split('/');
   a.pop();
   let same = 0;
   while (same < a.length && same < b.length - 1 && a[same] === b[same]) same++;
-  return [...a.slice(same).map(() => '..'), ...b.slice(same)].join('/');
+  return [...a.slice(same).map(() => '..'), ...b.slice(same)].join('/').replace(/[%#?]/g, encodeURIComponent);
 }
 
 /**

@@ -167,7 +167,14 @@ export interface Attention { kind: 'permission' | 'assessment' | 'notification';
   /** A notice or a task the harness typed was not taken in the wait time (MCR-292) */
   untaken?: 'notice' | 'task';
   /** The prompt is the plan dialog (MCR-318): the session's plan report is the one to answer */
-  plan?: boolean }
+  plan?: boolean;
+  /** On a needs_human report that repeats an earlier one (MCR-702): when it was first asked. `since` stays the stamp a click names */
+  first?: number;
+  /** How often it was asked again */
+  repeats?: number;
+  answerFrom?: AnswerFrom }
+/** Who has the answer to a needs_human report, a fixed word of its sender's. Absent: the person themselves */
+export type AnswerFrom = 'someone_else';
 /**
  * `mode_now::ModeSeen`: the agent's word, which nothing checks. `mode` is one of the service's fixed names.
  * `unrestricted`: null when the service doesn't know the mode, which is not a no.
@@ -272,12 +279,16 @@ export interface Hosted {
   peers?: string[];
   /** Shell commands of the agent that are running now, oldest first */
   shells?: RunningShell[];
+  /** Git's file watchers the agent keeps for its checkouts: helpers, never among `shells`; absent when there are none */
+  fileWatchers?: number;
   /** Subagents active in the last hour, newest first */
   subagents?: Subagent[];
   /** What it registered that it waits for outside itself, oldest first */
   waits?: SessionWait[];
   /** From the service: an idle executor whose supervisor read its last hand-in a while ago (MCR-702). A hint: never a need, and it hides no other mark */
   canBeEnded?: boolean;
+  /** From the service: a handed-off unit member that would close by itself, but for a shell below it (MCR-660). Never which command */
+  keptByShell?: boolean;
   /** From the service: the permission prompts it waited at (MCR-702); absent without any, and from an older service */
   prompts?: SessionPrompts;
 }
@@ -401,6 +412,19 @@ export function agentProfileTitle(p: AgentProfileChoice): string {
   const what = p.summary ? `${p.summary} (${inner})` : inner;
   return p.deliversWithoutAsking ? `${what}. ${DELIVERS_WITHOUT_ASKING}` : what;
 }
+
+/** What is known to ask the person in a new session, by fixed codes, before it starts (MCR-703) */
+export interface StartAsks { willAsk: string[]; mayAsk: string[] }
+
+const START_ASKS: [keyof StartAsks, string, string][] = [
+  ['willAsk', 'no_root', 'None of your auto-mode roots covers this folder, so the session will ask you about steps a root lets it take by itself.'],
+  ['mayAsk', 'operator_reviews', 'Codex may send its approval requests to you. Some sessions always do; for others it shows only once they have started.'],
+  ['mayAsk', 'sandbox_plain', 'Codex may start without Unix sockets and the build caches, and then ask you about them.'],
+];
+
+/** The answer in plain words. Nothing for an answer that is missing or empty: neither says that nothing will ask */
+export const startAsksText = (asks: StartAsks | null | undefined): string[] =>
+  START_ASKS.filter(([list, code]) => asks?.[list]?.includes(code)).map(([, , text]) => text);
 
 export interface HarnessStatus {
   runner: { protocol: number; pid: number; version: string; exe: string }; profiles: Profile[]; home: string;
@@ -612,6 +636,9 @@ export interface CockpitAction {
   need?: boolean;
   /** A need's references, in its order: a click names one by its index (MCR-457) */
   refs?: string[];
+  /** From the service: how often this question was asked again. `since` is its first time (MCR-702) */
+  repeats?: number;
+  answerFrom?: AnswerFrom;
   /**
    * From the service, never published. `reportOpen`: it names a report in
    * `source`, and whether that report is still open. The rest is what the
@@ -973,6 +1000,8 @@ export const harnessApi = {
    * agent nowhere (MCR-281). The login shell runs in that folder, as the session's line will
    */
   agentReady: (agent: string, folder: string, fresh = false) => invoke<{ ready: boolean; check: AgentCheck }>('harness_agent_ready', { agent, folder: folder || null, fresh }),
+  /** What is known to ask in a new session of each profile in `folder` (MCR-703); null where it isn't known. The app reads it itself and starts nothing */
+  startAsks: (profiles: string[], folder: string) => invoke<Record<string, StartAsks | null> | null>('harness_start_asks', { profiles, folder }),
   /** Runs an install command of the fixed table, by its id, in a plain terminal of its own in `cwd`, the home folder (MCR-281) */
   /** Run a curated installer (`agent_install.rs`) or the Antigravity plugin installer (`antigravity-plugin`) in a plain terminal */
   install: (id: string, cwd: string, cols: number, rows: number) => invoke<Hosted>('harness_spawn', { profile: 'shell', cwd, cols, rows, resume: null, supervisor: null, install: id }),
@@ -1416,6 +1445,10 @@ export function shellHealth(sh: RunningShell, now: number): 'active' | 'quiet' |
   if (sh.stopped) return 'stopped';
   return sh.quietSince !== undefined && now - sh.quietSince >= SHELL_QUIET_MS ? 'quiet' : 'active';
 }
+
+/** "14 file watchers" */
+export const fileWatchersText = (count: number) => `${count} file watcher${count === 1 ? '' : 's'}`;
+export const FILE_WATCHERS_TITLE = 'Git watches the agent\'s checkouts for changed files. The agent starts these helpers itself; they are not work it left running.';
 
 /** A folder as a section of the Live list: what runs in it, and what ran in it before. */
 /** A session's place among supervisors and executors, inside one folder's list. */

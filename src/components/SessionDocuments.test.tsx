@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { act } from 'react';
+import { act, startTransition, Suspense, use } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createReaderStore, ReaderProvider, type Reader } from '@lambda-house/reader';
@@ -171,7 +171,7 @@ describe('A session’s agent documents', () => {
     const text = (body: string, type = 'feedback') => `---\nname: n\ndescription: "d"\nmetadata:\n  type: ${type}\n  originSessionId: c23eeac3-eb29-4bc9-a9ae-efe95dde4229\n---\n\n${body}\n`;
     beforeEach(() => {
       Object.assign(FILES, {
-        [`${dir}/MEMORY.md`]: '- [Links, not hashes](links-not-hashes.md) — keys as links\n- [One list](one-list.md) — the one list\n',
+        [`${dir}/MEMORY.md`]: '- [Links, not hashes](links-not-hashes.md) — keys as links\n- [One list](one-list.md) — the one list\n- [Fresh validator](fresh-validator.md) — each round\n',
         [`${dir}/links-not-hashes.md`]: text('Write links. See [[one-list]] and [[not-written-yet]], not `[[one-list]]`.'),
         [`${dir}/one-list.md`]: text('MCR-417 holds every check.', 'reference'),
       });
@@ -300,6 +300,25 @@ describe('A session’s agent documents', () => {
       expect(markRead).toHaveBeenCalledWith([`${dir}/links-not-hashes.md`]);
     });
 
+    // MCR-492: React may render with a new list and drop that render; what it was given never showed
+    it('compares with the last read by the list on screen, not by one of a render React dropped', async () => {
+      let answer = () => {};
+      const kept = new Promise<void>(resolve => { answer = resolve; });
+      reader.host.changes = { useIsTracked: () => true, readSnapshot: vi.fn(async (path: string) => { await kept; return { content: FILES[path], readAt: 1 }; }), markRead: vi.fn(async () => {}) };
+      // In the other folder the same note is listed without the note it names
+      agents.store.setState({ entries: NOTES.map(n => n.title === 'links-not-hashes' ? { ...n, sharedWith: ['/work/other'] } : n) });
+      const never = new Promise<void>(() => {});
+      const Wait = ({ on }: { on: boolean }) => { if (on) use(never); return null; };
+      const page = (folder: string, wait: boolean) => <ReaderProvider reader={reader}><Suspense fallback="waiting"><SessionDocuments folder={folder} active/><Wait on={wait}/></Suspense></ReaderProvider>;
+      await act(async () => root.render(page('/work/repo', false))); await flush();
+      await open('links-not-hashes'); await flush();
+      await act(async () => startTransition(() => root.render(page('/work/other', true)))); await flush();
+      expect(host.textContent).not.toContain('waiting');
+      await act(async () => answer()); await flush();
+      expect([...host.querySelectorAll('.markdown-body a')].map(a => a.textContent)).toEqual(['one-list']);
+      expect(host.querySelector('.changes-notice')).toBeNull();
+    });
+
     it('shows the index as what it is, and its lines open their notes', async () => {
       await render(<SessionDocuments folder="/work/repo" active/>); await flush();
       await open('Index (MEMORY.md)');
@@ -308,6 +327,89 @@ describe('A session’s agent documents', () => {
       expect(host.querySelector('.hs-docs-type')).toBeNull();
       await click('Links, not hashes');
       expect(host.querySelector('.hs-docs-view strong')?.textContent).toBe('links-not-hashes');
+    });
+
+    // MCR-735: an index of a folder below is given to no session
+    it('lists an index of a folder below by its place, and never as the memory’s own', async () => {
+      const archive = note('archive/MEMORY', { title: 'MEMORY', description: 'Older notes' });
+      FILES[archive.path] = '- [Gone](gone.md) — older\n';
+      agents.store.setState({ entries: [archive] });
+      await render(<SessionDocuments folder="/work/repo" active/>); await flush();
+      expect(titles('Memory')).toEqual(['archive/MEMORY.md']);
+      expect(memory().textContent).not.toContain('only the index');
+      await open('archive/MEMORY.md');
+      expect(host.querySelector('.hs-docs-view strong')?.textContent).toBe('archive/MEMORY.md');
+      expect(host.querySelector('.hs-docs-about')?.textContent).toContain('An index of a folder below: no session is given it by itself.');
+      expect(host.querySelector('.hs-docs-about')?.textContent).not.toContain('Given to every session');
+      expect(host.querySelector('.hs-docs-missing')).toBeNull();
+      await act(async () => agents.store.setState({ entries: [archive, ...NOTES] })); await flush();
+      await act(async () => host.querySelector<HTMLButtonElement>('.hs-docs-view button')!.click()); await flush();
+      expect(titles('Memory').slice(0, 2)).toEqual(['Index (MEMORY.md)', 'archive/MEMORY.md']);
+    });
+
+    it('says that there is only the index when that is all there is', async () => {
+      agents.store.setState({ entries: [note('MEMORY')] });
+      await render(<SessionDocuments folder="/work/repo" active/>); await flush();
+      expect(titles('Memory')).toEqual(['Index (MEMORY.md)']);
+      expect(memory().textContent).toContain('No notes yet: only the index.');
+    });
+
+    // MCR-471: a session finds a note only through the index
+    describe('against its index', () => {
+      const marked = () => [...memory().querySelectorAll('.hs-docs-list button')].filter(b => b.textContent?.includes('not in the index')).map(b => b.querySelector('.hs-stats-name')?.textContent);
+      const missing = () => host.querySelector('.hs-docs-missing')?.textContent;
+
+      it('marks the notes no line points to, and says so on a fold that holds one', async () => {
+        FILES[`${dir}/MEMORY.md`] = '- [One list](one-list.md) — the one list\n';
+        await render(<SessionDocuments folder="/work/repo" active/>); await flush();
+        expect(marked()).toEqual(['links-not-hashes']);
+        expect([...memory().querySelectorAll<HTMLButtonElement>('.hs-docs-list button')][1].title).toContain('No line of MEMORY.md points to this note');
+        expect(folds().map(f => f.textContent)).toEqual(['Feedback1 · 1 not in the index', 'Reference1']);
+        await fold('Feedback'); await fold('Reference');
+        expect(marked()).toEqual(['links-not-hashes', 'fresh-validator']);
+        expect(missing()).toBeUndefined();
+      });
+
+      it('names the lines whose file is not there, under the index and above its text', async () => {
+        FILES[`${dir}/MEMORY.md`] += '- [Old one](old-one.md) — gone\n';
+        await render(<SessionDocuments folder="/work/repo" active/>); await flush();
+        expect(missing()).toBe('In the index, but the file is not there: Old one (old-one.md)');
+        expect(marked()).toEqual([]);
+        await open('Index (MEMORY.md)');
+        expect(missing()).toBe('In the index, but the file is not there: Old one (old-one.md)');
+      });
+
+      it('does not call an index of a folder below missing', async () => {
+        FILES[`${dir}/MEMORY.md`] += '- [Archive](archive/MEMORY.md) — older notes\n';
+        agents.store.setState({ entries: [...NOTES, note('archive/MEMORY')] });
+        await render(<SessionDocuments folder="/work/repo" active/>); await flush();
+        expect(marked()).toEqual([]);
+        expect(missing()).toBeUndefined();
+      });
+
+      it('reads the index again when it changed', async () => {
+        await render(<SessionDocuments folder="/work/repo" active/>); await flush();
+        expect(marked()).toEqual([]);
+        FILES[`${dir}/MEMORY.md`] = '- [One list](one-list.md) — the one list\n';
+        await act(async () => agents.store.setState({ entries: NOTES.map(n => n.title === 'MEMORY' ? { ...n, modified: 10 } : n) })); await flush();
+        expect(marked()).toEqual(['links-not-hashes']);
+      });
+
+      it('marks nothing without an index, nor while it is not read or cannot be', async () => {
+        const none = async () => { await fold('Feedback'); expect(marked()).toEqual([]); expect(folds()[0].textContent).toBe('Feedback1'); expect(missing()).toBeUndefined(); await fold('Feedback'); };
+        FILES[`${dir}/MEMORY.md`] = '- [Old one](old-one.md)\n';
+        let answer = (_: string) => {};
+        vi.mocked(reader.host.readFile).mockImplementationOnce(() => new Promise(resolve => { answer = resolve; }));
+        await render(<SessionDocuments folder="/work/repo" active/>); await flush();
+        await none();
+        // The answer for an index that changed since is not used
+        vi.mocked(reader.host.readFile).mockRejectedValueOnce(new Error('no'));
+        await act(async () => agents.store.setState({ entries: NOTES.map(n => n.title === 'MEMORY' ? { ...n, modified: 10 } : n) })); await flush();
+        await act(async () => answer(FILES[`${dir}/MEMORY.md`])); await flush();
+        await none();
+        await act(async () => agents.store.setState({ entries: NOTES.filter(n => n.title !== 'MEMORY') })); await flush();
+        await none();
+      });
     });
 
     it('a document that is no memory says nothing above its text', async () => {

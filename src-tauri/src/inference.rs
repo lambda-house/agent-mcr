@@ -342,8 +342,7 @@ fn read<T: serde::de::DeserializeOwned + Valid>(dir: &Path, name: &str) -> Resul
     let Some(bytes) = crate::features::read_capped(&dir.join(name), MAX_FILE).map_err(|e| Unreadable::Io(format!("Cannot read the inference setting {name}: {e}")))? else {
         return Ok(None);
     };
-    serde_json::from_slice::<T>(&bytes)
-        .map_err(|e| e.to_string())
+    crate::secret_shape::from_slice::<T>(&bytes)
         .and_then(|v| v.valid().map(|()| v))
         .map(Some)
         .map_err(|e| Unreadable::Invalid(format!("The inference setting {name} is not valid ({e}): fix it, or save Settings → Inference to replace it")))

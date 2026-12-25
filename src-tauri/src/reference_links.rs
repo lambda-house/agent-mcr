@@ -142,8 +142,7 @@ impl Settings {
         let Some(bytes) = crate::features::read_capped(&dir.join(FILE), MAX_FILE).map_err(|e| Unreadable::Io(format!("Cannot read the links setting {FILE}: {e}")))? else {
             return Ok(Self::default());
         };
-        serde_json::from_slice::<Self>(&bytes)
-            .map_err(|e| e.to_string())
+        crate::secret_shape::from_slice::<Self>(&bytes)
             .and_then(|s| s.validate().map(|()| s))
             .map_err(|e| Unreadable::Invalid(format!("The links setting {FILE} is not valid ({e}): fix it, or save Settings → Links to replace it")))
     }

@@ -111,11 +111,16 @@ const makeStatus = (): HarnessStatus =>
 
 let root: Root;
 let host: HTMLDivElement;
-const flush = async () => {
+/** Lets `ms` pass: with fake timers by hand, so the real clock (a slow runner) moves nothing (MCR-740) */
+const settle = async (ms: number) => {
   await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    if (vi.isFakeTimers()) await vi.advanceTimersByTimeAsync(ms);
+    else await new Promise((resolve) => setTimeout(resolve, ms));
   });
 };
+const flush = () => settle(0);
+/** For a test that must act before a timer of the app fires. The session poll stays real: it is an interval */
+const holdTimeouts = () => vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
 
 const windowOf = (pane: Element | null) => pane?.closest<HTMLElement>('.sg-window') ?? null;
 const windowIds = () => [...host.querySelectorAll<HTMLElement>('.sg-window')].map((w) => w.getAttribute('data-window-id'));
@@ -174,11 +179,6 @@ const openSessionWindow = async (sessionId: string) => {
   await act(async () => probeRoot.unmount());
   await flush();
 };
-const settle = async (ms: number) => {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, ms));
-  });
-};
 const clickButton = async (selector: string) => {
   const button = host.querySelector<HTMLButtonElement>(selector);
   if (!button) throw new Error(`Button not found: ${selector}`);
@@ -222,6 +222,7 @@ beforeEach(() => {
 
 afterEach(async () => {
   await act(async () => root.unmount());
+  vi.useRealTimers();
   host.remove();
   pluginRegistry.setEnabled(plugin.id, false); // clears the plugin's host-owned state
   pluginRegistry.unregister(plugin.id);
@@ -886,7 +887,7 @@ describe('Spatial Grid Mode plugin', () => {
   describe('closing a session, with an undo (MCR-686)', () => {
     const FRAME_MS = 16;
     beforeEach(() => {
-      vi.useFakeTimers({ shouldAdvanceTime: true });
+      vi.useFakeTimers();
       vi.mocked(harnessApi.signal).mockResolvedValue(undefined);
       vi.mocked(harnessApi.forget).mockResolvedValue(null);
     });
@@ -899,9 +900,7 @@ describe('Spatial Grid Mode plugin', () => {
     // skip the render in which they say that they were dismissed
     const tick = async (ms: number) => {
       for (let left = ms; left > 0; left -= FRAME_MS) {
-        await act(async () => {
-          await vi.advanceTimersByTimeAsync(Math.min(left, FRAME_MS));
-        });
+        await settle(Math.min(left, FRAME_MS));
       }
     };
     const toasts = () => [...host.querySelectorAll<HTMLElement>('[data-sonner-toast]:not([data-removed="true"])')];
@@ -1403,6 +1402,7 @@ describe('Spatial Grid Mode plugin', () => {
   });
 
   it('grows the agent panel from its card by a transform only, and shrinks it back the same way', async () => {
+    holdTimeouts();
     setReducedMotion(false);
     pluginRegistry.setEnabled(plugin.id, true);
     await act(async () => root.render(<GridWorkspace titleBar="native" />));
@@ -1445,6 +1445,7 @@ describe('Spatial Grid Mode plugin', () => {
   });
 
   it('plays a short close transition, and a window opened again while closing stays', async () => {
+    holdTimeouts();
     setReducedMotion(false);
     pluginRegistry.setEnabled(plugin.id, true);
     await act(async () => root.render(<GridWorkspace titleBar="native" />));
@@ -1461,11 +1462,32 @@ describe('Spatial Grid Mode plugin', () => {
     await openWindow('All Session Stats');
     const again = windowOf(host.querySelector('[data-testid="all-stats-view"]'))!;
     await act(async () => again.querySelector<HTMLButtonElement>('button[aria-label^="Close "]')!.click());
+    // As late as it can be: the timer of the close is due 1 ms later
+    await settle(119);
     await openWindow('All Session Stats');
     await settle(160);
     const kept = windowOf(host.querySelector('[data-testid="all-stats-view"]'));
     expect(kept).toBe(again);
     expect(kept!.classList.contains('closing')).toBe(false);
+  });
+
+  it('plays the whole close transition of a window closed, opened again and closed', async () => {
+    holdTimeouts();
+    setReducedMotion(false);
+    await showGrid();
+    await openWindow('All Session Stats');
+    const win = windowOf(host.querySelector('[data-testid="all-stats-view"]'))!;
+    const close = () => act(async () => win.querySelector<HTMLButtonElement>('button[aria-label^="Close "]')!.click());
+    await close();
+    await settle(80);
+    await openWindow('All Session Stats');
+    await close();
+    // The timer of the first close, had it been left, ends it 40 ms into this second transition
+    await settle(119);
+    expect(win.isConnected).toBe(true);
+    expect(win.classList.contains('closing')).toBe(true);
+    await settle(1);
+    expect(windowIds()).toEqual([]);
   });
 
   it('keeps canvas windows, focus, window bounds, viewport and the grid across a hot swap', async () => {

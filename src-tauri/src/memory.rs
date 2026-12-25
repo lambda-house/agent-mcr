@@ -269,6 +269,16 @@ impl Fail {
             Fail::Rpc(e) => e["message"].as_str().unwrap_or("The memory service answered with an error").to_string(),
         }
     }
+    /// The same for a session that starts, or asks for its tools: without them
+    /// it gets none once the store can be read, since the bridge announces no
+    /// new list (MCR-203). `text` alone is right for a call: a session that can
+    /// make one has its tools
+    fn at_start(&self) -> String {
+        match self {
+            Fail::Vault(_) | Fail::KeychainQuestion => format!("{} If this session has no memory tools now, it does not get them by itself: once the store can be read, the operator reconnects mcr-memory there (/mcp in Claude Code) or restarts the session.", self.text()),
+            _ => self.text(),
+        }
+    }
     fn kind(&self) -> &'static str {
         match self {
             Fail::Off => "off",
@@ -717,12 +727,17 @@ pub struct Link {
     writer: Mutex<Writer>,
     /// Heard when a write of the state file ends
     wrote: std::sync::Condvar,
+    /// This link, for a thread that writes on for a caller (`write_rounds`)
+    me: std::sync::OnceLock<std::sync::Weak<Link>>,
     /// Hears each renewal on a worker end: whether it took its turn
     #[cfg(test)]
     ended: Mutex<Option<std::sync::mpsc::Sender<bool>>>,
     /// Named points where a test holds the next thread to come (`hold`, `gate`)
     #[cfg(test)]
     gates: Mutex<std::collections::BTreeMap<&'static str, Gate>>,
+    /// The point where the next thread to come panics (`trip`)
+    #[cfg(test)]
+    trips: Mutex<Option<&'static str>>,
 }
 
 /// A point a test holds a thread at (`Link::hold`): the word that one came, the wait for the go
@@ -845,6 +860,29 @@ struct Writer {
     failures: u64,
 }
 
+/// The most copies one caller writes before a thread writes on for it: in a
+/// burst of changes (each failing frame is one) the Work pane's read would
+/// otherwise stay the writer past its own deadline (MCR-490)
+const WRITER_ROUNDS: u32 = 3;
+
+/// The writer's part of `Writer.busy`: when it ends without having cleared it,
+/// by panic or early return, whoever waits hears it and one of them writes.
+/// Not for the ordinary end: `busy` is cleared there under the same lock as
+/// the look at `copies`, or a change that came between would stay unwritten
+struct Writing<'a> {
+    link: &'a Link,
+    ended: bool,
+}
+
+impl Drop for Writing<'_> {
+    fn drop(&mut self) {
+        if !self.ended {
+            lock(&self.link.writer).busy = false;
+            self.link.wrote.notify_all();
+        }
+    }
+}
+
 /// A change made in memory that the file may not hold yet: its copy's
 /// number, or none when nothing changed or the file is not written in this
 /// run. It reaches the file through `Link::soon` or `Link::on_disk`
@@ -859,7 +897,7 @@ impl Unwritten {
 }
 
 impl Link {
-    fn open(dir: &Path, vault: Box<dyn Vault>) -> Self {
+    fn open(dir: &Path, vault: Box<dyn Vault>) -> Arc<Self> {
         let path = dir.join("memory-state.json");
         // A file that is there but cannot be read is kept aside, never written
         // over (review 17767 P3-1): its sign-in state may be a later build's
@@ -892,7 +930,8 @@ impl Link {
         }
         let open = Arc::new(Open::default());
         let vault = Box::new(Watched { vault, open: open.clone() });
-        let link = Self { dir: dir.to_path_buf(), frozen, names: Mutex::new(None), agent: agent(), vault, open, question_after: Mutex::new(QUESTION_AFTER), warming: std::sync::atomic::AtomicBool::new(false), warmed: AtomicU64::new(0), state: Mutex::new(Published { state, problem: 0 }), meta: Mutex::new(MetaCache::default()), refreshing: Mutex::new(()), keeping: Keeping(Mutex::new(())), unkept: Mutex::new(None), epoch: AtomicU64::new(0), copies: AtomicU64::new(0), writer: Mutex::new(Writer::default()), wrote: std::sync::Condvar::new(), #[cfg(test)] ended: Mutex::new(None), #[cfg(test)] gates: Mutex::new(Default::default()) };
+        let link = Arc::new(Self { dir: dir.to_path_buf(), frozen, names: Mutex::new(None), agent: agent(), vault, open, question_after: Mutex::new(QUESTION_AFTER), warming: std::sync::atomic::AtomicBool::new(false), warmed: AtomicU64::new(0), state: Mutex::new(Published { state, problem: 0 }), meta: Mutex::new(MetaCache::default()), refreshing: Mutex::new(()), keeping: Keeping(Mutex::new(())), unkept: Mutex::new(None), epoch: AtomicU64::new(0), copies: AtomicU64::new(0), writer: Mutex::new(Writer::default()), wrote: std::sync::Condvar::new(), me: std::sync::OnceLock::new(), #[cfg(test)] ended: Mutex::new(None), #[cfg(test)] gates: Mutex::new(Default::default()), #[cfg(test)] trips: Mutex::new(None) });
+        let _ = link.me.set(Arc::downgrade(&link));
         if decided {
             // Written once, so the decision is the file's from now on
             let decided = link.change_kept(&link.keeping.take(), |_| {});
@@ -1042,7 +1081,7 @@ impl Link {
 
     /// Write the latest state to the file, unless a write is under way. The
     /// one under way writes until the file holds the latest copy, or a write
-    /// fails: `on_disk` counts a copy only once its rename succeeded, and a
+    /// fails (`write_rounds`): `on_disk` counts a copy only once its rename succeeded, and a
     /// failed write leaves it, so the next change writes the latest again
     /// (review 19316 P2-1). `need`: the copy the caller waits for, which a
     /// later one includes; a caller that waited for a write that failed with
@@ -1075,6 +1114,17 @@ impl Link {
         }
         writer.busy = true;
         drop(writer);
+        self.write_rounds(need, Some(WRITER_ROUNDS))
+    }
+
+    /// `write` with `busy` in hand. After `most` rounds a thread writes on, so
+    /// a burst of changes keeps no caller (its own copy was in the first
+    /// round); `busy` stays set and is that thread's to clear. When no thread
+    /// starts, the caller writes on
+    fn write_rounds(&self, need: Option<u64>, most: Option<u32>) -> bool {
+        // Before the lock below, so a panic lets go of that first
+        let mut writing = Writing { link: self, ended: false };
+        let mut rounds = 0;
         loop {
             let (bytes, copy) = {
                 let held = lock(&self.state);
@@ -1091,11 +1141,30 @@ impl Link {
                     writer.failures += 1;
                 }
             }
+            let done = need.is_none_or(|copy| writer.on_disk >= copy);
             // A change numbered after this copy was taken found the write busy: written next
             if result.is_err() || self.copies.load(Ordering::SeqCst) == copy {
                 writer.busy = false;
+                writing.ended = true;
                 self.wrote.notify_all();
-                return need.is_none_or(|copy| writer.on_disk >= copy);
+                return done;
+            }
+            drop(writer);
+            // Whoever waited for this copy needs none of the next rounds
+            self.wrote.notify_all();
+            rounds += 1;
+            if done && most.is_some_and(|most| rounds >= most) {
+                let on = match self.me.get().and_then(std::sync::Weak::upgrade) {
+                    Some(link) if !self.tripped("thread") => std::thread::Builder::new().name("memory-state".into()).spawn(move || link.write_rounds(None, None)).is_ok(),
+                    _ => false,
+                };
+                if on {
+                    writing.ended = true;
+                    return done;
+                }
+                // Without a thread the caller writes on, and asks for one again after as many
+                // rounds: whoever left its change to this write waits for no other (MCR-732)
+                rounds = 0;
             }
         }
     }
@@ -1126,10 +1195,30 @@ impl Link {
         (heard, go)
     }
 
-    /// A point a test may hold a thread at (`hold`); nothing outside tests
+    /// The next thread to come to the point `at` (`gate`) panics there; at
+    /// "thread" the writer's thread does not start (`write_rounds`)
+    #[cfg(test)]
+    fn trip(&self, at: &'static str) {
+        *lock(&self.trips) = Some(at);
+    }
+
+    /// Whether a test set `trip` for this point, once; never outside tests
+    fn tripped(&self, at: &'static str) -> bool {
+        #[cfg(test)]
+        return lock(&self.trips).take_if(|trip| *trip == at).is_some();
+        #[cfg(not(test))]
+        {
+            let _ = at;
+            false
+        }
+    }
+
+    /// A point a test may hold a thread at (`hold`) or have it panic at
+    /// (`trip`); nothing outside tests
     fn gate(&self, at: &'static str) {
         #[cfg(test)]
         {
+            assert!(!self.tripped(at), "a test's panic at {at}");
             let held = lock(&self.gates).remove(at);
             if let Some((came, go)) = held {
                 let _ = came.send(());
@@ -1392,9 +1481,9 @@ impl Link {
     }
 
     /// `bearer` once the renewal's turn is in hand. `of`: the Work pane's
-    /// sign-in (`bearer_under`), looked at here and again once a renewal's
-    /// credentials are collected; `None` for agents' calls, which take the
-    /// sign-in there is, as they always did
+    /// sign-in (`bearer_under`); `None` for agents' calls, which take the
+    /// sign-in there is. Either way what is collected is one sign-in's, or
+    /// nothing is sent
     fn bearer_in_turn(&self, spent: Option<&str>, of: Option<u64>) -> Result<(String, String), Fail> {
         let epoch = self.epoch();
         if of.is_some_and(|of| of != epoch) {
@@ -1424,7 +1513,7 @@ impl Link {
         }
         // Without a description that holds, there is nowhere a token may be sent
         let Some(meta) = self.meta()? else { return Err(self.signed_out(epoch)) };
-        Ok((self.refresh(&meta, &to, epoch, of.is_some())?, to))
+        Ok((self.refresh(&meta, &to, epoch)?, to))
     }
 
     /// The problem while the sign-in works but the vault did not save a
@@ -1475,10 +1564,10 @@ impl Link {
     }
 
     /// Renew the access token for `resource`, the sign-in's memory service.
-    /// `pinned` (the Work pane's, `bearer_under`): nothing is sent unless the
-    /// sign-in is still `epoch` once the refresh token and the client are in
-    /// hand, so they and `meta`'s issuer are one sign-in's
-    fn refresh(&self, meta: &Meta, resource: &str, epoch: u64, pinned: bool) -> Result<String, Fail> {
+    /// Nothing is sent unless the sign-in is still `epoch` once the refresh
+    /// token and the client are in hand, so they and `meta`'s issuer are one
+    /// sign-in's, for an agent's call as for the Work pane's (MCR-435)
+    fn refresh(&self, meta: &Meta, resource: &str, epoch: u64) -> Result<String, Fail> {
         let refresh = match self.unkept(epoch) {
             Some(unkept) => Some(unkept),
             None => self.vault.get(&self.account("refresh")).map_err(Fail::Vault)?,
@@ -1487,7 +1576,7 @@ impl Link {
         // Only a vault that says the grant is not there ends the sign-in
         let (Some(refresh), Some(client)) = (refresh, client) else { return Err(self.signed_out(epoch)) };
         // Collected across a disconnect or another sign-in: they may be two accounts' (review 19220 P1)
-        if pinned && self.epoch() != epoch {
+        if self.epoch() != epoch {
             return Err(Fail::NotConnected);
         }
         let form = [("grant_type", "refresh_token"), ("refresh_token", refresh.as_str()), ("client_id", client.as_str()), ("resource", resource)];
@@ -2063,7 +2152,7 @@ impl Memory {
     }
 
     fn with(dir: &Path, vault: Box<dyn Vault>, backend: Option<Box<dyn Backend>>) -> Arc<Self> {
-        let link = Arc::new(Link::open(dir, vault));
+        let link = Link::open(dir, vault);
         let backend = backend.unwrap_or_else(|| Box::new(RemoteMcp::new(link.clone())));
         Arc::new(Self { link, backend, tools: Mutex::new(None), look: Mutex::new(Look::default()), look_every: AtomicU64::new(LOOK_EVERY.as_millis() as u64), flow: AtomicU64::new(0), work: Default::default(), #[cfg(test)] before_clear: Mutex::new(None) })
     }
@@ -2071,7 +2160,7 @@ impl Memory {
     /// A memory whose `RemoteMcp` a test sets its own times on
     #[cfg(test)]
     fn tuned(dir: &Path, vault: Box<dyn Vault>, tune: impl FnOnce(RemoteMcp) -> RemoteMcp) -> Arc<Self> {
-        let link = Arc::new(Link::open(dir, vault));
+        let link = Link::open(dir, vault);
         let backend: Box<dyn Backend> = Box::new(tune(RemoteMcp::new(link.clone())));
         Arc::new(Self { link, backend, tools: Mutex::new(None), look: Mutex::new(Look::default()), look_every: AtomicU64::new(LOOK_EVERY.as_millis() as u64), flow: AtomicU64::new(0), work: Default::default(), #[cfg(test)] before_clear: Mutex::new(None) })
     }
@@ -2464,8 +2553,13 @@ impl Memory {
     /// not be done is said: a vault that cannot be read gives nothing to revoke.
     /// All of it is answered within `DISCONNECT`, which the app waits for.
     pub fn disconnect(&self) -> Value {
+        self.disconnect_within(DISCONNECT, VAULT_SHARE)
+    }
+
+    /// `disconnect` with its times; a test that is not about them gives it more
+    fn disconnect_within(&self, all: Duration, vault: Duration) -> Value {
         let link = &self.link;
-        let until = Instant::now() + DISCONNECT;
+        let until = Instant::now() + all;
         // In one step with a sign-in or a renewal that is about to keep its tokens
         // (`keeping`): either it kept them and they are taken here, or it sees that
         // it was called off. Nothing here waits for a call that is under way: the
@@ -2485,7 +2579,7 @@ impl Memory {
             // One read and removal of all of them, in the vault's share of what is left
             // of the time: the wait for `keeping` counts, as a renewal or a sign-out may
             // have held it over a slow vault. Nothing is begun once no time is left
-            let share = until.saturating_duration_since(Instant::now()).min(VAULT_SHARE);
+            let share = until.saturating_duration_since(Instant::now()).min(vault);
             // Both sets of names (MCR-246), this build's first: one `take`, so all of it
             // shares the one deadline (on Linux one keyring job) and what was not removed
             // is said, whichever set it was in. The sign-in's set is the one the vault was
@@ -2658,7 +2752,7 @@ impl Memory {
                                 Some(theirs) => (ours, Some(format!("\n\nFrom the memory service:\n{theirs}")), " Its own instructions are too long to pass on."),
                                 None => (ours, None, ""),
                             },
-                            Err(fail) => (ours, Some(format!(" It did not answer when this session started: {}", fail.text())), " It did not answer when this session started, and its answer is too long to pass on."),
+                            Err(fail) => (ours, Some(format!(" It did not answer when this session started: {}", fail.at_start())), " It did not answer when this session started, and its answer is too long to pass on."),
                         }
                     }
                 };
@@ -2683,7 +2777,7 @@ impl Memory {
                 Ok(_) => match self.noted(of, self.tool_list()) {
                     Ok(tools) => done(tools),
                     Err(Fail::Rpc(e)) => Some(json!({"jsonrpc": "2.0", "id": id, "error": e})),
-                    Err(fail) => error(-32000, &fail.text()),
+                    Err(fail) => error(-32000, &fail.at_start()),
                 },
             },
             "tools/call" => {
@@ -2839,6 +2933,8 @@ pub(crate) mod tests {
         sent: Vec<String>,
         /// The next refusal of a token (401) is answered only once let go, after saying it came (`Rig::hold_refusal`)
         hold_refusal: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+        /// The next request to the token endpoint is answered only once let go, after saying it came (`Rig::hold_token`)
+        hold_token: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
         /// Calls of this tool are answered HTTP 503, as by a service that is away
         fail_tool: Option<String>,
         /// `initialize` is answered HTTP 503, as by a service that is away
@@ -3019,6 +3115,11 @@ pub(crate) mod tests {
             }
         }
         if req.path == "/oauth/token" {
+            let held = lock(world).hold_token.take();
+            if let Some((came, go)) = held {
+                let _ = came.send(());
+                let _ = go.recv_timeout(HEARD);
+            }
             std::thread::sleep(slow);
         }
         if req.path == "/oauth/revoke" {
@@ -3375,6 +3476,14 @@ pub(crate) mod tests {
             let (came, heard) = std::sync::mpsc::channel();
             let (go, wait) = std::sync::mpsc::channel();
             lock(&self.world).hold_refusal = Some((came, wait));
+            (heard, go)
+        }
+        /// The next request to the token endpoint is looked at and answered
+        /// only once `go` is sent or dropped; `came` hears it come
+        fn hold_token(&self) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+            let (came, heard) = std::sync::mpsc::channel();
+            let (go, wait) = std::sync::mpsc::channel();
+            lock(&self.world).hold_token = Some((came, wait));
             (heard, go)
         }
         /// The next call of the tool `name` is answered as it arrives (its
@@ -4250,6 +4359,30 @@ pub(crate) mod tests {
         assert!(rig.memory.status()["problem"].is_null());
     }
 
+    /// MCR-203: a session that starts while the vault is locked gets no tools,
+    /// and none by itself later. Its agent and `/mcp` are told what to do
+    #[test]
+    fn a_session_started_while_the_vault_is_locked_is_told_to_reconnect() {
+        let rig = Rig::signed_in();
+        let locked = Unavailable("the vault is locked");
+        rig.vault.refuse(Some(locked));
+        let late = restarted(&rig);
+        let hello = late.ask("initialize", json!({}));
+        let listed = late.ask("tools/list", json!({}));
+        for told in [&hello["result"]["instructions"], &listed["error"]["message"]] {
+            let told = told.as_str().unwrap();
+            assert!(told.contains(&Fail::Vault(locked).text()), "{told}");
+            assert!(told.contains("the operator reconnects mcr-memory there (/mcp in Claude Code) or restarts the session"), "{told}");
+        }
+        // A session that has its tools needs no reconnect: its calls work again, as its error says
+        assert_eq!(late.call("clock", json!({}))["result"]["content"][0]["text"], Fail::Vault(locked).text());
+        rig.vault.refuse(None);
+        assert_eq!(late.call("clock", json!({}))["result"]["isError"], false);
+        // What a reconnect gets once the vault is open
+        assert!(!late.ask("initialize", json!({}))["result"]["instructions"].as_str().unwrap().contains("reconnects"));
+        assert!(!late.ask("tools/list", json!({}))["result"]["tools"].as_array().unwrap().is_empty());
+    }
+
     /// MCR-257: a vault read that waits for macOS's question. The renewal
     /// beside the calls is started here and held in the vault, so the open
     /// read is there before the short call begins: the clock decides nothing.
@@ -4388,6 +4521,34 @@ pub(crate) mod tests {
         assert!(rig.memory.read_for_app_under("work_list", json!({}), Duration::from_secs(2), rig.memory.sign_in_number()).is_ok());
     }
 
+    /// MCR-435: the same for an agent's call. Its token is refused, and
+    /// another account signs in while its renewal reads the refresh token:
+    /// the call fails, and that account's grant goes nowhere
+    #[test]
+    fn an_agents_renewal_sends_no_grant_collected_across_a_sign_in_change() {
+        let rig = Arc::new(Rig::signed_in());
+        assert_eq!(rig.call("clock", json!({}))["result"]["isError"], false);
+        lock(&rig.world).access = "access-secret-gone".into();
+        let (began, go) = rig.vault.hold_get("refresh.2");
+        let caller = {
+            let rig = rig.clone();
+            std::thread::spawn(move || rig.call("clock", json!({})))
+        };
+        began.recv_timeout(HEARD).expect("the renewal never read the refresh token");
+        rig.memory.disconnect();
+        rig.sign_in();
+        let renewals = || lock(&rig.world).count("POST /oauth/token");
+        let before = renewals();
+        let _ = go.send(());
+        let told = caller.join().unwrap();
+        assert_eq!(told["result"]["isError"], true, "{told}");
+        assert_eq!(renewals(), before, "a grant collected across the change was sent");
+        assert!(lock(&rig.world).spent.is_empty());
+        // The sign-in that came is whole
+        assert_eq!(rig.state(), "connected");
+        assert_eq!(rig.call("clock", json!({}))["result"]["isError"], false);
+    }
+
     /// MCR-426 review 19220 P2: an agent's call behaves as on main. Its token
     /// is refused while the owner reconnects the same account: the renewal
     /// finds the new sign-in's token and the call is asked again with it
@@ -4402,7 +4563,7 @@ pub(crate) mod tests {
         refused.recv_timeout(HEARD).expect("refused: never heard");
         rig.memory.disconnect();
         rig.sign_in();
-        go.send(()).unwrap();
+        let _ = go.send(());
         let told = call.join().unwrap();
         assert_eq!(told["result"]["isError"], false, "{told}");
         assert_eq!(rig.calls("clock").last(), Some(&json!({"n": 1})));
@@ -4454,7 +4615,7 @@ pub(crate) mod tests {
         rig.memory.disconnect();
         rig.sign_in();
         rig.memory.link.problem(rig.memory.sign_in_number(), &Fail::Unreachable("B's trouble".into()));
-        go.send(()).unwrap();
+        let _ = go.send(());
         assert!(read.join().unwrap().is_ok());
         assert_eq!(rig.memory.status()["problem"]["kind"], "unreachable", "{}", rig.memory.status());
         // B's own success clears it, as before
@@ -4507,7 +4668,9 @@ pub(crate) mod tests {
         // Any open read counts at once: the threshold is the caller's, not the clock's
         while_macos_asks(Some(Duration::ZERO), |hello, memory| {
             let text = hello["result"]["instructions"].as_str().unwrap();
-            assert!(text.ends_with(&format!("It did not answer when this session started: {}", Fail::KeychainQuestion.text())), "{text}");
+            assert!(text.contains(&format!("It did not answer when this session started: {}", Fail::KeychainQuestion.text())), "{text}");
+            // Its tool list can give up too, and it gets no other by itself (MCR-737)
+            assert!(text.ends_with("the operator reconnects mcr-memory there (/mcp in Claude Code) or restarts the session."), "{text}");
             assert_eq!(
                 Fail::KeychainQuestion.text(),
                 "macOS is asking whether Agent MCR may use its stored sign-in. Answer the question on screen; memory works again once you allow it. After an update of a preview build it may ask again, once for each Keychain item it reads."
@@ -4553,7 +4716,7 @@ pub(crate) mod tests {
         began.recv().unwrap();
         // A session that starts meanwhile is told of the question
         let hello = memory.handle(&Ok("s2".into()), &json!({"jsonrpc": "2.0", "id": 2, "method": "initialize", "params": {}})).unwrap();
-        assert!(hello["result"]["instructions"].as_str().unwrap().ends_with(&Fail::KeychainQuestion.text()), "{hello}");
+        assert!(hello["result"]["instructions"].as_str().unwrap().ends_with(&Fail::KeychainQuestion.at_start()), "{hello}");
         assert_eq!(memory.status()["problem"]["kind"], "keychain_question");
         // The person answers after the start's own time has gone by
         std::thread::sleep(quick + Duration::from_millis(500));
@@ -4963,25 +5126,28 @@ pub(crate) mod tests {
         {
             let mut world = lock(&rig.world);
             world.access = "access-secret-gone".into();
-            world.token_slow = Duration::from_millis(700);
             // The grant cannot be ended from here, so the renewal under way still gets its answer
             world.revoke_fails = true;
         }
+        let (came, go) = rig.hold_token();
         let caller = { let rig = rig.clone(); std::thread::spawn(move || rig.call("clock", json!({}))) };
-        let until = Instant::now() + Duration::from_secs(3);
-        while lock(&rig.world).arrived.iter().filter(|p| p.as_str() == "/oauth/token").count() < 2 && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        // The app waits ten seconds at most; a renewal may take longer than that
-        let started = Instant::now();
-        assert_eq!(rig.memory.disconnect()["state"], "disconnected");
-        assert!(started.elapsed() < Duration::from_millis(400), "{:?}", started.elapsed());
+        came.recv_timeout(HEARD).expect("the renewal never asked for a token");
+        // The app waits ten seconds at most; a renewal may take longer than that. The times a
+        // disconnect has are not this test's: a stall of this Mac takes nothing from it
+        assert_eq!(rig.memory.disconnect_within(HEARD, HEARD)["state"], "disconnected");
+        // No clock (MCR-253): the renewal still has its turn and no answer, so the
+        // disconnect that returned did not wait for it
+        assert!(rig.memory.link.refreshing.try_lock().is_err(), "the disconnect waited for the renewal");
+        assert_eq!(lock(&rig.world).issued, 1, "the disconnect waited for the renewal's answer");
+        let revokes = || lock(&rig.world).count("POST /oauth/revoke");
+        assert_eq!(revokes(), 1, "the disconnect itself did not ask to end the grant");
+        let _ = go.send(());
         assert_eq!(caller.join().unwrap()["result"]["isError"], true);
         // The renewal came back with a new pair after the disconnect: not kept, and given back
         assert_eq!(lock(&rig.world).issued, 2);
         assert!(rig.vault.0.lock().unwrap().is_empty(), "{:?}", rig.vault.0.lock().unwrap().keys());
         assert_eq!(rig.state(), "disconnected");
-        assert_eq!(lock(&rig.world).count("POST /oauth/revoke"), 2);
+        assert_eq!(revokes(), 2);
     }
 
     /// Comment 19238: what reads the state, as every agent frame and Work read
@@ -4989,7 +5155,7 @@ pub(crate) mod tests {
     #[test]
     fn a_state_write_that_stalls_holds_no_reader() {
         let rig = Arc::new(Rig::signed_in());
-        let (came, go) = rig.memory.link.hold("write");
+        let (came, go) = rig.memory.link.hold("disk");
         let writing = {
             let rig = rig.clone();
             std::thread::spawn(move || rig.memory.link.set(|s| s.problem = Some(Problem { kind: "unreachable".into(), text: "away".into(), at: 1 })))
@@ -5003,7 +5169,7 @@ pub(crate) mod tests {
             })
         };
         let seen = answered.recv_timeout(HEARD);
-        go.send(()).unwrap();
+        let _ = go.send(());
         let (on, connected, state, ping) = seen.expect("a reader waited for the disk");
         assert!(on);
         assert_eq!(connected, Ok(()));
@@ -5035,7 +5201,7 @@ pub(crate) mod tests {
         };
         let later = changed.recv_timeout(HEARD);
         let on_disk = file(&rig.dir)["since"].clone();
-        go.send(()).unwrap();
+        let _ = go.send(());
         later.expect("a change waited for an earlier one's write");
         assert_eq!(on_disk, 2);
         first.join().unwrap();
@@ -5066,9 +5232,105 @@ pub(crate) mod tests {
         // The disk is back, with the file as it was
         std::fs::remove_dir(&path).unwrap();
         std::fs::write(&path, &before).unwrap();
-        go.send(()).unwrap();
+        let _ = go.send(());
         first.join().unwrap();
         assert_eq!(file(&rig.dir)["since"], 2);
+    }
+
+    /// MCR-490: a writer that panics lets the next one write, and holds
+    /// nobody who waits for the file (a disconnect, a sign-in)
+    #[test]
+    fn a_writer_that_panics_leaves_the_file_to_the_next() {
+        let rig = Arc::new(Rig::signed_in());
+        rig.memory.link.trip("disk");
+        let first = {
+            let rig = rig.clone();
+            std::thread::spawn(move || rig.memory.link.set(|s| s.since = 1))
+        };
+        assert!(first.join().is_err(), "the write did not panic");
+        let (done, written) = std::sync::mpsc::channel();
+        {
+            let rig = rig.clone();
+            std::thread::spawn(move || {
+                rig.memory.link.set(|s| s.since = 2);
+                let _ = done.send(());
+            });
+        }
+        written.recv_timeout(HEARD).expect("a change waits for a writer that is gone");
+        assert_eq!(file(&rig.dir)["since"], 2);
+    }
+
+    /// MCR-490: a change comes during each round of a write. The caller has
+    /// its own on disk and returns; the rest is still written, by a thread
+    #[test]
+    fn a_burst_of_changes_does_not_keep_the_one_who_writes() {
+        let rig = Arc::new(Rig::signed_in());
+        let link = &rig.memory.link;
+        let (mut came, mut go) = link.hold("disk");
+        let (done, returned) = std::sync::mpsc::channel();
+        let writing = {
+            let rig = rig.clone();
+            std::thread::spawn(move || {
+                rig.memory.link.set(|s| s.since = 1);
+                let _ = done.send(());
+            })
+        };
+        for round in 0..WRITER_ROUNDS {
+            came.recv_timeout(HEARD).expect("the round never came");
+            // A note that waits for no writer
+            link.soon(link.change(Of::sign_in(link.epoch()), |s| {
+                s.since = 100 + u64::from(round);
+                true
+            }));
+            let next = link.hold("disk");
+            let _ = go.send(());
+            (came, go) = next;
+        }
+        // The next round is held, and not by the caller
+        came.recv_timeout(HEARD).expect("nobody writes the last change");
+        returned.recv_timeout(HEARD).expect("the caller writes on");
+        let last = link.copies.load(Ordering::SeqCst);
+        {
+            let writer = lock(&link.writer);
+            assert!(writer.busy && writer.on_disk < last, "the caller returned only once all was written");
+        }
+        let _ = go.send(());
+        assert!(link.write(Some(last)));
+        assert_eq!(file(&rig.dir)["since"], 99 + u64::from(WRITER_ROUNDS));
+        writing.join().unwrap();
+    }
+
+    /// MCR-732: the thread that would write on does not start. The caller
+    /// writes on itself, so the last change needs no later one to reach the file
+    #[test]
+    fn a_change_is_written_by_the_caller_when_no_thread_starts() {
+        let rig = Arc::new(Rig::signed_in());
+        let link = &rig.memory.link;
+        link.trip("thread");
+        let (mut came, mut go) = link.hold("disk");
+        let writing = {
+            let rig = rig.clone();
+            std::thread::spawn(move || rig.memory.link.set(|s| s.since = 1))
+        };
+        for round in 0..WRITER_ROUNDS {
+            came.recv_timeout(HEARD).expect("the round never came");
+            link.soon(link.change(Of::sign_in(link.epoch()), |s| {
+                s.since = 100 + u64::from(round);
+                true
+            }));
+            // Only the rounds before the last are held again
+            if round + 1 < WRITER_ROUNDS {
+                let next = link.hold("disk");
+                let _ = go.send(());
+                (came, go) = next;
+            } else {
+                let _ = go.send(());
+            }
+        }
+        writing.join().unwrap();
+        assert!(!link.tripped("thread"), "no thread was asked for");
+        assert_eq!(file(&rig.dir)["since"], 99 + u64::from(WRITER_ROUNDS));
+        assert!(!lock(&link.writer).busy);
     }
 
     /// Review 19316 P2-7: the Work pane's read, answered while a renewal's
@@ -5096,10 +5358,10 @@ pub(crate) mod tests {
             std::thread::spawn(move || rig.memory.link.bearer(None).map(drop))
         };
         writing.recv_timeout(HEARD).expect("the renewal never wrote");
-        go.send(()).unwrap();
+        let _ = go.send(());
         let answer = answered.recv_timeout(HEARD);
         let problem = rig.memory.link.snapshot().problem;
-        write.send(()).unwrap();
+        let _ = write.send(());
         assert!(answer.expect("the Work reply waited for the renewal's write").is_ok());
         assert_eq!(problem, None);
         assert_eq!(renewal.join().unwrap(), Ok(()));
@@ -5125,7 +5387,7 @@ pub(crate) mod tests {
         rig.memory.disconnect();
         rig.vault.refuse_set("refresh.2", None);
         rig.sign_in();
-        go.send(()).unwrap();
+        let _ = go.send(());
         caller.join().unwrap();
         assert_eq!(rig.memory.link.snapshot().problem, None, "{}", rig.memory.status());
     }
@@ -5162,9 +5424,53 @@ pub(crate) mod tests {
         assert!(rig.memory.disconnect()["problem"].is_null());
         // The first disconnect's revocation is not confirmed
         lock(&rig.world).revoke_fails = true;
-        go.send(()).unwrap();
+        let _ = go.send(());
         first.join().unwrap();
         assert!(rig.memory.status()["problem"].is_null(), "{}", rig.memory.status());
+    }
+
+    /// The function a line of source begins, whatever stands before its `fn`
+    fn fn_named(line: &str) -> Option<&str> {
+        let mut rest = line;
+        loop {
+            if let Some(name) = rest.strip_prefix("fn ") {
+                return name.find(['(', '<']).map(|end| &name[..end]);
+            }
+            rest = match rest.strip_prefix("pub(") {
+                Some(scope) => scope.split_once(") ")?.1,
+                None => {
+                    let (word, after) = rest.split_once(' ')?;
+                    // An ABI is a word of its own: `extern "C" fn`
+                    if !matches!(word, "pub" | "const" | "async" | "unsafe" | "extern") && !word.starts_with('"') {
+                        return None;
+                    }
+                    after
+                }
+            };
+        }
+    }
+
+    /// Whether a line of source locks a field `state`, by `lock`, `lock_until` or the mutex's own calls
+    fn locks_state(line: &str) -> bool {
+        (["lock(&", "lock_until(&"].iter().any(|call| line.contains(call)) && [".state)", ".state,"].iter().any(|field| line.contains(field)))
+            || [".state.lock()", ".state.try_lock()"].iter().any(|call| line.contains(call))
+    }
+
+    /// MCR-490: what `the_state_changes_through_one_door` reads the source with
+    #[test]
+    fn the_door_test_knows_every_function_and_every_lock() {
+        for line in ["fn a(", "pub fn a<T>(", "pub(crate) fn a(", "pub(super) fn a(", "pub(in crate::x) const fn a(", "async fn a(", "pub const unsafe extern \"C\" fn a("] {
+            assert_eq!(fn_named(line), Some("a"), "{line}");
+        }
+        for line in ["const A: fn (u8) = b;", "let a = |f: fn (u8)| f(1);", "pub struct A(u8);", "pub(crate) struct A {", "}", ""] {
+            assert_eq!(fn_named(line), None, "{line}");
+        }
+        for line in ["let held = lock(&self.state);", "lock_until(&link.state, until)", "self.state.lock().unwrap()", "if let Ok(s) = link.state.try_lock() {"] {
+            assert!(locks_state(line), "{line}");
+        }
+        for line in ["lock(&self.writer)", "matches!(state.state.as_str(), \"\")", "Self::kept(&held.state)"] {
+            assert!(!locks_state(line), "{line}");
+        }
     }
 
     /// R1 (round 1 of PR #100), read from the source: the state changes
@@ -5183,10 +5489,8 @@ pub(crate) mod tests {
             if text.starts_with("//") {
                 continue;
             }
-            for prefix in ["fn ", "pub fn ", "pub(crate) fn "] {
-                if let Some(rest) = text.strip_prefix(prefix) {
-                    within = &rest[..rest.find(['(', '<']).unwrap()];
-                }
+            if let Some(name) = fn_named(text) {
+                within = name;
             }
             if text.contains("change_kept(") && !text.starts_with("fn change_kept") {
                 kept.push(within);
@@ -5194,13 +5498,13 @@ pub(crate) mod tests {
             if text.contains("epoch.fetch_add(") {
                 moved.push(within);
             }
-            if text.contains("lock(&") && text.contains(".state)") {
+            if locks_state(text) {
                 locked.insert(within);
             }
         }
-        assert_eq!(kept, ["open", "signed_out", "switch", "connect", "connect", "connect", "connect", "disconnect"]);
+        assert_eq!(kept, ["open", "signed_out", "switch", "connect", "connect", "connect", "connect", "disconnect_within"]);
         assert_eq!(moved, ["next_epoch"]);
-        assert_eq!(locked.into_iter().collect::<Vec<_>>(), ["apply", "on", "problem_seen", "resource", "snapshot", "write"]);
+        assert_eq!(locked.into_iter().collect::<Vec<_>>(), ["apply", "on", "problem_seen", "resource", "snapshot", "write_rounds"]);
     }
 
     /// A second memory on `rig`'s folder, vault and service, as after a start
@@ -5255,7 +5559,7 @@ pub(crate) mod tests {
         let (joined, join) = rig.memory.link.hold("meta");
         let second = read();
         let waited = joined.recv_timeout(HEARD);
-        join.send(()).unwrap();
+        let _ = join.send(());
         go.send(()).unwrap();
         waited.expect("the second reader did not wait for the read under way");
         let issuer = Some(lock(&rig.world).base.clone());
@@ -5284,7 +5588,7 @@ pub(crate) mod tests {
         // The first read is refused; the second reader's own read is held in its turn
         rig.vault.refuse(Some(Unavailable("the Keychain is locked")));
         let (again, go_again) = rig.vault.hold_get("meta.2");
-        join.send(()).unwrap();
+        let _ = join.send(());
         go.send(()).unwrap();
         assert!(matches!(first.join().unwrap(), Err(Fail::Vault(_))));
         let read_again = again.recv_timeout(HEARD);
@@ -5309,7 +5613,7 @@ pub(crate) mod tests {
         assert_eq!(rig.call("clock", json!({}))["result"]["isError"], false);
         let starts = || lock(&rig.world).mcp.iter().filter(|m| m["method"] == "initialize").count();
         let started = starts();
-        go.send(()).unwrap();
+        let _ = go.send(());
         first.join().unwrap();
         assert_eq!(rig.call("clock", json!({}))["result"]["isError"], false);
         assert_eq!(starts(), started, "the late disconnect erased the next sign-in's session");
@@ -5329,7 +5633,7 @@ pub(crate) mod tests {
         };
         came.recv_timeout(HEARD).expect("the frame never came");
         rig.memory.disconnect();
-        go.send(()).unwrap();
+        let _ = go.send(());
         let answer = frame.join().unwrap();
         assert!(answer["error"].is_object(), "{answer}");
     }
@@ -5351,7 +5655,7 @@ pub(crate) mod tests {
         rig.memory.disconnect();
         rig.sign_in();
         lock(&rig.world).fail_init = false;
-        go.send(()).unwrap();
+        let _ = go.send(());
         let told = first.join().unwrap();
         assert!(told["result"]["instructions"].as_str().unwrap().contains("did not answer"), "{told}");
         let next = rig.ask("initialize", json!({"protocolVersion": PROTOCOL_VERSION}));
@@ -5388,7 +5692,7 @@ pub(crate) mod tests {
             std::thread::spawn(move || rig.call("clock", json!({})))
         };
         w_came.recv_timeout(HEARD).expect("A's write never began");
-        b_go.send(()).unwrap();
+        let _ = b_go.send(());
         let answered = b_answered.recv_timeout(HEARD);
         let problem = rig.memory.status()["problem"]["kind"].clone();
         w_go.send(()).unwrap();
@@ -5435,7 +5739,7 @@ pub(crate) mod tests {
         rig.sign_in();
         let trouble = Problem { kind: "unreachable".into(), text: "B's own".into(), at: 1 };
         rig.memory.link.set(|s| s.problem = Some(trouble.clone()));
-        go.send(()).unwrap();
+        let _ = go.send(());
         assert_eq!(caller.join().unwrap()["result"]["isError"], false);
         assert_eq!(rig.memory.link.snapshot().problem, Some(trouble));
     }
@@ -5454,7 +5758,7 @@ pub(crate) mod tests {
         came.recv_timeout(HEARD).expect("came: never heard");
         rig.memory.disconnect();
         rig.sign_in();
-        go.send(()).unwrap();
+        let _ = go.send(());
         assert_eq!(caller.join().unwrap()["result"]["isError"], true);
         assert_eq!(rig.memory.link.snapshot().problem, None);
         // A failure under the sign-in there is is shown, as before

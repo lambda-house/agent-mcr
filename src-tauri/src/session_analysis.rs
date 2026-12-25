@@ -384,7 +384,7 @@ pub fn query(index: &mut Index, grant: &Grant, name: &str, args: Value) -> Resul
         return Err("Missing or unsupported tool arguments".into());
     }
     let a: Args =
-        serde_json::from_value(args.clone()).map_err(|e| format!("Invalid arguments: {e}"))?;
+        Args::deserialize(&args).map_err(|_| format!("Invalid arguments: {}", crate::secret_shape::misfit::<Args>("", &args)))?;
     let limit = a.limit.unwrap_or(50);
     if !(1..=100).contains(&limit) {
         return Err("limit must be 1–100".into());
@@ -787,6 +787,22 @@ mod tests {
         .is_err());
         drop(i);
         fs::remove_dir_all(root).unwrap();
+    }
+    /// MCR-445: an argument of the wrong type is named and never repeated
+    #[test]
+    fn a_refused_argument_is_named_without_its_value() {
+        // Put together at run time so that no scanner takes this file for a leak
+        let secret = ["gh", "p_", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"].concat();
+        for (args, place) in [
+            (json!({"limit": secret}), "limit "),
+            (json!({"cohort": secret}), "cohort "),
+            (json!({"cohort": {"descendants": secret}}), "cohort.descendants "),
+            (json!({"cohort": {"provider": [secret]}}), "cohort.provider "),
+            (json!({"cohort": {secret.clone(): 1}}), "cohort.(name not shown) "),
+        ] {
+            let e = query(&mut Index::default(), &grant(), "find_sessions", args).unwrap_err();
+            assert!(e.starts_with(&format!("Invalid arguments: {place}")) && !e.contains(&secret), "{e}");
+        }
     }
     #[test]
     fn skill_observations_do_not_claim_causality_or_historical_versions() {

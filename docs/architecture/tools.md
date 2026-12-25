@@ -78,7 +78,7 @@
 
 ### Subagents and running shells
 
-- Subagents are activity seen in files, never verified liveness; shells come from the process table, so they are verified. Finished subagents aren't shown, and a session with a running shell isn't dimmed, even when idle.
+- Subagents are activity seen in files, never verified liveness; shells, from the process table, are verified. Finished subagents aren't shown; a running shell, except a file watcher's, keeps an idle session undimmed.
 - Only a full build of the list asks for a new lookup of subagents (`Subagents`).
 - Processor time and `quietSince` are for display; the service must decide nothing from them. A command that waits on the network, a lock or a sleep looks the same as a stuck one, and the wording must keep saying so.
 - Known limits: quiet times start over with the service and advance only while something asks for the list. After a gap a quiet hint can come up to `SHELL_QUIET_MS` late, and the first subagent list is an old one (MCR-333).

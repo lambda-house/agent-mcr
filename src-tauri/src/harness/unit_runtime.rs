@@ -6,7 +6,7 @@
 //! What members record with the tool is their word: the harness asks neither
 //! git nor GitHub, so a head, a pull request and green CI are attested, never
 //! verified. The merge gate compares those records and stops no command.
-use super::{agent_found, Facts, Harness, Origin};
+use super::{agent_found, Facts, Harness, Origin, ENDED};
 mod cleanup;
 use crate::agents::envelope::Rung;
 use crate::profiles::{self, digest, Launchable};
@@ -642,6 +642,12 @@ struct Record {
     replaces: Option<String>,
 }
 
+/// Whether the runner lists `session` with no exit it can read
+fn active(live: &[Value], session: &str) -> bool {
+    live.iter()
+        .any(|s| s["id"] == session && runner::Exit::deserialize(&s["exit"]).is_err())
+}
+
 // A vault entry names the committed image. Replacing, deleting or rolling
 // back a data file cannot create approval or remove a counted round.
 struct Journal<'a> {
@@ -757,6 +763,43 @@ impl Book {
             .any(|f| f.session == validator && matches!(f.what, What::Verdict { .. }))
     }
 
+    /// The validators `run` started, oldest first: `running`, `judged` (its verdict is recorded) or
+    /// `lost` (it ended without one). One that is judged and still `live` holds the next review
+    /// back until it ends. A launch nobody confirmed is said as that, not as lost
+    fn validators(&self, run: &str, live: &[Value]) -> Vec<Value> {
+        self.records
+            .iter()
+            .filter(|e| e.run_id == run && e.member == "validator")
+            .map(|e| {
+                let active = active(live, &e.session);
+                let state = match (self.judged(run, &e.session), active) {
+                    (true, _) => "judged",
+                    (_, true) => "running",
+                    _ if !e.confirmed && !e.closed => "unconfirmed",
+                    _ => "lost",
+                };
+                json!({"validator":e.session,"head":e.head,"state":state,"live":active})
+            })
+            .collect()
+    }
+
+    /// The validator that left no verdict on `head`: the one a review of that head replaces
+    fn lost_at(&self, run: &str, head: &str) -> Option<String> {
+        self.records
+            .iter()
+            .rfind(|e| e.run_id == run && e.member == "validator" && e.head.as_deref() == Some(head))
+            .filter(|e| !self.judged(run, &e.session))
+            .map(|e| e.session.clone())
+    }
+
+    /// The lead a run's messages go to
+    fn lead(&self, run: &str) -> Option<&str> {
+        self.records
+            .iter()
+            .rfind(|e| e.run_id == run && e.member == "supervisor" && e.confirmed && !e.closed)
+            .map(|e| e.session.as_str())
+    }
+
     fn merged(&self, run: &str) -> bool {
         self.facts(run).any(|f| matches!(f.what, What::Merged { .. }))
     }
@@ -780,6 +823,35 @@ impl Book {
             }
         }
         last
+    }
+
+    /// Record the merge the lead made. With no head it is the one the last check allows. A verdict
+    /// or a newer head can end that allowance after the merge was made and before it is recorded
+    /// (MCR-668): then the lead names the head it merged, and only one a check allowed is taken.
+    /// Neither revives the allowance
+    fn record_merge(&mut self, run: &str, lead: &str, named: Option<String>, commit: String) -> Result<(), String> {
+        if self.merged(run) {
+            return Err("The merge is recorded".into());
+        }
+        let allowed = |head: Option<&str>| {
+            self.facts(run)
+                .filter_map(|f| match &f.what {
+                    What::Checked { head: at, pr } if head.is_none_or(|head| head == at) => Some((at.clone(), *pr)),
+                    _ => None,
+                })
+                .last()
+        };
+        let (head, pr) = match &named {
+            Some(head) => allowed(Some(head)).ok_or_else(|| format!("No check allowed a merge of {head}. Call check first, or escalate."))?,
+            None => self.checked(run).ok_or_else(|| match allowed(None) {
+                Some((head, _)) => format!(
+                    "No check allows a merge of the pull request's head now. If you merged {head} while its check allowed it, call merged again with that head. Otherwise call check first, or escalate."
+                ),
+                None => "No check allows a merge of the pull request's head. Call check first, or escalate.".into(),
+            })?,
+        };
+        self.note(run, lead, What::Merged { head, pr, commit });
+        Ok(())
     }
 
     /// The findings no later round resolved, and the verdicts so far
@@ -1019,7 +1091,7 @@ impl Book {
             // The merge command merges whatever the pull request holds
             Some((known, _)) if known != head => {
                 return vec![format!(
-                    "The pull request was last recorded at {known}, and a merge would merge that head. Check that one. Only if this commit is the pull request's head again, call review with it."
+                    "The pull request was last recorded at {known}. If it now holds this commit, call review with it. Otherwise check {known}: a merge would merge that head."
                 )]
             }
             Some(_) => {}
@@ -1165,10 +1237,7 @@ impl Book {
                 if lead.issue.is_empty() && matches!(r.action, Action::Engineer | Action::Validate) {
                     return Err("No task is recorded for this run. The lead asks the operator and records it with the unit tool, action task.".into());
                 }
-                let active = |e: &Record| {
-                    live.iter()
-                        .any(|s| s["id"] == e.session && runner::Exit::deserialize(&s["exit"]).is_err())
-                };
+                let active = |e: &Record| active(live, &e.session);
                 if r.action != Action::ReplaceLead && self.merged(id) {
                     return Err("This run's pull request is merged".into());
                 }
@@ -1227,7 +1296,10 @@ impl Book {
                                     "That head already has a validator"
                                 }.into());
                             }
-                            latest = Some(v);
+                            // Of this head: a validator lost at an earlier one can be replaced after a later review
+                            if v.head == asked {
+                                latest = Some(v);
+                            }
                             if judged {
                                 previous.push(v.session.clone());
                             } else {
@@ -1339,6 +1411,30 @@ impl Book {
     }
 }
 
+/// Which row blocks a resume, and what lifts it (MCR-662). A row's metadata is anyone's text: only an id and a seat
+/// of the known form are repeated
+fn unverified(row: &Value, tracked: Option<&super::Tracked>) -> String {
+    let id = row["id"].as_str().filter(|id| hex(id, 12)).map(|id| format!(" {id}")).unwrap_or_default();
+    let seat = match row["meta"]["unitMember"].as_str() {
+        Some("supervisor") => " (a lead)",
+        Some("engineer") => " (an engineer)",
+        Some("validator") => " (a validator)",
+        _ => "",
+    };
+    let way = if row["exit"].is_null() {
+        "It still runs: close it in Live when its work is done, then resume again."
+    } else if tracked.is_some_and(|t| t.worktree.is_some()) {
+        // Settings forgets neither a session that holds a checkout nor a report nobody saw
+        "It has ended and is still in Live, in its folder or under Ended executors: mark its report as seen if it has one and close it there, then resume again."
+    } else if tracked.is_some_and(|t| t.pending_report.is_some() || t.attention.as_ref().is_some_and(|a| a.report.is_some())) {
+        // Live offers a close for an ended session only with a checkout (MCR-736)
+        "It has ended, and nobody has marked its report as seen: mark its report as seen in Live, then forget it with Settings → Harnesses → Forget ended sessions, then resume again."
+    } else {
+        "It has ended: forget it with Settings → Harnesses → Forget ended sessions, then resume again."
+    };
+    format!("Cannot verify a Unit member's conversations: session{id}{seat}. Until it is gone, no earlier conversation of the same agent resumes, as it could be that member's. {way}")
+}
+
 impl Harness {
     fn attach_unit_lead(&self, lead: &Record, book: &Book) {
         if lead.member != "supervisor" || lead.replaces.is_none() {
@@ -1413,7 +1509,7 @@ impl Harness {
                     && t.agent_session.as_deref().is_some_and(|id| !id.is_empty())
                     && t.launch_conversation.as_deref().is_some_and(|id| !id.is_empty())
             }) {
-                return Err("Cannot verify a Unit member's conversations. Check its launch in Units before resuming.".into());
+                return Err(unverified(row, tracked));
             }
         }
         Ok(())
@@ -1580,11 +1676,7 @@ impl Harness {
             None => Ok(book.round(&run)),
         };
         let max = p.unit.spec.delivery.max_rounds.min(4) as usize;
-        let lead = book
-            .records
-            .iter()
-            .rfind(|e| e.run_id == run && e.member == "supervisor" && e.confirmed && !e.closed)
-            .map(|e| e.session.clone());
+        let lead = book.lead(&run).map(str::to_owned);
         // Fixed words and ids only: a member reads the rest with `status`
         let tell = |text: String| {
             if let Some(lead) = lead.as_deref().filter(|lead| *lead != me) {
@@ -1602,7 +1694,7 @@ impl Harness {
             return Err("Local runs stop at review. No pull request or merge is permitted.".into());
         }
         let mut out = match (member.as_str(), act) {
-            (_, "status") => json!({}),
+            (_, "status") => json!({"validators":book.validators(&run, &self.runner_sessions()?)}),
             // The task the operator gave a lead that started without one (MCR-676): recorded once, for every member of the run
             ("supervisor", "task") => {
                 if !local || !issue.is_empty() {
@@ -1676,12 +1768,7 @@ impl Harness {
                     json!({"validator":null,"recorded":"This head has its verdict, and the pull request is recorded at it again. That is right only if this commit is the pull request's head: a merge merges whatever it holds."})
                 } else {
                     // A validator that ended without a verdict on this head is replaced
-                    let lost = book
-                        .records
-                        .iter()
-                        .rfind(|e| e.run_id == run && e.member == "validator")
-                        .filter(|e| e.head.as_ref() == Some(&head) && !book.judged(&run, &e.session))
-                        .map(|e| e.session.clone());
+                    let lost = book.lost_at(&run, &head);
                     let action = if lost.is_some() { Action::ReplaceValidator } else { Action::Validate };
                     // In a shared folder the launch names the review itself, the same way
                     (r.head, r.target) = ((!shared).then_some(head), lost);
@@ -1724,14 +1811,8 @@ impl Harness {
                 }
             }
             ("supervisor", "merged") => {
-                let commit = commit("commit")?;
-                if book.merged(&run) {
-                    return Err("The merge is recorded".into());
-                }
-                let (head, pr) = book
-                    .checked(&run)
-                    .ok_or("No check allows a merge of the pull request's head. Call check first, or escalate.")?;
-                book.note(&run, me, What::Merged { head, pr, commit });
+                let named = args.get("head").filter(|head| !head.is_null()).map(|_| commit("head")).transpose()?;
+                book.record_merge(&run, me, named, commit("commit")?)?;
                 journal.save(&book)?;
                 json!({"recorded":true})
             }
@@ -1745,6 +1826,74 @@ impl Harness {
         out["local"] = json!(local);
         out["issue"] = json!(issue);
         Ok(out)
+    }
+
+    /// Tell a run's lead, once, that its latest validator ended without a
+    /// verdict (MCR-667): nobody else would, as a validator works under no
+    /// session. In fixed words, as the unit tool's own messages. Called from
+    /// the units' timer: the history is read only for an ended validator not
+    /// looked at yet, while its run has a live lead. A history that cannot be
+    /// read, or a launch under way, leaves it for the next call.
+    pub(super) fn tell_lost_validators(&self) {
+        if self.frozen {
+            return;
+        }
+        let ended: Vec<(String, String, String)> = {
+            let store = super::lock(&self.store);
+            let led = |run: &String| {
+                store.sessions.values().any(|t| t.unit_run.as_ref() == Some(run) && t.unit_member.as_deref() == Some("supervisor") && t.state != ENDED)
+            };
+            store
+                .sessions
+                .iter()
+                .filter(|(_, t)| t.state == ENDED && !t.unit_end_seen && t.unit_member.as_deref() == Some("validator"))
+                .filter_map(|(id, t)| Some((id.clone(), t.unit_run.clone().filter(led)?, t.unit_project.clone()?)))
+                .collect()
+        };
+        if ended.is_empty() {
+            return;
+        }
+        let Ok(_serial) = SERIAL.try_lock() else { return };
+        for (id, run, project) in ended {
+            let opened = self.unit_journal(&project).and_then(|journal| journal.open_for(Action::Status, None, ""));
+            let mut unchecked = false;
+            let lead = match &opened {
+                Err(_) => continue,
+                // A later validator means that the lead went on without this one
+                Ok(Opened::Ready(book)) if !book.judged(&run, &id) && !book.merged(&run) => book
+                    .records
+                    .iter()
+                    .rfind(|e| e.run_id == run && e.member == "validator")
+                    .filter(|e| e.session == id)
+                    .and_then(|e| {
+                        // Until its launch is checked, `reserve` refuses the review this would ask for
+                        unchecked = !e.confirmed && !e.closed;
+                        book.lead(&run)
+                    }),
+                Ok(_) => None,
+            };
+            let told = self.update(|s| {
+                // The live lead may be one whose launch is not confirmed yet
+                if lead.is_some_and(|lead| s.sessions.get(lead).is_none_or(|t| t.state == ENDED)) {
+                    return false;
+                }
+                if let Some(t) = s.sessions.get_mut(&id) {
+                    t.unit_end_seen = true;
+                }
+                if let Some(lead) = lead {
+                    let text = if unchecked {
+                        format!("Feature Delivery run {run}: validator {id} ended, and its launch was never confirmed. No other session starts in this run until the operator checks that launch. Ask the operator to check it in Unit runs. After that, action review of the unit tool starts another validator, if the run allows one.")
+                    } else {
+                        format!("Feature Delivery run {run}: validator {id} ended without a verdict. It spends no review round. Request the review again to start another, or escalate if the run allows no more. The unit tool, action status, lists the run's validators.")
+                    };
+                    s.post(super::Message { to: lead.into(), text, ..Default::default() });
+                }
+                true
+            });
+            if let Some(lead) = lead.filter(|_| told) {
+                self.nudge(lead);
+            }
+        }
     }
 
     pub(super) fn unit_runtime(&self, value: Value, under: &refs::Entered) -> Result<Value, String> {
@@ -2004,7 +2153,15 @@ mod tests {
         );
         assert_ne!(p.digest, prepare(dir, &r, "second").digest);
         let edited = units::parse_pilot(&with_backlog().replace("Clarify scope", "Clarify new scope")).unwrap();
-        assert_ne!(p.digest, plan(dir, &r, edited, "first").unwrap().digest);
+        assert_ne!(p.digest, plan(dir, &r, edited.clone(), "first").unwrap().digest);
+        // MCR-711: a Local unit's members get none of that text, and its charter changes all the same
+        r.local = true;
+        let local = [units::parse_pilot(&with_backlog()).unwrap(), edited].map(|unit| plan(dir, &r, unit, "first").unwrap());
+        for (id, l) in &local[0].roles {
+            assert_eq!(l.digest, local[1].roles[id].digest, "{id}");
+        }
+        assert_ne!(local[0].charter, local[1].charter);
+        r.local = false;
         r.project = "other".into();
         assert_ne!(p.digest, prepare(dir, &r, "first").digest);
         r.project = "sample".into();
@@ -2142,6 +2299,57 @@ mod tests {
     }
 
     #[test]
+    fn a_head_whose_validator_was_lost_can_be_reviewed_after_a_later_head() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut r = Request::parse(request(temp.path())).unwrap();
+        let p = prepare(temp.path(), &r, "first");
+        let mut book = Book { binding: Some("bound".into()), approved: Some(p.digest.clone()), ..Book::default() };
+        r.digest = book.approved.clone();
+        (r.action, r.issue) = (Action::Start, Some("MCR-482".into()));
+        let start = book.reserve(&r, &p, &[]).unwrap();
+        book.records[0].confirmed = true;
+        let run = book.records[0].run_id.clone();
+        r.run_id = Some(run.clone());
+        let live = vec![json!({"id":start["unitSession"],"meta":{"unitRun":run}})];
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        let ask = |book: &mut Book, r: &mut Request, action, head: &str, target: Option<&str>, live: &[Value]| {
+            (r.action, r.head, r.target) = (action, Some(head.to_owned()), target.map(str::to_owned));
+            let session = book.reserve(r, &p, live)?["unitSession"].as_str().unwrap().to_owned();
+            book.records.last_mut().unwrap().confirmed = true;
+            Ok::<_, String>(session)
+        };
+        let reject = json!({"verdict":"reject"});
+        let first = ask(&mut book, &mut r, Action::Validate, &a, None, &live).unwrap();
+        // Only that head's own validator is replaced, and only once it ended
+        assert_eq!(book.lost_at(&run, &a), Some(first.clone()));
+        assert_eq!(book.lost_at(&run, &b), None);
+        let judge = ask(&mut book, &mut r, Action::Validate, &b, None, &live).unwrap();
+        assert!(ask(&mut book, &mut r, Action::ReplaceValidator, &b, Some(&first), &live).unwrap_err().contains("same head"));
+        book.verdict(&run, &judge, &b, &reject).unwrap();
+        let mut running = live.clone();
+        running.push(json!({"id":judge}));
+        assert!(ask(&mut book, &mut r, Action::ReplaceValidator, &a, Some(&first), &running).unwrap_err().contains("still running"));
+        let again = ask(&mut book, &mut r, Action::ReplaceValidator, &a, Some(&first), &live).unwrap();
+        assert_eq!(book.records.last().unwrap().replaces.as_ref(), Some(&first));
+        // Of two lost at one head the later one is replaced
+        assert_eq!(book.lost_at(&run, &a), Some(again.clone()));
+        assert!(ask(&mut book, &mut r, Action::ReplaceValidator, &a, Some(&first), &live).unwrap_err().contains("same head"));
+        // Its verdict ends that, for this head as for any
+        book.verdict(&run, &again, &a, &reject).unwrap();
+        assert_eq!(book.lost_at(&run, &a), None);
+        assert!(ask(&mut book, &mut r, Action::ReplaceValidator, &a, Some(&again), &live).unwrap_err().contains("already has a verdict"));
+        // Neither limit is passed by going back: one lost and two verdicts here
+        let c = "c".repeat(40);
+        let mut last = ask(&mut book, &mut r, Action::Validate, &c, None, &live).unwrap();
+        for _ in 0..2 {
+            last = ask(&mut book, &mut r, Action::ReplaceValidator, &c, Some(&last), &live).unwrap();
+        }
+        let d = ask(&mut book, &mut r, Action::Validate, &"d".repeat(40), None, &live).unwrap_err();
+        assert!(d.contains("Four validators left no verdict"), "{d}");
+        assert!(ask(&mut book, &mut r, Action::ReplaceValidator, &c, Some(&last), &live).unwrap_err().contains("Four validators"));
+    }
+
+    #[test]
     fn a_merge_is_allowed_only_by_the_latest_verdict_on_that_head() {
         let temp = tempfile::tempdir().unwrap();
         let r = Request::parse(request(temp.path())).unwrap();
@@ -2220,6 +2428,20 @@ mod tests {
         verdict(&mut book, "v3", &c, json!({"verdict":"reject"})).unwrap();
         assert_eq!(book.checked(run), None);
         assert!(gate(&book, &b, 7)[0].contains("another head"));
+        // The merge made while the check allowed it is recorded all the same, for the head the
+        // lead names; only one a check allowed is taken, and no allowance comes back (MCR-668)
+        let mut late: Book = serde_json::from_str(&serde_json::to_string(&book).unwrap()).unwrap();
+        let commit = "e".repeat(40);
+        let unnamed = late.record_merge(run, lead, None, commit.clone()).unwrap_err();
+        assert!(unnamed.contains("No check allows") && unnamed.contains(&b), "{unnamed}");
+        for never in [&a, &c] {
+            assert!(late.record_merge(run, lead, Some(never.clone()), commit.clone()).unwrap_err().contains("No check allowed"));
+        }
+        assert!(late.record_merge("other", lead, Some(b.clone()), commit.clone()).unwrap_err().contains("No check allowed"));
+        late.record_merge(run, lead, Some(b.clone()), commit.clone()).unwrap();
+        assert!(matches!(&late.facts.last().unwrap().what, What::Merged { head, pr: 7, commit: at } if *head == b && *at == commit));
+        assert_eq!((late.checked(run), &late.state(run)["merged"]), (None, &json!(commit)));
+        assert!(late.record_merge(run, lead, Some(b.clone()), commit).unwrap_err().contains("is recorded"));
         // And no other run takes this one's pull request
         book.ready("other", "eng", a.clone());
         assert!(book.opened("other", lead, &a, 7).unwrap_err().contains("another run"));
@@ -2240,6 +2462,22 @@ mod tests {
         let back: Book = serde_json::from_str(&text).unwrap();
         assert_eq!(back.state(run), state);
         assert!(!serde_json::to_string(&Book::default()).unwrap().contains("facts"));
+    }
+
+    /// A lead that pushed a new head and calls check before review (MCR-668)
+    #[test]
+    fn a_check_of_an_unrecorded_head_names_both_ways_on() {
+        let temp = tempfile::tempdir().unwrap();
+        let r = Request::parse(request(temp.path())).unwrap();
+        let (old, new) = ("a".repeat(40), "b".repeat(40));
+        let mut book = Book::default();
+        for head in [&old, &new] {
+            book.ready("run", "eng", head.clone());
+        }
+        book.opened("run", "lead", &old, 7).unwrap();
+        assert_eq!(book.gate("run", "lead", &r, "jira:MCR-1", &new, 7, 4), [format!(
+            "The pull request was last recorded at {old}. If it now holds this commit, call review with it. Otherwise check {old}: a merge would merge that head."
+        )]);
     }
 
     #[test]
@@ -2292,6 +2530,38 @@ mod tests {
         }
         rows[0]["meta"]["unitMember"] = json!("engineer");
         assert!(h.check_unit_resume("other", Some((&rows, "claude"))).is_err());
+        // The refusal names the row by its id and seat, and nothing else the row says of itself (MCR-662)
+        let refused = |row: Value| h.check_unit_resume("other", Some((&[row], "claude"))).unwrap_err();
+        let mut row = json!({"id":"0123456789ab","exit":null,"title":"private title","cwd":"/private/folder",
+            "meta":{"profile":"claude","unitRun":"private run","unitMember":"engineer","name":"private name"}});
+        let said = refused(row.clone());
+        assert!(said.contains("session 0123456789ab (an engineer)") && said.contains("close it in Live"), "{said}");
+        assert!(!said.contains("private"), "{said}");
+        row["exit"] = json!({"code":0});
+        assert!(refused(row.clone()).contains("Forget ended sessions"));
+        // Settings leaves a report nobody saw alone, and Live has no close for a session with no checkout (MCR-736)
+        h.update(|s| {
+            s.sessions.insert("0123456789ab".into(), super::super::Tracked { profile: "claude".into(), ..Default::default() });
+            s.report("0123456789ab", "done", "private report").unwrap();
+        });
+        let said = refused(row.clone());
+        assert!(said.contains("mark its report as seen in Live, then forget it with Settings → Harnesses → Forget ended sessions"), "{said}");
+        assert!(!said.contains("close it") && !said.contains("private"), "{said}");
+        h.update(|s| {
+            let t = s.sessions.get_mut("0123456789ab").unwrap();
+            (t.attention, t.pending_report) = (None, None);
+        });
+        assert!(refused(row.clone()).contains("Forget ended sessions"));
+        let held = json!({"path":"/private/wt","repo":"/private","admin":"/private/admin","owner":"o","checkout":{"Scratch":{"commit":"c"}}});
+        h.update(|s| s.sessions.get_mut("0123456789ab").unwrap().worktree = Some(serde_json::from_value(held).unwrap()));
+        assert!(refused(row.clone()).contains("still in Live"));
+        // One with a checkout is closed in Live, its report seen or not
+        h.update(|s| s.report("0123456789ab", "done", "private report").unwrap());
+        let said = refused(row.clone());
+        assert!(said.contains("still in Live") && !said.contains("Forget ended sessions"), "{said}");
+        row["id"] = json!("private id");
+        row["meta"]["unitMember"] = json!("private seat");
+        assert!(!refused(row).contains("private"));
     }
 
     #[test]
@@ -3003,8 +3273,47 @@ mod tests {
         let lost = review["validator"].as_str().unwrap().to_string();
         assert!(lock(&h.store).sessions[&lost].supervisor.is_none());
         assert!(unit(lead, json!({"action":"review","head":commit,"pr":7})).unwrap_err().contains("previous validator"));
-        // One that ends without a verdict is replaced by the same call, and spends no round
+        // The lead sees it run, and is told once when it ends without a verdict (MCR-667)
+        let validators = || unit(lead, json!({"action":"status"})).unwrap()["validators"].clone();
+        let row = |id: &str, head: &str, state: &str, live: bool| json!({"validator":id,"head":head,"state":state,"live":live});
+        // The timer's call defers to a launch, and another test's launch may hold that lock
+        let looked_at = |id: &str| {
+            for _ in 0..400 {
+                h.tell_lost_validators();
+                if lock(&h.store).sessions[id].unit_end_seen {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            panic!("nobody looked at the end of {id}");
+        };
+        assert_eq!(validators(), json!([row(&lost, &commit, "running", true)]));
+        h.tell_lost_validators();
+        assert!(!inbox(lead).contains("without a verdict"));
         h.runner(json!({"op":"signal","id":lost,"signal":"HUP"})).unwrap();
+        assert_eq!(validators(), json!([row(&lost, &commit, "lost", false)]));
+        // A validator nobody confirmed cannot be replaced: the lead is sent to the operator, not to a refusal
+        let journal = h.unit_journal("sample").unwrap();
+        let confirm = |confirmed: bool| {
+            let Opened::Ready(mut book) = journal.open_for(Action::Status, None, "").unwrap() else { panic!("no history") };
+            book.records.iter_mut().find(|e| e.session == lost).unwrap().confirmed = confirmed;
+            journal.save(&book).unwrap();
+        };
+        confirm(false);
+        assert_eq!(validators(), json!([row(&lost, &commit, "unconfirmed", false)]));
+        looked_at(&lost);
+        let told = inbox(lead);
+        assert!(told.contains(&format!("validator {lost} ended, and its launch was never confirmed")), "{told}");
+        assert!(told.contains("Ask the operator") && !told.contains("Request the review again"), "{told}");
+        assert!(unit(lead, json!({"action":"review","head":commit,"pr":7})).unwrap_err().contains("unconfirmed launch"));
+        confirm(true);
+        h.update(|s| s.sessions.get_mut(&lost).unwrap().unit_end_seen = false);
+        looked_at(&lost);
+        let told = inbox(lead);
+        assert!(told.contains(&format!("validator {lost} ended without a verdict")), "{told}");
+        h.tell_lost_validators();
+        assert!(!inbox(lead).contains("without a verdict"));
+        // The same call replaces it, and it spends no round
         let again = unit(lead, json!({"action":"review","head":commit,"pr":7})).unwrap();
         let validator = again["validator"].as_str().unwrap();
         assert_ne!(validator, lost);
@@ -3061,11 +3370,25 @@ mod tests {
         assert_eq!(unit(lead, check.clone()).unwrap()["allowed"], true);
         // The newer head gets its validator once the first one ended, and is rejected.
         // That ends the allowance, and the earlier head cannot come back.
+        // Until then status says what holds the review back: judged, and still live
+        assert_eq!(validators(), json!([row(&lost, &commit, "lost", false), row(validator, &commit, "judged", true)]));
         h.runner(json!({"op":"signal","id":validator,"signal":"HUP"})).unwrap();
+        assert_eq!(validators()[1], row(validator, &commit, "judged", false));
+        looked_at(validator);
+        assert!(!inbox(lead).contains("without a verdict"), "it left its verdict");
         let second = unit(lead, json!({"action":"review","head":newer,"pr":7})).unwrap();
         let second = second["validator"].as_str().unwrap();
         assert_eq!(unit(second, json!({"action":"verdict","verdict":"reject"})).unwrap()["round"], 2);
-        assert!(unit(lead, json!({"action":"merged","commit":"e".repeat(40)})).unwrap_err().contains("No check"));
+        // A merge of the earlier head may have been made before that verdict: it is recorded once
+        // the lead names the head, which no check allowed for the newer one (MCR-668)
+        let ended = unit(lead, json!({"action":"merged","commit":"e".repeat(40)})).unwrap_err();
+        assert!(ended.contains("No check") && ended.contains(&commit), "{ended}");
+        assert!(unit(lead, json!({"action":"merged","head":newer,"commit":"e".repeat(40)})).unwrap_err().contains("No check"));
+        assert!(unit(lead, json!({"action":"merged","head":"main","commit":"e".repeat(40)})).unwrap_err().contains("head"));
+        let Opened::Ready(before) = journal.open_for(Action::Status, None, "").unwrap() else { panic!("no history") };
+        let late = unit(lead, json!({"action":"merged","head":commit,"commit":"e".repeat(40)})).unwrap();
+        assert_eq!((&late["merged"], &late["checked"]), (&json!("e".repeat(40)), &Value::Null));
+        journal.save(&before).unwrap();
         assert!(unit(lead, json!({"action":"review","head":commit,"pr":7})).unwrap_err().contains("new commit"));
         assert_eq!(unit(lead, check).unwrap()["allowed"], false);
         // A third head, approved, is the one that merges
@@ -3075,10 +3398,23 @@ mod tests {
         let last = unit(lead, json!({"action":"review","head":third,"pr":7})).unwrap();
         let last = last["validator"].as_str().unwrap();
         assert_eq!(unit(last, json!({"action":"verdict","verdict":"approve"})).unwrap()["round"], 3);
-        assert_eq!(unit(lead, json!({"action":"check","head":third,"pr":7})).unwrap()["head"], third);
+        // A full record takes nothing new, and still the check and the merge that end the run (MCR-668)
+        let filler = |n: usize| format!("{n:040}");
+        let Opened::Ready(mut book) = journal.open_for(Action::Status, None, "").unwrap() else { panic!("no history") };
+        for n in 0..FACTS {
+            book.ready(run.as_str().unwrap(), engineer, filler(n));
+        }
+        journal.save(&book).unwrap();
+        for (who, more) in [(engineer, json!({"action":"ready","head":"d".repeat(40)})), (lead, json!({"action":"review","head":third,"pr":7}))] {
+            assert!(unit(who, more).unwrap_err().contains("record is full"));
+        }
+        assert_eq!(unit(lead, json!({"action":"check","head":third,"pr":7})).unwrap()["allowed"], true);
         assert!(unit(lead, json!({"action":"merged","commit":"main"})).is_err());
         let done = unit(lead, json!({"action":"merged","commit":"e".repeat(40)})).unwrap();
         assert_eq!(done["merged"], "e".repeat(40));
+        let Opened::Ready(mut book) = journal.open_for(Action::Status, None, "").unwrap() else { panic!("no history") };
+        book.facts.retain(|f| !matches!(&f.what, What::Ready { head } if head.starts_with("0000")));
+        journal.save(&book).unwrap();
         // A merged run starts nobody and records no second merge
         for more in [json!({"action":"engineer"}), json!({"action":"merged","commit":"e".repeat(40)})] {
             assert!(unit(lead, more).unwrap_err().contains("merge"));
@@ -3117,10 +3453,23 @@ mod tests {
         for who in [lead, engineer, last, other.as_str()] {
             assert!(unit(who, json!({"action":"status"})).unwrap_err().contains("approval changed"));
         }
+        // MCR-711: a new approval gives it to nobody who runs, as a member keeps the charter it was started under
+        let approve = || {
+            let mut ask = req.clone();
+            ask["action"] = json!("status");
+            ask["digest"] = call(&ask).unwrap()["digest"].clone();
+            ask["action"] = json!("approve");
+            assert_eq!(call(&ask).unwrap()["approved"], true);
+        };
+        approve();
+        for who in [lead, engineer, last, other.as_str()] {
+            assert!(unit(who, json!({"action":"status"})).unwrap_err().contains("approval changed"));
+        }
         match roles {
             Some(text) => std::fs::write(dir.join("roles.yaml"), text).unwrap(),
             None => std::fs::remove_file(dir.join("roles.yaml")).unwrap(),
         }
+        approve();
         assert!(unit(lead, json!({"action":"status"})).is_ok());
         // Without the approval the tool answers nothing, to anybody
         req["action"] = json!("revoke");
@@ -3203,10 +3552,14 @@ mod tests {
             let line = json!({"type":"user","cwd":row["cwd"]});
             std::fs::write(projects.join(format!("{unknown}.jsonl")), format!("{line}\n")).unwrap();
             let refusal = resume(&unknown);
-            assert!(refusal.contains("Cannot verify a Unit"), "{refusal}");
+            assert!(refusal.contains("Cannot verify a Unit") && refusal.contains(id) && refusal.contains("close it in Live"), "{refusal}");
             reopened.runner(json!({"op":"signal","id":id})).unwrap();
-            assert!(resume(&unknown).contains("Cannot verify a Unit"));
-            reopened.runner(json!({"op":"forget","id":id})).unwrap();
+            let refusal = resume(&unknown);
+            assert!(refusal.contains(id) && refusal.contains("Forget ended sessions"), "{refusal}");
+            // What it points at lifts the block, and the member's own conversation stays excluded
+            reopened.control(&json!({"op":"forget_ended","id":id})).unwrap();
+            let rows = reopened.session_rows(false).unwrap();
+            assert!(reopened.check_unit_resume(&unknown, Some((&rows, "claude"))).is_ok());
             assert!(resume(conversation).contains("outside its run"));
             assert_eq!(lock(&spawned).len(), 1);
             super::super::tests::stop_test_runner(&dir, server);
@@ -3313,6 +3666,45 @@ mod tests {
         h.update(|s| s.sessions.get_mut(validator).unwrap().draft = false);
         h.close_units_with(runner::now_ms() + 6000, Vec::new);
         assert!(still_live()); // unavailable process table
+        // A shell below it keeps it, and its row says so and no more; working again, the mark goes (MCR-660)
+        h.update(|s| {
+            for r in s.reports.iter_mut().filter(|r| r.session == validator) {
+                r.created -= 10_000;
+            }
+            let t = s.sessions.get_mut(validator).unwrap();
+            t.turn_ended -= 10_000;
+            t.launched -= 10_000;
+            // Its launch's task still came before the report
+            s.tasks.values_mut().for_each(|task| task.created -= 10_000);
+        });
+        let process = |pid, parent, command: &str| super::super::Process { pid, parent, command: command.into(), ..Default::default() };
+        let table = vec![process(123456789, 1, "claude"), process(123456790, 123456789, "-zsh")];
+        *lock(&h.processes) = (Some(std::time::Instant::now() + std::time::Duration::from_secs(600)), Arc::new(table));
+        let kept = || h.session_rows(false).unwrap().into_iter().find(|row| row["id"] == validator).unwrap();
+        assert_eq!((&kept()["keptByShell"], &kept()["shells"]), (&json!(true), &json!([])));
+        h.close_units_with(runner::now_ms(), || panic!("sampled again for a shell already seen"));
+        assert!(still_live());
+        // Git's file watcher is no command in `shells`, but a shell keeps it, and so the member
+        let watch = "git -c gc.auto=0 fsmonitor--daemon run";
+        let table = vec![process(123456789, 1, "claude"), process(123456790, 123456789, &format!("/bin/sh -c \"$@\" sh {watch}")), process(123456791, 123456790, watch)];
+        lock(&h.processes).1 = Arc::new(table);
+        let row = kept();
+        assert_eq!((&row["keptByShell"], &row["fileWatchers"], &row["shells"]), (&json!(true), &json!(1), &json!([])));
+        h.close_units_with(runner::now_ms(), || panic!("sampled again for a watcher's shell already seen"));
+        assert!(still_live());
+        h.hook(validator, "UserPromptSubmit", &json!({}));
+        assert!(kept()["keptByShell"].is_null());
+        finish();
+        *lock(&h.processes) = (None, Arc::default());
+        // Only an agent whose adapter allows it is closed (MCR-651)
+        let agents: Vec<&str> = crate::agents::adapters().filter(|a| a.unit_cleanup()).map(|a| a.id()).collect();
+        assert_eq!(agents, ["claude"]);
+        for other in ["codex", "shell", "unknown"] {
+            h.update(|s| s.sessions.get_mut(validator).unwrap().profile = other.into());
+            h.close_units_with(runner::now_ms() + 6000, quiet);
+            assert!(still_live(), "{other}");
+        }
+        h.update(|s| s.sessions.get_mut(validator).unwrap().profile = "claude".into());
         // A close defers to a launch, and another test's launch may hold that lock
         for _ in 0..400 {
             h.close_units_with(runner::now_ms() + 6000, quiet);

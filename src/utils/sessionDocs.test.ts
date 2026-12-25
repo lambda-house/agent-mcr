@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { AgentEntry } from '@lambda-house/agents';
-import { byKind, documentsOf, inFolder, isMemoryIndex, memoryOf, memoryTypeLabel, noteLinks, noteSession, placeOf, sessionDocuments, type SessionDoc } from './sessionDocs';
+import { parseMarkdown, resolveLinkPath } from '@lambda-house/reader';
+import { byKind, documentsOf, inFolder, isFolderIndex, isMemoryIndex, memoryOf, memoryTypeLabel, noteLinks, noteSession, placeOf, sessionDocuments, type SessionDoc } from './sessionDocs';
 
 const entry = (path: string, extra: Partial<AgentEntry> = {}): AgentEntry => ({
   path, kind: 'instructions', title: path.split(/[\\/]/).pop()!, description: null, group: 'Claude Code', scope: 'project',
@@ -209,6 +210,24 @@ describe('a session’s memory', () => {
     // The label is the name as written, its punctuation escaped: a trailing backslash or bracket cannot break the link
     expect(noteLinks('[[a_b*]] [[odd\\]]', from, [...all, note('a_b*'), note('odd', { title: 'odd\\' })])).toBe('[a\\_b\\*](<a_b*.md>) [odd\\\\](<odd.md>)');
     expect(noteLinks('[[CLAUDE]]', from, [...all, entryOf('/work/repo/CLAUDE.md')])).toBe('[[CLAUDE]]');
+  });
+
+  // MCR-471: the scan lists `Archive/` before `MEMORY.md`
+  it('has the index of the folder itself, not one of a folder below it', () => {
+    const below = note('Archive/MEMORY');
+    expect(memoryOf([below, index, note('who')], '/work/repo')[0]).toMatchObject({ dir, index, below: [below], count: 1 });
+    expect(memoryOf([below], '/work/repo')[0]).toMatchObject({ dir, index: null, below: [below], count: 0 });
+    expect([index, below, note('who'), { ...index, kind: 'instructions' as const }].map(isFolderIndex)).toEqual([true, false, false, false]);
+  });
+
+  // MCR-492: a link's `#` starts a fragment and its `?` a query, and `%23` is read as `#`
+  it('a name with #, ? or % leads to its own note, not to one with the name cut short', () => {
+    const from = note('a-note');
+    for (const name of ['c# rules', 'why?', '100%', 'a%23b', 'a#b']) {
+      const all = [from, note(name), note('c'), note('why'), note('a')];
+      const href = /href="([^"]*)"/.exec(parseMarkdown(noteLinks(`[[${name}]]`, from, all)))?.[1] ?? '';
+      expect(resolveLinkPath(href, from.path)).toBe(note(name).path);
+    }
   });
 
   it('says which session wrote a note, from its frontmatter alone', () => {

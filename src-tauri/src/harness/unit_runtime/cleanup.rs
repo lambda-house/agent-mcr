@@ -50,6 +50,22 @@ impl Store {
         }
         Some((run, member, handoff))
     }
+
+    /// `finished_unit`, idle long enough and with nothing typed: what is left to check is its processes
+    fn closable_unit(&self, id: &str, now: u64) -> Option<(&str, &str, &str)> {
+        let t = self.sessions.get(id)?;
+        if now.saturating_sub(t.turn_ended) < 5000 || crate::harness::held(t, now) {
+            return None;
+        }
+        self.finished_unit(id)
+    }
+
+    /// Whether a shell is what keeps a handed-off member open (MCR-660). It says that one runs, never what it runs
+    pub(in crate::harness) fn unit_kept_by_shell(&self, id: &str, pid: i32, table: &[Process], now: u64) -> bool {
+        self.closable_unit(id, now).is_some()
+            && self.sessions.get(id).is_some_and(|t| crate::agents::adapter(&t.profile).unit_cleanup() && t.endpoint_home.is_none())
+            && shell_below(table, pid)
+    }
 }
 
 // A missing table, a stale PID, or an unreadable descendant cannot prove
@@ -57,6 +73,30 @@ impl Store {
 fn readable(command: &str) -> bool {
     // When arguments cannot be read, ps can show only (name) or [name].
     !command.trim().is_empty() && !command.trim_start().starts_with(['(', '['])
+}
+
+fn is_shell(command: &str) -> bool {
+    crate::harness::shell_kind(command.trim_start().trim_start_matches('-')).is_some()
+}
+
+/// Any shell below the member, a login shell too, which Live does not list
+fn shell_below(table: &[Process], root: i32) -> bool {
+    if root <= 0 {
+        return false;
+    }
+    let mut seen = std::collections::BTreeSet::from([root]);
+    let mut pending = vec![root];
+    while let Some(parent) = pending.pop() {
+        for child in table.iter().filter(|p| p.parent == parent) {
+            if is_shell(&child.command) {
+                return true;
+            }
+            if seen.insert(child.pid) {
+                pending.push(child.pid);
+            }
+        }
+    }
+    false
 }
 
 fn quiet_tree(table: &[Process], root: i32) -> bool {
@@ -69,7 +109,7 @@ fn quiet_tree(table: &[Process], root: i32) -> bool {
         for child in table.iter().filter(|p| p.parent == parent) {
             if !seen.insert(child.pid)
                 || !readable(&child.command)
-                || crate::harness::shell_kind(child.command.trim_start().trim_start_matches('-')).is_some()
+                || is_shell(&child.command)
             {
                 return false;
             }
@@ -86,6 +126,8 @@ fn matches_member(rows: &[Value], id: &str, run: &str, member: &str, processes: 
             && row["meta"]["unitRun"] == run
             && row["meta"]["unitMember"] == member
             && row["shells"].as_array().is_some_and(Vec::is_empty)
+            // Seen in the sample every row shares: no process list of its own on each tick while the shell runs
+            && row["keptByShell"] != true
             && row["pid"].as_i64().and_then(|pid| i32::try_from(pid).ok()).is_some_and(|pid| quiet_tree(&processes(), pid))
             && !row["subagents"]
                 .as_array()
@@ -112,11 +154,7 @@ impl Harness {
                 .sessions
                 .keys()
                 .filter_map(|id| {
-                    let (run, member, report) = store.finished_unit(id)?;
-                    let t = &store.sessions[id];
-                    if now.saturating_sub(t.turn_ended) < 5000 || crate::harness::held(t, now) {
-                        return None;
-                    }
+                    let (run, member, report) = store.closable_unit(id, now)?;
                     Some((id.clone(), run.to_owned(), member.to_owned(), report.to_owned()))
                 })
                 .collect()
@@ -135,16 +173,17 @@ impl Harness {
                 continue;
             }
             // The first cached subagent list may still be empty after a service restart.
-            let (transcript, conversation) = {
+            let (agent, transcript, conversation) = {
                 let store = lock(&self.store);
                 let Some(t) = store.sessions.get(&id) else { continue };
-                if t.profile != "claude" || t.endpoint_home.is_some() {
+                let agent = crate::agents::adapter(&t.profile);
+                if !agent.unit_cleanup() || t.endpoint_home.is_some() {
                     continue;
                 }
-                (t.transcript.clone(), t.agent_session.clone())
+                (agent, t.transcript.clone(), t.agent_session.clone())
             };
             let Ok(home) = self.launch_home() else { return };
-            if crate::agents::adapter("claude")
+            if agent
                 .subagents(
                     &home,
                     transcript.as_deref(),
@@ -214,10 +253,13 @@ mod tests {
     use super::*;
     use crate::harness::{Message, Tracked, Wait};
 
+    fn process(pid: i32, parent: i32, command: &str) -> Process {
+        Process { pid, parent, command: command.into(), ..Default::default() }
+    }
+
     #[test]
     fn a_missing_or_incomplete_process_list_never_authorizes_cleanup() {
         let row = json!({"id":"ex","meta":{"unitRun":"r","unitMember":"engineer"},"pid":10,"shells":[]});
-        let process = |pid, parent, command: &str| Process { pid, parent, command: command.into(), ..Default::default() };
         let root = process(10, 1, "claude");
         let matches = |row: &Value, table: &[Process]| matches_member(std::slice::from_ref(row), "ex", "r", "engineer", || table.to_vec());
         assert!(!matches(&row, &[]));
@@ -232,9 +274,66 @@ mod tests {
         let mut busy = row.clone();
         busy["shells"] = json!([{}]);
         assert!(!matches(&busy, table));
-        for cmd in ["", "(bash)", "[bash]", "-zsh", "/bin/sh -c build", "cmd.exe /c build", "pwsh.exe"] {
-            assert!(!matches(&row, &[root.clone(), process(11, 10, "helper"), process(12, 11, cmd)]));
+        let unix = ["-ksh", "-tcsh", "-csh", "ksh", "/bin/ksh -c build", "/bin/tcsh -c build", "/bin/csh -fc build"];
+        for cmd in ["", "(bash)", "[bash]", "-zsh", "/bin/sh -c build", "cmd.exe /c build", "pwsh.exe"].into_iter().chain(unix) {
+            assert!(!matches(&row, &[root.clone(), process(11, 10, "helper"), process(12, 11, cmd)]), "{cmd}");
         }
+        // A helper that is no shell keeps nothing
+        assert!(matches(&row, &[root.clone(), process(11, 10, "helper"), process(12, 11, "/opt/kshd serve")]));
+    }
+
+    #[test]
+    fn a_member_kept_by_a_shell_is_marked_until_it_works_again() {
+        let mut s = Store::default();
+        handoff(&mut s, "ex", "engineer");
+        let ended = s.sessions["ex"].turn_ended;
+        let later = ended + 5000;
+        let with = |command: &str| vec![process(10, 1, "claude"), process(11, 10, "helper"), process(12, 11, command)];
+        // Idle: a command's shell, and a login shell that the list of running shells leaves out
+        for command in ["/bin/sh -c build", "-zsh", "bash"] {
+            assert!(s.unit_kept_by_shell("ex", 10, &with(command), later), "{command}");
+        }
+        assert!(!s.unit_kept_by_shell("ex", 10, &with("/bin/sh -c build"), later - 1));
+        // No shell is claimed where none was seen: another helper, a name nobody could read, a stale or missing process
+        for command in ["node server", "(bash)", ""] {
+            assert!(!s.unit_kept_by_shell("ex", 10, &with(command), later), "{command}");
+        }
+        assert!(!s.unit_kept_by_shell("ex", 99, &with("-zsh"), later));
+        assert!(!s.unit_kept_by_shell("ex", 0, &with("-zsh"), later));
+        assert!(!s.unit_kept_by_shell("ex", 10, &[], later));
+        // Where nothing closes by itself, no shell is what keeps it
+        s.sessions.get_mut("ex").unwrap().profile = "codex".into();
+        assert!(!s.unit_kept_by_shell("ex", 10, &with("-zsh"), later));
+        s.sessions.get_mut("ex").unwrap().profile = "claude".into();
+        // Resumed work: its own shells are that work
+        s.sessions.get_mut("ex").unwrap().state = "working".into();
+        assert!(!s.unit_kept_by_shell("ex", 10, &with("-zsh"), later));
+        s.sessions.get_mut("ex").unwrap().state = "idle".into();
+        assert!(s.unit_kept_by_shell("ex", 10, &with("-zsh"), later));
+        // The operator typed in it, or a message waits for it: it is no longer done
+        let handoff = s.sessions.get_mut("ex").unwrap().unit_handoff.take();
+        assert!(!s.unit_kept_by_shell("ex", 10, &with("-zsh"), later));
+        s.sessions.get_mut("ex").unwrap().unit_handoff = handoff;
+        s.post(Message { to: "ex".into(), text: "follow up".into(), ..Default::default() });
+        assert!(!s.unit_kept_by_shell("ex", 10, &with("-zsh"), later));
+    }
+
+    #[test]
+    fn a_shell_in_the_shared_sample_needs_no_other() {
+        let run = "a".repeat(32);
+        let mut row = json!({"id":"ex","exit":null,"pid":10,"shells":[],"meta":{"unitRun":run,"unitMember":"engineer"}});
+        let asked = std::cell::Cell::new(0);
+        let sample = || {
+            asked.set(asked.get() + 1);
+            vec![process(10, 1, "claude")]
+        };
+        row["keptByShell"] = json!(true);
+        assert!(!matches_member(&[row.clone()], "ex", &run, "engineer", sample));
+        assert_eq!(asked.get(), 0);
+        // The close itself is still decided on a fresh one
+        row.as_object_mut().unwrap().remove("keptByShell");
+        assert!(matches_member(&[row], "ex", &run, "engineer", sample));
+        assert_eq!(asked.get(), 1);
     }
 
     fn handoff(s: &mut Store, id: &str, role: &str) {

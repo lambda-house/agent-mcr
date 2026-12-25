@@ -14,7 +14,7 @@ scripts/rebuild.sh       # macOS: pull main, build the app, restart the harness 
 scripts/release-version.sh 202612.12.1  # set the release and package versions
 ```
 
-The gate and the Windows compile gate are in `CLAUDE.md`. Windows needs the MSVC Rust toolchain, C++ build tools and WebView2. CI (`ci.yml`) runs the checks on Linux and Windows; cross-compiling from macOS runs no Windows tests. There is no linter for the frontend.
+The gate and the Windows compile gate are in `AGENTS.md`. Windows needs the MSVC Rust toolchain, C++ build tools and WebView2. CI (`ci.yml`) runs the checks on Linux and Windows; cross-compiling from macOS runs no Windows tests. There is no linter for the frontend.
 
 ### `scripts/rebuild.sh` (MCR-252)
 

@@ -53,7 +53,7 @@ interface WorkFeed {
   project: string | null;
   /** The sign-in the project is bound to, or with none chosen the one a next choice is bound to; unset until it is looked up */
   chosenUnder?: string;
-  /** The project was dropped because memory's sign-in changed */
+  /** The project was dropped: read under another sign-in, which a restart of the service makes too (MCR-466) */
   dropped: boolean;
   answer: WorkProject | WorkAway | null;
   error: string;
@@ -181,7 +181,7 @@ function Row({ line, group, project, signIn, bound, open, onToggle }: { line: Wo
   const { row, why } = line;
   const age = group === 'closed' ? (row.closed ? `closed ${formatAge(row.closed)}` : 'closed') : (row.created ? `created ${formatAge(row.created)}` : '');
   const detail = group === 'inWork' && why?.claim
-    ? `held by ${why.claim.holder}${why.claim.until ? `, claim ends ${formatUntil(why.claim.until)}` : ''}${why.waitingFor.length || why.gates.length ? ` · ${waitsFor(why)}` : ''}`
+    ? `held by ${why.claim.holder}${why.claim.until ? `, claim ends ${formatUntil(why.claim.until)}` : ''}${why.waitingFor.length || why.gates.length || why.failed.length ? ` · ${waitsFor(why)}` : ''}`
     : group === 'held' && why ? waitsFor(why)
     : group === 'closed' && row.outcome ? row.outcome : '';
   // This app's sessions behind it, recorded under the sign-in these rows were read with: text only
@@ -259,7 +259,7 @@ export function WorkPanel() {
         {/* Keyed by its sign-in: rows opened under another sign-in close */}
         {answer?.state === 'ok' ? <Project key={answer.signIn ?? ''} answer={answer}/>
           : answer ? <p className="hs-empty">{AWAY[answer.state]}</p>
-          : !project ? <p className="hs-empty">{dropped ? 'Memory’s sign-in changed since the project was chosen, so it is no longer read. Type the project to read under this sign-in.' : 'Type a project to read.'}</p>
+          : !project ? <p className="hs-empty">{dropped ? 'The harness service was started again, or memory was connected again, since the project was chosen. The account may be another one, so the project is no longer read. Type it again to read it.' : 'Type a project to read.'}</p>
           : !error && <p className="hs-empty">Reading {project}…</p>}
       </>}
     </div>

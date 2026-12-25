@@ -66,15 +66,14 @@ The memory service spends a refresh token at its use, and ends the whole grant w
 - `Link::soon` is for optional notes and never waits for another writer. `Link::on_disk` waits, and is for what a restarted service reads back: on or off, a sign-in and its end. A change made under `keeping` is written once that is let go.
 - The state file is written whole and renamed, so a crash leaves it behind, never a mix. One that can't be read is moved aside, never written over.
 
-**Known limits**
-- A disconnect, switch or connect waits on `keeping` while a vault write stalls ([MCR-439](https://teob.atlassian.net/browse/MCR-439)).
-- An agent's renewal doesn't check the number between reading its tokens and sending them ([MCR-435](https://teob.atlassian.net/browse/MCR-435)). The Work pane's does.
+**Known limit:** a disconnect, switch or connect waits on `keeping` while a vault write stalls ([MCR-439](https://teob.atlassian.net/browse/MCR-439)).
 
 ## The Work pane's calls beside agents' calls (MCR-426)
 
 - An agent's call takes the sign-in there is. One refused while the owner reconnects is asked again with the new token, and its renewal waits for its turn without a limit.
-- The Work pane's reads go through `Memory::read_for_app_under` and the other `*_under` functions, under one numbered sign-in. Nothing is sent once another is the one, and `refresh` (`pinned`) looks once more just before the request: otherwise one account's grant could go to another's authorization server.
+- The Work pane's reads go through `Memory::read_for_app_under` and the other `*_under` functions, under one numbered sign-in. Nothing is sent once another is the one.
 - Their requests start only before the call's deadline, and a renewal on a worker waits for its turn only until then.
+- Every renewal, an agent's too, looks at the number once more after its tokens are read and just before the request (`refresh`): otherwise one account's grant could go to another's authorization server.
 
 **Known limit:** two waits have no bound: ureq 2 looks a name up before its connect limit starts, and its TLS handshake doesn't keep the call's deadline. A stalled lookup holds whoever has the `session` lock. The owner chose to leave this out of MCR-426; part 2 of [MCR-434](https://teob.atlassian.net/browse/MCR-434) is a worker per request, with a cap.
 
@@ -101,6 +100,8 @@ After a change of build macOS may ask whether Agent MCR may use a Keychain item,
 **Decision:** our own small client (`keyring::Provider`) over `zbus`, not the `secret-service` crate. That crate shows the keyring's prompt whenever a reply asks for one, and waits for it without a limit. It stays for `unlock_default` only.
 
 **Accepted limit:** Credential Manager and the Secret Service keep no rule per program. Any program of the person, agents included, can read the items (on Linux while the keyring is unlocked). The dialogs say so (`STORE_NOTE`).
+
+**Known limit:** a session that starts while the store can't be read has no memory tools until `mcr-memory` is reconnected there (`/mcp`) or it is restarted: the bridge pushes nothing, so it announces no new list (MCR-203).
 
 ## Tests
 

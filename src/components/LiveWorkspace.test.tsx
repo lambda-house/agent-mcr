@@ -24,7 +24,7 @@ import { useReferenceLinks } from '../utils/referenceLinks';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { UpdateHistory } from './UpdateHistory';
 
-vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<object>(), harnessApi: { status: vi.fn(), list: vi.fn(), listSince: vi.fn(), spawn: vi.fn(), signal: vi.fn(), forget: vi.fn(), restart: vi.fn(), resumable: vi.fn(), storeNoticeSeen: vi.fn(), ack: vi.fn(), supervisor: vi.fn(), cockpit: vi.fn(), cockpitAct: vi.fn(), background: vi.fn(), allowBackground: vi.fn(), stopBackground: vi.fn(), agentCheck: vi.fn(), agentReady: vi.fn(), installedAgents: vi.fn(), install: vi.fn(), askNotifications: vi.fn(), copyText: vi.fn(), launchProfile: vi.fn(), clearDraft: vi.fn(), reviewGrant: vi.fn() }, memoryApi: { status: vi.fn(), connect: vi.fn(), disconnect: vi.fn() } }));
+vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<object>(), harnessApi: { status: vi.fn(), list: vi.fn(), listSince: vi.fn(), spawn: vi.fn(), signal: vi.fn(), forget: vi.fn(), restart: vi.fn(), resumable: vi.fn(), storeNoticeSeen: vi.fn(), ack: vi.fn(), supervisor: vi.fn(), cockpit: vi.fn(), cockpitAct: vi.fn(), background: vi.fn(), allowBackground: vi.fn(), stopBackground: vi.fn(), agentCheck: vi.fn(), agentReady: vi.fn(), startAsks: vi.fn(), installedAgents: vi.fn(), install: vi.fn(), askNotifications: vi.fn(), copyText: vi.fn(), launchProfile: vi.fn(), clearDraft: vi.fn(), reviewGrant: vi.fn() }, memoryApi: { status: vi.fn(), connect: vi.fn(), disconnect: vi.fn() } }));
 vi.mock('./SessionRow', async importOriginal => {
   const original = await importOriginal<typeof import('./SessionRow')>();
   return { ...original, hostedDetail: vi.fn(original.hostedDetail) };
@@ -1401,6 +1401,82 @@ describe('Live workspace', () => {
     } finally { pluginRegistry.unregister('mcr-318-dialog'); }
   });
 
+  it('says before a start what is known to ask, for the profile and folder chosen, and never waits for it (MCR-703)', async () => {
+    let controller: LiveControllerContext | undefined;
+    pluginRegistry.register(createPlugin({ id: 'mcr-703-dialog', name: 'Dialog', setup(api) { api.overrideComponent('live:sidebar', ctx => { controller = ctx.controller; return ctx.defaultRender(); }); } }));
+    try {
+      vi.mocked(harnessApi.list).mockResolvedValue([]);
+      const answers: Record<string, (asks: unknown) => void> = {};
+      vi.mocked(harnessApi.startAsks).mockImplementation(([id], folder) => new Promise(done => { answers[`${id} ${folder}`] = asks => done({ [id]: asks } as never); }));
+      await act(async () => root.render(<LiveWorkspace active recentDirectories={['/Users/me/new', '/Users/me/other']}/>)); await flush();
+      const dialog = () => document.querySelector('[role="dialog"]')!;
+      const inDialog = (text: string) => [...dialog().querySelectorAll('button')].find(b => b.textContent?.trim() === text) as HTMLButtonElement;
+      const says = () => dialog().querySelector('.hs-modal-sec [role="status"]')?.textContent;
+      const pick = async (label: string) => { await act(async () => ([...dialog().querySelectorAll('[role="radio"]')].find(b => b.textContent === label) as HTMLButtonElement).click()); };
+      expect(harnessApi.startAsks).not.toHaveBeenCalled();
+      await act(async () => controller!.sidebarState!.openNewAgentInDir('/Users/me/new')); await flush();
+      // Unknown so far: nothing is said, and the start is open
+      expect(says()).toBe('');
+      expect(inDialog('Start Claude Code').disabled).toBe(false);
+      await act(async () => answers['claude /Users/me/new']({ willAsk: ['no_root'], mayAsk: [] }));
+      expect(says()).toMatch(/^None of your auto-mode roots covers this folder/);
+      // Another profile: the last one's words go at once, and what only a launch can tell is a "may"
+      await pick('Codex');
+      expect(says()).toBe('');
+      await act(async () => answers['codex /Users/me/new']({ willAsk: [], mayAsk: ['operator_reviews', 'sandbox_plain'] }));
+      expect(says()).toMatch(/Codex may send its approval requests to you.*Codex may start without Unix sockets/);
+      expect(says()).not.toContain('auto-mode root');
+      // An answer for a folder no longer chosen is dropped
+      await act(async () => (dialog().querySelector('button[title="/Users/me/other"]') as HTMLButtonElement).click());
+      await pick('Claude');
+      await act(async () => answers['claude /Users/me/other']({ willAsk: ['no_root'], mayAsk: [] }));
+      await act(async () => answers['codex /Users/me/other']({ willAsk: [], mayAsk: ['operator_reviews'] }));
+      expect(says()).toMatch(/^None of your auto-mode roots covers this folder[^.]*\.$/);
+      // On a branch the folder is made at the start, so nothing is known of it
+      const calls = vi.mocked(harnessApi.startAsks).mock.calls.length;
+      await act(async () => ([...dialog().querySelectorAll('label')].find(l => l.textContent?.startsWith('Work on a branch'))!.querySelector('input') as HTMLInputElement).click());
+      expect(says()).toBe('');
+      expect(harnessApi.startAsks).toHaveBeenCalledTimes(calls);
+    } finally { pluginRegistry.unregister('mcr-703-dialog'); vi.mocked(harnessApi.startAsks).mockReset(); }
+  });
+
+  it('marks a folder below no auto-mode root in its "+" menu, for the sessions a root would change (MCR-703)', async () => {
+    const status = await vi.mocked(harnessApi.status)();
+    vi.mocked(harnessApi.status).mockResolvedValue({ ...status, agentProfiles: ['claude', 'gone'].map(adapter => ({ id: adapter === 'gone' ? 'dev@gone' : 'dev@dev', label: 'dev', adapter, role: 'dev', usable: true }) as never) });
+    vi.mocked(harnessApi.startAsks).mockResolvedValue({ claude: { willAsk: ['no_root'], mayAsk: [] }, codex: { willAsk: [], mayAsk: ['operator_reviews'] }, shell: null, 'dev@dev': { willAsk: ['no_root'], mayAsk: [] } });
+    try {
+      await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+      const items = () => [...document.querySelectorAll('[role="menuitem"]')] as HTMLButtonElement[];
+      const item = (text: string) => items().find(i => i.textContent?.startsWith(text));
+      expect(harnessApi.startAsks).not.toHaveBeenCalled();
+      await act(async () => button('Start a session in /work/repo').click()); await flush();
+      const [profiles, folder] = vi.mocked(harnessApi.startAsks).mock.lastCall!;
+      expect(folder).toBe('/work/repo');
+      expect(profiles).toEqual(expect.arrayContaining(['claude', 'codex', 'dev@dev']));
+      // One the menu does not offer can't mark the folder
+      expect(profiles).not.toContain('dev@gone');
+      // Last, so nothing above it moved when the answer came
+      expect(items().slice(-1)[0]?.textContent).toMatch(/^No auto-mode root covers this folder/);
+      expect(item('Claude')?.title).toContain('None of your auto-mode roots');
+      expect(item('dev')?.title).toMatch(/dev@dev[\s\S]*None of your auto-mode roots/);
+      expect(item('Codex')?.title).toContain('may send its approval requests to you');
+      expect(item('Codex')?.title).not.toContain('auto-mode roots');
+      // Closed and opened again below a root: the mark is gone
+      await act(async () => button('Start a session in /work/repo').click());
+      vi.mocked(harnessApi.startAsks).mockResolvedValue({ claude: { willAsk: [], mayAsk: [] } });
+      await act(async () => button('Start a session in /work/repo').click()); await flush();
+      expect(items().length).toBeGreaterThan(0);
+      expect(item('No auto-mode root')).toBeUndefined();
+      expect(item('Claude')?.title ?? '').not.toContain('auto-mode');
+      // No answer at all: the menu is as it was
+      await act(async () => button('Start a session in /work/repo').click());
+      vi.mocked(harnessApi.startAsks).mockRejectedValue('no such command');
+      await act(async () => button('Start a session in /work/repo').click()); await flush();
+      expect(item('Claude')).toBeDefined();
+      expect(item('No auto-mode root')).toBeUndefined();
+    } finally { vi.mocked(harnessApi.startAsks).mockReset(); }
+  });
+
   it('offers a branch of its own in the New agent dialog for a new agent session, and sends what was typed (MCR-233)', async () => {
     let controller: LiveControllerContext | undefined;
     pluginRegistry.register(createPlugin({ id: 'mcr-233-dialog', name: 'Dialog', setup(api) { api.overrideComponent('live:sidebar', ctx => { controller = ctx.controller; return ctx.defaultRender(); }); } }));
@@ -1781,6 +1857,24 @@ describe('Live workspace', () => {
     expect(subs[1].textContent).toBe('Subagent b2b2b2b2');
     // A subagent has no terminal: its row is not a button
     expect(subs[0].querySelector('button')).toBeNull();
+  });
+
+  it('folds the file watchers of an agent into one line, which is not work it left running', async () => {
+    const idle: Hosted = { ...running, id: 'w1', shells: [], fileWatchers: 14, harness: { name: 'Lead', profile: 'claude', state: 'idle', since: 1, precise: true, agentSession: null, lastMessage: null, attention: null } };
+    const lines = () => [...host.querySelectorAll('.hs-shells li')].map(li => [li.className, li.textContent]);
+    const show = async (h: Hosted) => {
+      vi.mocked(harnessApi.list).mockResolvedValue([h]);
+      await act(async () => root.render(<LiveWorkspace key={JSON.stringify(h)} active recentDirectories={[]}/>)); await flush();
+    };
+    await show(idle);
+    expect(lines()).toEqual([['helpers', '14 file watchers']]);
+    expect(host.querySelector('.hs-row')?.className).toContain('idle');
+    // After the commands, whose rows stay
+    await show({ ...idle, fileWatchers: 1, shells: [{ pid: 901, command: 'cargo test', started: Date.now() - 131_000, quietSince: Date.now() }] });
+    expect(lines()).toEqual([['active', 'cargo test2m'], ['helpers', '1 file watcher']]);
+    expect(host.querySelector('.hs-row')?.className).not.toContain('idle');
+    await show({ ...idle, fileWatchers: undefined });
+    expect(host.querySelector('.hs-shells')).toBeNull();
   });
 
   it('says below the supervisor\'s own report that work is stuck behind it', async () => {
@@ -3514,6 +3608,16 @@ describe('a unit from + (MCR-670, MCR-676)', () => {
     expect(item('Unit runs…')!.disabled).toBe(false);
   });
 
+  it('sets the line on auto-mode roots apart from the units above it (MCR-703)', async () => {
+    vi.mocked(harnessApi.startAsks).mockResolvedValue({ claude: { willAsk: ['no_root'], mayAsk: [] } });
+    try {
+      await show();
+      await plus(); await flush();
+      const rows = [...host.querySelectorAll('[role="menu"] [role="menuitem"], [role="menu"] [role="separator"]')].map(e => e.getAttribute('role') === 'separator' ? '—' : e.textContent?.trim());
+      expect(rows.slice(-3)).toEqual(['Unit runs…', '—', expect.stringMatching(/^No auto-mode root covers this folder/)]);
+    } finally { vi.mocked(harnessApi.startAsks).mockReset(); }
+  });
+
   it('keeps + open for a unit\'s runs when no agent can start at all', async () => {
     const status = await harnessApi.status();
     vi.mocked(harnessApi.status).mockResolvedValue({ ...status, profiles: [] });
@@ -3638,6 +3742,42 @@ describe('a unit from + (MCR-670, MCR-676)', () => {
     // The lead waits for the task it records once: what is typed into the dialog does not reach its terminal
     expect(document.activeElement).not.toBe(host.querySelector('textarea[aria-label="keyboard of lead-1"]'));
     expect(document.activeElement).toBe(dialog);
+  });
+
+  it('reads open Unit runs again after a start that failed: it may have left a launch to check (MCR-681)', async () => {
+    const start = held<unknown>();
+    answer = request => request.action === 'start' ? start.promise : ready;
+    await show();
+    await startUnit();
+    await plus();
+    await act(async () => item('Unit runs…')!.click()); await flush();
+    const checks = () => requests().filter(r => r.action === 'status').length;
+    const before = checks();
+    const left = { confirmed: false, runId: 'run-left', digest: 'c', issue: '', member: 'supervisor', session: 'lead-left', head: null };
+    answer = () => ({ ...ready, runs: [left] });
+    await act(async () => start.refuse('The runner did not answer.')); await flush(); await flush();
+    expect(checks()).toBe(before + 1);
+    expect(document.querySelector('.units-runs')!.textContent).toContain('Launch unconfirmed');
+    expect(starts()).toHaveLength(1);
+  });
+
+  it('leaves the keyboard with New agent, opened while a unit starts (MCR-681)', async () => {
+    const start = held<unknown>();
+    answer = request => request.action === 'start' ? start.promise : ready;
+    await withDialog(async open => {
+      await show();
+      await startUnit();
+      await open('/work/repo');
+      vi.mocked(harnessApi.list).mockResolvedValue([ended, running, lead]);
+      const held = pick('New session')!;
+      held.focus();
+      await act(async () => start.give(started)); await flush(); await flush();
+      await act(async () => { await new Promise(resolve => requestAnimationFrame(() => resolve(null))); }); await flush();
+      // The lead is shown behind the dialog, and what is typed does not reach its terminal
+      expect(shown()).toEqual(['lead-1']);
+      expect(document.querySelector('[role="dialog"]')).not.toBeNull();
+      expect(document.activeElement).toBe(held);
+    });
   });
 
   it('a plugin that draws New agent does not take the folder\'s unit away', async () => {

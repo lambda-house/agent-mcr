@@ -6,6 +6,8 @@
 //! `cockpit::looks_secret` is this function (re-exported), so the cockpit
 //! and Copy as task refuse the same shapes.
 
+use serde_json::{json, Value};
+
 /// The prefixes of the tokens and keys this operator's tools use, followed by
 /// enough token characters to be one, an AWS key id, a bearer token, and a
 /// private key block.
@@ -31,6 +33,90 @@ pub fn looks_secret(s: &str) -> bool {
         }
     }
     s.contains("-----BEGIN") && s.contains("PRIVATE KEY")
+}
+
+/// Where `value` does not fit `T`, and what fits there, for the refusal of
+/// arguments an agent sent: serde's own message quotes the value it stumbled
+/// over, which can be a credential in a field of another type (MCR-445).
+/// `path` may be empty.
+pub fn misfit<T: serde::de::DeserializeOwned>(path: &str, value: &Value) -> String {
+    let (place, fits) = place(path.to_string(), value, &|v| v, &|v| serde_json::from_value::<T>(v).err().map(|e| Wrong::of(&e)));
+    let space = if place.is_empty() { "" } else { " " };
+    format!("{place}{space}does not fit the schema: expected {fits}")
+}
+
+/// A settings file as `T`, or why not, as `misfit` says it: a file edited by
+/// hand can hold a credential too. Of a text that is no JSON serde's own
+/// words, which quote none of it.
+pub fn from_slice<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
+    serde_json::from_slice::<T>(bytes).map_err(|e| {
+        if !e.is_data() {
+            return e.to_string();
+        }
+        match serde_json::from_slice::<Value>(bytes) {
+            Err(e) => e.to_string(),
+            // A `Value` keeps one of two fields of the same name, so only the text shows that
+            Ok(value) if serde_json::from_value::<T>(value.clone()).is_ok() => format!("a field is there twice, at line {}", e.line()),
+            Ok(value) => format!("{}, at line {}", misfit::<T>("", &value), e.line()),
+        }
+    })
+}
+
+/// What serde found wrong, without the value.
+struct Wrong {
+    /// Only that a field `T` needs is not there
+    missing: bool,
+    fits: String,
+}
+
+impl Wrong {
+    /// From the part of serde's message that serde wrote itself: the name of a
+    /// missing field is `T`'s own; of any other the end, the value is before it.
+    fn of(e: &serde_json::Error) -> Wrong {
+        let text = e.to_string();
+        if let Some(field) = text.strip_prefix("missing field `").and_then(|rest| rest.split('`').next()) {
+            return Wrong { missing: true, fits: format!("the field `{field}`") };
+        }
+        Wrong { missing: false, fits: text.rfind(", expected ").map_or_else(|| "another form".into(), |at| text[at + ", expected ".len()..].to_string()) }
+    }
+}
+
+/// The first place in `value` that is `wrong` when it stands alone. `within`
+/// puts what stands there back where it is in the whole. What stands alone
+/// lacks the fields beside it, so that alone makes no place wrong; it does
+/// where the list or object it is in fits when empty.
+fn place(path: String, value: &Value, within: &dyn Fn(Value) -> Value, wrong: &dyn Fn(Value) -> Option<Wrong>) -> (String, String) {
+    let empty = match value {
+        Value::Array(_) => wrong(within(json!([]))),
+        Value::Object(_) => wrong(within(json!({}))),
+        _ => None,
+    };
+    let holds = empty.as_ref().is_none_or(|w| w.missing);
+    let bad = |v: Value| wrong(v).is_some_and(|w| !w.missing || empty.is_none());
+    match value {
+        // A list or an object where neither belongs is itself the place
+        Value::Array(all) if holds => {
+            for (i, v) in all.iter().enumerate() {
+                let one = |v: Value| within(json!([v]));
+                if bad(one(v.clone())) {
+                    return place(format!("{path}[{i}]"), v, &one, wrong);
+                }
+            }
+        }
+        Value::Object(all) if holds => {
+            for (key, v) in all {
+                let one = |v: Value| within(Value::Object([(key.clone(), v)].into_iter().collect()));
+                if bad(one(v.clone())) {
+                    // A field `T` does not have is named by the sender
+                    let name = if looks_secret(key) { "(name not shown)" } else { key };
+                    let dot = if path.is_empty() { "" } else { "." };
+                    return place(format!("{path}{dot}{name}"), v, &one, wrong);
+                }
+            }
+        }
+        _ => {}
+    }
+    (path, wrong(within(value.clone())).map_or_else(|| "another form".into(), |w| w.fits))
 }
 
 #[cfg(test)]
@@ -59,6 +145,92 @@ mod tests {
             ["sk", "-proj-", "Ab_cd-", body].concat(),
             ["sk", "-svcacct-", body].concat(),
         ]
+    }
+
+    #[derive(Default, serde::Deserialize)]
+    #[serde(default, deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct Form {
+        name: String,
+        count: u64,
+        refs: Vec<String>,
+        inner: Option<Box<Form>>,
+        list: Vec<Form>,
+    }
+
+    #[test]
+    fn a_misfit_names_the_place_and_what_fits_and_never_the_value() {
+        for secret in fakes() {
+            // Serde's own message holds the end of what it quotes; this one must not
+            let tricky = format!("{secret}, expected {secret}");
+            for (value, place) in [
+                (json!({"count": secret}), "form.count "),
+                (json!({"count": tricky}), "form.count "),
+                (json!({"name": "fine", "refs": secret}), "form.refs "),
+                (json!({"refs": ["fine", {"a": secret}]}), "form.refs[1] "),
+                (json!({"inner": {"inner": {"count": secret}}}), "form.inner.inner.count "),
+                (json!({"list": [{"name": "fine"}, {"list": [{"count": secret}]}]}), "form.list[1].list[0].count "),
+                (json!({"name": {secret.clone(): secret}}), "form.name "),
+                (json!({secret.clone(): 1}), "form.(name not shown) "),
+                (json!({"inner": secret}), "form.inner "),
+                (json!(secret), "form "),
+            ] {
+                assert!(serde_json::from_value::<Form>(value.clone()).is_err(), "{value}");
+                let said = misfit::<Form>("form", &value);
+                assert!(said.starts_with(place) && !said.contains(&secret) && !looks_secret(&said), "{said}");
+            }
+        }
+        assert_eq!(misfit::<Form>("", &json!({"count": "x"})), "count does not fit the schema: expected u64");
+        assert_eq!(misfit::<Form>("form", &json!({"refs": "x"})), "form.refs does not fit the schema: expected a sequence");
+    }
+
+    /// Every field without a default: one entry alone is never complete
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct Strict {
+        name: String,
+        count: u64,
+        more: Vec<Strict>,
+    }
+
+    #[test]
+    fn a_misfit_is_found_where_fields_are_required() {
+        for secret in fakes() {
+            for (value, said) in [
+                (json!({"name": "fine", "count": secret, "more": []}), "form.count does not fit the schema: expected u64"),
+                (json!({"count": secret}), "form.count does not fit the schema: expected u64"),
+                (json!({"name": "fine", "count": 1, "more": [{"name": secret, "count": 1, "more": secret}]}), "form.more[0].more does not fit the schema: expected a sequence"),
+                (json!({"name": secret, "more": []}), "form does not fit the schema: expected the field `count`"),
+                (json!({"name": "fine", "count": 1, "more": [], secret.as_str(): 1}), "form.(name not shown) does not fit the schema: expected one of `name`, `count`, `more`"),
+                (json!({}), "form does not fit the schema: expected the field `name`"),
+            ] {
+                assert!(serde_json::from_value::<Strict>(value.clone()).is_err(), "{value}");
+                assert_eq!(misfit::<Strict>("form", &value), said);
+            }
+            assert_eq!(misfit::<Vec<Strict>>("list", &json!([{"name": "a", "count": 1, "more": []}, {"name": secret, "count": 1}])), "list[1] does not fit the schema: expected the field `more`");
+        }
+    }
+
+    /// A file edited by hand: the place in it, and for a text that is no JSON serde's words, which hold none of it
+    #[test]
+    fn a_file_that_does_not_fit_is_told_by_its_place() {
+        assert_eq!(from_slice::<Form>(br#"{"count": 2}"#).unwrap().count, 2);
+        for secret in fakes() {
+            let quoted = json!(secret);
+            for (text, said) in [
+                (format!("{{\n  \"count\": {quoted}\n}}"), "count does not fit the schema: expected u64, at line 2"),
+                (format!("{{\"count\": 1, \"count\": 2, \"name\": {quoted}}}"), "a field is there twice, at line 1"),
+                (quoted.to_string(), "does not fit the schema: expected struct Form, at line 1"),
+                (format!("{{\"name\": {quoted}"), "EOF while parsing an object at line 1"),
+                (format!("{{\"count\": {quoted}, "), "EOF while parsing"),
+            ] {
+                let e = from_slice::<Form>(text.as_bytes()).err().unwrap();
+                assert!(e.starts_with(said) && !e.contains(&secret), "{e}");
+            }
+            let bare = from_slice::<Form>(format!("{{\"name\": {secret}}}").as_bytes()).err().unwrap();
+            assert!(bare.contains(" at line 1 column ") && !bare.contains(&secret[..8]), "{bare}");
+        }
     }
 
     #[test]
