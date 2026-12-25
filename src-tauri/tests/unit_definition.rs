@@ -52,6 +52,33 @@ fn workers_share_reading_and_wait_guidance_and_only_the_evaluator_posts_the_repo
     assert_eq!(evaluator.requests, [Action::ReadUsage, Action::ReadRunOutcomes, Action::PostEvaluation]);
 }
 
+/// MCR-711: the evidence goes criterion by criterion, from the assignment to the verdict
+#[test]
+fn a_hand_in_gives_evidence_for_each_acceptance_criterion() {
+    let spec = Definition::parse(FEATURE_DELIVERY).unwrap().spec;
+    for (skill, clauses) in [
+        ("supervise", &[
+            "List the acceptance criteria in the assignment as numbered lines.",
+            "Send the numbered criteria and the hand-in with them.",
+            "Check that the pull request text says what to look at, what was verified and what was not verified.",
+        ][..]),
+        ("implement", &[
+            "Hand in one line per acceptance criterion, under its number: where it is met (file or behaviour), the test or command that shows it, and the result.",
+            "List a criterion with no evidence as not verified.",
+            "Give the pull request text three parts: what to look at, what was verified and what was not verified.",
+        ]),
+        ("verify", &[
+            "Check the evidence in the hand-in for each acceptance criterion, and name every criterion you could not confirm.",
+        ]),
+    ] {
+        // The file wraps its lines
+        let text = spec.skills[skill].text.split_whitespace().collect::<Vec<_>>().join(" ");
+        for clause in clauses {
+            assert!(text.contains(clause), "{skill}: {clause}");
+        }
+    }
+}
+
 #[test]
 fn an_export_reads_back_the_same() {
     let unit = Definition::parse(FEATURE_DELIVERY).unwrap();

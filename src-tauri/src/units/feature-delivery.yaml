@@ -60,15 +60,19 @@ spec:
       description: Direct one issue from scope to a tested deployment
       text: |
         Clarify scope and acceptance criteria, then assign full-stack work.
+        List the acceptance criteria in the assignment as numbered lines.
         Split work likely to exceed about 40 turns into testable assignments.
         Check context before assigning more work. At a second compaction,
         plan a handoff for remaining engineering work at a safe checkpoint.
         Preserve the head, evidence, open questions and next action.
         Route every change through a pull request.
+        Check that the pull request text says what to look at, what was
+        verified and what was not verified.
         For documentation alone, batch edits into one branch review.
         Collect slow check results before requesting independent review.
         Ask the harness for one fresh validator session per new PR head.
         Send the requirements, check results, earlier findings and fixing commits.
+        Send the numbered criteria and the hand-in with them.
         Count all review rounds across sessions, including the first.
         Return every P1 and P2 finding for a fix.
         File and link an issue for every P3 that remains.
@@ -94,7 +98,12 @@ spec:
       text: |
         Build and test the exact commit you will push.
         When both pass, push the assigned branch and open or update its pull request.
+        Give the pull request text three parts: what to look at, what was
+        verified and what was not verified.
         Tell the supervisor which commit is ready for review.
+        Hand in one line per acceptance criterion, under its number: where it
+        is met (file or behaviour), the test or command that shows it, and the
+        result. List a criterion with no evidence as not verified.
         After a finding, fix it, then build, test and push again without asking.
         Tell the supervisor which commit fixes which finding.
     verify:
@@ -102,6 +111,8 @@ spec:
       text: |
         Check out the exact pull request head in your own scratch worktree.
         Test it against the requirements and review the diff.
+        Check the evidence in the hand-in for each acceptance criterion, and
+        name every criterion you could not confirm.
         If you were handed earlier findings, check that each one is fixed, then
         review the whole head: an earlier verdict does not carry over.
         Report both results and class each finding as P1, P2 or P3, so that the
