@@ -279,6 +279,8 @@ export interface Hosted {
   peers?: string[];
   /** Shell commands of the agent that are running now, oldest first */
   shells?: RunningShell[];
+  /** Git's file watchers the agent keeps for its checkouts: helpers, never among `shells`; absent when there are none */
+  fileWatchers?: number;
   /** Subagents active in the last hour, newest first */
   subagents?: Subagent[];
   /** What it registered that it waits for outside itself, oldest first */
@@ -1426,6 +1428,10 @@ export function shellHealth(sh: RunningShell, now: number): 'active' | 'quiet' |
   if (sh.stopped) return 'stopped';
   return sh.quietSince !== undefined && now - sh.quietSince >= SHELL_QUIET_MS ? 'quiet' : 'active';
 }
+
+/** "14 file watchers" */
+export const fileWatchersText = (count: number) => `${count} file watcher${count === 1 ? '' : 's'}`;
+export const FILE_WATCHERS_TITLE = 'Git watches the agent\'s checkouts for changed files. The agent starts these helpers itself; they are not work it left running.';
 
 /** A folder as a section of the Live list: what runs in it, and what ran in it before. */
 /** A session's place among supervisors and executors, inside one folder's list. */

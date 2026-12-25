@@ -132,6 +132,19 @@ describe('what a grid card says its agent does now', () => {
     expect(rows('Subagents')).toHaveLength(3);
   });
 
+  it('folds file watchers into one line that counts as no running shell', () => {
+    draw({ status: 'Busy' }, { shells: [shell(1, 'a')], fileWatchers: 14 });
+    expect(rows('Running shells').map((li) => li.textContent)).toEqual(['a10m', '14 file watchers']);
+    draw({ status: 'Busy' }, { fileWatchers: 1 });
+    expect(rows('Running shells').map((li) => li.textContent)).toEqual(['1 file watcher']);
+    // No room for them on the lowest card, and none run once the session ended
+    draw({ status: 'Busy' }, { fileWatchers: 14 }, { maxRows: 2 });
+    expect(host.querySelector('.hs-subs')).toBeNull();
+    expect(host.querySelector('.sg-branch-row [role="img"]')).toBeNull();
+    draw({ state: 'idle' }, { fileWatchers: 14, exit: { code: 0, at: Date.now() } });
+    expect(host.querySelector('.hs-subs')).toBeNull();
+  });
+
   it('ends a short card with the full result button, after the figures', () => {
     draw({ state: 'idle', lastMessage: 'All done. '.repeat(30) }, {}, { compact: true });
     expect(host.querySelector('.sg-grid-compact-foot')!.lastElementChild!.className).toContain('sg-peek-btn');

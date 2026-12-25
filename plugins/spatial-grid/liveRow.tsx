@@ -88,6 +88,10 @@ export function shellHealth(sh: HostedShell, now: number): 'active' | 'quiet' | 
   return sh.quietSince !== undefined && now - sh.quietSince >= SHELL_QUIET_MS ? 'quiet' : 'active';
 }
 
+const FILE_WATCHERS_TITLE =
+  "Git watches the agent's checkouts for changed files. The agent starts these helpers itself; they are not work it left running.";
+const fileWatchersText = (count: number) => `${count} file watcher${count === 1 ? '' : 's'}`;
+
 const SHELL_ORDER = { stopped: 0, active: 1, quiet: 2 } as const;
 
 /**
@@ -130,9 +134,10 @@ export function RunningLists({ hosted, label, limit, now }: { hosted: Hosted; la
   const { shells, subs } = runningOf(hosted, now);
   const [someShells, moreShells] = firstFew(shells, limit);
   const [someSubs, moreSubs] = firstFew(subs, limit);
+  const watchers = hosted.exit ? 0 : hosted.fileWatchers ?? 0;
   return (
     <>
-      {shells.length > 0 && (
+      {shells.length + watchers > 0 && (
         <ul className="hs-subs hs-shells" aria-label={`Running shells of ${label}`}>
           {someShells.map((sh) => {
             const health = shellHealth(sh, now);
@@ -164,6 +169,11 @@ export function RunningLists({ hosted, label, limit, now }: { hosted: Hosted; la
           {moreShells.length > 0 && (
             <li className="sg-more" title={moreShells.map((sh) => sh.command).join('\n')}>
               +{moreShells.length} more: {shellStates(moreShells, now)}
+            </li>
+          )}
+          {watchers > 0 && (
+            <li className="helpers" title={FILE_WATCHERS_TITLE}>
+              {fileWatchersText(watchers)}
             </li>
           )}
         </ul>
