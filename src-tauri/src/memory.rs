@@ -1119,7 +1119,8 @@ impl Link {
 
     /// `write` with `busy` in hand. After `most` rounds a thread writes on, so
     /// a burst of changes keeps no caller (its own copy was in the first
-    /// round); `busy` stays set and is that thread's to clear
+    /// round); `busy` stays set and is that thread's to clear. When no thread
+    /// starts, the caller writes on
     fn write_rounds(&self, need: Option<u64>, most: Option<u32>) -> bool {
         // Before the lock below, so a panic lets go of that first
         let mut writing = Writing { link: self, ended: false };
@@ -1153,12 +1154,17 @@ impl Link {
             self.wrote.notify_all();
             rounds += 1;
             if done && most.is_some_and(|most| rounds >= most) {
-                if let Some(link) = self.me.get().and_then(std::sync::Weak::upgrade) {
-                    let on = std::thread::Builder::new().name("memory-state".into()).spawn(move || link.write_rounds(None, None));
-                    // Without a thread `busy` is cleared here and the next change writes the latest
-                    writing.ended = on.is_ok();
+                let on = match self.me.get().and_then(std::sync::Weak::upgrade) {
+                    Some(link) if !self.tripped("thread") => std::thread::Builder::new().name("memory-state".into()).spawn(move || link.write_rounds(None, None)).is_ok(),
+                    _ => false,
+                };
+                if on {
+                    writing.ended = true;
+                    return done;
                 }
-                return done;
+                // Without a thread the caller writes on, and asks for one again after as many
+                // rounds: whoever left its change to this write waits for no other (MCR-732)
+                rounds = 0;
             }
         }
     }
@@ -1189,10 +1195,22 @@ impl Link {
         (heard, go)
     }
 
-    /// The next thread to come to the point `at` (`gate`) panics there
+    /// The next thread to come to the point `at` (`gate`) panics there; at
+    /// "thread" the writer's thread does not start (`write_rounds`)
     #[cfg(test)]
     fn trip(&self, at: &'static str) {
         *lock(&self.trips) = Some(at);
+    }
+
+    /// Whether a test set `trip` for this point, once; never outside tests
+    fn tripped(&self, at: &'static str) -> bool {
+        #[cfg(test)]
+        return lock(&self.trips).take_if(|trip| *trip == at).is_some();
+        #[cfg(not(test))]
+        {
+            let _ = at;
+            false
+        }
     }
 
     /// A point a test may hold a thread at (`hold`) or have it panic at
@@ -1200,8 +1218,7 @@ impl Link {
     fn gate(&self, at: &'static str) {
         #[cfg(test)]
         {
-            let trips = lock(&self.trips).take_if(|trip| *trip == at).is_some();
-            assert!(!trips, "a test's panic at {at}");
+            assert!(!self.tripped(at), "a test's panic at {at}");
             let held = lock(&self.gates).remove(at);
             if let Some((came, go)) = held {
                 let _ = came.send(());
@@ -5279,6 +5296,39 @@ pub(crate) mod tests {
         assert!(link.write(Some(last)));
         assert_eq!(file(&rig.dir)["since"], 99 + u64::from(WRITER_ROUNDS));
         writing.join().unwrap();
+    }
+
+    /// MCR-732: the thread that would write on does not start. The caller
+    /// writes on itself, so the last change needs no later one to reach the file
+    #[test]
+    fn a_change_is_written_by_the_caller_when_no_thread_starts() {
+        let rig = Arc::new(Rig::signed_in());
+        let link = &rig.memory.link;
+        link.trip("thread");
+        let (mut came, mut go) = link.hold("disk");
+        let writing = {
+            let rig = rig.clone();
+            std::thread::spawn(move || rig.memory.link.set(|s| s.since = 1))
+        };
+        for round in 0..WRITER_ROUNDS {
+            came.recv_timeout(HEARD).expect("the round never came");
+            link.soon(link.change(Of::sign_in(link.epoch()), |s| {
+                s.since = 100 + u64::from(round);
+                true
+            }));
+            // Only the rounds before the last are held again
+            if round + 1 < WRITER_ROUNDS {
+                let next = link.hold("disk");
+                let _ = go.send(());
+                (came, go) = next;
+            } else {
+                let _ = go.send(());
+            }
+        }
+        writing.join().unwrap();
+        assert!(!link.tripped("thread"), "no thread was asked for");
+        assert_eq!(file(&rig.dir)["since"], 99 + u64::from(WRITER_ROUNDS));
+        assert!(!lock(&link.writer).busy);
     }
 
     /// Review 19316 P2-7: the Work pane's read, answered while a renewal's
