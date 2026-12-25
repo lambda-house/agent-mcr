@@ -1257,13 +1257,15 @@ pub fn serve(socket: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// A control connection.
-/// How long a client waits for the service's answer (`Client::connect`)
+/// How long a client waits for an answer (`Client::connect`)
 pub const CONTROL_WAIT: Duration = Duration::from_secs(10);
 
+/// A control connection, to the runner or to the harness service.
 pub struct Client {
     reader: BufReader<Stream>,
     writer: Stream,
+    /// The process at the other end, as an error names it
+    who: &'static str,
 }
 
 impl Client {
@@ -1272,20 +1274,33 @@ impl Client {
     }
 
     pub fn connect_with_timeout(socket: &Path, timeout: Duration) -> Result<Self, String> {
-        let stream = Stream::connect(socket).map_err(|e| format!("Runner unavailable: {e}"))?;
+        Self::connect_to("Runner", socket, timeout)
+    }
+
+    /// `connect_with_timeout` to the process an error calls `who`
+    pub fn connect_to(who: &'static str, socket: &Path, timeout: Duration) -> Result<Self, String> {
+        let stream = Stream::connect(socket).map_err(|e| format!("{who} unavailable: {e}"))?;
         stream.set_read_timeout(Some(timeout)).map_err(|e| e.to_string())?;
         stream.set_write_timeout(Some(timeout)).map_err(|e| e.to_string())?;
-        Ok(Self { reader: BufReader::new(stream.try_clone().map_err(|e| e.to_string())?), writer: stream })
+        Ok(Self { reader: BufReader::new(stream.try_clone().map_err(|e| e.to_string())?), writer: stream, who })
+    }
+
+    /// The next answers may take `wait`. A connection whose other end went
+    /// refuses the setting on macOS; the call that follows says so
+    pub fn wait_for_answer(&mut self, wait: Duration) {
+        let _ = self.writer.set_read_timeout(Some(wait));
     }
 
     pub fn call(&mut self, req: Value) -> Result<Value, String> {
-        ipc::write_line(&mut self.writer, &req).map_err(|e| format!("Runner: {e}"))?;
+        let who = self.who;
+        let failed = |e: std::io::Error| format!("{who}: {}", ipc::said(&e));
+        ipc::write_line(&mut self.writer, &req).map_err(failed)?;
         let mut line = Vec::new();
-        (&mut self.reader).take(64 * 1024 * 1024).read_until(b'\n', &mut line).map_err(|e| format!("Runner: {e}"))?;
+        (&mut self.reader).take(64 * 1024 * 1024).read_until(b'\n', &mut line).map_err(failed)?;
         if line.last() != Some(&b'\n') {
-            return Err("The runner closed the connection".into());
+            return Err(format!("{who} closed the connection"));
         }
-        let reply: Value = serde_json::from_slice(&line).map_err(|_| "Invalid runner reply")?;
+        let reply: Value = serde_json::from_slice(&line).map_err(|_| format!("{who}: invalid reply"))?;
         match reply["error"].as_str() {
             Some(e) => Err(e.to_string()),
             None => Ok(reply),

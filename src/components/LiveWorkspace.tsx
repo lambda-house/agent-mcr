@@ -600,9 +600,12 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
       if (!statusNow.current) setListError(err(e)); else incident('live.list.service', true);
     } });
   }, [closed, lookForAgents]);
+  // Reads of the list without an answer yet
+  const listReads = useRef(0);
   const refresh = useCallback(async function refreshList() {
     const request = ++listRequest.current;
     const stamp = listStamp.current;
+    listReads.current++;
     try {
       const answer = await harnessApi.listSince(stamp);
       if (!mounted.current || request <= listShown.current) return;
@@ -628,7 +631,7 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
       if (!mounted.current || request <= listShown.current) return;
       listShown.current = request;
       if (notAllowed(e)) closed(); else { showRecordedError(err(e)); setListError(err(e)); }
-    }
+    } finally { listReads.current--; }
   }, [closed]);
 
   useEffect(() => {
@@ -642,7 +645,8 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
   useEffect(() => {
     if (!active || !status) return;
     void refresh();
-    const timer = setInterval(() => { if (!document.hidden) void refresh(); }, 2000);
+    // A slow service gets no second poll beside the first: each makes it build every row again, and all came late
+    const timer = setInterval(() => { if (!document.hidden && !listReads.current) void refresh(); }, 2000);
     return () => clearInterval(timer);
   }, [active, status, refresh]);
 
@@ -654,9 +658,16 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
   const resumableRequest = useRef(0);
   const [resumableRefused, setResumableRefused] = useState(false);
   const [earlierError, setEarlierError] = useIncidentState('live.earlier.failed', '');
-  const loadResumable = useCallback(() => {
+  // Reads without an answer yet, and whether one more is due after them: many sessions that end together, or the
+  // window coming back, would each start another read of the same files (`spare`). A read the person's own step or
+  // the grant asks for is made at once
+  const earlierReads = useRef(0);
+  const earlierDue = useRef(false);
+  const loadResumable = useCallback((spare = false) => {
+    if (spare && earlierReads.current) { earlierDue.current = true; return; }
     const read = (retry: boolean) => {
       const request = ++resumableRequest.current;
+      earlierReads.current++;
       const current = () => mounted.current && request === resumableRequest.current;
       harnessApi.resumable()
         .then(r => { if (!current()) return; setResumable(held => keepSame(held, r)); setResumableRefused(false); setEarlierError(''); })
@@ -666,6 +677,11 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
           if (!granted) { setResumable([]); setResumableRefused(true); setEarlierError(''); return; }
           setResumableRefused(false); setEarlierError(err(e));
           if (retry) setTimeout(() => { if (current()) read(false); }, EARLIER_RETRY_MS);
+        })
+        .finally(() => {
+          if (--earlierReads.current || !earlierDue.current) return;
+          earlierDue.current = false;
+          if (mounted.current) read(true);
         });
     };
     read(true);
@@ -678,13 +694,13 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
   useEffect(() => { if (active && status) loadResumable(); }, [active, status, newAgentOpen, sessionAccess, loadResumable]);
   const previouslyRunning = useRef(new Set<string>());
   useEffect(() => {
-    if (hosted.some(h => h.exit && previouslyRunning.current.has(h.id))) loadResumable();
+    if (hosted.some(h => h.exit && previouslyRunning.current.has(h.id))) loadResumable(true);
     previouslyRunning.current = new Set(hosted.filter(h => !h.exit).map(h => h.id));
   }, [hosted, loadResumable]);
   // Back in the window: the list and the earlier sessions are read again at once, and render only if they changed
   useEffect(() => {
     if (!active || !status) return;
-    const again = () => { void refresh(); loadResumable(); };
+    const again = () => { void refresh(); loadResumable(true); };
     window.addEventListener('focus', again);
     return () => window.removeEventListener('focus', again);
   }, [active, status, refresh, loadResumable]);

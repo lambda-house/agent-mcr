@@ -74,7 +74,7 @@
 - Ask `adapter(profile)`, never compare names; an unknown profile is a plain shell. Register a new agent in `BUILT_INS` (`agents.rs`) or `PLUGINS` (`agents/plugins/mod.rs`); its facts stand in its `Envelope` ([agent-contract.md](agent-contract.md)).
 - `at_prompt` is false when unsure: text typed into a menu answers it. An agent whose box it can find must say so in its envelope (`signals.prompt`), or `nudge` never reads its screen.
 - An agent whose turn ends aren't reported takes no task: the harness couldn't tell when it is done.
-- A restart gives a session a new id and moves what belongs to it (`restart`); whatever you add to a session by id must move too. It must answer within the control client's 10 s (`stop_for_restart`).
+- A restart gives a session a new id and moves what belongs to it (`restart`); whatever you add to a session by id must move too. It must answer within the app's `LAUNCH_WAIT` (`stop_for_restart`).
 
 ### Subagents and running shells
 

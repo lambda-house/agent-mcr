@@ -2275,6 +2275,47 @@ describe('Live workspace', () => {
     } finally { vi.useRealTimers(); }
   });
 
+  it('starts no second read of the earlier sessions beside one without an answer, and reads once more after it', async () => {
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+    const resumable = vi.mocked(harnessApi.resumable);
+    const before = resumable.mock.calls.length;
+    let answer!: () => void;
+    resumable.mockImplementation(() => new Promise(resolve => { answer = () => resolve([]); }));
+    for (let i = 0; i < 5; i++) await focus();
+    expect(resumable.mock.calls.length).toBe(before + 1);
+    resumable.mockResolvedValue([{ agent: 'claude', id: 'old-1', cwd: '/work/repo', modified: 5, title: 'First try' }]);
+    await act(async () => answer()); await flush();
+    expect(resumable.mock.calls.length).toBe(before + 2);
+    expect(host.textContent).toContain('Earlier · 1');
+    // A revoke waits for no read: it is refused, and the list goes, while one still has no answer
+    resumable.mockImplementation(() => new Promise(() => {}));
+    await focus();
+    refuse();
+    await act(async () => root.render(<LiveWorkspace active sessionAccess recentDirectories={[]}/>)); await flush();
+    expect(host.textContent).not.toContain('Earlier · 1');
+  });
+
+  it('starts no second poll of the list while one has no answer', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    try {
+      await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+      const listSince = vi.mocked(harnessApi.listSince);
+      const usual = listSince.getMockImplementation()!;
+      let fail!: (why: string) => void;
+      listSince.mockImplementation(() => new Promise((_, reject) => { fail = reject; }));
+      const before = listSince.mock.calls.length;
+      for (let i = 0; i < 5; i++) { await act(async () => { vi.advanceTimersByTime(2000); }); await flush(); }
+      expect(listSince.mock.calls.length).toBe(before + 1);
+      // It came late: said, and the next tick asks again
+      listSince.mockImplementation(usual);
+      await act(async () => fail('Harness service: no answer in time')); await flush();
+      expect(host.querySelector('.hs-list-body .hs-error')?.textContent).toBe('Harness service: no answer in time');
+      await act(async () => { vi.advanceTimersByTime(2000); }); await flush();
+      expect(listSince.mock.calls.length).toBe(before + 2);
+      expect(host.querySelector('.hs-list-body .hs-error')).toBeNull();
+    } finally { vi.useRealTimers(); }
+  });
+
   it('keeps the stopped gate after the person stopped everything', async () => {
     vi.mocked(harnessApi.status).mockRejectedValueOnce(new Error('Background processes are not allowed'));
     vi.mocked(harnessApi.background).mockResolvedValue({ consent: 'stopped', units: [], sessions: 0 });

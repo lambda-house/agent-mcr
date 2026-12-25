@@ -66,6 +66,16 @@ pub fn test_pair(dir: &Path) -> (Stream, Stream) {
 /// What an exchange bounded by a deadline says when the time is up
 pub const LATE: &str = "no answer in time";
 
+/// `error` of a read or write with a time limit, as a person is told: a
+/// limit that ran out is `LATE`. macOS's own words for that are "Resource
+/// temporarily unavailable (os error 35)"
+pub fn said(error: &std::io::Error) -> String {
+    match error.kind() {
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => LATE.into(),
+        _ => error.to_string(),
+    }
+}
+
 /// A connection whose reads can be made to wait no longer than a time
 /// (`read_line_by`, `read_buffered_line_by`). A trait so a test can stand in
 /// a connection that refuses the setting
