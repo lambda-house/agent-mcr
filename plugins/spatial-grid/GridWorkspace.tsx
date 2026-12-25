@@ -463,6 +463,7 @@ export default function GridWorkspace({ titleBar }: GridWorkspaceProps) {
   };
   const reducedMotion = () => typeof window !== 'undefined' && !!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
 
+  const closeTimers = useRef(new Map<string, ReturnType<typeof setTimeout>>());
   /** Closing a window, from any path: a short transition out, then the grid has the focus again. */
   const closeWin = useCallback(
     (id: string) => {
@@ -470,7 +471,13 @@ export default function GridWorkspace({ titleBar }: GridWorkspaceProps) {
         setCanvas((prev) => closeWindow(prev, id));
       } else {
         setCanvas((prev) => beginClose(prev, id));
-        setTimeout(() => setCanvas((prev) => finishClose(prev, id)), WINDOW_CLOSE_MS);
+        // Closed, opened again and closed: the first close's timer must not end the second transition
+        clearTimeout(closeTimers.current.get(id));
+        const timer = setTimeout(() => {
+          closeTimers.current.delete(id);
+          setCanvas((prev) => finishClose(prev, id));
+        }, WINDOW_CLOSE_MS);
+        closeTimers.current.set(id, timer);
       }
       requestAnimationFrame(() =>
         shellRef.current?.querySelector<HTMLElement>('.sg-canvas-base .sg-grid')?.focus({ preventScroll: true }),
