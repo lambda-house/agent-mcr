@@ -1,6 +1,6 @@
 # Fewer permission prompts, same guarantees
 
-**Status:** accepted; the operator decided its three points on 24 Dec 2026 ([Decisions](#decisions-for-the-owner)). Built so far: the operator is told of a blocked input box behind an open report ([#209](https://github.com/lambda-house/agent-mcr/pull/209), [section 10](#10-a-blocked-input-box-is-always-told)), step A ([MCR-700](https://teob.atlassian.net/browse/MCR-700): the guides and the sender's answer for a blocked input box), part of step B ([MCR-702](https://teob.atlassian.net/browse/MCR-702): **Can be ended**, the `done` hint, the path warning and the [prompt ledger](#7-a-prompt-ledger)), and Claude Code's folder trust under a root. Step E is stopped ([section 3](#3-validators-below-a-delivering-lead-keep-asking)). The rest is in [the steps](#order-and-acceptance).
+**Status:** accepted; the operator decided its three points on 24 Dec 2026 ([Decisions](#decisions-for-the-owner)). Built so far: the operator is told of a blocked input box behind an open report ([#209](https://github.com/lambda-house/agent-mcr/pull/209), [section 10](#10-a-blocked-input-box-is-always-told)), step A ([MCR-700](https://teob.atlassian.net/browse/MCR-700): the guides and the sender's answer for a blocked input box), part of step B ([MCR-702](https://teob.atlassian.net/browse/MCR-702): **Can be ended**, the `done` hint, the path warning, the [prompt ledger](#7-a-prompt-ledger) and the [mode a session is in now](#2-show-the-mode-a-session-is-in-now)), and Claude Code's folder trust under a root. Step E is stopped ([section 3](#3-validators-below-a-delivering-lead-keep-asking)). The rest is in [the steps](#order-and-acceptance).
 
 **In short:** most prompts in a supervised round come from how sessions are launched, not from risky work. In the round measured, most Codex validators ended up without a sandbox, so the prompts did not make it safer. Launch sessions so that routine work doesn't ask, show the mode a session is really in, and send the operator only what is theirs to decide. The same round also showed executors left open after their work, and leads that were blocked without anyone being told; both are covered here.
 
@@ -78,9 +78,16 @@ The first `no_root` launch of a Supervisor raises one attention item: "Sessions 
 
 ### 2. Show the mode a session is in now
 
-- Add `modeNow` beside `effectiveMode`, from the agent's own report: `permission_mode` in Claude Code's hooks (already read for plan mode) and the approval and sandbox policy in Codex's turn context. Label it as reported by the agent, never as verified.
-- A Codex session without a sandbox (`danger-full-access`) or a Claude Code session that skips its prompts (`bypassPermissions`) gets an **Unrestricted** badge. Approvals `never` inside a sandbox don't count. Its lead and the Supervisor see it in `overview`.
-- A `done` with a verdict records `modeNow`. A verdict from an unrestricted validator still counts, but says so.
+Built in MCR-702.
+
+- `modeNow` stands beside `effectiveMode`, which still describes the launch. It is the agent's own report, labelled as such and never as verified: `mode`, `unrestricted`, `reportedBy: "agent"`, `reportedAt` and `stale`.
+- Claude Code: `permission_mode` in the hooks of the session's own conversation, never a subagent's. A switch shows at its next hook.
+- Codex: the approval and sandbox policy in the latest `turn_context` row since the launch, read by the worker that reads the [context figures](architecture/context.md). A switch shows at the next turn. The `permission_mode` in Codex's hooks isn't used: it doesn't name the sandbox.
+- Both come from fixed lists. Any other value is shown as `unknown`, and its text is kept nowhere.
+- It is null before the first report, for other agents and for an ended session; a restarted session starts without one. It is `stale` while nothing was heard since the service started, while another conversation is in the terminal, and when a Codex transcript couldn't be read within 30 seconds of a hook. A stale value always has its time.
+- The state file is written when the mode changes, not when it is repeated. After a restart of the service, `reportedAt` is therefore when that mode began.
+- A Codex session without a sandbox (`danger-full-access`) or a Claude Code session that skips its prompts (`bypassPermissions`) gets an **Unrestricted** badge on its row and card, and `unrestricted: true` in `overview`. Approvals `never` inside a sandbox don't count. It is a badge only: nobody is notified, and nothing is refused or ended.
+- Each `done` report records `modeNow`, because the harness can't tell which one holds a verdict. When it was unrestricted, the message that brings the report to the lead says so before the agent's text, and so does the message about a validator's verdict in a unit. The verdict still counts. A result read with `task_status` or `task_wait` doesn't say it.
 
 ### 3. Validators below a delivering lead keep asking
 
@@ -192,7 +199,7 @@ Decided by the operator on 24 Dec 2026.
 | Step | Contents | Issue | Decision |
 |---|---|---|---|
 | A, built | Guides (5, 6, 8 without its first item, 9) and `blocked: "input_box"` in the sender's answer (10) | [MCR-700](https://teob.atlassian.net/browse/MCR-700) | None needed |
-| B, in part | Built: **Can be ended** and the `done` hint (9), the path warning (5), the prompt ledger (7). To build: `modeNow` (2), `replaces` and the grouping (6) | [MCR-702](https://teob.atlassian.net/browse/MCR-702) | None needed |
+| B, in part | Built: **Can be ended** and the `done` hint (9), the path warning (5), the prompt ledger (7), `modeNow` (2). To build: `replaces` and the grouping (6) | [MCR-702](https://teob.atlassian.net/browse/MCR-702) | None needed |
 | C | `willAsk`, the root question (1) and the first item of guide 8 | [MCR-703](https://teob.atlassian.net/browse/MCR-703) | 3: yes, with the native dialog |
 | D | Codex trust for a new repository (4) | [MCR-692](https://teob.atlassian.net/browse/MCR-692) | 2: not yet |
 | E, stopped | Validator review (3) | [MCR-704](https://teob.atlassian.net/browse/MCR-704) | 1: stopped after its security review failed. Back only if the ledger shows too many prompts left |
@@ -215,6 +222,7 @@ A comparable round under a root passes when:
 - That Codex accepts project trust from the command line. Step D depends on it.
 - That a live Codex session trusts a worktree through its main repository.
 - The prompt ledger against live agents: its tests use the hooks, titles and screens as the harness reads them.
+- `modeNow` against live agents: its tests use hooks and transcript rows as the harness reads them.
 - Whether each agent can report a missing MCP sign-in without starting a turn.
 - That the open `needs_human` report is what kept the two leads silent that day. Tests in #209 cover the case in the code; it was not tried in a running app.
 - Who switched the 18 sessions. Transcripts show the change of mode, not the hand; the operator at the terminal is assumed.

@@ -9,6 +9,7 @@
 use super::{agent_found, Facts, Harness, Origin};
 mod cleanup;
 use crate::agents::envelope::Rung;
+use crate::mode_now::ModeSeen;
 use crate::profiles::{self, digest, Launchable};
 use crate::units::{self, charter, definition::Definition, delivery, resolve, skills::Snapshot};
 use crate::{features, refs, runner, vault::Vault};
@@ -1518,6 +1519,9 @@ impl Harness {
         let act = args["action"].as_str().ok_or("action is required")?;
         let sign_in = if local { LOCAL_SCOPE.to_owned() } else { refs::Declared::of(&json!({}), under)?.under };
         self.check_unit_identity(&sign_in)?;
+        // Told to the lead with the verdict and not kept in the run's journal, whose
+        // unknown fields an earlier build refuses (MCR-702). Asked before the lock: it can wait
+        let mode = if (member.as_str(), act) == ("validator", "verdict") { self.mode_at_report(me) } else { None };
         let _guard = SERIAL.lock().map_err(|_| "Units state unavailable")?;
         let journal = self.unit_journal(&project)?;
         let Opened::Ready(mut book) = journal.open_for(Action::Status, None, "")? else {
@@ -1692,7 +1696,8 @@ impl Harness {
                 journal.save(&book)?;
                 let of = if shared { "the folder".to_owned() } else { head };
                 tell(format!(
-                    "Feature Delivery run {run}: validator {me} recorded its verdict for {of}. Read it with the unit tool, action status."
+                    "Feature Delivery run {run}: validator {me} recorded its verdict for {of}{}. Read it with the unit tool, action status.",
+                    mode.as_ref().map(ModeSeen::unrestricted_note).unwrap_or_default()
                 ));
                 recorded
             }
@@ -3012,11 +3017,14 @@ mod tests {
         assert_eq!(unit(lead, json!({"action":"check","head":commit,"pr":7})).unwrap()["blockers"], json!(["No verdict yet"]));
         // Only the validator of that head records its verdict, and once
         let verdict = json!({"action":"verdict","verdict":"approve","findings":[{"severity":"P3","title":"Slow list","where":"src/list.rs:4"}]});
+        h.update(|s| crate::mode_now::ModeNow::hear(&mut s.sessions.get_mut(validator).unwrap().mode_now, crate::mode_now::Mode::Permission("bypassPermissions"), runner::now_ms()));
         assert!(unit(engineer, verdict.clone()).is_err());
         assert_eq!(unit(validator, verdict.clone()).unwrap()["round"], 1);
         assert!(unit(validator, verdict).is_err());
         let told = inbox(lead);
         assert!(told.contains("recorded its verdict") && !told.contains("Slow list"), "{told}");
+        // The verdict counts, and the lead hears in which mode it was given (MCR-702)
+        assert!(told.contains("By its own report it was unrestricted at that moment (bypassPermissions): reported by the agent, not verified"), "{told}");
         // Its text is data of the tool's answer
         let read = unit(lead, json!({"action":"status"})).unwrap();
         assert_eq!(read["rounds"][0]["findings"][0]["title"], "Slow list");

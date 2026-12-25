@@ -2741,7 +2741,8 @@ ul.sg-grid-actions li {
   flex: 1 1 auto;
 }
 
-.sg-grid-compact-foot > .hs-can-end {
+.sg-grid-compact-foot > .hs-can-end,
+.sg-grid-compact-foot > .hs-unrestricted {
   flex: none;
   font-size: 10px;
 }

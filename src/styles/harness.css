@@ -659,6 +659,8 @@ textarea.hs-local-ids { resize: vertical; line-height: 1.4; }
 .hs-wait.overdue { color: var(--warn); }
 /* A hint that an executor can be ended (MCR-702): plain, never an attention colour */
 .hs-can-end { color: var(--text-muted); white-space: nowrap; }
+/* A badge and no mark (MCR-702): the text's own colour, so it is not read as a need */
+.hs-unrestricted { align-self: flex-start; width: fit-content; padding: 0 4px; border: 1px solid var(--line); border-radius: 4px; color: var(--text); white-space: nowrap; }
 /* MCR-427: the work items a session holds or works on, text only */
 /* A Live row's references (MCR-457): links on a line of their own after the row's button, never inside it */
 .hs-list p.hs-row-refs { flex: 0 0 calc(100% - 22px); display: flex; flex-wrap: wrap; gap: 2px 8px; margin: 0 0 4px 22px; min-width: 0; font-size: 10.5px; }

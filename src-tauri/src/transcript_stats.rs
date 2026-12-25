@@ -49,9 +49,17 @@ fn millis(at: &str) -> u64 {
     chrono::DateTime::parse_from_rfc3339(at).map(|d| d.timestamp_millis().max(0) as u64).unwrap_or(0)
 }
 
+/// The policy a Codex turn began with, and when that was (ms; 0 for a row with no time).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Policy {
+    pub mode: crate::mode_now::Mode,
+    pub at: u64,
+}
+
 /// What one transcript says in numbers. Nothing of its text is kept: no
 /// prompt, title, ticket key, tool, skill or agent name, no folder; the one
-/// string is the latest model name, cut short.
+/// string is the latest model name, cut short. A Codex policy is one of the
+/// fixed names of `mode_now`.
 #[derive(Clone, Debug, Default)]
 pub struct Stats {
     records: crate::agents::Records,
@@ -72,6 +80,8 @@ pub struct Stats {
     turns: VecDeque<u64>,
     pub turns_dropped: u64,
     pub model: String,
+    /// Codex: the policy its latest turn began with (MCR-702)
+    policy: Option<Policy>,
     /// Per response id, the largest usage seen: Claude writes a row per
     /// content block. An id is kept as a fixed-size hash (`key_of`), never as
     /// its text, so a long id costs no more than a short one
@@ -322,7 +332,12 @@ impl Stats {
                 }
             }
             ("event_msg", "context_compacted") | ("compacted", _) => self.compactions += 1,
-            ("turn_context", _) => self.model(p["model"].as_str().unwrap_or("")),
+            ("turn_context", _) => {
+                self.model(p["model"].as_str().unwrap_or(""));
+                if let Some(mode) = crate::mode_now::Mode::of_turn_context(p) {
+                    self.policy = Some(Policy { mode, at });
+                }
+            }
             _ => {}
         }
     }
@@ -473,6 +488,7 @@ pub struct Figures {
     /// Response times, the latest `MAX_TURNS`
     pub turns: Vec<u64>,
     pub turns_dropped: u64,
+    pub policy: Option<Policy>,
 }
 
 impl Stats {
@@ -489,6 +505,7 @@ impl Stats {
             input_equivalent: (!matches!(self.records, crate::agents::Records::Qwen | crate::agents::Records::Antigravity)).then(|| self.input_equivalent()),
             turns: self.turns.iter().copied().collect(),
             turns_dropped: self.turns_dropped,
+            policy: self.policy,
         }
     }
 }
@@ -982,6 +999,25 @@ mod tests {
 
     /// Codex: a repeated `token_count` is one response at its first time; a
     /// compaction boundary alone counts for Claude, and an estimated size says so.
+    #[test]
+    fn a_codex_policy_is_the_one_its_latest_turn_names() {
+        let turn = |at: &str, sandbox: &str, approvals: &str| json!({"timestamp": at, "type": "turn_context", "payload": {"model": "gpt-5", "cwd": "/secret", "approval_policy": approvals, "sandbox_policy": {"type": sandbox}}});
+        let mut s = Stats::new(crate::agents::Records::Codex);
+        assert_eq!(s.figures().policy, None);
+        s.row(&turn("2026-12-25T10:00:00Z", "workspace-write", "on-request"));
+        s.row(&turn("2026-12-25T10:01:00Z", "danger-full-access", "never"));
+        s.row(&turn("2026-12-25T10:02:00Z", "danger-full-access", "never"));
+        s.row(&json!({"timestamp": "2026-12-25T10:03:00Z", "type": "turn_context", "payload": {"model": "gpt-5"}}));
+        let p = s.figures().policy.unwrap();
+        assert_eq!((p.mode.text().as_str(), p.at), ("danger-full-access, approvals never", millis("2026-12-25T10:02:00Z")));
+        s.row(&turn("2026-12-25T10:04:00Z", "ignore me", "/secret"));
+        assert_eq!(s.figures().policy.unwrap().mode.text(), "unknown sandbox, approvals unknown");
+        // The same row in another agent's transcript is not its policy
+        let mut claude = Stats::new(crate::agents::Records::Claude);
+        claude.row(&turn("2026-12-25T10:01:00Z", "danger-full-access", "never"));
+        assert_eq!(claude.figures().policy, None);
+    }
+
     #[test]
     fn codex_repeats_and_claude_compactions() {
         let (root, rel) = fixture("codex");

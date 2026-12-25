@@ -168,6 +168,12 @@ export interface Attention { kind: 'permission' | 'assessment' | 'notification';
   untaken?: 'notice' | 'task';
   /** The prompt is the plan dialog (MCR-318): the session's plan report is the one to answer */
   plan?: boolean }
+/**
+ * `mode_now::ModeSeen`: the agent's word, which nothing checks. `mode` is one of the service's fixed names.
+ * `stale`: it may be in another mode by now, and `reportedAt` is the last time that is known
+ */
+export interface ReportedMode { mode: string; unrestricted: boolean; reportedBy: 'agent'; reportedAt: number; stale: boolean }
+
 /** What the harness service knows about a session (`harness::Tracked`). */
 export interface Tracked {
   name: string; profile: string; state: 'starting' | 'working' | 'idle' | 'waiting' | 'unknown' | 'exited';
@@ -183,6 +189,8 @@ export interface Tracked {
   agentProfile?: { id: string; version?: number; role?: string; digest?: string; lowered?: boolean } | null;
   /** The launch sandbox, reviewer and reason reported by the harness. */
   effectiveMode?: string | null;
+  /** The mode its agent last reported (MCR-702); null before the first report, absent from an older service */
+  modeNow?: ReportedMode | null;
   /** It started in plan mode, or last reported that mode (MCR-318); absent when not */
   planning?: boolean;
   /** The agent has reported through a hook: with `precise`, the state is the hooks' word */

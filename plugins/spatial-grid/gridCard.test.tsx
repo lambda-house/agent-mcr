@@ -167,6 +167,24 @@ describe('what a grid card says its agent does now', () => {
   });
 });
 
+describe('the badge of a session whose agent reports no limits (MCR-702)', () => {
+  const mode = { mode: 'bypassPermissions', unrestricted: true, reportedBy: 'agent', reportedAt: Date.now() - 60_000, stale: false };
+  const badge = () => host.querySelector('.hs-unrestricted');
+
+  it.each([['full', false], ['short', true]])('stands on a %s card and asks nothing of the person', (_, compact) => {
+    draw({ state: 'idle', modeNow: { ...mode, mode: 'auto', unrestricted: false } }, {}, { compact });
+    expect(badge()).toBeNull();
+    const head = host.querySelector('.sg-card-head')!.outerHTML;
+    draw({ state: 'idle', modeNow: mode }, {}, { compact });
+    expect(badge()!.textContent).toBe('Unrestricted');
+    expect(badge()!.getAttribute('title')).toContain('Its agent reported');
+    expect(host.querySelector('.sg-card-head')!.outerHTML).toBe(head);
+    expect(host.querySelector('.hs-needs, .sg-grid-hitl')).toBeNull();
+    draw({ state: 'idle', modeNow: { ...mode, stale: true } }, {}, { compact });
+    expect(badge()!.textContent).toBe('Unrestricted when last reported');
+  });
+});
+
 describe('the hint that an executor can be ended (MCR-702)', () => {
   const done = { state: 'idle', attention: { kind: 'notification', report: 'done', text: 'Built', since: Date.now() } };
   const hint = () => host.querySelector('.hs-can-end')?.textContent;
