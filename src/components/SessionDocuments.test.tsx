@@ -329,6 +329,31 @@ describe('A session’s agent documents', () => {
       expect(host.querySelector('.hs-docs-view strong')?.textContent).toBe('links-not-hashes');
     });
 
+    // MCR-735: an index of a folder below is given to no session
+    it('lists an index of a folder below by its place, and never as the memory’s own', async () => {
+      const archive = note('archive/MEMORY', { title: 'MEMORY', description: 'Older notes' });
+      FILES[archive.path] = '- [Gone](gone.md) — older\n';
+      agents.store.setState({ entries: [archive] });
+      await render(<SessionDocuments folder="/work/repo" active/>); await flush();
+      expect(titles('Memory')).toEqual(['archive/MEMORY.md']);
+      expect(memory().textContent).not.toContain('only the index');
+      await open('archive/MEMORY.md');
+      expect(host.querySelector('.hs-docs-view strong')?.textContent).toBe('archive/MEMORY.md');
+      expect(host.querySelector('.hs-docs-about')?.textContent).toContain('An index of a folder below: no session is given it by itself.');
+      expect(host.querySelector('.hs-docs-about')?.textContent).not.toContain('Given to every session');
+      expect(host.querySelector('.hs-docs-missing')).toBeNull();
+      await act(async () => agents.store.setState({ entries: [archive, ...NOTES] })); await flush();
+      await act(async () => host.querySelector<HTMLButtonElement>('.hs-docs-view button')!.click()); await flush();
+      expect(titles('Memory').slice(0, 2)).toEqual(['Index (MEMORY.md)', 'archive/MEMORY.md']);
+    });
+
+    it('says that there is only the index when that is all there is', async () => {
+      agents.store.setState({ entries: [note('MEMORY')] });
+      await render(<SessionDocuments folder="/work/repo" active/>); await flush();
+      expect(titles('Memory')).toEqual(['Index (MEMORY.md)']);
+      expect(memory().textContent).toContain('No notes yet: only the index.');
+    });
+
     // MCR-471: a session finds a note only through the index
     describe('against its index', () => {
       const marked = () => [...memory().querySelectorAll('.hs-docs-list button')].filter(b => b.textContent?.includes('not in the index')).map(b => b.querySelector('.hs-stats-name')?.textContent);

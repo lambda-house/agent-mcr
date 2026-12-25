@@ -7,7 +7,7 @@ import { ErrorBoundary, MarkdownViewer, ReaderProvider, resolveLinkPath, useRead
 import { agents, useWatchAgents } from '../agents';
 import { homeFolder } from '../utils/tauri';
 import { formatAge } from '../utils/agent';
-import { MEMORY_TYPES, byKind, documentsOf, isMemoryIndex, memoryOf, memoryTypeLabel, noteLinks, noteSession, placeOf, type MemoryStore, type SessionDoc } from '../utils/sessionDocs';
+import { MEMORY_TYPES, byKind, documentsOf, isFolderIndex, isMemoryIndex, memoryFolder, memoryOf, memoryTypeLabel, noteLinks, noteSession, placeOf, type MemoryStore, type SessionDoc } from '../utils/sessionDocs';
 import { checkIndex, type IndexCheck } from '../utils/memoryIndex';
 import { AGENT_DOCUMENTS_SETTING } from './AgentDocumentsAccess';
 
@@ -50,11 +50,12 @@ function useHomeFolder(): string | null {
   return home;
 }
 
-/** What the list and the view call a document: the memory's index by what it is, the others by their title. */
+/** What the list and the view call a document: the memory's index by what it is, one of a folder below it by its place there, the others by their title. */
 const INDEX_TITLE = 'Index (MEMORY.md)';
 const INDEX_ABOUT = 'Given to every session of this project: one line per note.';
+const BELOW_ABOUT = 'An index of a folder below: no session is given it by itself.';
 const isUnread = (e: AgentEntry) => e.isNew || e.unread;
-const titleOf = (e: AgentEntry) => isMemoryIndex(e) ? INDEX_TITLE : e.title;
+const titleOf = (e: AgentEntry) => isFolderIndex(e) ? INDEX_TITLE : isMemoryIndex(e) ? placeOf(e.path, memoryFolder(e.path)) : e.title;
 
 const NONE: ReadonlySet<string> = new Set();
 
@@ -215,6 +216,9 @@ const MemoryNotes = memo(function MemoryNotes({ store, named, folder, open, unfo
       <DocumentRow entry={store.index} description={INDEX_ABOUT} folder={folder} open={open}/>
     </ul>}
     <MissingNotes check={check}/>
+    {store.below.length > 0 && <ul className="hs-changes-files hs-docs-list">
+      {store.below.map(e => <DocumentRow key={e.path} entry={e} description={BELOW_ABOUT} folder={folder} open={open}/>)}
+    </ul>}
     {unread.length > 0 && <section aria-label="New or changed">
       <h4>New or changed · {unread.length}</h4>
       <ul className="hs-changes-files hs-docs-list">
@@ -239,14 +243,14 @@ const MemoryNotes = memo(function MemoryNotes({ store, named, folder, open, unfo
         </div>;
       })}
     </section>}
-    {store.count === 0 && <p className="hs-stats-note">No notes yet: only the index.</p>}
+    {store.index && store.below.length === 0 && store.count === 0 && <p className="hs-stats-note">No notes yet: only the index.</p>}
   </section>;
 });
 
 /** Above a memory's text: for a note its type, what it is about and where it comes from; for the index what it is and which of its lines lead nowhere. */
 function MemoryAbout({ entry, content, listed }: { entry: SessionDoc; content: string | null; listed: AgentEntry[] }) {
-  const check = useMemo(() => isMemoryIndex(entry) && content !== null ? checkIndex(content, entry, listed) : null, [entry, content, listed]);
-  if (isMemoryIndex(entry)) return <div className="hs-docs-about"><p>{INDEX_ABOUT}</p><MissingNotes check={check}/></div>;
+  const check = useMemo(() => isFolderIndex(entry) && content !== null ? checkIndex(content, entry, listed) : null, [entry, content, listed]);
+  if (isMemoryIndex(entry)) return <div className="hs-docs-about"><p>{isFolderIndex(entry) ? INDEX_ABOUT : BELOW_ABOUT}</p><MissingNotes check={check}/></div>;
   const type = memoryTypeLabel(entry);
   const session = content ? noteSession(content) : '';
   return <div className="hs-docs-about">
