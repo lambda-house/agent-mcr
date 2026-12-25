@@ -269,6 +269,16 @@ impl Fail {
             Fail::Rpc(e) => e["message"].as_str().unwrap_or("The memory service answered with an error").to_string(),
         }
     }
+    /// The same for a session that starts, or asks for its tools: without them
+    /// it gets none once the store can be read, since the bridge announces no
+    /// new list (MCR-203). `text` alone is right for a call: a session that can
+    /// make one has its tools
+    fn at_start(&self) -> String {
+        match self {
+            Fail::Vault(_) => format!("{} If this session has no memory tools now, it does not get them by itself: once the store can be read, the operator reconnects mcr-memory there (/mcp in Claude Code) or restarts the session.", self.text()),
+            _ => self.text(),
+        }
+    }
     fn kind(&self) -> &'static str {
         match self {
             Fail::Off => "off",
@@ -2725,7 +2735,7 @@ impl Memory {
                                 Some(theirs) => (ours, Some(format!("\n\nFrom the memory service:\n{theirs}")), " Its own instructions are too long to pass on."),
                                 None => (ours, None, ""),
                             },
-                            Err(fail) => (ours, Some(format!(" It did not answer when this session started: {}", fail.text())), " It did not answer when this session started, and its answer is too long to pass on."),
+                            Err(fail) => (ours, Some(format!(" It did not answer when this session started: {}", fail.at_start())), " It did not answer when this session started, and its answer is too long to pass on."),
                         }
                     }
                 };
@@ -2750,7 +2760,7 @@ impl Memory {
                 Ok(_) => match self.noted(of, self.tool_list()) {
                     Ok(tools) => done(tools),
                     Err(Fail::Rpc(e)) => Some(json!({"jsonrpc": "2.0", "id": id, "error": e})),
-                    Err(fail) => error(-32000, &fail.text()),
+                    Err(fail) => error(-32000, &fail.at_start()),
                 },
             },
             "tools/call" => {
@@ -4330,6 +4340,30 @@ pub(crate) mod tests {
         assert_eq!(rig.call("clock", json!({}))["result"]["isError"], false);
         assert_eq!(lock(&rig.world).count("POST /oauth/token"), 2);
         assert!(rig.memory.status()["problem"].is_null());
+    }
+
+    /// MCR-203: a session that starts while the vault is locked gets no tools,
+    /// and none by itself later. Its agent and `/mcp` are told what to do
+    #[test]
+    fn a_session_started_while_the_vault_is_locked_is_told_to_reconnect() {
+        let rig = Rig::signed_in();
+        let locked = Unavailable("the vault is locked");
+        rig.vault.refuse(Some(locked));
+        let late = restarted(&rig);
+        let hello = late.ask("initialize", json!({}));
+        let listed = late.ask("tools/list", json!({}));
+        for told in [&hello["result"]["instructions"], &listed["error"]["message"]] {
+            let told = told.as_str().unwrap();
+            assert!(told.contains(&Fail::Vault(locked).text()), "{told}");
+            assert!(told.contains("the operator reconnects mcr-memory there (/mcp in Claude Code) or restarts the session"), "{told}");
+        }
+        // A session that has its tools needs no reconnect: its calls work again, as its error says
+        assert_eq!(late.call("clock", json!({}))["result"]["content"][0]["text"], Fail::Vault(locked).text());
+        rig.vault.refuse(None);
+        assert_eq!(late.call("clock", json!({}))["result"]["isError"], false);
+        // What a reconnect gets once the vault is open
+        assert!(!late.ask("initialize", json!({}))["result"]["instructions"].as_str().unwrap().contains("reconnects"));
+        assert!(!late.ask("tools/list", json!({}))["result"]["tools"].as_array().unwrap().is_empty());
     }
 
     /// MCR-257: a vault read that waits for macOS's question. The renewal
