@@ -783,6 +783,15 @@ impl Book {
             .collect()
     }
 
+    /// The validator that left no verdict on `head`: the one a review of that head replaces
+    fn lost_at(&self, run: &str, head: &str) -> Option<String> {
+        self.records
+            .iter()
+            .rfind(|e| e.run_id == run && e.member == "validator" && e.head.as_deref() == Some(head))
+            .filter(|e| !self.judged(run, &e.session))
+            .map(|e| e.session.clone())
+    }
+
     /// The lead a run's messages go to
     fn lead(&self, run: &str) -> Option<&str> {
         self.records
@@ -1258,7 +1267,10 @@ impl Book {
                                     "That head already has a validator"
                                 }.into());
                             }
-                            latest = Some(v);
+                            // Of this head: a validator lost at an earlier one can be replaced after a later review
+                            if v.head == asked {
+                                latest = Some(v);
+                            }
                             if judged {
                                 previous.push(v.session.clone());
                             } else {
@@ -1703,12 +1715,7 @@ impl Harness {
                     json!({"validator":null,"recorded":"This head has its verdict, and the pull request is recorded at it again. That is right only if this commit is the pull request's head: a merge merges whatever it holds."})
                 } else {
                     // A validator that ended without a verdict on this head is replaced
-                    let lost = book
-                        .records
-                        .iter()
-                        .rfind(|e| e.run_id == run && e.member == "validator")
-                        .filter(|e| e.head.as_ref() == Some(&head) && !book.judged(&run, &e.session))
-                        .map(|e| e.session.clone());
+                    let lost = book.lost_at(&run, &head);
                     let action = if lost.is_some() { Action::ReplaceValidator } else { Action::Validate };
                     // In a shared folder the launch names the review itself, the same way
                     (r.head, r.target) = ((!shared).then_some(head), lost);
@@ -1802,6 +1809,7 @@ impl Harness {
         let Ok(_serial) = SERIAL.try_lock() else { return };
         for (id, run, project) in ended {
             let opened = self.unit_journal(&project).and_then(|journal| journal.open_for(Action::Status, None, ""));
+            let mut unchecked = false;
             let lead = match &opened {
                 Err(_) => continue,
                 // A later validator means that the lead went on without this one
@@ -1810,7 +1818,11 @@ impl Harness {
                     .iter()
                     .rfind(|e| e.run_id == run && e.member == "validator")
                     .filter(|e| e.session == id)
-                    .and_then(|_| book.lead(&run)),
+                    .and_then(|e| {
+                        // Until its launch is checked, `reserve` refuses the review this would ask for
+                        unchecked = !e.confirmed && !e.closed;
+                        book.lead(&run)
+                    }),
                 Ok(_) => None,
             };
             let told = self.update(|s| {
@@ -1822,7 +1834,11 @@ impl Harness {
                     t.unit_end_seen = true;
                 }
                 if let Some(lead) = lead {
-                    let text = format!("Feature Delivery run {run}: validator {id} ended without a verdict. It spends no review round. Request the review again to start another, or escalate if the run allows no more. The unit tool, action status, lists the run's validators.");
+                    let text = if unchecked {
+                        format!("Feature Delivery run {run}: validator {id} ended, and its launch was never confirmed. No other session starts in this run until the operator checks that launch. Ask the operator to check it in Unit runs. After that, action review of the unit tool starts another validator, if the run allows one.")
+                    } else {
+                        format!("Feature Delivery run {run}: validator {id} ended without a verdict. It spends no review round. Request the review again to start another, or escalate if the run allows no more. The unit tool, action status, lists the run's validators.")
+                    };
                     s.post(super::Message { to: lead.into(), text, ..Default::default() });
                 }
                 true
@@ -2225,6 +2241,57 @@ mod tests {
         }
         // None left a verdict: no round is spent, and four lost stop the run all the same
         assert!(book.reserve(&r, &p, &live).unwrap_err().contains("Four validators left no verdict"));
+    }
+
+    #[test]
+    fn a_head_whose_validator_was_lost_can_be_reviewed_after_a_later_head() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut r = Request::parse(request(temp.path())).unwrap();
+        let p = prepare(temp.path(), &r, "first");
+        let mut book = Book { binding: Some("bound".into()), approved: Some(p.digest.clone()), ..Book::default() };
+        r.digest = book.approved.clone();
+        (r.action, r.issue) = (Action::Start, Some("MCR-482".into()));
+        let start = book.reserve(&r, &p, &[]).unwrap();
+        book.records[0].confirmed = true;
+        let run = book.records[0].run_id.clone();
+        r.run_id = Some(run.clone());
+        let live = vec![json!({"id":start["unitSession"],"meta":{"unitRun":run}})];
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        let ask = |book: &mut Book, r: &mut Request, action, head: &str, target: Option<&str>, live: &[Value]| {
+            (r.action, r.head, r.target) = (action, Some(head.to_owned()), target.map(str::to_owned));
+            let session = book.reserve(r, &p, live)?["unitSession"].as_str().unwrap().to_owned();
+            book.records.last_mut().unwrap().confirmed = true;
+            Ok::<_, String>(session)
+        };
+        let reject = json!({"verdict":"reject"});
+        let first = ask(&mut book, &mut r, Action::Validate, &a, None, &live).unwrap();
+        // Only that head's own validator is replaced, and only once it ended
+        assert_eq!(book.lost_at(&run, &a), Some(first.clone()));
+        assert_eq!(book.lost_at(&run, &b), None);
+        let judge = ask(&mut book, &mut r, Action::Validate, &b, None, &live).unwrap();
+        assert!(ask(&mut book, &mut r, Action::ReplaceValidator, &b, Some(&first), &live).unwrap_err().contains("same head"));
+        book.verdict(&run, &judge, &b, &reject).unwrap();
+        let mut running = live.clone();
+        running.push(json!({"id":judge}));
+        assert!(ask(&mut book, &mut r, Action::ReplaceValidator, &a, Some(&first), &running).unwrap_err().contains("still running"));
+        let again = ask(&mut book, &mut r, Action::ReplaceValidator, &a, Some(&first), &live).unwrap();
+        assert_eq!(book.records.last().unwrap().replaces.as_ref(), Some(&first));
+        // Of two lost at one head the later one is replaced
+        assert_eq!(book.lost_at(&run, &a), Some(again.clone()));
+        assert!(ask(&mut book, &mut r, Action::ReplaceValidator, &a, Some(&first), &live).unwrap_err().contains("same head"));
+        // Its verdict ends that, for this head as for any
+        book.verdict(&run, &again, &a, &reject).unwrap();
+        assert_eq!(book.lost_at(&run, &a), None);
+        assert!(ask(&mut book, &mut r, Action::ReplaceValidator, &a, Some(&again), &live).unwrap_err().contains("already has a verdict"));
+        // Neither limit is passed by going back: one lost and two verdicts here
+        let c = "c".repeat(40);
+        let mut last = ask(&mut book, &mut r, Action::Validate, &c, None, &live).unwrap();
+        for _ in 0..2 {
+            last = ask(&mut book, &mut r, Action::ReplaceValidator, &c, Some(&last), &live).unwrap();
+        }
+        let d = ask(&mut book, &mut r, Action::Validate, &"d".repeat(40), None, &live).unwrap_err();
+        assert!(d.contains("Four validators left no verdict"), "{d}");
+        assert!(ask(&mut book, &mut r, Action::ReplaceValidator, &c, Some(&last), &live).unwrap_err().contains("Four validators"));
     }
 
     #[test]
@@ -3108,6 +3175,22 @@ mod tests {
         assert!(!inbox(lead).contains("without a verdict"));
         h.runner(json!({"op":"signal","id":lost,"signal":"HUP"})).unwrap();
         assert_eq!(validators(), json!([row(&lost, &commit, "lost", false)]));
+        // A validator nobody confirmed cannot be replaced: the lead is sent to the operator, not to a refusal
+        let journal = h.unit_journal("sample").unwrap();
+        let confirm = |confirmed: bool| {
+            let Opened::Ready(mut book) = journal.open_for(Action::Status, None, "").unwrap() else { panic!("no history") };
+            book.records.iter_mut().find(|e| e.session == lost).unwrap().confirmed = confirmed;
+            journal.save(&book).unwrap();
+        };
+        confirm(false);
+        assert_eq!(validators(), json!([row(&lost, &commit, "unconfirmed", false)]));
+        looked_at(&lost);
+        let told = inbox(lead);
+        assert!(told.contains(&format!("validator {lost} ended, and its launch was never confirmed")), "{told}");
+        assert!(told.contains("Ask the operator") && !told.contains("Request the review again"), "{told}");
+        assert!(unit(lead, json!({"action":"review","head":commit,"pr":7})).unwrap_err().contains("unconfirmed launch"));
+        confirm(true);
+        h.update(|s| s.sessions.get_mut(&lost).unwrap().unit_end_seen = false);
         looked_at(&lost);
         let told = inbox(lead);
         assert!(told.contains(&format!("validator {lost} ended without a verdict")), "{told}");
