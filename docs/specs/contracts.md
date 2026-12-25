@@ -203,6 +203,7 @@
 9. **Замечание O (K3)**: `harness_commands.rs` взаимен с `ui_plugins`; владелец — `backend-commands` (решение пользователя).
 10. **D-статус ≠ реализация (замечание L)**: D16/D17/D18 proposed при built-коде (K5, K7, K9); D2/D8 signed с непостроенной частью (K4: Tasks-расширение; worktrees — «on request only», таблица расхождений `AGENT_HARNESS_DESIGN.md`).
 11. **D9 (groups)**: «| D9 groups | Not built | Step 4 |» — состояние, не инвариант; в контракты не включён.
+12. **K2 список операций ↔ dispatch runner.rs (T1 runner-spec, флаг 2)**: K2 перечисляет протокольные операции `hello, list, attach, type, look, snapshot, replay`; фактический dispatch в `runner.rs`: control `hello, spawn, list, resize, write, signal, forget`, стримы `attach, watch, snapshot`. Операций `type`/`look`/`replay` как команд нет: ввод — это `write`, `look` — сторона harness, `replay` — поле ответа `attach` (`runner.rs`: `"replay": scrollback.len()`). Текст K2 сохранён как есть (документированный протокол); расхождение зафиксировано флагом — вопрос к owner/future-PR (сверить K2 с dispatch или доопределить).
 
 ## Пробелы (честно)
 
