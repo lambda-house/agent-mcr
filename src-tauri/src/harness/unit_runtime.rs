@@ -73,6 +73,8 @@ const FINDINGS: usize = 40;
 const FACTS: usize = 400;
 const STALE: &str = "The project, preset, sign-in or roles changed. Review the current charter again.";
 const MAX_BYTES: u64 = 8 * 1024 * 1024;
+/// Nothing prunes a history (MCR-678), so the way on is another one: a Local unit's belongs to its folder, a Work unit's to its project
+const FULL: &str = "This Units history is full (8 MB): nothing more can be recorded or started in it, and what it holds is kept. End its sessions in Live. For new work start a Local unit in another checkout or folder, or use another Work project.";
 static SERIAL: Mutex<()> = Mutex::new(());
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
@@ -727,7 +729,7 @@ impl Journal<'_> {
     fn save(&self, book: &Book) -> Result<(), String> {
         let bytes = serde_json::to_vec(book).map_err(|e| e.to_string())?;
         if bytes.len() as u64 > MAX_BYTES {
-            return Err("Units history full".into());
+            return Err(FULL.into());
         }
         let hash = digest(&bytes);
         let old = self.vault.get(&self.account).map_err(|e| e.0)?;
@@ -2675,6 +2677,25 @@ mod tests {
         assert_eq!(restored.records[0].session, "v");
         assert_eq!(std::fs::read_to_string(path).unwrap(), "{}");
         assert_eq!(std::fs::read(backup).unwrap(), bytes);
+    }
+
+    #[test]
+    fn a_full_history_says_what_to_do_and_keeps_what_it_holds() {
+        let temp = tempfile::tempdir().unwrap();
+        let vault = crate::vault::Held::default();
+        let journal = Journal { dir: temp.path(), vault: &vault, account: "test".into() };
+        let mut book = Book { binding: Some("bound".into()), ..Book::default() };
+        journal.save(&book).unwrap();
+        let held = vault.get("test").unwrap().unwrap();
+        book.pins.insert("one".into(), json!("x".repeat(MAX_BYTES as usize)));
+        let full = journal.save(&book).unwrap_err();
+        assert!(full.contains("full (8 MB)") && full.contains("another checkout or folder") && full.contains("another Work project"), "{full}");
+        assert_eq!(vault.get("test").unwrap().unwrap(), held);
+        let r = Request::parse(request(temp.path())).unwrap();
+        let Opened::Ready(kept) = journal.open(&r).unwrap() else { panic!() };
+        assert!(kept.binding.as_deref() == Some("bound") && kept.pins.is_empty());
+        // Another folder and another project each have a history of their own
+        assert_ne!(local_project("/one"), local_project("/two"));
     }
 
     // MCR-663: a history written before the backups has its receipt and its file, and no copy until the next save
