@@ -3,7 +3,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { HostedRow, ProgramLine, needsYou } from './SessionRow';
-import type { Hosted } from '../utils/harness';
+import type { Hosted, ReportedMode } from '../utils/harness';
 
 let root: Root; let host: HTMLDivElement;
 beforeEach(() => {
@@ -157,6 +157,47 @@ it('says under the session\'s own report that work is stuck behind its input box
   // Behind a done report as well
   await act(async () => root.render(<HostedRow hosted={report({ kind: 'notification', report: 'done', text: 'Done: built', waitingWork: 'A message waits' })} label="build"/>));
   expect(lines()).toEqual(['Done: built', 'A message waits']);
+});
+
+it('marks a session whose agent reports no limits, as its word and no need of the person (MCR-702)', async () => {
+  const at = now - 5 * 60_000;
+  const reported = (over: Partial<ReportedMode>): Hosted => {
+    const h = hosted({});
+    return { ...h, harness: { ...h.harness!, state: 'idle', modeNow: { mode: 'danger-full-access, approvals never', unrestricted: true, reportedBy: 'agent', reportedAt: at, stale: false, ...over } } as Hosted['harness'] };
+  };
+  const badge = () => host.querySelector('.hs-unrestricted');
+  const draw = (h: Hosted) => act(async () => root.render(<HostedRow hosted={h} label="build"/>));
+  await draw(reported({ mode: 'workspace-write, approvals never', unrestricted: false }));
+  expect(badge()).toBeNull();
+  const meters = host.querySelector('.hs-meters')!.outerHTML;
+  const open = reported({});
+  await draw(open);
+  expect(badge()!.textContent).toBe('Unrestricted');
+  const tip = badge()!.getAttribute('title')!;
+  expect(tip).toContain('Its agent reported 5');
+  expect(tip).toContain('danger-full-access, approvals never');
+  expect(tip).toContain('did not check');
+  expect(host.querySelector('.hs-meters')!.outerHTML).toBe(meters);
+  expect(host.querySelector('.hs-needs')).toBeNull();
+  expect(needsYou(open)).toBe(false);
+  await draw(reported({ stale: true }));
+  expect(badge()!.textContent).toBe('Unrestricted when last reported');
+  expect(badge()!.getAttribute('title')).toContain('may be in another mode by now');
+  // Not known is not limited, and no claim that it is unrestricted
+  const unknown = () => host.querySelector('.hs-mode-unknown');
+  expect(unknown()).toBeNull();
+  const lost = reported({ mode: 'unknown sandbox, approvals never', unrestricted: null });
+  await draw(lost);
+  expect(badge()).toBeNull();
+  expect(unknown()!.textContent).toBe('Mode unknown');
+  expect(unknown()!.getAttribute('title')).toContain('may be working without limits');
+  expect(needsYou(lost)).toBe(false);
+  await draw({ ...lost, exit: { code: 0, at: now } as Hosted['exit'] });
+  expect(unknown()).toBeNull();
+  await draw({ ...open, exit: { code: 0, at: now } as Hosted['exit'] });
+  expect(badge()).toBeNull();
+  await draw(hosted({}));
+  expect(badge()).toBeNull();
 });
 
 it('shows that an executor can be ended beside its other marks, as no need of the person (MCR-702)', async () => {

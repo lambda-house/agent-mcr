@@ -18,7 +18,7 @@ Related: [agent-contract.md](agent-contract.md) (rungs), [profiles.md](profiles.
 - Never the root Supervisor, and only an agent whose envelope says what a root does to it (`Surface::uses_auto_root`).
 - An error about it is fixed words; details go to the service's log.
 - A file that can't be read or is invalid refuses a Claude launch. A Codex launch keeps its plain line and says so in `effectiveMode`, and it reads the file only where a root could change its line.
-- `effectiveMode` (`whoami`, `overview`, the Live row) describes the launch, with failures and, of the file, only roots, matched or ignored. The operator can change a running session's mode. It is null for a session older than the field.
+- `effectiveMode` (`whoami`, `overview`, the Live row) describes the launch, with failures and, of the file, only roots, matched or ignored. The operator can change it later (`modeNow`: the agent's own word). Null for a session older than the field.
 
 ## Claude Code under a root
 
