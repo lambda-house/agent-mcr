@@ -3667,19 +3667,25 @@ mod tests {
         super::super::tests::stop_test_runner(&dir, server);
     }
 
-    /// Ticks until one looked at a member. A close defers to a launch, and another test's launch may hold that lock.
-    /// One that asked for the processes was not deferred: its member is ready but for what the test holds back
+    /// Ticks until it is done. A close defers to a launch, and in a full run another test nearly always launches:
+    /// each tick first queues behind it, as one that only asks finds the lock taken for seconds on end
+    #[cfg(unix)]
+    fn until(tick: impl Fn(), done: impl Fn() -> bool) {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        while !done() {
+            assert!(std::time::Instant::now() < end, "not done after two minutes of ticks");
+            drop(crate::runner::lock(&SERIAL));
+            tick();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// Ticks until one looked at a member. One that asked for the processes was not deferred: its member is ready but
+    /// for what the test holds back
     #[cfg(unix)]
     fn until_looked(looked: &std::cell::Cell<u32>, tick: impl Fn()) {
         let before = looked.get();
-        for _ in 0..400 {
-            tick();
-            if looked.get() > before {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(25));
-        }
-        panic!("no close looked at a member");
+        until(tick, || looked.get() > before);
     }
 
     // MCR-652: a member that handed off is closed only once its subagents and the operator's keys are quiet, and the
@@ -3743,18 +3749,12 @@ mod tests {
         let look = || until_looked(&looked, tick);
         let signalled = || lock(&events).iter().filter_map(|e: &String| e.strip_prefix("signal ").map(str::to_owned)).collect::<Vec<_>>();
         // The list of subagents has its own worker
-        let until = |ids: &[&String]| {
-            for _ in 0..400 {
-                if signalled().len() >= ids.len() {
-                    break;
-                }
-                tick();
-                std::thread::sleep(std::time::Duration::from_millis(25));
-            }
+        let closed = |ids: &[&String]| {
+            until(tick, || signalled().len() >= ids.len());
             assert_eq!(signalled().iter().collect::<Vec<_>>(), ids);
         };
         // The second engineer closes. The first has a subagent at work, and the lead waits for it
-        until(&[&second]);
+        closed(&[&second]);
         look();
         assert_eq!(signalled(), [second.as_str()]);
         let exited = |id: &str| h.runner_sessions().unwrap().iter().any(|row| row["id"] == id && !row["exit"].is_null());
@@ -3766,13 +3766,7 @@ mod tests {
         // Read past the list's own age, so that only the keys keep it
         let served = || h.session_rows(false).unwrap().into_iter().find(|row| row["id"] == first).unwrap()["subagents"][0]["finished"] == true;
         keys(json!({"viewInputs":1,"viewQuiet":100}));
-        for _ in 0..400 {
-            if served() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(25));
-        }
-        assert!(served());
+        until(|| {}, served);
         for set in [json!({"viewQuiet":100}), json!({"viewQuiet":60_000,"inputPending":1}), json!({"viewQuiet":null,"inputPending":0})] {
             keys(set.clone());
             look();
@@ -3783,11 +3777,11 @@ mod tests {
         let checkout = lock(&h.store).sessions[&first].worktree.clone().unwrap().path;
         h.runner(json!({"op":"test-late-exit","lists":3})).unwrap();
         keys(json!({"viewQuiet":60_000}));
-        until(&[&second, &first]);
+        closed(&[&second, &first]);
         assert!(exited(&first) && !checkout.exists());
         let closing = |id: &str| lock(&h.store).reports.iter().rfind(|r| r.session == id).unwrap().text.clone();
         assert!(closing(&first).contains("closure of its engineer") && closing(&first).contains("Removed worktree"), "{}", closing(&first));
-        until(&[&second, &first, &lead]);
+        closed(&[&second, &first, &lead]);
         // What each handed in stays to be read
         for id in [&lead, &first, &second] {
             let handoff = format!("Final handoff of {id}");
@@ -3840,23 +3834,13 @@ mod tests {
         let tick = || h.close_units_with(runner::now_ms() + 6000, quiet);
         let look = || until_looked(&looked, tick);
         let signalled = |id: &str| lock(&events).iter().any(|e: &String| *e == format!("signal {id}"));
-        let until = |id: &str| {
-            for _ in 0..400 {
-                if signalled(id) {
-                    break;
-                }
-                tick();
-                std::thread::sleep(std::time::Duration::from_millis(25));
-            }
-            assert!(signalled(id));
-        };
-        until(&engineer);
+        until(tick, || signalled(&engineer));
         // Even if the store already took the engineer for ended, the runner's list decides
         h.update(|s| s.sessions.get_mut(&engineer).unwrap().state = super::super::ENDED.into());
         look();
         assert!(!signalled(&lead));
         h.runner(json!({"op":"test-set","id":engineer,"set":{"exit":{"code":0,"signal":null,"at":1}}})).unwrap();
-        until(&lead);
+        until(tick, || signalled(&lead));
         super::super::tests::stop_test_runner(&dir, server);
     }
 
@@ -4085,14 +4069,7 @@ mod tests {
             assert!(still_live(), "{other}");
         }
         h.update(|s| s.sessions.get_mut(validator).unwrap().profile = "claude".into());
-        // A close defers to a launch, and another test's launch may hold that lock
-        for _ in 0..400 {
-            h.close_units_with(runner::now_ms() + 6000, quiet);
-            if !still_live() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(25));
-        }
+        until(|| h.close_units_with(runner::now_ms() + 6000, quiet), || !still_live());
         let rows = h.runner_sessions().unwrap();
         assert!(rows.iter().any(|row| row["id"] == validator && !row["exit"].is_null()));
         assert!(rows.iter().any(|row| row["id"] == worker && row["exit"].is_null()));
