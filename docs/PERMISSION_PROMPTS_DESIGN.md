@@ -1,6 +1,6 @@
 # Fewer permission prompts, same guarantees
 
-**Status:** accepted; the operator decided its three points on 24 Dec 2026 ([Decisions](#decisions-for-the-owner)). Built so far: the operator is told of a blocked input box behind an open report ([#209](https://github.com/lambda-house/agent-mcr/pull/209), [section 10](#10-a-blocked-input-box-is-always-told)), step A ([MCR-700](https://teob.atlassian.net/browse/MCR-700): the guides and the sender's answer for a blocked input box), part of step B ([MCR-702](https://teob.atlassian.net/browse/MCR-702): **Can be ended**, the `done` hint, the path warning, the [prompt ledger](#7-a-prompt-ledger) and the [mode a session is in now](#2-show-the-mode-a-session-is-in-now)), and Claude Code's folder trust under a root. Step E is stopped ([section 3](#3-validators-below-a-delivering-lead-keep-asking)). The rest is in [the steps](#order-and-acceptance).
+**Status:** accepted; the operator decided its three points on 24 Dec 2026 ([Decisions](#decisions-for-the-owner)). Built so far: the operator is told of a blocked input box behind an open report ([#209](https://github.com/lambda-house/agent-mcr/pull/209), [section 10](#10-a-blocked-input-box-is-always-told)), step A ([MCR-700](https://teob.atlassian.net/browse/MCR-700): the guides and the sender's answer for a blocked input box), step B ([MCR-702](https://teob.atlassian.net/browse/MCR-702): **Can be ended**, the `done` hint, the path warning, the [prompt ledger](#7-a-prompt-ledger), the [mode a session is in now](#2-show-the-mode-a-session-is-in-now) and [one need, one item](#6-one-need-one-item)), and Claude Code's folder trust under a root. Step E is stopped ([section 3](#3-validators-below-a-delivering-lead-keep-asking)). The rest is in [the steps](#order-and-acceptance).
 
 **In short:** most prompts in a supervised round come from how sessions are launched, not from risky work. In the round measured, most Codex validators ended up without a sandbox, so the prompts did not make it safer. Launch sessions so that routine work doesn't ask, show the mode a session is really in, and send the operator only what is theirs to decide. The same round also showed executors left open after their work, and leads that were blocked without anyone being told; both are covered here.
 
@@ -118,8 +118,16 @@ Of the 22 requests above, the caches of a root should remove the 11 for sbt. The
 ### 6. One need, one item
 
 - Built (step A), guides for leads and the Supervisor: never report another session's permission prompt that `overview` shows as its `attention`. The operator sees it on that session's row.
-- `report` with `needs_human` takes `replaces: <report id>`. A repeated `need.id` already replaces the earlier need, but a report without a `need` has nothing to match a repeat by. The item keeps its place and first time, and counts its repeats. A second open need with the same refs and no `replaces` is accepted with a hint.
-- Attention groups items by what the operator does: **answer a prompt**, **decide**, **get someone's approval**.
+
+The rest is built with [MCR-702](https://teob.atlassian.net/browse/MCR-702):
+
+- **Asking again.** `report` with `needs_human` takes `replaces: <report id>`, the caller's own open question. A question with a `need` is asked again under its `need.id`, with or without `replaces`. Both count alike: the item keeps its place and first time, and says how often it was asked. A plain report may be replaced by a new need, when choices come later.
+- **Refused:** any other id (unknown, answered, closed, of another kind or another session's), in the same words for all, so that a refusal tells nothing of another session. A new item instead would let the caller believe that the two are one. Refused too: a need's report under another `need.id`, and one report for two open questions. Nothing is recorded.
+- **Notification.** The same question asked again doesn't notify the operator or wake the lead. A changed one does, and so does a need whose operator has typed there since: only the asker knows whether that was the answer. The same means the same text, choices, owner word, actor, place, detail, reason, refs and `answerFrom`. Urgency, `checkBy` and `blocks` don't count.
+- **An answer is never carried over.** Each asking has its own stamp, so a click on an earlier one is refused. While a placed answer to a need stands unsent, its question can't change under the same id, also not by closing it first. Limit: the service forgets at a restart which need a placed line answers.
+- **Hint.** A second open need with the same refs is accepted, and the answer names the first need and its report. The answer also names a plain question that loses its row, because a session has one open question without a need.
+- **Groups.** The list behind "N need you" has a heading for what the operator does: **Answer a prompt**, **Decide**, **Get someone's approval**, and **Do it yourself** for secret steps, live checks, links, unsent lines and overdue waits. The group comes from the row's kind and never from an agent's text. Only the asker knows that another person has the answer, so it says so with `answerFrom: someone_else` on the report. Without that word, as in every older report, the question is under **Decide**. The number stays the number of rows.
+- An earlier build that writes the state file drops the count, the first time and `answerFrom`, and misreads nothing.
 
 ### 7. A prompt ledger
 
@@ -200,7 +208,7 @@ Decided by the operator on 24 Dec 2026.
 | Step | Contents | Issue | Decision |
 |---|---|---|---|
 | A, built | Guides (5, 6, 8 without its first item, 9) and `blocked: "input_box"` in the sender's answer (10) | [MCR-700](https://teob.atlassian.net/browse/MCR-700) | None needed |
-| B, in part | Built: **Can be ended** and the `done` hint (9), the path warning (5), the prompt ledger (7), `modeNow` (2). To build: `replaces` and the grouping (6) | [MCR-702](https://teob.atlassian.net/browse/MCR-702) | None needed |
+| B, built | **Can be ended** and the `done` hint (9), the path warning (5), the prompt ledger (7), `modeNow` (2), `replaces` and the grouping (6) | [MCR-702](https://teob.atlassian.net/browse/MCR-702) | None needed |
 | C | `willAsk`, the root question (1) and the first item of guide 8 | [MCR-703](https://teob.atlassian.net/browse/MCR-703) | 3: yes, with the native dialog |
 | D | Codex trust for a new repository (4) | [MCR-692](https://teob.atlassian.net/browse/MCR-692) | 2: not yet |
 | E, stopped | Validator review (3) | [MCR-704](https://teob.atlassian.net/browse/MCR-704) | 1: stopped after its security review failed. Back only if the ledger shows too many prompts left |
@@ -224,6 +232,7 @@ A comparable round under a root passes when:
 - That a live Codex session trusts a worktree through its main repository.
 - The prompt ledger against live agents: its tests use the hooks, titles and screens as the harness reads them.
 - `modeNow` against live agents: its tests use hooks and transcript rows as the harness reads them. No row of Codex 0.180 was seen, nor one that allows writes to the whole disk through a `managed` profile: both forms come from its public source (`rust-v0.180.0`).
+- The groups of section 6 in a running app, with a screen reader: tests cover the headings and the lists' names.
 - Whether each agent can report a missing MCP sign-in without starting a turn.
 - That the open `needs_human` report is what kept the two leads silent that day. Tests in #209 cover the case in the code; it was not tried in a running app.
 - Who switched the 18 sessions. Transcripts show the change of mode, not the hand; the operator at the terminal is assumed.
