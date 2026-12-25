@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { normalizeLiveList } from '../store';
-import { agentProfileLabel, agentProfileTitle, launchProfile, canRestart, endedLinks, sessionResolver, canUnlockStore, clearableHold, DEFAULT_LIVE_LIST, folderVisibility, temporaryFolder, type DirSection, gist, heldNote, hostedLabel, hostedState, pastedImage, needLinks, pointerMatcher, pointerSpans, programHint, runningFor, secretStoreName, sessionLinks, sessionReference, sessionSummary, stateMark, shellQuote, showHostedRow, endedExecutor, type Hosted, relationRows, executorsBelow, branchRequest, keptWorktreeNote, heldCheckout, heldCheckoutNote, heldCheckoutsNote, supervisorChoices, reportGroups, type Report, directorySections, pathBelow, subfolderTag, type Resumable, unframe, frameStart, frameReplay } from './harness';
+import { startAsksText, agentProfileLabel, agentProfileTitle, launchProfile, canRestart, endedLinks, sessionResolver, canUnlockStore, clearableHold, DEFAULT_LIVE_LIST, folderVisibility, temporaryFolder, type DirSection, gist, heldNote, hostedLabel, hostedState, pastedImage, needLinks, pointerMatcher, pointerSpans, programHint, runningFor, secretStoreName, sessionLinks, sessionReference, sessionSummary, stateMark, shellQuote, showHostedRow, endedExecutor, type Hosted, relationRows, executorsBelow, branchRequest, keptWorktreeNote, heldCheckout, heldCheckoutNote, heldCheckoutsNote, supervisorChoices, reportGroups, type Report, directorySections, pathBelow, subfolderTag, type Resumable, unframe, frameStart, frameReplay } from './harness';
 
 const hosted = (over: Partial<Hosted> = {}): Hosted => ({ id: 'a', pid: 1, argv: ['/bin/zsh', '-l', '-i', '-c', 'exec codex'], cwd: '/w', started: 0, cols: 80, rows: 24, title: '', lastOutput: 0, exit: null, meta: {}, ...over });
 
@@ -666,6 +666,15 @@ describe('launchProfile (MCR-495)', () => {
     expect(launchProfile(tracked({ agentProfile: null }), null)).toMatchObject({ name: 'Codex', id: 'codex', agent: 'codex', model: '', effort: '' });
     expect(launchProfile(hosted({ meta: { profile: 'claude' } }), undefined).name).toBe('Claude Code');
     expect(launchProfile(hosted({ meta: { profile: 'unknown-agent' } }), undefined).name).toBe('unknown-agent');
+  });
+});
+
+describe('startAsksText', () => {
+  it('has words for the known codes only, and none for an answer that is missing or empty (MCR-703)', () => {
+    expect(startAsksText({ willAsk: ['no_root'], mayAsk: ['operator_reviews', 'sandbox_plain'] })).toHaveLength(3);
+    // A code of a later version, or one in the list it does not belong to
+    expect(startAsksText({ willAsk: ['later', 'sandbox_plain'], mayAsk: ['no_root'] })).toEqual([]);
+    for (const none of [null, undefined, { willAsk: [], mayAsk: [] }, {} as never]) expect(startAsksText(none)).toEqual([]);
   });
 });
 

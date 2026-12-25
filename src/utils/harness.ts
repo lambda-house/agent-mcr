@@ -413,6 +413,19 @@ export function agentProfileTitle(p: AgentProfileChoice): string {
   return p.deliversWithoutAsking ? `${what}. ${DELIVERS_WITHOUT_ASKING}` : what;
 }
 
+/** What is known to ask the person in a new session, by fixed codes, before it starts (MCR-703) */
+export interface StartAsks { willAsk: string[]; mayAsk: string[] }
+
+const START_ASKS: [keyof StartAsks, string, string][] = [
+  ['willAsk', 'no_root', 'None of your auto-mode roots covers this folder, so the session will ask you about steps a root lets it take by itself.'],
+  ['mayAsk', 'operator_reviews', 'Codex may send its approval requests to you. That is known only once it has started.'],
+  ['mayAsk', 'sandbox_plain', 'Codex may start without Unix sockets and the build caches, and then ask you about them.'],
+];
+
+/** The answer in plain words. Nothing for an answer that is missing or empty: neither says that nothing will ask */
+export const startAsksText = (asks: StartAsks | null | undefined): string[] =>
+  START_ASKS.filter(([list, code]) => asks?.[list]?.includes(code)).map(([, , text]) => text);
+
 export interface HarnessStatus {
   runner: { protocol: number; pid: number; version: string; exe: string }; profiles: Profile[]; home: string;
   /** Every agent and terminal program (MCR-406); absent from an older build */
@@ -987,6 +1000,8 @@ export const harnessApi = {
    * agent nowhere (MCR-281). The login shell runs in that folder, as the session's line will
    */
   agentReady: (agent: string, folder: string, fresh = false) => invoke<{ ready: boolean; check: AgentCheck }>('harness_agent_ready', { agent, folder: folder || null, fresh }),
+  /** What is known to ask in a new session of each profile in `folder` (MCR-703); null where it isn't known. The app reads it itself and starts nothing */
+  startAsks: (profiles: string[], folder: string) => invoke<Record<string, StartAsks | null> | null>('harness_start_asks', { profiles, folder }),
   /** Runs an install command of the fixed table, by its id, in a plain terminal of its own in `cwd`, the home folder (MCR-281) */
   /** Run a curated installer (`agent_install.rs`) or the Antigravity plugin installer (`antigravity-plugin`) in a plain terminal */
   install: (id: string, cwd: string, cols: number, rows: number) => invoke<Hosted>('harness_spawn', { profile: 'shell', cwd, cols, rows, resume: null, supervisor: null, install: id }),

@@ -1,7 +1,7 @@
 import { incident, useIncidentState, useVisibleIncident } from '../utils/incidents';
 import { basename as base, isAbsolutePath } from '../utils/paths';
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
-import { ArrowLeft, ArrowRight, Brain, Check, ChevronDown, ChevronRight, Copy, CornerDownRight, Eraser, Eye, EyeOff, Folder, FolderOpen, FolderPlus, GitCompare, History, IdCard, Link2, ListChecks, ListTree, MoreHorizontal, Network, Palette, Play, Plus, Radar, RotateCw, Search, Settings, ShieldCheck, ShieldOff, SquareDashed, Terminal, Unlink, Users, X } from 'lucide-react';
+import { ArrowLeft, ArrowRight, Brain, Check, ChevronDown, ChevronRight, Copy, CornerDownRight, Eraser, Eye, EyeOff, Folder, FolderOpen, FolderPlus, GitCompare, History, IdCard, Link2, ListChecks, ListTree, MoreHorizontal, Network, Palette, Play, Plus, Radar, RotateCw, Search, Settings, ShieldQuestion, ShieldCheck, ShieldOff, SquareDashed, Terminal, Unlink, Users, X } from 'lucide-react';
 import { Button, Dialog, Menu, keepSame, type MenuItem } from '@lambda-house/ui';
 import { LayoutView, Pane, PaneMenu, PaneTitle, ShellTools, closeLeaf, findLeaf, leaves as leavesOf, splitLeaf, usePaneTypes, type Layout, type LayoutNode, type PaneContext, type PaneRef, type PaneType } from '@lambda-house/workbench';
 import type { ConversationDrafts } from './ConversationComposer';
@@ -29,7 +29,7 @@ import UpdateBar from './UpdateBar';
 import UnitRuns from './units/UnitRuns';
 import { loadSavedUnit, localBinding, repositoryContexts, roleGaps, sessionContext, unitRuntime, whoRuns, type Binding, type SavedUnit } from './units/runtime';
 import { UpdateRun } from './UpdateRun';
-import { isUpdateInstall, sessionResolver, branchRequest, keptWorktreeNote, heldCheckoutNote, agentProfileLabel, agentProfileTitle, canRestart, clearableHold, directorySections, ENDED_ROW_GRACE_MS, endedExecutor, FILE_WATCHERS_TITLE, fileWatchersText, folderVisibility, HIDDEN_REASON, type HiddenReason, executorsBelow, HARNESS_PREFERENCES_CHANGED, AGENTS_CHECKED, harnessApi, LEGACY_SERVICE_HINT, SESSIONS_MOVED, hostedState, isSupervisor, liveSessionLabel, type NeedLinks, maybeOpenElsewhere, notAllowed, relationRows, runningFor, sectionFolders, SESSION_DRAG_TYPE, sessionReference, sessionSummary, shellHealth, shortPath, showHostedRow, STATE_LABEL, storeNoticeLines, subagentActive, subfolderTag, supervisorChoices, tildePath, type AgentCheck, type HarnessStatus, type OnBranch, type RelationRow, type Hosted, type Resumable } from '../utils/harness';
+import { isUpdateInstall, sessionResolver, branchRequest, keptWorktreeNote, heldCheckoutNote, agentProfileLabel, agentProfileTitle, startAsksText, type StartAsks, canRestart, clearableHold, directorySections, ENDED_ROW_GRACE_MS, endedExecutor, FILE_WATCHERS_TITLE, fileWatchersText, folderVisibility, HIDDEN_REASON, type HiddenReason, executorsBelow, HARNESS_PREFERENCES_CHANGED, AGENTS_CHECKED, harnessApi, LEGACY_SERVICE_HINT, SESSIONS_MOVED, hostedState, isSupervisor, liveSessionLabel, type NeedLinks, maybeOpenElsewhere, notAllowed, relationRows, runningFor, sectionFolders, SESSION_DRAG_TYPE, sessionReference, sessionSummary, shellHealth, shortPath, showHostedRow, STATE_LABEL, storeNoticeLines, subagentActive, subfolderTag, supervisorChoices, tildePath, type AgentCheck, type HarnessStatus, type OnBranch, type RelationRow, type Hosted, type Resumable } from '../utils/harness';
 import { useStore } from '../store';
 import { adoptColour, colourSession, ownColour, shownColour, TILE_COLOUR_LABEL, TILE_COLOURS, type TileColour } from '../utils/tileColours';
 import { EMPTY_HISTORY, renamed, step, visit } from '../utils/liveHistory';
@@ -117,13 +117,14 @@ interface Action { label: string; icon: React.ReactNode; run: () => void; title?
 const withChannel = (label: string, channel: Channel | undefined) => channel && channel !== 'stable' ? `${label} · ${CHANNEL_LABEL[channel]}` : label;
 
 /** A button whose actions open as a menu: the "…" of a session row, the "+" of a folder. */
-function RowMenu({ label, actions, icon, title = 'Actions', className = 'hs-actions', buttonClassName, disabled = false }: { label: string; actions: Action[] | (() => Action[]); icon?: React.ReactNode; title?: string; className?: string; buttonClassName?: string; disabled?: boolean }) {
+function RowMenu({ label, actions, icon, title = 'Actions', className = 'hs-actions', buttonClassName, disabled = false, onOpen }: { onOpen?: () => void; label: string; actions: Action[] | (() => Action[]); icon?: React.ReactNode; title?: string; className?: string; buttonClassName?: string; disabled?: boolean }) {
   const [at, setAt] = useState<{ top: number; right: number } | null>(null);
   const opened = useRef<Action[]>([]);
   const wrap = useRef<HTMLSpanElement>(null);
   const list = () => typeof actions === 'function' ? actions() : actions;
   const toggle = (e: React.MouseEvent<HTMLButtonElement>) => {
     opened.current = list().filter(a => a.asOpened);
+    if (!at) onOpen?.();
     // Fixed position: the list scrolls and would clip a menu placed inside it
     const box = e.currentTarget.getBoundingClientRect();
     setAt(at ? null : { top: box.bottom + 2, right: Math.max(4, window.innerWidth - box.right) });
@@ -140,6 +141,23 @@ function RowMenu({ label, actions, icon, title = 'Actions', className = 'hs-acti
           current?.run();
         } }])}/>}
   </span>;
+}
+
+/** Never fails: a start waits for no answer, and without one nothing is shown */
+const readStartAsks = (profiles: string[], folder: string): Promise<Record<string, StartAsks | null> | null> =>
+  Promise.resolve().then(() => harnessApi.startAsks(profiles, folder)).then(asks => asks ?? null, () => null);
+
+/** What is known to ask in a new session of `profile` in `folder`; none while there is no folder, or no answer for these two */
+function useStartAsks(folder: string, profile: string): StartAsks | null {
+  const [told, setTold] = useState<StartAsks | null>(null);
+  useEffect(() => {
+    setTold(null);
+    if (!folder || !profile) return;
+    let current = true;
+    void readStartAsks([profile], folder).then(asks => { if (current) setTold(asks?.[profile] ?? null); });
+    return () => { current = false; };
+  }, [folder, profile]);
+  return told;
 }
 
 /** The 8 choices of a tile's colour, shown under its row by "Colour…"; a pick or Escape closes it. */
@@ -1543,6 +1561,17 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
   const branchAsked = branchOffered && onBranch;
   /** The New agent dialog starts the unit in place of a session: the session's controls are not shown */
   const unitChosen = unitsOn && asUnit && !selectedResume;
+  /** What is known to ask in the session the dialog would start (MCR-703). Not on a branch: its folder is made at the start */
+  const dialogAsks = useStartAsks(newAgentOpen && !selectedResume && !unitChosen && !branchAsked ? cwd : '', profile);
+  /** The same for the folder whose "+" menu was opened last, for each choice in it */
+  const [menuAsks, setMenuAsks] = useState<{ folder: string; asks: Record<string, StartAsks | null> } | null>(null);
+  const menuAsked = useRef(0);
+  const askForMenu = (folder: string, profiles: string[]) => {
+    const asked = ++menuAsked.current;
+    setMenuAsks(null);
+    readStartAsks(profiles, folder).then(asks => { if (asks && asked === menuAsked.current) setMenuAsks({ folder, asks }); });
+  };
+  const askedTitle = (folder: string, id: string, title?: string) => [title, ...startAsksText(menuAsks?.folder === folder ? menuAsks.asks[id] : null)].filter(Boolean).join('\n') || undefined;
   const defaultNewAgent = () => (
     <Dialog open={newAgentOpen} onClose={closeNewAgent} title="New agent" size="lg" footerLayout="spread" footer={<>
       <Button variant="ghost" size="sm" onClick={closeNewAgent}>Cancel</Button>
@@ -1663,6 +1692,7 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
           </div>}
           {branchAsked && <p className="hs-modal-hint">The session starts in a new folder, wt/{'<branch>'} beside the repository{cwd ? `; ${base(cwd)} must be the top folder of a Git checkout` : ''}. A new branch starts from the base, and a branch that exists is checked out as it is. Closing the session removes the checkout when it is clean and its commits are merged or pushed; otherwise it is kept. Git keeps the branch.</p>}
           {branchAsked && branchError && <div className="hs-error" role="alert">{branchError}</div>}
+          <div role="status">{startAsksText(dialogAsks).map(text => <p key={text} className="hs-modal-hint">{text}</p>)}</div>
         </div>}
         <input type="hidden" aria-label="Working folder" value={cwd} readOnly/>
       </div>
@@ -1731,17 +1761,21 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
               <span className="hs-dir-path" title={d.path}>{shortPath(name)}</span>
               <span className="hs-dir-rule"/>
               <RowMenu className="hs-dir-tools" label={`Start a session in ${d.path}`} title={`Start a session in ${name}`} icon={<Plus size={13}/>} disabled={(!startable.length && !unitsOn) || starting}
+                onOpen={() => askForMenu(d.path, [...startable, ...(status?.agentProfiles ?? [])].map(p => p.id))}
                 actions={[
-                  ...startable.map(p => ({ label: withChannel(p.id === 'shell' ? 'Terminal' : p.label, status?.agentChannels?.[p.id]), icon: <AgentMark profile={p.id} size={13}/>, run: () => void start(p.id, d.path, undefined, 'app', true, quickPlan(p.id)) })),
+                  ...startable.map(p => ({ label: withChannel(p.id === 'shell' ? 'Terminal' : p.label, status?.agentChannels?.[p.id]), title: askedTitle(d.path, p.id), icon: <AgentMark profile={p.id} size={13}/>, run: () => void start(p.id, d.path, undefined, 'app', true, quickPlan(p.id)) })),
                   // Agent profiles (MCR-126 P2): the id goes to the service, which starts the session from it
                   // Only while their agent is installed (MCR-406)
-                  ...(status?.agentProfiles ?? []).filter(p => startable.some(s => s.id === p.adapter)).map(p => ({ label: agentProfileLabel(p), title: agentProfileTitle(p), icon: <AgentMark profile={p.adapter} size={13}/>, run: () => void start(p.id, d.path) })),
+                  ...(status?.agentProfiles ?? []).filter(p => startable.some(s => s.id === p.adapter)).map(p => ({ label: agentProfileLabel(p), title: askedTitle(d.path, p.id, agentProfileTitle(p)), icon: <AgentMark profile={p.adapter} size={13}/>, run: () => void start(p.id, d.path) })),
                   ...(lookingForAgents ? [{ label: 'Looking for agents…', icon: <Search size={13}/>, run: () => {}, disabled: true }] : []),
                   // A saved unit (MCR-676): choosing it starts its lead in this folder, as an agent above starts a session. Its runs need no agent installed
                   ...(unitsOn ? [
                     { group: 'Units', label: savedUnit?.label ?? 'Feature delivery', detail: savedUnit ? whoRuns(savedUnit) : 'Claude lead, engineers and independent review', title: UNIT_START, icon: <Users size={13}/>, disabled: unitsStarting.includes(d.path), run: () => void startUnit(d.path, focusedPane) },
                     { label: 'Unit runs…', title: 'This folder\'s runs and their recovery', icon: <ListChecks size={13}/>, run: () => void openUnitRuns(d.path) },
                   ] : []),
+                  // Last, so an answer that comes after the menu opened moves nothing under the pointer
+                  ...(menuAsks?.folder === d.path && Object.values(menuAsks.asks).some(a => a?.willAsk.includes('no_root'))
+                    ? [{ label: 'No auto-mode root covers this folder', detail: 'Its sessions ask you more often', title: 'Hold the pointer over an agent to see what it will ask', icon: <ShieldQuestion size={13}/>, run: () => {}, disabled: true }] : []),
                 ]}/>
               {onSearch && <button type="button" className="hs-dir-start" title={`Search the history of ${name}`} aria-label={`Search the history of ${d.path}`} onClick={() => onSearch(d.path)}><Search size={12}/></button>}
               {d.pinned && !d.sessions.length && <button type="button" className="hs-dir-start" title="Remove this folder from the list" aria-label={`Remove folder ${d.path}`} onClick={() => pin(pinned.filter(x => x !== d.path))}><X size={12}/></button>}

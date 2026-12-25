@@ -891,6 +891,31 @@ pub async fn harness_agent_ready(agent: String, folder: Option<String>, fresh: O
     .await
 }
 
+/// What is known to ask the operator in a new session of each profile in
+/// `folder` (MCR-703, `start_asks`), before it starts. Null when that isn't
+/// known: a folder no session starts in, one that is gone, or no answer in
+/// time. The app reads it itself: the service has no such op, so no agent can
+/// ask about a folder without a launch. Every look at the disk is on the
+/// bounded thread
+#[tauri::command]
+pub async fn harness_start_asks(app: tauri::AppHandle, profiles: Vec<String>, folder: String) -> Result<Value, String> {
+    use tauri::Manager;
+    if profiles.len() > crate::start_asks::MAX_PROFILES {
+        return Err("Too many profiles".into());
+    }
+    blocking(move || {
+        Ok(crate::start_asks::within(crate::start_asks::WAIT, move || {
+            let dir = dunce::canonicalize(PathBuf::from(folder)).ok().filter(|d| d.is_dir())?;
+            if !starts_sessions(&app.state::<AccessState>(), &app.state::<SessionState>(), &dir) {
+                return None;
+            }
+            Some(crate::start_asks::asks(&config_dir().ok()?, &dirs::home_dir()?, &dir, &profiles, crate::agents::host_os()))
+        })
+        .unwrap_or(Value::Null))
+    })
+    .await
+}
+
 /// macOS's notification question, asked by the app right after the person
 /// allowed the background processes (MCR-251 S2) instead of at the service's
 /// first banner. Returns at once; the answer goes to the log only.
