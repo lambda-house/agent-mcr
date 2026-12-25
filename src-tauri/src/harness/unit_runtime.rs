@@ -2677,6 +2677,61 @@ mod tests {
         assert_eq!(std::fs::read(backup).unwrap(), bytes);
     }
 
+    // MCR-663: a history written before the backups has its receipt and its file, and no copy until the next save
+    #[test]
+    fn a_history_from_before_the_backups_opens_and_is_never_reset_without_one() {
+        let temp = tempfile::tempdir().unwrap();
+        let vault = crate::vault::Held::default();
+        let journal = Journal { dir: temp.path(), vault: &vault, account: "test".into() };
+        let r = Request::parse(request(temp.path())).unwrap();
+        let ask = |action| journal.open_for(action, None, "shipped");
+        let record = json!({"runId":"r","digest":"d","issue":"i","member":"validator","session":"v","head":"a".repeat(40),"at":1,"confirmed":true,"closed":false,"replaces":null});
+        let bytes = serde_json::to_vec(&json!({"records":[record],"pins":{},"binding":"bound","approved":"charter"})).unwrap();
+        let file = |hash: &str, suffix: &str| temp.path().join(format!("test-{hash}.{suffix}"));
+        let hash = digest(&bytes);
+        std::fs::write(file(&hash, "json"), &bytes).unwrap();
+        vault.set("test", &hash).unwrap();
+
+        // It opens as it is, with the consent it holds, and the look writes nothing
+        let Opened::Ready(mut book) = journal.open(&r).unwrap() else { panic!() };
+        assert_eq!((book.binding.as_deref(), book.approved.as_deref(), book.records.len()), (Some("bound"), Some("charter"), 1));
+        assert!(!file(&hash, "backup").exists());
+
+        // Damaged now, there is no exact copy: blocked, it stays blocked, and neither the runs nor the consent start anew
+        std::fs::write(file(&hash, "json"), "damaged").unwrap();
+        assert!(ask(Action::Status).err().unwrap().contains("missing or damaged"));
+        assert_eq!(vault.get("test").unwrap().unwrap(), hash);
+        let Opened::Recovery(offer) = ask(Action::Revoke).unwrap() else { panic!() };
+        assert_eq!(offer["recovery"], json!({"digest":hash,"backup":format!("test-{hash}.backup")}));
+        let blocked = format!("revoked:{hash}");
+        for _ in 0..2 {
+            let refused = journal.open_for(Action::Recover, Some(&hash), "shipped").err().unwrap();
+            assert!(refused.contains("No matching backup") && refused.contains(&format!("test-{hash}.backup")), "{refused}");
+            for action in [Action::OptIn, Action::Approve, Action::Start] {
+                assert!(ask(action).err().unwrap().contains("Restore verified Units history first"));
+            }
+            let Opened::Recovery(again) = ask(Action::Status).unwrap() else { panic!() };
+            assert_eq!((again, vault.get("test").unwrap().unwrap()), (offer.clone(), blocked.clone()));
+        }
+        assert_eq!(std::fs::read_to_string(file(&hash, "json")).unwrap(), "damaged");
+        assert!(!file(&hash, "backup").exists());
+
+        // Had it been saved once before the damage, that save would have left the copy
+        std::fs::write(file(&hash, "json"), &bytes).unwrap();
+        vault.set("test", &hash).unwrap();
+        book.records[0].closed = true;
+        journal.save(&book).unwrap();
+        let next = vault.get("test").unwrap().unwrap();
+        assert_ne!(next, hash);
+        assert_eq!(std::fs::read(file(&next, "backup")).unwrap(), std::fs::read(file(&next, "json")).unwrap());
+        assert!(!file(&hash, "json").exists());
+        std::fs::write(file(&next, "json"), "damaged").unwrap();
+        ask(Action::Revoke).unwrap();
+        journal.open_for(Action::Recover, Some(&next), "shipped").unwrap();
+        let Opened::Ready(restored) = ask(Action::Status).unwrap() else { panic!() };
+        assert!(restored.records[0].closed && restored.binding.is_none() && restored.approved.is_none());
+    }
+
     #[test]
     fn recovery_restores_history_but_requires_new_opt_in_and_charter_approval() {
         let temp = tempfile::tempdir().unwrap();
