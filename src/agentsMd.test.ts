@@ -8,12 +8,13 @@ import { describe, expect, it } from 'vitest';
 // sizes: architectureDocs.test.ts), other detail into neither (MCR-509).
 const LIMIT = 8192;
 
-// The size with line endings as LF: a Windows checkout has CRLF (one byte more
-// per line), and the limit must not depend on the platform that checks out.
+// Every file is read with line endings as LF: a Windows checkout has CRLF (one
+// byte more per line), and no check may depend on the platform that checks out.
 const lf = (text: string) => text.replace(/\r\n/g, '\n');
 const lfBytes = (text: string) => Buffer.byteLength(lf(text), 'utf8');
 
-const read = (path: string) => readFileSync(`${process.cwd()}/${path}`, 'utf8');
+const read = (path: string) => lf(readFileSync(`${process.cwd()}/${path}`, 'utf8'));
+const crlf = (text: string) => text.replace(/\n/g, '\r\n');
 
 describe('AGENTS.md', () => {
   it(`stays at or under ${LIMIT} bytes`, () => {
@@ -22,16 +23,19 @@ describe('AGENTS.md', () => {
   });
 
   it('measures a CRLF copy the same as the LF file', () => {
-    const text = lf(read('AGENTS.md'));
-    const crlf = text.replace(/\n/g, '\r\n');
-    expect(Buffer.byteLength(crlf, 'utf8')).toBeGreaterThan(Buffer.byteLength(text, 'utf8'));
-    expect(lfBytes(crlf)).toBe(lfBytes(text));
+    const text = read('AGENTS.md');
+    expect(Buffer.byteLength(crlf(text), 'utf8')).toBeGreaterThan(Buffer.byteLength(text, 'utf8'));
+    expect(lfBytes(crlf(text))).toBe(lfBytes(text));
     expect(lfBytes(text)).toBe(Buffer.byteLength(text, 'utf8'));
   });
 
   it('holds the rules, and points at docs/ARCHITECTURE.md, which exists', () => {
-    expect(read('AGENTS.md')).toContain('\n## Never\n');
-    expect(read('AGENTS.md')).toContain('docs/ARCHITECTURE.md');
+    const text = read('AGENTS.md');
+    expect(text).toContain('\n## Never\n');
+    // As a Windows checkout has it
+    expect(crlf(text)).not.toContain('\n## Never\n');
+    expect(lf(crlf(text))).toContain('\n## Never\n');
+    expect(text).toContain('docs/ARCHITECTURE.md');
     expect(read('docs/ARCHITECTURE.md').length).toBeGreaterThan(0);
   });
 });
@@ -41,6 +45,6 @@ describe('AGENTS.md', () => {
 // symbolic link: Windows checks a link out as a file that holds only its target.
 describe('CLAUDE.md', () => {
   it('is the import of AGENTS.md and nothing else', () => {
-    expect(lf(read('CLAUDE.md')), 'write the rule in AGENTS.md: other agents do not read CLAUDE.md').toBe('@AGENTS.md\n');
+    expect(read('CLAUDE.md'), 'write the rule in AGENTS.md: other agents do not read CLAUDE.md').toBe('@AGENTS.md\n');
   });
 });
