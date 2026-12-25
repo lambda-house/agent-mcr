@@ -231,9 +231,11 @@
 .hs-stats li:where(:not(.markdown-body *)) span:not(.hs-stats-name) { text-align: right; color: var(--text-muted); }
 .hs-stats-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .hs-stats li.hs-stats-more { display: block; color: var(--text-muted); }
-/* A plain button of a pane is written `.session-cockpit .its-class`. The Journal's `.session-cockpit button:where(…)`
-   (packages/journal/journal.css) weighs (0,1,1) and comes later in the built sheet, so a class alone, or a class
-   and `button`, gets the Journal's border, padding and colours instead (MCR-557; plainButtons.test.ts) */
+/* A plain button of a pane is written with a class before its own: `.session-cockpit .its-class`, or, in Changes and
+   Memory, `.hs-stats .its-class`: Spatial Grid draws those two outside .session-cockpit. The Journal's
+   `.session-cockpit button:where(…)` (packages/journal/journal.css) weighs (0,1,1) and comes later in the built
+   sheet, so a class alone, or a class and `button`, gets the Journal's border, padding and colours instead
+   (MCR-557; plainButtons.test.ts) */
 .session-cockpit .hs-stats-toggle { display: inline-block; padding: 0; border: 0; border-radius: 0; background: transparent; color: var(--accent); font-size: var(--fs-11); cursor: pointer; text-align: left; }
 .session-cockpit .hs-stats-toggle:hover { text-decoration: underline; }
 .hs-stats-note { margin: 8px 0 0; color: var(--text-muted); font-size: 11px; line-height: 1.4; }
@@ -300,9 +302,9 @@
 .hs-changes-head strong { color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .hs-changes-sha { font-family: var(--font-mono); font-size: 11px; user-select: all; }
 .hs-changes-tree { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; font: inherit; font-weight: 600; color: var(--text); background: transparent; border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; }
-.hs-changes-refresh { margin-left: auto; flex: 0 0 auto; display: inline-flex; padding: 3px; border: 1px solid var(--line); border-radius: 4px; background: transparent; color: var(--text-muted); cursor: pointer; }
-.hs-changes-refresh:hover:not(:disabled) { color: var(--accent); border-color: var(--accent); }
-.hs-changes-refresh:disabled { opacity: .5; cursor: default; }
+.hs-stats .hs-changes-refresh { margin-left: auto; flex: 0 0 auto; display: inline-flex; padding: 3px; border: 1px solid var(--line); border-radius: 4px; background: transparent; color: var(--text-muted); cursor: pointer; }
+.hs-stats .hs-changes-refresh:hover:not(:disabled) { color: var(--accent); border-color: var(--accent); }
+.hs-stats .hs-changes-refresh:disabled { opacity: .5; cursor: default; }
 .hs-changes-tracks p { margin: 0 0 3px; }
 .hs-changes-label { display: inline-block; min-width: 62px; color: var(--text-muted); }
 .hs-changes-hidden { display: flex; align-items: flex-start; gap: 5px; margin: 6px 0 0; padding: 4px 6px; border-radius: 4px; background: var(--warn-bg); color: var(--warn); font-size: 11px; line-height: 1.4; }
@@ -312,10 +314,10 @@
 .hs-stats .hs-changes-commits li span { text-align: left; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .hs-changes-commits code { font-size: 11px; color: var(--text-muted); }
 .hs-stats .hs-changes-files li { display: block; padding: 0; }
-/* The file rows of Changes. Those of Memory (.hs-docs-list) still get the Journal's box: MCR-557 leaves Memory as it is */
-.hs-changes-files button, .session-cockpit .hs-changes-files:where(:not(.hs-docs-list)) button { width: 100%; display: grid; grid-template-columns: 14px minmax(0, 1fr) auto; gap: 6px; align-items: baseline; padding: 2px 4px; border: 0; border-radius: 3px; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
-.hs-changes-files button:hover { background: var(--hover); }
-.hs-changes-files button[aria-pressed='true'] { background: var(--hover); box-shadow: inset 2px 0 0 var(--accent); }
+/* The file rows of Changes and of Memory (.hs-docs-list) */
+.hs-stats .hs-changes-files button { width: 100%; display: grid; grid-template-columns: 14px minmax(0, 1fr) auto; gap: 6px; align-items: baseline; padding: 2px 4px; border: 0; border-radius: 3px; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.hs-stats .hs-changes-files button:hover { background: var(--hover); }
+.hs-stats .hs-changes-files button[aria-pressed='true'] { background: var(--hover); box-shadow: inset 2px 0 0 var(--accent); }
 .hs-changes-status { font-family: var(--font-mono); font-size: 11px; color: var(--text-muted); }
 .hs-changes-status.s-A { color: var(--ok); }
 .hs-changes-status.s-D { color: var(--danger); }
@@ -334,11 +336,23 @@
 
 /* The Memory pane beside Changes: the agent documents of the session's folder, one shown at a
    time, scrolling in its own column (SessionDocuments.tsx). It takes the Changes pane's layout */
+/* One line per document: its name, what it is about, its age. A dot marks a new one, a ring a changed one */
+.hs-stats .hs-docs-list button { grid-template-columns: 14px minmax(0, 232px) minmax(0, 1fr) auto; line-height: 16px; }
+.hs-docs-list button.bare .hs-stats-name { grid-column: 2 / 4; }
 .hs-docs-list button.unread .hs-stats-name { font-weight: 600; }
-.hs-docs-dot { width: 6px; height: 6px; margin: 0 4px; border-radius: 50%; align-self: center; }
-.hs-docs-list button.unread .hs-docs-dot { background: var(--accent); }
-.hs-docs-status { margin-right: 6px; padding: 0 4px; border-radius: 3px; background: var(--accent-bg); color: var(--accent); font-size: 10px; }
-.hs-docs-description { margin: 0 0 4px 24px; color: var(--text-muted); font-size: 11px; line-height: 1.35; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.hs-docs-dot { width: 6px; height: 6px; margin: 0 4px; border: 1.5px solid transparent; border-radius: 50%; align-self: center; }
+.hs-docs-list button.unread .hs-docs-dot { border-color: var(--accent); }
+.hs-docs-list button.unread:not(.changed) .hs-docs-dot { background: var(--accent); }
+/* The dot in words, for a screen reader */
+.hs-docs-status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.hs-stats .hs-docs-list button .hs-docs-description { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; font-size: 11px; }
+.hs-docs-list .hs-changes-counts { min-width: 62px; }
+.hs-stats .hs-docs-fold { width: 100%; display: grid; grid-template-columns: 14px auto minmax(0, 1fr); gap: 6px; align-items: center; padding: 3px 4px; border: 0; border-radius: 3px; background: transparent; line-height: 16px; text-align: left; cursor: pointer; }
+.hs-stats .hs-docs-fold:hover { background: var(--hover); }
+.hs-docs-fold svg { justify-self: center; color: var(--text-muted); }
+.hs-docs-fold[aria-expanded='true'] svg { transform: rotate(90deg); }
+.hs-docs-whose { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; }
+.hs-stats.hs-documents .hs-changes-refresh, .hs-stats.hs-documents .hs-changes-refresh:hover:not(:disabled) { border-color: transparent; }
 .hs-docs-intro { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; padding: 12px 2px; color: var(--text-muted); line-height: 1.45; }
 .hs-docs-intro p { margin: 0; }
 .hs-docs-view { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
@@ -851,7 +865,15 @@ button.nl-open:hover .nl-session { text-decoration: underline; text-underline-of
 .tc-dialog .modal-actions { align-items: center; }
 .tc-keys { margin-right: auto; font-size: 11px; color: var(--text-muted); }
 /* The Documents tab's two groups: the session folder's documents, then the agents' own */
-.hs-docs-group { padding: 8px 0 4px; }
+.hs-docs-group { padding: 6px 0 4px; container: hs-docs / inline-size; }
+.hs-stats .hs-docs-group section { padding: 0 0 4px; border-bottom: 0; }
+.hs-stats .hs-docs-group h4 { margin: 6px 0 2px; padding-left: 4px; }
+/* No room for both: the name stays, and the tooltip still says what it is about */
+@container hs-docs (max-width: 420px) {
+  .hs-stats .hs-docs-list button { grid-template-columns: 14px minmax(0, 1fr) auto; }
+  .hs-docs-list button.bare .hs-stats-name { grid-column: auto; }
+  .hs-stats .hs-docs-list button .hs-docs-description { display: none; }
+}
 .hs-docs-group + .hs-docs-group { border-top: 1px solid var(--line); margin-top: 4px; }
 .hs-docs-group > h3 { margin: 0 0 6px; font-size: 11px; font-weight: 600; color: var(--text); }
 .hs-docs-off { margin-top: 8px; }

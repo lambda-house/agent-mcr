@@ -5,6 +5,7 @@
 - Agents are now told to end an executor once its result is accepted. A Supervisor is told to ask for the steps it needs from you in one request before a round, and neither it nor a lead is to report a permission prompt that the session's row already shows. An agent whose message or task waits at a blocked input box is told so (MCR-700).
 - An executor's row and card now say **Can be ended** when its lead read its last result at least 30 minutes ago and it has been idle since, with nothing open. Its lead finds one notice of it at its next inbox read and is not woken for it. It asks nothing of you, and nothing is ended automatically. A lead that reports a piece of work done is shown which of its executors are still open, and an agent that gives a task naming a path outside the other session's folder gets a warning (MCR-702).
 - You can see what permission prompts cost. A session's Profile pane shows how many prompts it waited at and for how long, by kind, and **All session stats** shows the same for all sessions still listed and for each supervisor with the sessions below it. The time is the sum of the sessions' waits. Agent MCR keeps the kind, the tool's name and the times, never what was asked (MCR-702).
+- The Memory pane beside a session shows each note on one line, with what it is about cut to fit. New and changed notes come first, and the ones you have read are folded by type (MCR-714).
 
 ## Agent MCR 202612.24.1 (2026-12-24)
 
