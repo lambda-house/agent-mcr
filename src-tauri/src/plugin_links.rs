@@ -335,28 +335,29 @@ pub trait BuildRunner: Send + Sync {
 }
 
 impl PluginLinksFile {
+    /// `Err` names the field and what fits there, never what stands there: a
+    /// command can hold a credential (MCR-743)
     pub fn validate(&self) -> Result<(), String> {
         if self.links.len() > MAX_LINKS {
             return Err(format!("At most {MAX_LINKS} linked plugin sources"));
         }
         let mut seen_ids = BTreeSet::new();
-        for link in &self.links {
+        for (i, link) in self.links.iter().enumerate() {
             if !is_valid_plugin_id(&link.id) {
-                return Err(format!("Invalid plugin id {:?}", link.id));
+                return Err(format!("links[{i}].id: not a plugin id"));
             }
             if !seen_ids.insert(link.id.as_str()) {
-                return Err(format!("Plugin {:?} is linked twice", link.id));
+                return Err(format!("links[{i}].id: this plugin is linked twice"));
             }
-            validate_abs_path("Source folder", &link.source_dir)?;
-            validate_abs_path("Working folder", &link.build_cwd)?;
+            validate_abs_path(&format!("links[{i}].sourceDir"), &link.source_dir)?;
+            validate_abs_path(&format!("links[{i}].buildCwd"), &link.build_cwd)?;
             let cmd = link.build_command.trim();
             if cmd.is_empty()
                 || link.build_command.len() > MAX_COMMAND
                 || link.build_command.chars().any(char::is_control)
             {
                 return Err(format!(
-                    "Plugin {:?}: build command must be 1..={MAX_COMMAND} single-line characters",
-                    link.id
+                    "links[{i}].buildCommand: 1 to {MAX_COMMAND} characters on one line"
                 ));
             }
         }
@@ -415,14 +416,14 @@ impl PluginLinksFile {
     }
 }
 
-fn validate_abs_path(label: &str, value: &str) -> Result<(), String> {
+fn validate_abs_path(place: &str, value: &str) -> Result<(), String> {
     if value.is_empty()
         || value.len() > MAX_PATH
         || value.chars().any(char::is_control)
         || !Path::new(value).is_absolute()
     {
         return Err(format!(
-            "{label} {value:?}: an absolute path of at most {MAX_PATH} characters"
+            "{place}: an absolute path of at most {MAX_PATH} characters"
         ));
     }
     Ok(())

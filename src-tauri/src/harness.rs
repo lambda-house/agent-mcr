@@ -16874,6 +16874,81 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// MCR-743: so do the settings' own checks, of a value whose type fits
+    #[test]
+    fn a_setting_its_own_check_refuses_is_told_by_its_field_and_not_its_value() {
+        // Lower case: it has the form of an endpoint's, a plugin's and an agent's id
+        let secret = ["sk", "-", "abcdefghijklmnopqrstuv"].concat();
+        let secret = secret.as_str();
+        let dir = state_dir(None);
+        let abs = dir.display().to_string();
+        let h = Harness::open(&dir);
+        let endpoint = |field: &str, value: Value| {
+            let mut e = json!({"id": secret, "name": "Local", "baseUrl": "http://127.0.0.1:1/v1", "api": "openai-chat", "models": ["m"]});
+            e[field] = value;
+            json!({"endpoints": [e]})
+        };
+        let defaults = |agent: &str, id: &str| json!({"endpoints": [endpoint("name", json!("Local"))["endpoints"][0]], "defaults": {agent: id}});
+        let site = |site: &str, projects: Value| json!({"jira": [{"site": "https://a.example", "projects": ["AB"]}, {"site": site, "projects": projects}]});
+        let repo = |folder: &str, url: &str| json!({"repos": [{"folder": folder, "kind": "github", "url": url}]});
+        let link = |field: &str, value: &str| {
+            let mut l = json!({"id": secret, "sourceDir": abs, "buildCommand": "x", "buildCwd": abs});
+            l[field] = json!(value);
+            json!([l])
+        };
+        let below = format!("{abs}/{secret}");
+        let page = format!("https://a.example/{secret}");
+        for (op, bad, place) in [
+            ("inference", endpoint("id", json!(format!("{secret}_"))), "endpoints[0].id: "),
+            ("inference", endpoint("name", json!(format!("{{{secret}}}"))), "endpoints[0].name: "),
+            ("inference", endpoint("baseUrl", json!(format!("http://{secret}@a.example"))), "endpoints[0].baseUrl: "),
+            ("inference", endpoint("keyed", json!(true)), "endpoints[0].keyed: "),
+            ("inference", endpoint("models", json!([])), "endpoints[0].models: "),
+            ("inference", endpoint("models", json!(["m", format!("-{secret}")])), "endpoints[0].models[1]: "),
+            ("inference", endpoint("models", json!([secret, secret])), "endpoints[0].models[1]: "),
+            ("inference", endpoint("defaultModel", json!(secret)), "endpoints[0].defaultModel: "),
+            ("inference", json!({"endpoints": [endpoint("name", json!("A"))["endpoints"][0], endpoint("name", json!("B"))["endpoints"][0]]}), "endpoints[1].id: "),
+            ("inference", defaults("codex", &format!("{secret}w")), "defaults.codex: "),
+            ("inference", defaults("codex", secret), "defaults.codex: "),
+            ("inference", defaults(secret, secret), "defaults.(name not shown): "),
+            ("reference_links", site(&page, json!(["CD"])), "jira[1].site: "),
+            ("reference_links", site(&format!("https://A.example/{}", &secret[3..]), json!(["CD"])), "jira[1].site: "),
+            ("reference_links", site("https://b.example", json!([])), "jira[1].projects: "),
+            ("reference_links", site("https://b.example", json!(["CD", secret])), "jira[1].projects[1]: "),
+            ("reference_links", site("https://b.example", json!(["CD", "AB"])), "jira[1].projects[1]: "),
+            ("reference_links", repo(secret, "https://a.example/o/r"), "repos[0].folder: "),
+            ("reference_links", repo(&abs, &page), "repos[0].url: "),
+            ("reference_links", repo(&abs, &format!("https://a.example/{}", &secret[3..])), "repos[0].url: "),
+            ("reference_links", json!({"repos": [repo(&below, "https://a.example/o/r")["repos"][0], repo(&below, "https://a.example/o/r")["repos"][0]]}), "repos[1].folder: "),
+            ("plugin_links", link("id", &format!("{secret}.")), "links[0].id: "),
+            ("plugin_links", link("sourceDir", secret), "links[0].sourceDir: "),
+            ("plugin_links", link("buildCwd", secret), "links[0].buildCwd: "),
+            ("plugin_links", link("buildCommand", &format!("x\n{secret}")), "links[0].buildCommand: "),
+            ("plugin_links", json!([link("id", secret)[0], link("id", secret)[0]]), "links[1].id: "),
+        ] {
+            let (part, file) = match op {
+                "inference" => ("settings", crate::inference::FILE),
+                "reference_links" => ("settings", crate::reference_links::FILE),
+                _ => ("links", crate::plugin_links::FILE),
+            };
+            let holds = |e: &str| e.contains(&secret[3..]);
+            let e = h.control(&json!({"op": op, part: bad})).unwrap_err();
+            assert!(e.starts_with(place) && !holds(&e), "{e}");
+            let written = if part == "links" { json!({"links": bad}) } else { bad };
+            std::fs::write(dir.join(file), serde_json::to_vec_pretty(&written).unwrap()).unwrap();
+            // The links of plugins are read when the service opens
+            let opened = (part == "links").then(|| Harness::open(&dir));
+            let e = opened.as_ref().unwrap_or(&h).control(&json!({"op": op})).unwrap()["error"].as_str().unwrap().to_string();
+            assert!(e.contains(&format!("({place}")) && !holds(&e), "{e}");
+            std::fs::remove_file(dir.join(file)).unwrap();
+        }
+        // The older file of one server: its fields stand in no list
+        std::fs::write(dir.join(crate::inference::LEGACY_FILE), serde_json::to_vec(&json!({"name": "Old", "baseUrl": secret, "models": ["m"]})).unwrap()).unwrap();
+        let e = h.control(&json!({"op": "inference"})).unwrap()["error"].as_str().unwrap().to_string();
+        assert!(e.contains("(baseUrl: ") && !e.contains(secret), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn plugin_links_ops_are_app_only_and_survive_unreadable_or_invalid_files() {
         let dir = state_dir(None);

@@ -98,9 +98,9 @@ it('shows what is set as one table by kind, and changes an entry from its row', 
   await click(button('GitLab', dialog()!));
   expect(field<HTMLElement>('What it will open').textContent).toContain('!<n> opens https://github.com/lambda-house/agent-mcr/-/merge_requests/<n>');
   // The service's refusal is said in the dialog, and nothing changes
-  vi.mocked(referenceLinksApi.save).mockRejectedValueOnce('Folder "/Users/me/work/agent-mcr": the project\'s page');
+  vi.mocked(referenceLinksApi.save).mockRejectedValueOnce('repos[0].url: the project\'s page');
   await click(button('Save', dialog()!));
-  expect(alerts()).toEqual(['Folder "/Users/me/work/agent-mcr": the project\'s page']);
+  expect(alerts()).toEqual(['repos[0].url: the project\'s page']);
   expect(rows()).toContain('GitHub 1 repository');
   await type(field('Repository address'), 'https://gitlab.com/group/app');
   expect(alerts()).toEqual([]);
@@ -269,7 +269,7 @@ it('shows what a file that is not valid holds, marks what stands in what\'s way,
     jira: [{ site: 'https://teob.atlassian.net', projects: ['MCR'] }, { site: 'https://other.example', projects: ['MCR', 'OPS'] }],
     repos: [{ folder: '/work/a', kind: 'github', url: 'https://github.com/o/a' }, { folder: '/work/a/', kind: 'github', url: 'https://github.com/o/b' }],
   };
-  vi.mocked(referenceLinksApi.read).mockResolvedValue(read(NOTHING, 'The links setting reference-links.json is not valid (Project key "MCR" is named twice: a key opens one site).', found));
+  vi.mocked(referenceLinksApi.read).mockResolvedValue(read(NOTHING, 'The links setting reference-links.json is not valid (jira[1].projects[0]: this project key is named twice: a key opens one site).', found));
   await open();
   expect(alerts()[0]).toContain('a key opens one site). Nothing is a link until then. What the file holds is below. Rows that stand in each other\'s way are marked; a row refused for its own value is named here only.');
   expect(rows()).toEqual([
@@ -289,13 +289,13 @@ it('shows what a file that is not valid holds, marks what stands in what\'s way,
   expect(host.querySelectorAll('.hs-links-entry--error')).toHaveLength(4);
 
   // The first mend is right, and the file is still refused for the other: it is kept here, not lost
-  vi.mocked(referenceLinksApi.save).mockRejectedValueOnce('Folder "/work/a/" is named twice: a folder has one repository');
+  vi.mocked(referenceLinksApi.save).mockRejectedValueOnce('repos[1].folder: this folder is named twice: a folder has one repository');
   await click(field('Edit other.example'));
   await type(field('Jira project keys'), 'OPS');
   await click(button('Save', dialog()!));
   expect(dialog()).toBeNull();
   expect(referenceLinksApi.save).toHaveBeenLastCalledWith({ jira: [found.jira[0], { site: 'https://other.example', projects: ['OPS'] }], repos: found.repos });
-  expect(alerts()[0]).toContain('Not saved yet: Folder "/work/a/" is named twice');
+  expect(alerts()[0]).toContain('Not saved yet: repos[1].folder: this folder is named twice');
   expect(host.querySelectorAll('.hs-links-entry--error')).toHaveLength(2);
   expect(host.textContent).not.toContain('Terminals link it from now on');
 
@@ -317,7 +317,7 @@ it('shows what a file that is not valid holds, marks what stands in what\'s way,
 });
 
 it('does not put a mended table over a file that was changed by hand meanwhile', async () => {
-  const error = 'The links setting reference-links.json is not valid (Project key "MCR" is named twice: a key opens one site)';
+  const error = 'The links setting reference-links.json is not valid (jira[0].projects[1]: this project key is named twice: a key opens one site)';
   const found: ReferenceSettings = { jira: [{ site: 'https://teob.atlassian.net', projects: ['MCR', 'MCR'] }], repos: [] };
   vi.mocked(referenceLinksApi.read).mockResolvedValue(read(NOTHING, error, found));
   await open();
