@@ -1200,12 +1200,15 @@ fn extract_shell_command(command: &str) -> String {
         .to_string()
 }
 
+/// How the command line of a file watcher ends, and of the shell that keeps it
+const FILE_WATCHER_END: &str = " fsmonitor--daemon run";
+
 /// Git's file watcher in the foreground (`git … fsmonitor--daemon run`), as
 /// an agent starts it itself, through a shell, for each checkout it works in.
 fn is_file_watcher(command: &str) -> bool {
     let (program, rest) = split_first_arg(command);
     let base = program.rsplit(['/', '\\']).next().unwrap_or(program).to_ascii_lowercase();
-    base.strip_suffix(".exe").unwrap_or(&base) == "git" && rest.trim_end().ends_with(" fsmonitor--daemon run")
+    base.strip_suffix(".exe").unwrap_or(&base) == "git" && rest.trim_end().ends_with(FILE_WATCHER_END)
 }
 
 /// What runs in shells under an agent's process.
@@ -1261,8 +1264,12 @@ pub fn shells(table: &[Process], root: i32, now: u64) -> Running {
             }
             tree.extend(children(member).map(|p| p.pid));
         }
+        // `ps` drops the quotes of git's arguments, so a search for these words
+        // looks like a watcher. The shell's line keeps those in its script, so
+        // it must end this way too
+        let keeps_watcher = watches && !works && process.command.trim_end().ends_with(FILE_WATCHER_END);
         // A suspended watcher stays a row: nothing goes on until someone acts
-        if watches && !works && !stopped {
+        if keeps_watcher && !stopped {
             file_watchers += 1;
         } else if out.len() < MAX_SHELLS {
             out.push(Shell { pid, command, started: now.saturating_sub(process.elapsed * 1000), cpu, stopped, quiet_since: now });
@@ -29274,20 +29281,45 @@ Esc to cancel";
 
         // A shell that also works, a suspended watcher and other git commands stay rows
         let root = p(10, 1, "S", "claude");
-        let both = [root.clone(), p(20, 10, "S", "/bin/sh -c both"), p(21, 20, "S", git), p(22, 20, "S", "/bin/cargo test")];
+        let both = [root.clone(), p(20, 10, "S", wrapper), p(21, 20, "S", git), p(22, 20, "S", "/bin/cargo test")];
         assert_eq!((named(&both).0.len(), named(&both).1), (1, 0));
         let mut suspended = vec![root.clone()];
         suspended.extend(watcher(20));
         suspended[2].state = "T".into();
         assert_eq!((named(&suspended).0.len(), named(&suspended).1), (1, 0));
         for command in ["/usr/bin/git fsmonitor--daemon status", "/usr/bin/git log --grep fsmonitor--daemon", "/bin/echo git fsmonitor--daemon run"] {
-            assert_eq!(named(&[root.clone(), p(20, 10, "S", "/bin/sh -c x"), p(21, 20, "S", command)]).1, 0, "{command}");
+            assert_eq!(named(&[root.clone(), p(20, 10, "S", wrapper), p(21, 20, "S", command)]).1, 0, "{command}");
         }
+        // `ps` drops the quotes: git's own line looks like a watcher's, the shell's does not
+        let search = [root.clone(), p(20, 10, "S", "/bin/zsh -c git log -S'git fsmonitor--daemon run'"), p(21, 20, "S", "/usr/bin/git log -Sgit fsmonitor--daemon run")];
+        assert_eq!(named(&search), (vec!["git log -Sgit fsmonitor--daemon run".to_string()], 0));
         assert!(is_file_watcher(r#""C:\Program Files\Git\cmd\git.exe" -c gc.auto=0 fsmonitor--daemon run"#));
 
         // The limit still holds for the commands themselves
         let many: Vec<Process> = std::iter::once(root).chain((20..40).map(|pid| p(pid, 10, "S", "/bin/sh -c sleep 9"))).collect();
         assert_eq!(named(&many).0.len(), MAX_SHELLS);
+    }
+
+    /// The app reads the count by this name, and takes a missing one for none
+    #[cfg(unix)]
+    #[test]
+    fn a_row_names_its_file_watchers_only_when_there_are_some() {
+        let (dir, runner, h) = prompted_rig("claude");
+        runner.pid.store(10, Ordering::SeqCst);
+        let p = |pid: i32, parent: i32, command: &str| Process { pid, parent, command: command.into(), ..Process::default() };
+        let row = |table: Vec<Process>| {
+            // Read at a time to come, so that no answer replaces it with this machine's
+            *lock(&h.processes) = (Some(Instant::now() + Duration::from_secs(3600)), Arc::new(table));
+            h.session("p").unwrap()
+        };
+        let mut table = vec![p(10, 1, "claude"), p(20, 10, "/bin/zsh -c cargo test"), p(21, 20, "/bin/cargo test")];
+        let without = row(table.clone());
+        assert_eq!((&without["shells"][0]["command"], without.get("fileWatchers")), (&json!("cargo test"), None));
+        table.extend([p(30, 10, "/bin/sh -c \"$@\" sh git -c gc.auto=0 fsmonitor--daemon run"), p(31, 30, "git -c gc.auto=0 fsmonitor--daemon run")]);
+        let with = row(table);
+        assert_eq!((with["shells"].as_array().unwrap().len(), &with["fileWatchers"]), (1, &json!(1)));
+        drop(runner);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
