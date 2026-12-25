@@ -76,10 +76,10 @@ At the end of the day, 17 of the 20 executors were still open. Fifteen of them h
 
 - **It comes with the launch, not before it.** The codes are what the launch decided or read; nothing more is run or asked for them. Outside Windows, a task given with the launch is on the command line by then. So a round starts its sessions without a task first ([section 8](#8-supervisor-guide-before-starting-a-round)). No tool answers for a folder without a launch: an agent could use one to look for a folder that asks less.
 - **Codes only.** The reason, a path or the root is never in the list. `effectiveMode` keeps its fixed words.
-- **An empty list means that nothing known will ask.** It isn't a promise. No list, as from an older service, means unknown.
+- **An empty list means that nothing known will ask, except when `effectiveMode` says that the auto-mode roots were not used.** Codex's approvals then go to the operator all the same. It isn't a promise. No list, as from an older service, means unknown.
 - `no_root` is left out where a root changes nothing: the root Supervisor, unit members, plan and read-only profiles, and agents without root support. If only the root is missing for Codex's own review, the list has `no_root` and not `operator_reviews`.
 - `no_root` is also left out for Codex when `auto-mode.json` can't be used: the file needs a repair, not another root. `effectiveMode` gives the reason. (Claude Code isn't started then.)
-- **`operator_reviews` below a session without a root.** A Codex executor may have automatic review only if the session above it can pass it on, and one without a root can't. There a root for the upper session can help: it is added, that session is started again, and it starts a new executor.
+- **`operator_reviews` below a session without a root.** A Codex executor may have automatic review only if the session above it can pass it on, and one without a root can't. There a root for the upper session can help: it is added, that session is started again, and it starts a new executor. It doesn't help an implementer or a read-only Codex profile: they always ask the operator, whatever root there is.
 - `trust` is known in one case: the harness tried to record it under a root and failed. It is left out, though the agent may ask, for Claude Code without a root or on an inference endpoint, for Codex (it decides itself whether it trusts a folder) and for every other agent.
 - **`mcp_auth` is left out.** No code knows whether an MCP server is signed in, and finding out would start servers or use the network.
 
@@ -176,7 +176,7 @@ Built ([MCR-702](https://teob.atlassian.net/browse/MCR-702)). The harness record
 Built: items 2 to 5 in step A, item 1 with `willAsk` in step C.
 
 1. Start one session per profile and folder you plan to use, without a task, and read `willAsk` in each answer. Never choose another folder, profile or agent to avoid prompts.
-2. Put every operator step (root, sign-ins, trust) in **one** need, and wait for it. A root counts from a session's next start, so start the `no_root` sessions again after one was added.
+2. Put every operator step (root, sign-ins, trust) in **one** need, and wait for it. A root counts from a session's next start, so start the `no_root` sessions again after one was added. When `effectiveMode` says that the roots were not used, the step is to repair `auto-mode.json`, also with an empty list.
 3. Give work to one lead and one validator first, and to the rest when both have finished a turn without a prompt.
 4. During the round, relay decisions only. Give each with its recommendation and what happens without an answer. A blocked input box is reported too when the sender's note says so ([section 10](#10-a-blocked-input-box-is-always-told)).
 5. After each round, compare open executors with open work, and ask each lead to end the ones it no longer needs.

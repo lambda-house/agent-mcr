@@ -14485,9 +14485,9 @@ fn supervisor_info() -> Value {
 const WILL_ASK_TEXT: &str = "`willAsk` in the result lists what is known to ask the operator in that session: \
     `no_root` (the launch had no auto-mode root, which would have changed it; not given when auto-mode.json could not be used, and `effectiveMode` then gives the reason), \
     `trust` (the folder's trust could not be recorded for Claude Code, so it may ask), \
-    `operator_reviews` (Codex's approvals go to the operator, and a root for this folder alone does not change that. If the session above it had no root itself, one for that session can: start that session again after the root was added, then start a new executor), \
+    `operator_reviews` (Codex's approvals go to the operator, and a root for this folder alone does not change that. An implementer and a read-only Codex profile always ask the operator, whatever root there is. For another Codex session whose session above had no root itself, a root for that one can help: start that session again after the root was added, then start a new executor), \
     `sandbox_plain` (the check refused Codex's wider sandbox, so it has the plain one, without Unix sockets and the build caches; on Linux and Windows Codex always has the plain one and this is not given). \
-    An empty list means that nothing known will ask; it does not promise that nothing will. No `willAsk` at all means that it is not known.";
+    An empty list means that nothing known will ask, except when `effectiveMode` says that the auto-mode roots were not used: Codex's approvals then go to the operator all the same. It does not promise that nothing will. No `willAsk` at all means that it is not known.";
 
 fn supervisor_tools() -> Value {
     let tool = |name: &str, description: &str, props: Value, required: &[&str]| json!({"name": name, "description": description, "inputSchema": {"type": "object", "properties": props, "required": required, "additionalProperties": false}});
