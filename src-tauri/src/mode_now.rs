@@ -127,6 +127,13 @@ fn writes_everywhere(files: &Value) -> Option<bool> {
     if entries.iter().any(|e| !matches!(e["access"].as_str(), Some("read" | "write" | "deny" | "none"))) {
         return None;
     }
+    // Codex resolves both before it compares: a path that names a special place is that place
+    let place = |e: &Value| match (e["path"]["type"].as_str(), e["path"]["path"].as_str()) {
+        (Some("path"), Some("/")) => json!({"type": "special", "value": {"kind": "root"}}),
+        (Some("path"), Some("/tmp")) => json!({"type": "special", "value": {"kind": "slash_tmp"}}),
+        _ => e["path"].clone(),
+    };
+    let entries: Vec<Value> = entries.iter().map(|e| json!({"access": e["access"], "path": place(e)})).collect();
     fn kind(e: &Value) -> &str {
         e["path"]["value"]["kind"].as_str().unwrap_or("")
     }
@@ -337,6 +344,20 @@ mod tests {
         for more in [entry("read", at("/w/.git")), entry("deny", at("/secret")), entry("none", special("root")), entry("read", special("tmpdir")), entry("deny", json!({"type": "glob_pattern", "pattern": "**/.env"})), entry("read", special("inherited_metadata"))] {
             assert_eq!(open(std::slice::from_ref(&more), "enabled"), "managed sandbox", "{more}");
         }
+        // The path `/` and the root are one place, and so are `/tmp` and `:slash_tmp`: either names it, in either entry
+        let whole = |entries: &[Value]| sandbox(&managed(entries, "enabled"), Value::Null).0;
+        for root in [special("root"), at("/")] {
+            assert_eq!(whole(&[entry("write", root.clone())]), "danger-full-access");
+            for other in [special("root"), at("/")] {
+                assert_eq!(whole(&[entry("write", root.clone()), entry("read", other.clone())]), "danger-full-access");
+                assert_eq!(whole(&[entry("write", root.clone()), entry("deny", other)]), "managed sandbox");
+            }
+            for (tmp, same) in [(at("/tmp"), special("slash_tmp")), (special("slash_tmp"), at("/tmp"))] {
+                assert_eq!(whole(&[entry("write", root.clone()), entry("write", tmp.clone()), entry("read", same.clone())]), "danger-full-access");
+                assert_eq!(whole(&[entry("write", root.clone()), entry("write", tmp), entry("deny", same)]), "managed sandbox");
+            }
+        }
+        assert_eq!(whole(&[entry("write", special("root")), entry("write", at("/tmp")), entry("read", special("tmpdir"))]), "managed sandbox", "another place");
         // A denial stands beside a `write` for the same place, in either order
         for access in ["deny", "none"] {
             for place in [at("/w"), special("tmpdir")] {

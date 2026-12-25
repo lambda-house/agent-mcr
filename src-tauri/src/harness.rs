@@ -2152,9 +2152,11 @@ impl Tracked {
     /// The mode its agent last reported, as every answer shows it: `None`
     /// before the first report and once it ended. Stale: nothing was heard
     /// since the service started, its terminal shows another conversation, or
-    /// Codex worked on and its transcript was not read since.
+    /// Codex worked on and its transcript was not read since. Also with the
+    /// clock set back to before the launch: `mode_after` then takes no turn.
     fn seen_mode(&self, now: u64) -> Option<ModeSeen> {
-        let old = self.foreign.is_some() || self.policy_behind(now);
+        let before_launch = self.policy_in_transcript() && self.launched != u64::MAX && now < self.launched;
+        let old = self.foreign.is_some() || before_launch || self.policy_behind(now);
         self.mode_now.as_ref().filter(|_| self.state != ENDED).map(|m| m.seen(old))
     }
 
@@ -32554,6 +32556,15 @@ Esc to cancel";
         append_rows(&rollout, &[policy_row(t0 + 11_000, "a later name", "never")]);
         assert!(hear(&h));
         assert_eq!((&row(&h)["mode"], &row(&h)["unrestricted"]), (&json!("unknown sandbox, approvals never"), &Value::Null));
+        // Set back to before the launch: a new turn's row counts as one from before it, so what is shown may be behind
+        let known = |h: &Harness| row(h)["stale"] == false;
+        assert!(known(&h));
+        h.update(|s| s.sessions.get_mut("p").unwrap().launched = now_ms() + 3_600_000);
+        append_rows(&rollout, &[policy_row(t0 + 13_000, "danger-full-access", "never")]);
+        assert!(hear(&h));
+        assert_eq!((&row(&h)["mode"], known(&h)), (&json!("unknown sandbox, approvals never"), false));
+        h.update(|s| s.sessions.get_mut("p").unwrap().launched = u64::MAX);
+        assert!(known(&h), "no launch time yet is no clock set back");
         assert!(!String::from_utf8(saved(&lock(&h.store)).unwrap()).unwrap().contains("secret"));
         hint_rig_ends(dir, runner, h);
     }
@@ -32671,8 +32682,8 @@ Esc to cancel";
         hint_rig_ends(dir, runner, h);
     }
 
-    /// MCR-702: Codex's conversation is known only from its first notify, so
-    /// its first turn has no mode: the lead is told that, not left to take it for a limited one
+    /// MCR-702: without Codex's own hooks its conversation is known only from
+    /// its first notify, so its first turn has no mode: the lead is told that, not left to take it for a limited one
     #[cfg(unix)]
     #[test]
     fn a_codex_done_report_without_a_mode_says_that_it_is_not_known() {
