@@ -6,6 +6,8 @@
 //! `cockpit::looks_secret` is this function (re-exported), so the cockpit
 //! and Copy as task refuse the same shapes.
 
+use serde_json::{json, Value};
+
 /// The prefixes of the tokens and keys this operator's tools use, followed by
 /// enough token characters to be one, an AWS key id, a bearer token, and a
 /// private key block.
@@ -31,6 +33,52 @@ pub fn looks_secret(s: &str) -> bool {
         }
     }
     s.contains("-----BEGIN") && s.contains("PRIVATE KEY")
+}
+
+/// Where `value` does not fit `T`, and what fits there, for the refusal of
+/// arguments an agent sent: serde's own message quotes the value it stumbled
+/// over, which can be a credential in a field of another type (MCR-445).
+/// `T` must read an empty object and a list with one entry: every field has
+/// a default. `path` may be empty.
+pub fn misfit<T: serde::de::DeserializeOwned>(path: &str, value: &Value) -> String {
+    let (place, fits) = place(path.to_string(), value, &|v| v, &|v| serde_json::from_value::<T>(v).err().map(|e| expected(&e)));
+    let space = if place.is_empty() { "" } else { " " };
+    format!("{place}{space}does not fit the schema: expected {fits}")
+}
+
+/// The end of serde's message, which serde wrote itself; the value is before it.
+fn expected(e: &serde_json::Error) -> String {
+    let text = e.to_string();
+    text.rfind(", expected ").map_or_else(|| "another form".into(), |at| text[at + ", expected ".len()..].to_string())
+}
+
+/// The first place in `value` that is `wrong` when it stands alone. `within`
+/// puts what stands there back where it is in the whole.
+fn place(path: String, value: &Value, within: &dyn Fn(Value) -> Value, wrong: &dyn Fn(Value) -> Option<String>) -> (String, String) {
+    match value {
+        // A list or an object where neither belongs is itself the place
+        Value::Array(all) if wrong(within(json!([]))).is_none() => {
+            for (i, v) in all.iter().enumerate() {
+                let one = |v: Value| within(json!([v]));
+                if wrong(one(v.clone())).is_some() {
+                    return place(format!("{path}[{i}]"), v, &one, wrong);
+                }
+            }
+        }
+        Value::Object(all) if wrong(within(json!({}))).is_none() => {
+            for (key, v) in all {
+                let one = |v: Value| within(Value::Object([(key.clone(), v)].into_iter().collect()));
+                if wrong(one(v.clone())).is_some() {
+                    // A field `T` does not have is named by the sender
+                    let name = if looks_secret(key) { "(name not shown)" } else { key };
+                    let dot = if path.is_empty() { "" } else { "." };
+                    return place(format!("{path}{dot}{name}"), v, &one, wrong);
+                }
+            }
+        }
+        _ => {}
+    }
+    (path, wrong(within(value.clone())).unwrap_or_else(|| "another form".into()))
 }
 
 #[cfg(test)]
@@ -59,6 +107,43 @@ mod tests {
             ["sk", "-proj-", "Ab_cd-", body].concat(),
             ["sk", "-svcacct-", body].concat(),
         ]
+    }
+
+    #[derive(Default, serde::Deserialize)]
+    #[serde(default, deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct Form {
+        name: String,
+        count: u64,
+        refs: Vec<String>,
+        inner: Option<Box<Form>>,
+        list: Vec<Form>,
+    }
+
+    #[test]
+    fn a_misfit_names_the_place_and_what_fits_and_never_the_value() {
+        for secret in fakes() {
+            // Serde's own message holds the end of what it quotes; this one must not
+            let tricky = format!("{secret}, expected {secret}");
+            for (value, place) in [
+                (json!({"count": secret}), "form.count "),
+                (json!({"count": tricky}), "form.count "),
+                (json!({"name": "fine", "refs": secret}), "form.refs "),
+                (json!({"refs": ["fine", {"a": secret}]}), "form.refs[1] "),
+                (json!({"inner": {"inner": {"count": secret}}}), "form.inner.inner.count "),
+                (json!({"list": [{"name": "fine"}, {"list": [{"count": secret}]}]}), "form.list[1].list[0].count "),
+                (json!({"name": {secret.clone(): secret}}), "form.name "),
+                (json!({secret.clone(): 1}), "form.(name not shown) "),
+                (json!({"inner": secret}), "form.inner "),
+                (json!(secret), "form "),
+            ] {
+                assert!(serde_json::from_value::<Form>(value.clone()).is_err(), "{value}");
+                let said = misfit::<Form>("form", &value);
+                assert!(said.starts_with(place) && !said.contains(&secret) && !looks_secret(&said), "{said}");
+            }
+        }
+        assert_eq!(misfit::<Form>("", &json!({"count": "x"})), "count does not fit the schema: expected u64");
+        assert_eq!(misfit::<Form>("form", &json!({"refs": "x"})), "form.refs does not fit the schema: expected a sequence");
     }
 
     #[test]
