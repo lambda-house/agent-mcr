@@ -40,7 +40,13 @@ pub fn looks_secret(s: &str) -> bool {
 /// over, which can be a credential in a field of another type (MCR-445).
 /// `path` may be empty.
 pub fn misfit<T: serde::de::DeserializeOwned>(path: &str, value: &Value) -> String {
-    let (place, fits) = place(path.to_string(), value, &|v| v, &|v| serde_json::from_value::<T>(v).err().map(|e| Wrong::of(&e)));
+    let (place, fits) = place(path.to_string(), value, &|v| v, &|v| {
+        let text = v.to_string();
+        let mut wrong = Wrong::of(&serde_json::from_value::<T>(v).err()?);
+        // Only a text has a position, and `Value`'s message has none in its words
+        wrong.after = serde_json::from_str::<T>(&text).err().map_or(0, |e| text.len().saturating_sub(e.column()));
+        Some(wrong)
+    });
     let space = if place.is_empty() { "" } else { " " };
     format!("{place}{space}does not fit the schema: expected {fits}")
 }
@@ -67,6 +73,9 @@ struct Wrong {
     /// Only that a field `T` needs is not there
     missing: bool,
     fits: String,
+    /// How much of the text stands after the object it was found in: of a
+    /// missing field the end of the object that lacks it
+    after: usize,
 }
 
 impl Wrong {
@@ -75,16 +84,17 @@ impl Wrong {
     fn of(e: &serde_json::Error) -> Wrong {
         let text = e.to_string();
         if let Some(field) = text.strip_prefix("missing field `").and_then(|rest| rest.split('`').next()) {
-            return Wrong { missing: true, fits: format!("the field `{field}`") };
+            return Wrong { missing: true, fits: format!("the field `{field}`"), after: 0 };
         }
-        Wrong { missing: false, fits: text.rfind(", expected ").map_or_else(|| "another form".into(), |at| text[at + ", expected ".len()..].to_string()) }
+        Wrong { missing: false, fits: text.rfind(", expected ").map_or_else(|| "another form".into(), |at| text[at + ", expected ".len()..].to_string()), after: 0 }
     }
 }
 
 /// The first place in `value` that is `wrong` when it stands alone. `within`
 /// puts what stands there back where it is in the whole. What stands alone
 /// lacks the fields beside it, so that alone makes no place wrong; it does
-/// where the list or object it is in fits when empty.
+/// where the list or object it is in fits when empty, and where the field is
+/// missing further in than there (MCR-743).
 fn place(path: String, value: &Value, within: &dyn Fn(Value) -> Value, wrong: &dyn Fn(Value) -> Option<Wrong>) -> (String, String) {
     let empty = match value {
         Value::Array(_) => wrong(within(json!([]))),
@@ -92,7 +102,7 @@ fn place(path: String, value: &Value, within: &dyn Fn(Value) -> Value, wrong: &d
         _ => None,
     };
     let holds = empty.as_ref().is_none_or(|w| w.missing);
-    let bad = |v: Value| wrong(v).is_some_and(|w| !w.missing || empty.is_none());
+    let bad = |v: Value| wrong(v).is_some_and(|w| !w.missing || empty.as_ref().is_none_or(|e| w.after > e.after));
     match value {
         // A list or an object where neither belongs is itself the place
         Value::Array(all) if holds => {
@@ -209,6 +219,47 @@ mod tests {
                 assert_eq!(misfit::<Strict>("form", &value), said);
             }
             assert_eq!(misfit::<Vec<Strict>>("list", &json!([{"name": "a", "count": 1, "more": []}, {"name": secret, "count": 1}])), "list[1] does not fit the schema: expected the field `more`");
+        }
+    }
+
+    /// MCR-743: an object in a required field, at any depth and in a list or a map
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct Outer {
+        first: String,
+        inner: Strict,
+        named: std::collections::BTreeMap<String, Strict>,
+        last: Option<Box<Outer>>,
+        end: u64,
+    }
+
+    #[test]
+    fn a_missing_field_is_named_where_it_is_missing() {
+        for secret in fakes() {
+            let fine = json!({"name": secret, "count": 1, "more": []});
+            let whole = |field: &str, value: Value| {
+                let mut v = json!({"first": secret, "inner": fine, "named": {"a": fine}, "end": 1});
+                v[field] = value;
+                v
+            };
+            let lacks = json!({"name": secret, "more": []});
+            for (value, said) in [
+                (whole("inner", lacks.clone()), "form.inner does not fit the schema: expected the field `count`"),
+                (whole("inner", json!({})), "form.inner does not fit the schema: expected the field `name`"),
+                (whole("inner", json!({"name": secret, "count": 1, "more": [fine, lacks]})), "form.inner.more[1] does not fit the schema: expected the field `count`"),
+                (whole("named", json!({"a": fine, "b": lacks})), "form.named.b does not fit the schema: expected the field `count`"),
+                (whole("named", json!({secret.as_str(): lacks})), "form.named.(name not shown) does not fit the schema: expected the field `count`"),
+                (whole("last", whole("inner", lacks.clone())), "form.last.inner does not fit the schema: expected the field `count`"),
+                // The object itself lacks one too: the first that is found
+                (json!({"inner": lacks}), "form.inner does not fit the schema: expected the field `count`"),
+                // Its own, beside one that is whole
+                (json!({"first": secret, "inner": fine, "named": {"a": fine}}), "form does not fit the schema: expected the field `end`"),
+                (json!({"inner": fine}), "form does not fit the schema: expected the field `first`"),
+            ] {
+                assert!(serde_json::from_value::<Outer>(value.clone()).is_err(), "{value}");
+                assert_eq!(misfit::<Outer>("form", &value), said);
+            }
         }
     }
 
