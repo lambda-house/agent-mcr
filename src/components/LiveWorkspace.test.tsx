@@ -3617,6 +3617,42 @@ describe('a unit from + (MCR-670, MCR-676)', () => {
     expect(document.activeElement).toBe(dialog);
   });
 
+  it('reads open Unit runs again after a start that failed: it may have left a launch to check (MCR-681)', async () => {
+    const start = held<unknown>();
+    answer = request => request.action === 'start' ? start.promise : ready;
+    await show();
+    await startUnit();
+    await plus();
+    await act(async () => item('Unit runs…')!.click()); await flush();
+    const checks = () => requests().filter(r => r.action === 'status').length;
+    const before = checks();
+    const left = { confirmed: false, runId: 'run-left', digest: 'c', issue: '', member: 'supervisor', session: 'lead-left', head: null };
+    answer = () => ({ ...ready, runs: [left] });
+    await act(async () => start.refuse('The runner did not answer.')); await flush(); await flush();
+    expect(checks()).toBe(before + 1);
+    expect(document.querySelector('.units-runs')!.textContent).toContain('Launch unconfirmed');
+    expect(starts()).toHaveLength(1);
+  });
+
+  it('leaves the keyboard with New agent, opened while a unit starts (MCR-681)', async () => {
+    const start = held<unknown>();
+    answer = request => request.action === 'start' ? start.promise : ready;
+    await withDialog(async open => {
+      await show();
+      await startUnit();
+      await open('/work/repo');
+      vi.mocked(harnessApi.list).mockResolvedValue([ended, running, lead]);
+      const held = pick('New session')!;
+      held.focus();
+      await act(async () => start.give(started)); await flush(); await flush();
+      await act(async () => { await new Promise(resolve => requestAnimationFrame(() => resolve(null))); }); await flush();
+      // The lead is shown behind the dialog, and what is typed does not reach its terminal
+      expect(shown()).toEqual(['lead-1']);
+      expect(document.querySelector('[role="dialog"]')).not.toBeNull();
+      expect(document.activeElement).toBe(held);
+    });
+  });
+
   it('a plugin that draws New agent does not take the folder\'s unit away', async () => {
     pluginRegistry.register(createPlugin({ id: 'mcr-670-own-dialog', name: 'Own dialog', setup(api) { api.overrideComponent('live:new-agent', () => <div data-own-dialog/>); } }));
     try {

@@ -6786,7 +6786,12 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
             false
         }
         "UserPromptSubmit" | "PostToolUse" => {
-            if event == "UserPromptSubmit" { tracked.unit_handoff = None; }
+            // A tool that ran after the turn that handed in had ended: a later turn is at work, and its prompt was
+            // not heard (the service was away, MCR-649). The report stays as it is
+            let later = |t: &Tracked| store.reports.iter().any(|r| t.unit_handoff.as_ref() == Some(&r.id) && t.turn_ended >= r.created);
+            if event == "UserPromptSubmit" || later(tracked) {
+                tracked.unit_handoff = None;
+            }
             tracked.precise = true;
             if !asked_since {
                 drop_prompt(tracked, came);
@@ -14559,9 +14564,9 @@ fn agent_tools() -> Value {
             "ref": {"type": "string", "description": "A pull request, run id, ticket or session id, if there is one"},
             "expect_hours": {"type": "number", "description": "When you expect it to be over, in hours from now (0.25 is a quarter of an hour)"},
         }), &["kind", "on", "expect_hours"], false),
-        tool("unit", "For a member of a Feature Delivery run only: the run's records. Each member's record is its own word, kept with its session; the harness checks none of it against git or GitHub. status: the pull request, heads, validators (running, judged or lost), verdicts, findings and what is still open. Lead: task (task: the operator's task in one line, once, for a local run that started without one), engineer (start an engineer: on its own unit branch, or in the unit's folder where your task says the unit works in one folder with no branch), review (head only for a local run, head and pr for a published one, neither in a folder with no branch: start an independent validator), followup (finding, issue: the issue filed for a P3 finding), check (head, pr: whether the records allow the merge, once you saw the pull request's CI green on the merge result of that head), merged (commit: the merge commit, after the merge). Engineer: ready (head: the build and the tests passed on this commit; no head in a folder with no branch). Validator: verdict (verdict, findings, resolved), once.", json!({
+        tool("unit", "For a member of a Feature Delivery run only: the run's records. Each member's record is its own word, kept with its session; the harness checks none of it against git or GitHub. status: the pull request, heads, validators (running, judged or lost), verdicts, findings and what is still open. Lead: task (task: the operator's task in one line, once, for a local run that started without one), engineer (start an engineer: on its own unit branch, or in the unit's folder where your task says the unit works in one folder with no branch), review (head only for a local run, head and pr for a published one, neither in a folder with no branch: start an independent validator), followup (finding, issue: the issue filed for a P3 finding), check (head, pr: whether the records allow the merge, once you saw the pull request's CI green on the merge result of that head), merged (commit: the merge commit, after the merge; head: only where the answer asks for the head you merged). Engineer: ready (head: the build and the tests passed on this commit; no head in a folder with no branch). Validator: verdict (verdict, findings, resolved), once.", json!({
             "action": {"type": "string", "enum": ["status", "task", "engineer", "ready", "review", "verdict", "followup", "check", "merged"]},
-            "head": {"type": "string", "description": "ready, review, check: the full lowercase commit id. Left out where the unit works in one folder with no branch"},
+            "head": {"type": "string", "description": "ready, review, check, and merged where it asks: the full lowercase commit id. Left out where the unit works in one folder with no branch"},
             "pr": {"type": "integer", "description": "review, check: the pull request's number"},
             "verdict": {"type": "string", "enum": ["approve", "request-changes", "reject"]},
             "findings": {"type": "array", "description": "verdict: what this head still has wrong. The harness numbers them", "items": {"type": "object", "properties": {"severity": {"type": "string", "enum": ["P1", "P2", "P3"]}, "title": {"type": "string", "description": "One plain line"}, "where": {"type": "string", "description": "File and line, or the place, in one line"}}, "required": ["severity", "title", "where"], "additionalProperties": false}},
@@ -26983,6 +26988,46 @@ Esc to cancel";
         let last = hand_in();
         h.hook("p", "Stop", &json!({"session_id": PROMPTED, "last_assistant_message": "Compacted"}));
         assert_eq!(handoff(), Some(last), "the final report stands");
+        drop(h);
+        drop(runner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-649: the service was away when the prompt came. The first tool of that turn ends the
+    /// handoff before it; a tool of the turn that reports, and that turn's end, never do
+    #[cfg(unix)]
+    #[test]
+    fn a_tool_of_a_turn_whose_prompt_was_not_heard_ends_the_units_handoff() {
+        let (dir, runner, h) = prompted_rig("claude");
+        h.update(|s| s.sessions.get_mut("p").unwrap().unit_run = Some("a".repeat(32)));
+        let handoff = || lock(&h.store).sessions["p"].unit_handoff.clone();
+        let hook = |event: &str| h.hook("p", event, &json!({"session_id": PROMPTED, "tool_name": "Read"}));
+        // The report came a moment after the last turn's end, and this turn's end comes after it
+        let hand_in = || h.update(|s| {
+            let report = s.report("p", "done", "handoff").unwrap();
+            let t = s.sessions.get_mut("p").unwrap();
+            t.turn_ended = t.turn_ended.min(report.created - 1);
+            report.id
+        });
+        hook("UserPromptSubmit");
+        let first = hand_in();
+        hook("PostToolUse");
+        assert_eq!(handoff(), Some(first.clone()), "the report's own tool call");
+        hook("Stop");
+        assert_eq!(handoff(), Some(first.clone()), "the end of its turn");
+        let marks = || { let t = lock(&h.store).sessions["p"].clone(); (t.hand_in.map(|r| r.id), t.attention.and_then(|a| a.report)) };
+        let before = marks();
+        assert_eq!(before, (Some(first.clone()), Some("done".into())));
+        // No UserPromptSubmit: it was sent while the service restarted
+        hook("PostToolUse");
+        assert_eq!(handoff(), None, "a later turn is at work");
+        assert_eq!(marks().0, before.0, "the report is still the session's hand-in");
+        assert!(lock(&h.store).reports.iter().any(|r| r.id == first && r.kind == "done"));
+        // That turn's own report stands to its end
+        let second = hand_in();
+        hook("PostToolUse");
+        hook("Stop");
+        assert_eq!(handoff(), Some(second));
         drop(h);
         drop(runner);
         let _ = std::fs::remove_dir_all(&dir);
