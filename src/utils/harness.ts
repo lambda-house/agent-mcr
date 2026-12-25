@@ -167,7 +167,14 @@ export interface Attention { kind: 'permission' | 'assessment' | 'notification';
   /** A notice or a task the harness typed was not taken in the wait time (MCR-292) */
   untaken?: 'notice' | 'task';
   /** The prompt is the plan dialog (MCR-318): the session's plan report is the one to answer */
-  plan?: boolean }
+  plan?: boolean;
+  /** On a needs_human report that repeats an earlier one (MCR-702): when it was first asked. `since` stays the stamp a click names */
+  first?: number;
+  /** How often it was asked again */
+  repeats?: number;
+  answerFrom?: AnswerFrom }
+/** Who has the answer to a needs_human report, a fixed word of its sender's. Absent: the person themselves */
+export type AnswerFrom = 'someone_else';
 /**
  * `mode_now::ModeSeen`: the agent's word, which nothing checks. `mode` is one of the service's fixed names.
  * `unrestricted`: null when the service doesn't know the mode, which is not a no.
@@ -614,6 +621,9 @@ export interface CockpitAction {
   need?: boolean;
   /** A need's references, in its order: a click names one by its index (MCR-457) */
   refs?: string[];
+  /** From the service: how often this question was asked again. `since` is its first time (MCR-702) */
+  repeats?: number;
+  answerFrom?: AnswerFrom;
   /**
    * From the service, never published. `reportOpen`: it names a report in
    * `source`, and whether that report is still open. The rest is what the

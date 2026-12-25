@@ -28,6 +28,9 @@ describe('needs you', () => {
   it('says whose words an action is', () => {
     expect(actionSource(action('a', { updated: NOW - 12 * 60000 }), 'Builder', NOW)).toBe('published by Builder · 12 min ago');
     expect(actionSource(action('p', { derived: 'prompt', since: NOW - 3 * 60000 }), '', NOW)).toBe('seen by the harness · 3 min ago');
+    // Asked again is the same item: it says how often, not a new row (MCR-702)
+    expect(actionSource(action('r', { derived: 'report', since: NOW - 3 * 60000, repeats: 1 }), '', NOW)).toBe('seen by the harness · 3 min ago · asked 2 times');
+    expect(actionSource(action('n', { need: true, since: NOW - 30 * 60000, updated: NOW - 12 * 60000, repeats: 4 }), 'Builder', NOW)).toBe('published by Builder · 12 min ago · asked 5 times, first 30 min ago');
   });
 });
 

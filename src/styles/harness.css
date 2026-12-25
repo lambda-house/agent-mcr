@@ -834,6 +834,7 @@ textarea.hs-local-ids { resize: vertical; line-height: 1.4; }
 .nl-notice { margin-top: 10px; }
 .nl-list h3 { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; min-height: 24px; margin: 0 0 3px; padding-top: 8px; background: var(--surface-2); font-size: 10px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: var(--text-muted); }
 .nl-list h3.nl-done { justify-content: space-between; }
+.nl-list h4 { margin: var(--sp-1) 0; font-size: var(--fs-12); font-weight: 600; color: var(--text); }
 .nl-list ul { list-style: none; margin: 0; padding: 0; }
 .nl-list ul.ck-options { margin: 3px 0 0; padding-left: 18px; list-style: disc; }
 .nl-word { flex-shrink: 0; padding: 0 6px; border-radius: 8px; font-size: 10.5px; font-weight: 600; background: var(--danger-bg); color: var(--danger); }

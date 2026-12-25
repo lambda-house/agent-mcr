@@ -725,7 +725,7 @@ What follows from it, stated plainly:
 
 - Every agent runs as the owner's user and can write `roles.yaml`. An agent that was asked to, was mistaken, or follows injected text can change any role, and the next session started under that role runs with the change. Nobody is asked.
 - What still bounds a role is `profiles::check`: no bypass or danger mode, no `auto`, no extra arguments, no allow list, a delivering role only with a lead's rules and the force-push denies. And `lower_of`: an executor is never wider than the session that creates it. Inside those bounds a file edit can turn `manual` into `acceptEdits`, drop deny rules, add `push: delivery` to a role with a lead's rules (on Claude Code that pushes and merges without asking), or rewrite a definition.
-- The rules that say otherwise must change with the code: in `CLAUDE.md`, "load a profile by id only, an operator file only when approved" and "only the operator … approves operator profile files"; in `docs/architecture/profiles.md`, the approval paragraph of "Agent profiles". Operator files in `profiles/*.toml` and `profile-approvals.json`, for which no build ever had an approval screen, are retired.
+- The rules that say otherwise must change with the code: in `CLAUDE.md` (its text is now in `AGENTS.md`), "load a profile by id only, an operator file only when approved" and "only the operator … approves operator profile files"; in `docs/architecture/profiles.md`, the approval paragraph of "Agent profiles". Operator files in `profiles/*.toml` and `profile-approvals.json`, for which no build ever had an approval screen, are retired.
 
 #### Keeping agents out of `roles.yaml`
 
