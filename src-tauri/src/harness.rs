@@ -1198,12 +1198,34 @@ fn extract_shell_command(command: &str) -> String {
         .to_string()
 }
 
+/// How the command line of a file watcher ends, and of the shell that keeps it
+const FILE_WATCHER_END: &str = " fsmonitor--daemon run";
+
+/// Git's file watcher in the foreground (`git … fsmonitor--daemon run`), as
+/// an agent starts it itself, through a shell, for each checkout it works in.
+fn is_file_watcher(command: &str) -> bool {
+    let (program, rest) = split_first_arg(command);
+    let base = program.rsplit(['/', '\\']).next().unwrap_or(program).to_ascii_lowercase();
+    base.strip_suffix(".exe").unwrap_or(&base) == "git" && rest.trim_end().ends_with(FILE_WATCHER_END)
+}
+
+/// What runs in shells under an agent's process.
+pub struct Running {
+    /// The commands, oldest first, at most `MAX_SHELLS`
+    pub shells: Vec<Shell>,
+    /// Shells that only keep a file watcher: helpers of the agent, not work
+    /// it left running, so they are counted and take no place among `shells`
+    pub file_watchers: usize,
+}
+
+const MAX_SHELLS: usize = 12;
+
 /// The shells running under an agent's process: each `sh -c …` among its
 /// descendants, named by the command it runs. Its helpers that are not shells
 /// (MCP servers, the harness bridge) are not listed.
-pub fn shells(table: &[Process], root: i32, now: u64) -> Vec<Shell> {
+pub fn shells(table: &[Process], root: i32, now: u64) -> Running {
     let children = |pid: i32| table.iter().filter(move |p| p.parent == pid);
-    let mut out = Vec::new();
+    let (mut out, mut file_watchers) = (Vec::new(), 0);
     let mut queue: Vec<i32> = children(root).map(|p| p.pid).collect();
     while let Some(pid) = queue.pop() {
         let Some(process) = table.iter().find(|p| p.pid == pid) else { continue };
@@ -1226,20 +1248,33 @@ pub fn shells(table: &[Process], root: i32, now: u64) -> Vec<Shell> {
             .collect();
         // The whole tree under the shell: the work is usually in a grandchild
         let (mut cpu, mut stopped, mut tree) = (0.0, false, vec![pid]);
+        let (mut watches, mut works) = (false, false);
         while let Some(member) = tree.pop() {
             if let Some(p) = table.iter().find(|p| p.pid == member) {
                 cpu += p.cpu;
                 stopped |= p.state.starts_with('T');
+                if is_file_watcher(&p.command) {
+                    watches = true;
+                } else if p.command != process.command {
+                    // Not the shell itself or a fork of it, which has the same command line
+                    works = true;
+                }
             }
             tree.extend(children(member).map(|p| p.pid));
         }
-        out.push(Shell { pid, command, started: now.saturating_sub(process.elapsed * 1000), cpu, stopped, quiet_since: now });
-        if out.len() == 12 {
-            break;
+        // `ps` drops the quotes of git's arguments, so a search for these words
+        // looks like a watcher. The shell's line keeps those in its script, so
+        // it must end this way too
+        let keeps_watcher = watches && !works && process.command.trim_end().ends_with(FILE_WATCHER_END);
+        // A suspended watcher stays a row: nothing goes on until someone acts
+        if keeps_watcher && !stopped {
+            file_watchers += 1;
+        } else if out.len() < MAX_SHELLS {
+            out.push(Shell { pid, command, started: now.saturating_sub(process.elapsed * 1000), cpu, stopped, quiet_since: now });
         }
     }
     out.sort_by_key(|s| s.started);
-    out
+    Running { shells: out, file_watchers }
 }
 
 /// Whether a conversation is one a person runs (`true`) or one started by
@@ -7950,7 +7985,11 @@ impl Harness {
                 out["waits"] = json!(store.open_waits(id).iter().map(|w| w.shown()).collect::<Vec<_>>());
                 out["peers"] = json!(store.talked_with(id, &ids));
                 if let (true, true, Some(pid)) = (info["exit"].is_null(), adapter(&tracked.profile).is_agent(), info["pid"].as_i64()) {
-                    out["shells"] = json!(self.with_activity(shells(&processes, pid as i32, now_ms()), now_ms()));
+                    let running = shells(&processes, pid as i32, now_ms());
+                    out["shells"] = json!(self.with_activity(running.shells, now_ms()));
+                    if running.file_watchers > 0 {
+                        out["fileWatchers"] = json!(running.file_watchers);
+                    }
                 }
                 if info["exit"].is_null() && home.is_some() {
                     out["subagents"] = json!(subagents.get(id).map(|(found, _)| found.clone()).unwrap_or_default());
@@ -29959,8 +29998,9 @@ Esc to cancel";
         // that runs no command, as a login shell, is not listed as one
         let others = ["/bin/ksh -c sleep 1", "/bin/tcsh -c sleep 2", "csh -fc sleep 3", "-ksh", "-tcsh", "-csh", "/bin/ksh"];
         let others: Vec<Process> = std::iter::once(p(10, 1, 3000, "claude")).chain((50..).zip(others).map(|(pid, command)| p(pid, 10, 100 - pid as u64, command))).collect();
-        assert_eq!(shells(&others, 10, 1_000_000).iter().map(|s| s.command.as_str()).collect::<Vec<_>>(), ["sleep 1", "sleep 2", "sleep 3"]);
-        let found = shells(&table, 10, 1_000_000);
+        let running = shells(&others, 10, 1_000_000);
+        assert_eq!((running.shells.iter().map(|s| s.command.as_str()).collect::<Vec<_>>(), running.file_watchers), (vec!["sleep 1", "sleep 2", "sleep 3"], 0));
+        let found = shells(&table, 10, 1_000_000).shells;
         // Oldest first; named by what runs inside, never by the MCP servers or the bridge
         assert_eq!(found.iter().map(|s| (s.pid, s.command.as_str(), s.started)).collect::<Vec<_>>(), [(20, "cargo test -p kafka --lib control", 869_000), (30, "sleep 240", 995_000)]);
         // Processor time is the whole tree's; a suspended process is told apart
@@ -29973,6 +30013,76 @@ Esc to cancel";
         let at = |cpu: f64, now: u64| harness.with_activity(vec![Shell { pid: 20, command: String::new(), started: 0, cpu, stopped: false, quiet_since: now }], now)[0].quiet_since;
         assert_eq!((at(2.0, 1_000), at(2.0, 61_000), at(2.4, 90_000), at(2.4, 200_000)), (1_000, 1_000, 90_000, 90_000));
     }
+
+    #[test]
+    fn file_watchers_are_counted_and_hide_no_command() {
+        let p = |pid: i32, parent: i32, state: &str, command: &str| Process { pid, parent, elapsed: 100, cpu: 0.1, state: state.into(), command: command.into() };
+        // As an agent starts one: a shell that ends the watcher when its input closes, and a fork of it that waits for that
+        let wrapper = r#"/bin/sh -c exec 3<&0; "$@" & watcher=$!; (read -r _ <&3; kill 0) & wait $watcher sh /usr/bin/git -c gc.auto=0 fsmonitor--daemon run"#;
+        let git = "/usr/bin/git -c gc.auto=0 -c core.fsmonitor= fsmonitor--daemon run";
+        let watcher = |at: i32| [p(at, 10, "S", wrapper), p(at + 1, at, "S", git), p(at + 2, at, "S", wrapper)];
+        let mut table = vec![p(10, 1, "S", "claude"), p(20, 10, "S", "/bin/zsh -c cargo test"), p(21, 20, "S", "/bin/cargo test")];
+        table.extend((0..14).flat_map(|n| watcher(100 + n * 10)));
+        let named = |table: &[Process]| {
+            let running = shells(table, 10, 1_000_000);
+            (running.shells.into_iter().map(|s| s.command).collect::<Vec<_>>(), running.file_watchers)
+        };
+        // More watchers than rows, on either side of the command in the table
+        assert_eq!(named(&table), (vec!["cargo test".to_string()], 14));
+        table.reverse();
+        assert_eq!(named(&table), (vec!["cargo test".to_string()], 14));
+
+        // A shell that also works, a suspended watcher and other git commands stay rows
+        let root = p(10, 1, "S", "claude");
+        let both = [root.clone(), p(20, 10, "S", wrapper), p(21, 20, "S", git), p(22, 20, "S", "/bin/cargo test")];
+        assert_eq!((named(&both).0.len(), named(&both).1), (1, 0));
+        let mut suspended = vec![root.clone()];
+        suspended.extend(watcher(20));
+        suspended[2].state = "T".into();
+        assert_eq!((named(&suspended).0.len(), named(&suspended).1), (1, 0));
+        for command in ["/usr/bin/git fsmonitor--daemon status", "/usr/bin/git log --grep fsmonitor--daemon", "/bin/echo git fsmonitor--daemon run"] {
+            assert_eq!(named(&[root.clone(), p(20, 10, "S", wrapper), p(21, 20, "S", command)]).1, 0, "{command}");
+        }
+        // `ps` drops the quotes: git's own line looks like a watcher's, the shell's does not
+        let search = [root.clone(), p(20, 10, "S", "/bin/zsh -c git log -S'git fsmonitor--daemon run'"), p(21, 20, "S", "/usr/bin/git log -Sgit fsmonitor--daemon run")];
+        assert_eq!(named(&search), (vec!["git log -Sgit fsmonitor--daemon run".to_string()], 0));
+        // Through the other shells of a Unix system as well (MCR-664)
+        for shell in ["/bin/ksh -c", "/bin/tcsh -c", "csh -fc"] {
+            let through = |line: &str| line.replacen("/bin/sh -c", shell, 1).replacen("/bin/zsh -c", shell, 1);
+            let kept = [root.clone(), p(20, 10, "S", &through(wrapper)), p(21, 20, "S", git), p(22, 20, "S", &through(wrapper))];
+            assert_eq!(named(&kept), (vec![], 1), "{shell}");
+            let search = [root.clone(), p(20, 10, "S", &through(&search[1].command)), search[2].clone()];
+            assert_eq!((named(&search).0.len(), named(&search).1), (1, 0), "{shell}");
+        }
+        assert!(is_file_watcher(r#""C:\Program Files\Git\cmd\git.exe" -c gc.auto=0 fsmonitor--daemon run"#));
+
+        // The limit still holds for the commands themselves
+        let many: Vec<Process> = std::iter::once(root).chain((20..40).map(|pid| p(pid, 10, "S", "/bin/sh -c sleep 9"))).collect();
+        assert_eq!(named(&many).0.len(), MAX_SHELLS);
+    }
+
+    /// The app reads the count by this name, and takes a missing one for none
+    #[cfg(unix)]
+    #[test]
+    fn a_row_names_its_file_watchers_only_when_there_are_some() {
+        let (dir, runner, h) = prompted_rig("claude");
+        runner.pid.store(10, Ordering::SeqCst);
+        let p = |pid: i32, parent: i32, command: &str| Process { pid, parent, command: command.into(), ..Process::default() };
+        let row = |table: Vec<Process>| {
+            // Read at a time to come, so that no answer replaces it with this machine's
+            *lock(&h.processes) = (Some(Instant::now() + Duration::from_secs(3600)), Arc::new(table));
+            h.session("p").unwrap()
+        };
+        let mut table = vec![p(10, 1, "claude"), p(20, 10, "/bin/zsh -c cargo test"), p(21, 20, "/bin/cargo test")];
+        let without = row(table.clone());
+        assert_eq!((&without["shells"][0]["command"], without.get("fileWatchers")), (&json!("cargo test"), None));
+        table.extend([p(30, 10, "/bin/sh -c \"$@\" sh git -c gc.auto=0 fsmonitor--daemon run"), p(31, 30, "git -c gc.auto=0 fsmonitor--daemon run")]);
+        let with = row(table);
+        assert_eq!((with["shells"].as_array().unwrap().len(), &with["fileWatchers"]), (1, &json!(1)));
+        drop(runner);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn windows_process_mapping_units_and_missing_parents() {
         assert!(map_windows_process(0, Some(1), 10, 1.5, false, &[], None).is_none());
@@ -30017,7 +30127,7 @@ Esc to cancel";
             p(240, 100, 10, 1.1, "C:\\Windows\\System32\\CMD.EXE /d /C \"dir /b\""),
             p(300, 1, 90, 5.0, "cmd.exe /c \"other session\""),
         ];
-        let found = shells(&table, 100, 1_000_000);
+        let found = shells(&table, 100, 1_000_000).shells;
         let summary: Vec<(i32, &str, u64, f64)> = found.iter().map(|s| (s.pid, s.command.as_str(), s.started, s.cpu)).collect();
         assert_eq!(
             summary,
