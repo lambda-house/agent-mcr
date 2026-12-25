@@ -1392,9 +1392,9 @@ impl Link {
     }
 
     /// `bearer` once the renewal's turn is in hand. `of`: the Work pane's
-    /// sign-in (`bearer_under`), looked at here and again once a renewal's
-    /// credentials are collected; `None` for agents' calls, which take the
-    /// sign-in there is, as they always did
+    /// sign-in (`bearer_under`); `None` for agents' calls, which take the
+    /// sign-in there is. Either way what is collected is one sign-in's, or
+    /// nothing is sent
     fn bearer_in_turn(&self, spent: Option<&str>, of: Option<u64>) -> Result<(String, String), Fail> {
         let epoch = self.epoch();
         if of.is_some_and(|of| of != epoch) {
@@ -1424,7 +1424,7 @@ impl Link {
         }
         // Without a description that holds, there is nowhere a token may be sent
         let Some(meta) = self.meta()? else { return Err(self.signed_out(epoch)) };
-        Ok((self.refresh(&meta, &to, epoch, of.is_some())?, to))
+        Ok((self.refresh(&meta, &to, epoch)?, to))
     }
 
     /// The problem while the sign-in works but the vault did not save a
@@ -1475,10 +1475,10 @@ impl Link {
     }
 
     /// Renew the access token for `resource`, the sign-in's memory service.
-    /// `pinned` (the Work pane's, `bearer_under`): nothing is sent unless the
-    /// sign-in is still `epoch` once the refresh token and the client are in
-    /// hand, so they and `meta`'s issuer are one sign-in's
-    fn refresh(&self, meta: &Meta, resource: &str, epoch: u64, pinned: bool) -> Result<String, Fail> {
+    /// Nothing is sent unless the sign-in is still `epoch` once the refresh
+    /// token and the client are in hand, so they and `meta`'s issuer are one
+    /// sign-in's, for an agent's call as for the Work pane's (MCR-435)
+    fn refresh(&self, meta: &Meta, resource: &str, epoch: u64) -> Result<String, Fail> {
         let refresh = match self.unkept(epoch) {
             Some(unkept) => Some(unkept),
             None => self.vault.get(&self.account("refresh")).map_err(Fail::Vault)?,
@@ -1487,7 +1487,7 @@ impl Link {
         // Only a vault that says the grant is not there ends the sign-in
         let (Some(refresh), Some(client)) = (refresh, client) else { return Err(self.signed_out(epoch)) };
         // Collected across a disconnect or another sign-in: they may be two accounts' (review 19220 P1)
-        if pinned && self.epoch() != epoch {
+        if self.epoch() != epoch {
             return Err(Fail::NotConnected);
         }
         let form = [("grant_type", "refresh_token"), ("refresh_token", refresh.as_str()), ("client_id", client.as_str()), ("resource", resource)];
@@ -4386,6 +4386,34 @@ pub(crate) mod tests {
         assert!(lock(&rig.world).spent.is_empty());
         // B's sign-in is whole
         assert!(rig.memory.read_for_app_under("work_list", json!({}), Duration::from_secs(2), rig.memory.sign_in_number()).is_ok());
+    }
+
+    /// MCR-435: the same for an agent's call. Its token is refused, and
+    /// another account signs in while its renewal reads the refresh token:
+    /// the call fails, and that account's grant goes nowhere
+    #[test]
+    fn an_agents_renewal_sends_no_grant_collected_across_a_sign_in_change() {
+        let rig = Arc::new(Rig::signed_in());
+        assert_eq!(rig.call("clock", json!({}))["result"]["isError"], false);
+        lock(&rig.world).access = "access-secret-gone".into();
+        let (began, go) = rig.vault.hold_get("refresh.2");
+        let caller = {
+            let rig = rig.clone();
+            std::thread::spawn(move || rig.call("clock", json!({})))
+        };
+        began.recv_timeout(HEARD).expect("the renewal never read the refresh token");
+        rig.memory.disconnect();
+        rig.sign_in();
+        let renewals = || lock(&rig.world).count("POST /oauth/token");
+        let before = renewals();
+        let _ = go.send(());
+        let told = caller.join().unwrap();
+        assert_eq!(told["result"]["isError"], true, "{told}");
+        assert_eq!(renewals(), before, "a grant collected across the change was sent");
+        assert!(lock(&rig.world).spent.is_empty());
+        // The sign-in that came is whole
+        assert_eq!(rig.state(), "connected");
+        assert_eq!(rig.call("clock", json!({}))["result"]["isError"], false);
     }
 
     /// MCR-426 review 19220 P2: an agent's call behaves as on main. Its token
