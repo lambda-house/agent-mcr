@@ -3567,6 +3567,16 @@ describe('a unit from + (MCR-670, MCR-676)', () => {
     expect(item('Unit runs…')!.disabled).toBe(false);
   });
 
+  it('sets the line on auto-mode roots apart from the units above it (MCR-703)', async () => {
+    vi.mocked(harnessApi.startAsks).mockResolvedValue({ claude: { willAsk: ['no_root'], mayAsk: [] } });
+    try {
+      await show();
+      await plus(); await flush();
+      const rows = [...host.querySelectorAll('[role="menu"] [role="menuitem"], [role="menu"] [role="separator"]')].map(e => e.getAttribute('role') === 'separator' ? '—' : e.textContent?.trim());
+      expect(rows.slice(-3)).toEqual(['Unit runs…', '—', expect.stringMatching(/^No auto-mode root covers this folder/)]);
+    } finally { vi.mocked(harnessApi.startAsks).mockReset(); }
+  });
+
   it('keeps + open for a unit\'s runs when no agent can start at all', async () => {
     const status = await harnessApi.status();
     vi.mocked(harnessApi.status).mockResolvedValue({ ...status, profiles: [] });

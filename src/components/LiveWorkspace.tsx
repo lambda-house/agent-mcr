@@ -111,6 +111,8 @@ interface Action { label: string; icon: React.ReactNode; run: () => void; title?
   detail?: string;
   /** The first action of a named group: a rule and the group's name stand above it */
   group?: string;
+  /** A rule stands above it: it belongs to no group before it */
+  apart?: boolean;
   /** About what the person saw when the menu opened: shown only if it was there then, and run as it was then */
   asOpened?: boolean }
 /** An agent's name in a menu, with its channel when it is not stable (features.rs: a badge, never a switch) */
@@ -134,7 +136,7 @@ function RowMenu({ label, actions, icon, title = 'Actions', className = 'hs-acti
     {at && <Menu label={label} at={at} anchorRef={wrap} onClose={() => setAt(null)}
       items={list().filter(a => !a.asOpened || opened.current.some(o => o.label === a.label)).flatMap((a): MenuItem[] => [
         // The Menu has no heading of its own: an item nobody can choose names the group
-        ...(a.group ? ['separator' as const, { key: `group-${a.group}`, label: <span className="hs-menu-group">{a.group}</span>, disabled: true, onSelect: () => {} }] : []),
+        ...(a.group ? ['separator' as const, { key: `group-${a.group}`, label: <span className="hs-menu-group">{a.group}</span>, disabled: true, onSelect: () => {} }] : a.apart ? ['separator' as const] : []),
         { key: a.label, label: a.detail ? <span className="hs-menu-two"><span>{a.label}</span><small>{a.detail}</small></span> : a.label, title: a.title, icon: a.icon, disabled: a.disabled, onSelect: () => {
           // The latest action of that name: a memoized row's menu still acts on the current Live state
           const current = a.asOpened ? opened.current.find(o => o.label === a.label) : typeof actions === 'function' ? actions().find(next => next.label === a.label) : a;
@@ -1775,7 +1777,7 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
                   ] : []),
                   // Last, so an answer that comes after the menu opened moves nothing under the pointer
                   ...(menuAsks?.folder === d.path && Object.values(menuAsks.asks).some(a => a?.willAsk.includes('no_root'))
-                    ? [{ label: 'No auto-mode root covers this folder', detail: 'Its sessions ask you more often', title: 'Hold the pointer over an agent to see what it will ask', icon: <ShieldQuestion size={13}/>, run: () => {}, disabled: true }] : []),
+                    ? [{ apart: true, label: 'No auto-mode root covers this folder', detail: 'Its sessions ask you more often', title: 'Hold the pointer over an agent to see what it will ask', icon: <ShieldQuestion size={13}/>, run: () => {}, disabled: true }] : []),
                 ]}/>
               {onSearch && <button type="button" className="hs-dir-start" title={`Search the history of ${name}`} aria-label={`Search the history of ${d.path}`} onClick={() => onSearch(d.path)}><Search size={12}/></button>}
               {d.pinned && !d.sessions.length && <button type="button" className="hs-dir-start" title="Remove this folder from the list" aria-label={`Remove folder ${d.path}`} onClick={() => pin(pinned.filter(x => x !== d.path))}><X size={12}/></button>}
