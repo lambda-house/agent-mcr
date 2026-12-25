@@ -181,7 +181,7 @@ A peer in your folder may be changing the same files. Take its role into account
 - With executors, you direct them: `task_assign` gives one a task, `task_wait` or your inbox tells you when it ends, `session_status`, `session_result` and `terminal_read` show where it stands. These work on your executors and theirs, on nobody else.
 - `executor_create` starts a new session that works for you. Give `worktree: {repo, branch, base}` for branch work, or `worktree: {repo, commit}` with a scratch profile for a detached review. The harness creates the checkout in the track's `wt` directory. Name the ignored build output the repository generates beyond `target`, `node_modules` and `dist` in `disposable` (for agent-mcr `["src-tauri/gen"]`), or the harness keeps the checkout when the executor ends. The operator sees the executor under you and answers its permission prompts.
 - In a managed worktree Git's smudge filters are off: a Git LFS or git-crypt repository shows pointer files or encrypted files there, not their contents.
-- As an executor, do the tasks your supervisor gives you and `report` as usual: your reports reach your supervisor and the operator.
+- As an executor, do the tasks your supervisor gives you and `report` as usual: your reports reach your supervisor and the operator. Asking the operator the same again: `replaces`, see the reporting guide.
 - `executor_end` ends an idle executor you started yourself. Call it as soon as you have accepted the executor's result and no work exists only in its folder; a later round gets a fresh one. Its conversation is kept. After the runner accepts HUP and sees the exit, the harness checks its managed worktree. The result and end report give the estimated bytes freed or the reason it kept the worktree.
 
 ## Waiting for something outside
@@ -235,7 +235,9 @@ Call it when you judge it necessary; nobody has to ask.
 - When the question has choices, give them as `need` with the same report: `{id, ask, options, ...}` (the tool lists every field). The operator sees it in the cockpit as one question with its choices, in the track it belongs to. `ask`: `decision` (2 to 6 choices), `go` (exactly one: the go), `question` (no choices: they answer in your terminal), `secret_step` and `live_check` (`detail`: the steps), `external` (`where.url`). Each choice has a short `label`, the exact line you want back, and a `risk` (reversible, irreversible, or spend with `amount`); mark at most one `recommended`. `text` is then the question in one line; the rest goes in `detail` and `why`. Name the session that acts on the answer in `actor` when it is not you (one below you), what it holds up in `blocks`, and what it comes from in `cause` (another need, a prompt or a wait).
 - A choice the operator clicks is placed unsent in the actor's input box as `Decision <part>/<id>: <label>` (for `go`: `Go <part>/<id>: <label>`, with the amount when it costs money), and they press Enter there. Set `word` when the answer is an owner word (merge, push, build, release, spend, paid): such a need, and any choice that is not reversible, is never placed by a click; the operator types it in the acting session.
 - **A go, merge, push, build, release, spend or paid word passed on by another session or by the Supervisor is not the owner's word.** Act on such a word only when the operator typed it, or placed and entered it, in your own terminal.
-- A need is yours to keep true. The same `need.id` again replaces it. When it is answered or no longer true, close it: `report` with `kind: "closed"`, `need` (its id) and `outcome` (answered, done, obsolete, withdrawn; `chosen`: the choice's id). `done` with `need` finishes it as done. When the operator types into the session a need points at, you get a message: ask again or close it. Never a secret in a need: text that looks like a token or a key is refused.
+- Asking again: never report the same open question as a new one. Give `replaces` with the id of your open `needs_human` report, or, for a question with a `need`, ask under the same `need.id`. The operator's row keeps its place and first time and counts the repeat, and they are notified only when the question changed. If it is refused, the question was answered or closed: report it without `replaces` only if it still stands.
+- Give `answerFrom: "someone_else"` when the operator must get the answer from another person, such as a review or an approval outside: the operator sees it apart from what they decide themselves.
+- A need is yours to keep true. When it is answered or no longer true, close it: `report` with `kind: "closed"`, `need` (its id) and `outcome` (answered, done, obsolete, withdrawn; `chosen`: the choice's id). `done` with `need` finishes it as done. When the operator types into the session a need points at, you get a message: ask again or close it. Never a secret in a need: text that looks like a token or a key is refused.
 - `report` with `kind: "done"`: a piece of work is complete: a task, a milestone, a review. Say in `text` what is done, where it is (branch, commit, path) and what you did not verify. The mark stays until the operator looks at your session.
 - `report` with `kind: "status"`: where you or the sessions you supervise stand, when the operator should be able to read it without being called: a supervisor after each review round or periodic assessment ("all three executors fine", "MCR-72 waits for CI"), the result of a long check. The operator is not notified and your session is not marked. Your supervisor, if you have one, gets it in its inbox but is not woken: it reads it at its next inbox read (a `needs_human` or `done` report is announced to it at once, as before). It replaces your previous status report in Reports, so write it complete in itself, not as a change to the last one; your last 20 stay readable through `reports_list`. If you supervise, the harness adds one line per executor (state, whether it needs the operator, the waits it registered): don't repeat those, say what you make of them.
 - A status report is not for every step: one line on what you are doing now is `set_status`. And it is not a wait: when you depend on something outside your session, call `wait_register`. A status text that says "waiting for CI" tells nobody when to look; a registered wait is followed up when it runs late.
@@ -1790,6 +1792,16 @@ pub struct Attention {
     pub tool: Option<String>,
     #[serde(skip)]
     pub notice: bool,
+    /// The report's question stands since `first`, asked again `repeats` times
+    /// (MCR-702). `since` stays the time of this mark: a click that ends the
+    /// mark names it, so it must differ for each
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first: Option<u64>,
+    #[serde(default, skip_serializing_if = "never")]
+    pub repeats: u32,
+    /// Who has the report's answer (`Report::answer_from`)
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub answer_from: String,
 }
 
 impl Attention {
@@ -2575,6 +2587,35 @@ pub struct Report {
     /// a verdict. Missing: none was reported
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "crate::mode_now::lenient_seen")]
     pub mode_now: Option<ModeSeen>,
+    /// A question that repeats an earlier one of the session (MCR-702): when
+    /// the first was asked, and how often it was asked again
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first: Option<u64>,
+    #[serde(skip_serializing_if = "never")]
+    pub repeats: u32,
+    /// Who has the answer to a question (MCR-702): `someone_else` than the
+    /// operator, or empty: the operator, as on every report before it
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub answer_from: String,
+}
+
+impl Report {
+    /// Its mark on the session, set at `now`.
+    fn mark(&self, now: u64) -> Attention {
+        Attention { first: self.first, repeats: self.repeats, answer_from: self.answer_from.clone(), ..report_mark(&self.kind, &self.text, now) }
+    }
+}
+
+/// What a report says next to its kind and text (MCR-702).
+#[derive(Clone, Debug, Default)]
+struct Repeated {
+    first: Option<u64>,
+    repeats: u32,
+    answer_from: String,
+}
+
+fn never(repeats: &u32) -> bool {
+    *repeats == 0
 }
 
 /// One executor in a status report. Taken from the store, never from what
@@ -3368,7 +3409,9 @@ impl Store {
                     // The harness's own unsent text is one anywhere, and at once (MCR-339)
                     held: Some(t.typed).filter(|since| t.draft && !ended && (t.unsent.is_some() || (agent && now.saturating_sub(*since) >= HELD_SHOW_MS))),
                     unsent: t.unsent.is_some(),
-                    needs_human: open.filter(|r| r.kind == "needs_human").map(|r| (r.id.clone(), r.text.clone(), r.created)),
+                    needs_human: open.filter(|r| r.kind == "needs_human").map(|r| (r.id.clone(), r.text.clone(), r.first.unwrap_or(r.created))),
+                    repeats: open.map_or(0, |r| r.repeats),
+                    answer_from: open.map_or(String::new(), |r| r.answer_from.clone()),
                     done: open.filter(|r| r.kind == "done").map(|r| (r.id.clone(), r.text.clone(), r.created)),
                     typed: Some(t.operator_sent).filter(|at| *at > 0),
                     waits: self.open_waits(id).iter().map(|w| cockpit::FactWait { id: w.id.clone(), kind: w.kind.clone(), on: w.on.clone(), reference: w.reference.clone(), since: w.created, overdue: w.expect_by <= now }).collect(),
@@ -3401,7 +3444,7 @@ impl Store {
             return false;
         }
         let pending = t.pending_report.take().and_then(|id| self.reports.iter().find(|r| r.id == id));
-        t.attention = t.attention.take().filter(|a| a.report.is_some()).or_else(|| pending.map(|r| report_mark(&r.kind, &r.text, r.created)));
+        t.attention = t.attention.take().filter(|a| a.report.is_some()).or_else(|| pending.map(|r| r.mark(r.created)));
         t.waiting_work = None;
         t.draft = false;
         t.draft_generation = None;
@@ -3719,12 +3762,12 @@ impl Store {
     fn raise_pending(&mut self, now: u64) {
         let pending: Vec<(String, String)> = self.sessions.iter().filter_map(|(id, t)| t.pending_report.clone().map(|r| (id.clone(), r))).collect();
         for (id, report) in pending {
-            let found = self.reports.iter().find(|r| r.id == report).map(|r| (r.kind.clone(), r.text.clone()));
+            let found = self.reports.iter().find(|r| r.id == report).map(|r| r.mark(now));
             let Some(t) = self.sessions.get_mut(&id) else { continue };
             match (&t.attention, found) {
                 (Some(a), Some(_)) if a.kind == "permission" && t.state != ENDED => continue,
                 (Some(a), _) if a.report.is_some() => {}
-                (_, Some((kind, text))) if t.state != ENDED => t.attention = Some(report_mark(&kind, &text, now)),
+                (_, Some(mark)) if t.state != ENDED => t.attention = Some(mark),
                 _ => {}
             }
             t.pending_report = None;
@@ -4230,7 +4273,7 @@ impl Store {
             executors: Vec::new(),
             approved: None,
             tool_use: tool_use.map(str::to_string),
-            mode_now: None,
+            ..Report::default()
         };
         self.reports.retain(|r| !(r.kind == "plan" && r.session == session));
         self.reports.push(report);
@@ -4377,6 +4420,10 @@ impl Store {
     /// session already waits on a prompt. A `status` report is recorded only:
     /// it marks nothing, and Reports shows the session's latest one.
     fn report(&mut self, session: &str, kind: &str, text: &str) -> Result<Report, String> {
+        self.report_as(session, kind, text, Repeated::default())
+    }
+
+    fn report_as(&mut self, session: &str, kind: &str, text: &str, asked: Repeated) -> Result<Report, String> {
         let now = now_ms();
         let status = kind == "status";
         // Counted apart, so that a status never takes the room of a needs_human
@@ -4401,8 +4448,10 @@ impl Store {
             supervisor: tracked.supervisor.clone(),
             executors,
             approved: None,
-            tool_use: None,
-            mode_now: None,
+            first: asked.first,
+            repeats: asked.repeats,
+            answer_from: asked.answer_from,
+            ..Report::default()
         };
         if tracked.unit_run.is_some() {
             tracked.unit_handoff = (kind == "done").then(|| report.id.clone());
@@ -4416,7 +4465,7 @@ impl Store {
                 // the report is open at once, and its mark is raised when the prompt goes
                 tracked.pending_report = Some(report.id.clone());
             } else {
-                tracked.attention = Some(report_mark(kind, text, now));
+                tracked.attention = Some(report.mark(now));
                 tracked.pending_report = None;
             }
         }
@@ -4815,6 +4864,69 @@ impl Store {
         }
         let kind = tracked.attention.as_ref()?.report.as_deref()?;
         self.reports.iter().rev().find(|r| r.session == session && r.kind == kind)
+    }
+
+    /// What `replaces` names (MCR-702): the caller's own open plain question,
+    /// or none when it is the report of its open need `need`, which is asked
+    /// again under its id. One refusal for all else, so that it tells nothing
+    /// of another session's reports; and a refusal, not a new item: the caller
+    /// would take the two for one.
+    fn replaced(&self, who: &cockpit::Who, report: &str, need: Option<&str>) -> Result<Option<Report>, String> {
+        let open = self.open_report(who.id).filter(|r| r.id == report && r.kind == "needs_human");
+        match (self.cockpit.need_for(who, report, open.is_some()), need) {
+            (Some(n), Some(id)) if n.id == id => Ok(None),
+            (Some(n), _) => Err(format!("Refused: replaces names the report of an open need of yours. Ask it again under its own need.id {:?}, or close it first (report kind closed).", n.id)),
+            (None, Some(id)) if open.is_some() && self.cockpit.has_need(who, id) => Err("Refused: replaces and need.id name two open questions of yours. Ask one of them again, and close the need if it is no longer asked.".into()),
+            (None, _) => open.cloned().map(Some).ok_or_else(|| {
+                "Refused: replaces names no open needs_human report of yours: it was answered or closed, or never was one. Nothing was recorded. If the question still stands, report it again without replaces.".into()
+            }),
+        }
+    }
+
+    /// The caller's question, plain or with a need, recorded all or not at
+    /// all: a refusal on the way leaves the store as it was (MCR-124).
+    fn ask_operator(&mut self, who: &cockpit::Who, said: &str, need: Option<&Value>, replaces: Option<&str>, answer_from: &str, now: u64) -> Result<Question, String> {
+        let id = need.map(|n| n["id"].as_str().unwrap_or(""));
+        let plain = replaces.map(|r| self.replaced(who, r, id)).transpose()?.flatten();
+        // A session has one mark: the plain question that this one takes it from
+        let left = self.open_report(who.id).filter(|r| replaces.is_none() && r.kind == "needs_human" && !self.cockpit.asked_with(&r.id)).map(|r| r.id.clone());
+        let mut asked = Repeated { answer_from: answer_from.into(), ..Repeated::default() };
+        if let Some(p) = &plain {
+            (asked.first, asked.repeats) = (Some(p.first.unwrap_or(p.created)), p.repeats.saturating_add(1));
+        }
+        let was = plain.as_ref().map(|p| cockpit::Need::plain(&p.text, &p.answer_from));
+        let (Some(need), Some(id)) = (need, id) else {
+            let quiet = was.is_some_and(|w| w.same_question(&cockpit::Need::plain(said, answer_from)));
+            let report = self.report_as(who.id, "needs_human", said, asked)?;
+            return Ok(Question { report, quiet, hint: left.map(|r| left_hint(&r)) });
+        };
+        let mut facts = self.cockpit_facts(now);
+        facts.root = who.root.then(|| who.id.to_string());
+        let mut next = self.cockpit.clone();
+        let (before, waited) = (next.need(who, id).cloned(), next.waits(who, id, &facts));
+        next.declare_for(who, &facts, need, said, answer_from, now)?;
+        if let (Some(since), repeats) = (asked.first, asked.repeats) {
+            next.carry(who, id, since, repeats);
+        }
+        let asks = next.need(who, id).cloned().unwrap_or_default();
+        let same = before.is_some_and(|b| b.same_question(&asks));
+        // An answer placed and not sent names the need, not its words: they stay as the operator read them
+        let placed = |t: &Tracked| t.draft && t.placed.as_ref().and_then(|p| p.answers.as_ref()).is_some_and(|a| a.part == who.key() && a.id == id);
+        if !same && self.sessions.values().any(placed) {
+            return Err(format!("Refused: the operator has an answer to need.id {id:?} unsent in an input box, and this asks something else. Wait until it is sent or gone, or ask under a new need.id and close this one."));
+        }
+        if asks.repeats > 0 {
+            (asked.first, asked.repeats) = (Some(asks.since), asks.repeats);
+        }
+        let quiet = was.map_or(same && waited, |w| w.same_question(&asks));
+        let hint = next.same_refs(who, id).filter(|_| asks.repeats == 0).map(|n| {
+            let report = n.cause.first().and_then(|c| c.strip_prefix("report:")).unwrap_or("");
+            format!("Your need {:?} (report {report}) is open with the same refs. If both ask the same, close one of them (report kind closed), and next time ask again under the same need.id, or name the report in replaces.", n.id)
+        });
+        let report = self.report_as(who.id, "needs_human", said, asked)?;
+        next.cite(who, id, &report.id);
+        self.cockpit = next;
+        Ok(Question { report, quiet, hint: hint.or(left.map(|r| left_hint(&r))) })
     }
 
     fn list_messages(&self, args: &Value, now: u64) -> Result<Value, String> {
@@ -5689,6 +5801,18 @@ impl Blocked {
     }
 }
 
+/// A question as `ask_operator` recorded it.
+struct Question {
+    report: Report,
+    /// The operator has this question already: it does not notify them again
+    quiet: bool,
+    hint: Option<String>,
+}
+
+fn left_hint(report: &str) -> String {
+    format!("Your report {report} was still open, and a session has one open question without a need: this one took its place. If it asks the same, next time name the earlier report in replaces. If both need an answer, ask each with a need of its own.")
+}
+
 /// The mark a `needs_human` or `done` report puts on its session.
 fn report_mark(kind: &str, text: &str, now: u64) -> Attention {
     let (shown, prefix) = if kind == "needs_human" { ("assessment", "Needs you") } else { ("notification", "Done") };
@@ -5786,11 +5910,22 @@ fn answered(tracked: &mut Tracked, now: u64) {
 /// The line a cockpit click placed, as a refusal names it (MCR-154): only
 /// what the service knows of its own, the kind of click and when. No text
 /// and no id an agent wrote.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Placed {
     /// "the decision line", "the Ask more line" or "the line"
     what: &'static str,
     at: u64,
+    /// The line answers this need: its question does not change while the
+    /// line stands (MCR-702). Never told
+    answers: Option<Answers>,
+}
+
+/// The need a click answered, and the asking of it (`Need::updated`) the click named.
+#[derive(Clone, Debug, PartialEq)]
+struct Answers {
+    part: String,
+    id: String,
+    updated: u64,
 }
 
 impl Placed {
@@ -5801,7 +5936,7 @@ impl Placed {
             cockpit::Act::Ask => "the Ask more line",
             _ => "the line",
         };
-        Placed { what, at }
+        Placed { what, at, answers: None }
     }
 
     /// "the decision line an earlier click placed there 3 minutes ago"
@@ -9644,11 +9779,13 @@ impl Harness {
     /// request is text that is typed, opened or copied: that comes from the
     /// stored action, checked again here. `root` is the Supervisor session.
     fn cockpit_act(&self, root: Option<String>, by: &str, id: &str, updated: u64, act: cockpit::Act) -> Result<Value, String> {
-        let deed = {
+        let (deed, answers) = {
             let store = lock(&self.store);
             let mut facts = store.cockpit_facts(now_ms());
             facts.root = root;
-            store.cockpit.act(by, id, updated, act, &facts)?
+            let deed = store.cockpit.act(by, id, updated, act, &facts)?;
+            let need = matches!(act, cockpit::Act::Place | cockpit::Act::Choose(_)) && store.cockpit.asking(by, id) == Some(updated);
+            (deed, need.then(|| Answers { part: by.into(), id: id.into(), updated }))
         };
         match deed {
             // The person's Jira sites, read with the store unlocked (MCR-25)
@@ -9656,7 +9793,7 @@ impl Harness {
             cockpit::Deed::Copy(text) => Ok(json!({ "copy": text })),
             cockpit::Deed::Type { session, text } => {
                 // Named after the action resolved: nothing of the request is taken before (review 17271)
-                self.place(&session, &text, Placed::of(act, now_ms()))?;
+                self.place(&session, &text, Placed { answers, ..Placed::of(act, now_ms()) })?;
                 Ok(json!({ "placed": session }))
             }
         }
@@ -9816,6 +9953,10 @@ impl Harness {
             if let Some(why) = why {
                 return Err(why);
             }
+            // The click named one asking; the question may have changed while the screen was read (MCR-702)
+            if placed.answers.as_ref().is_some_and(|a| s.cockpit.asking(&a.part, &a.id) != Some(a.updated)) {
+                return Err(Cow::Borrowed("that need was asked again or closed a moment ago; nothing was placed. Look at it again"));
+            }
             let t = s.sessions.get_mut(session).ok_or(Cow::Borrowed("that session has ended or is gone"))?;
             if unchanged {
                 // The count's hold ends as `check_drafts` ends it; the placed line holds from here
@@ -9825,7 +9966,7 @@ impl Harness {
             }
             (t.draft, t.typed, t.held_told) = (true, now_ms(), false);
             t.draft_generation = None;
-            t.placed = Some(placed);
+            t.placed = Some(placed.clone());
             Ok((t.typed, lock(&self.draft_words).get(session).copied()))
         });
         let (set, word) = match held {
@@ -11243,9 +11384,20 @@ impl Harness {
                 if need.is_some() && kind == "status" {
                     return Err("need goes with kind needs_human (an object: what you ask), done or closed (the id of your need)".into());
                 }
+                let replaces = match args.get("replaces").filter(|v| !v.is_null()) {
+                    Some(_) if kind != "needs_human" => return Err("replaces goes with kind needs_human".into()),
+                    Some(r) => Some(r.as_str().ok_or("replaces is the id of your open needs_human report that this one repeats or changes")?.trim()),
+                    None => None,
+                };
+                let answer_from = match args.get("answerFrom").filter(|v| !v.is_null()) {
+                    Some(_) if kind != "needs_human" => return Err("answerFrom goes with kind needs_human".into()),
+                    Some(w) if w == "someone_else" => "someone_else",
+                    Some(w) if w != "operator" => return Err("answerFrom is operator (the default) or someone_else".into()),
+                    _ => "",
+                };
                 // A status lists the executors that run: learn first of exits the service
                 // did not hear of. A need asks who the caller is: the runner says who is the Supervisor
-                let root = if need.is_some() || kind == "closed" {
+                let root = if need.is_some() || replaces.is_some() || kind == "closed" {
                     let sessions = self.sessions()?;
                     sessions.iter().any(|s| s["id"] == me && s["meta"]["role"] == "supervisor")
                 } else {
@@ -11280,19 +11432,15 @@ impl Harness {
                 // The need is checked before the report is recorded, and both are
                 // written together: a refused need records no report (MCR-124)
                 let mode = if kind == "done" { self.mode_at_report(me) } else { None };
-                let report = self.update(|s| {
-                    let facts = s.cockpit_facts(now);
-                    let mut next = s.cockpit.clone();
-                    let mut report = match (kind, need, need_id.as_deref()) {
-                        ("needs_human", Some(n), Some(id)) => {
-                            next.declare(&who, &facts, n, &said, now)?;
-                            let report = s.report(me, kind, &said)?;
-                            next.cite(&who, id, &report.id);
-                            s.cockpit = next;
-                            Ok(report)
-                        }
+                let Question { report, quiet, hint } = self.update(|s| {
+                    if kind == "needs_human" {
+                        return s.ask_operator(&who, &said, need, replaces, answer_from, now);
+                    }
+                    let mut report = match need_id.as_deref() {
                         // Closed first: a refused close records no report (Store::update has no rollback)
-                        ("done", _, Some(id)) => {
+                        Some(id) => {
+                            let facts = s.cockpit_facts(now);
+                            let mut next = s.cockpit.clone();
                             if !next.has_need(&who, id) {
                                 return Err("Refused: need names no open need of yours".to_string());
                             }
@@ -11304,13 +11452,15 @@ impl Harness {
                             s.cockpit = next;
                             Ok(report)
                         }
-                        _ => s.report(me, kind, &said),
+                        None => s.report(me, kind, &said),
                     }?;
                     report.mode_now = mode.clone();
                     if let Some(kept) = s.reports.iter_mut().find(|r| r.id == report.id) {
                         kept.mode_now = mode.clone();
                     }
-                    Ok::<Report, String>(report)
+                    // A status waits in the inbox for the supervisor's next read: marked as told, so
+                    // that neither this call nor its next idle moment types a notice and costs it a turn
+                    Ok(Question { report, quiet: kind == "status", hint: None })
                 })?;
                 // Its supervisor reads it too (MCR-41); the operator's mark is unchanged
                 // Bound first: a guard in the `if let` would be held while `update` locks again
@@ -11319,13 +11469,11 @@ impl Harness {
                 if let Some(up) = above {
                     let asked = need_id.as_deref().map(|id| format!(" (cockpit need {id})")).unwrap_or_default();
                     let what = match kind {
+                        "needs_human" if quiet => format!("asks the operator the same again{asked} (the operator was not notified again, and you were not woken for it)"),
                         "needs_human" => format!("reports that it needs the operator{asked}"),
                         "status" => "reports where it stands (a status report: the operator was not notified, and you were not woken for it)".to_string(),
                         _ => format!("reports a piece of work done{asked}{}", self.mode_note(me, mode.as_ref())),
                     };
-                    // A status waits in the inbox for the supervisor's next read: marked as told, so
-                    // that neither this call nor its next idle moment types a notice and costs it a turn
-                    let quiet = kind == "status";
                     self.update(|s| {
                         s.post(Message { from: me.into(), to: up.clone(), text: format!("Your executor {what}:\n{said}"), notified: quiet, hand_in: (kind == "done").then(|| report.id.clone()), ..Message::default() });
                     });
@@ -11345,12 +11493,22 @@ impl Harness {
                     } else {
                         (format!("Agent MCR: {} finished a piece of work", report.name), "Recorded and shown to the operator. The mark stays until they look at your session.")
                     };
-                    notify_user(&title, &said, Some(&report.session));
+                    if !quiet {
+                        notify_user(&title, &said, Some(&report.session));
+                    }
                     let mut out = match need_id {
                         Some(id) if kind == "needs_human" => json!({ "report": report.id, "kind": kind, "need": id, "note": "Recorded and shown to the operator in the cockpit, with its choices. A choice they click is placed unsent in the input box of the session that acts (actor, or you) as \"Decision <part>/<id>: <choice>\" or \"Go <part>/<id>: <choice>\", and they press Enter there; an owner word they type themselves. End your turn. When it is answered or no longer true, close it: report kind closed." }),
                         Some(id) => json!({ "report": report.id, "kind": kind, "need": id, "closed": "done", "note": note }),
                         None => json!({ "report": report.id, "kind": kind, "note": note }),
                     };
+                    if report.repeats > 0 {
+                        out["repeats"] = json!(report.repeats);
+                        let told = if quiet { "The operator has this question already and was not notified again." } else { "The operator was notified of it." };
+                        out["note"] = json!(format!("It replaces your open question, which kept its place and its first time. {told} {}", out["note"].as_str().unwrap_or("")));
+                    }
+                    if let Some(hint) = hint {
+                        out["hint"] = json!(hint);
+                    }
                     // A hint, after the fact: the report stands as it was made (MCR-702)
                     if kind == "done" {
                         let store = lock(&self.store);
@@ -14265,6 +14423,8 @@ fn agent_tools() -> Value {
             "kind": {"type": "string", "enum": ["needs_human", "done", "status", "closed"]},
             "text": {"type": "string", "description": "needs_human: the question and the options, answerable in one line (with need: the question alone, one line of at most 200 characters). done: what is done, where it is, what was not verified. status: the whole picture now, complete without the previous one. closed: a short note on how the need ended (optional)"},
             "need": {"description": "needs_human: an object, the question as the operator answers it in the cockpit: {id, ask (decision | go | question | secret_step | live_check | external), options [{id, label (the exact short line you want back), recommended, risk (reversible | irreversible | spend, then with amount), amount, effect}] (decision: 2 to 6; go: exactly one; the others: none), word (an owner word the answer is: merge | push | build | release | spend | paid | none), exact (go only, word none, reversible: the label alone is placed, without the frame), actor (the session that acts on the answer: you or one below you; default you), where {session, url, command}, track, item (one of your cockpit tracks and items), blocks [item:<track>/<item> | need:<part>/<id>], cause [need:<part>/<id> | prompt:<session> | held:<session> | wait:<id> | report:<id>], refs [ticket keys or https links], urgency (now | today | whenever), checkBy (minutes: when you will confirm or change it at the latest), why, detail}. The same id again replaces it. done and closed: the id of your open need"},
+            "replaces": {"type": "string", "description": "needs_human: the id of your own needs_human report that is still open, when you ask the same again or change the question. The item keeps its place and its first time and counts the repeat; the operator is notified only of a changed question. A question asked with a need is asked again under the same need.id. Anything else is refused"},
+            "answerFrom": {"type": "string", "enum": ["operator", "someone_else"], "description": "needs_human: who has the answer. someone_else: the operator has to get it from another person, such as a review or an approval outside. Default operator"},
             "outcome": {"type": "string", "enum": ["answered", "done", "obsolete", "withdrawn"], "description": "closed: how the need ended"},
             "chosen": {"type": "string", "description": "closed: the id of the choice the operator gave, if any"},
         }), &["kind"], false),
@@ -20654,6 +20814,281 @@ mod tests {
         (dir, server, h)
     }
 
+    /// `report` by `from`, with the ten-minute limit out of the way.
+    fn report_by(h: &Harness, from: &str, args: Value) -> Result<Value, String> {
+        h.update(|s| s.reports.iter_mut().for_each(|r| r.created = r.created.min(1_000_000)));
+        h.agent_tool(from, "report", &args)
+    }
+
+    /// The rows the operator has, by id.
+    fn needed(h: &Harness) -> BTreeMap<String, Value> {
+        let view = h.tool("cockpit_read", &json!({"view": "needs"})).unwrap();
+        view["needs"].as_array().unwrap().iter().map(|n| (n["id"].as_str().unwrap().to_string(), n.clone())).collect()
+    }
+
+    /// What must not change when a report is refused: the reports, the needs, the marks and the messages.
+    fn on_record(h: &Harness) -> (usize, Value, Vec<Option<Attention>>, usize) {
+        let s = lock(&h.store);
+        (s.reports.len(), json!(s.cockpit), s.sessions.values().map(|t| t.attention.clone()).collect(), s.messages.len())
+    }
+
+    /// MCR-702, design section 6: a plain report that repeats an open one
+    /// is the same item: its place, its first time, one more on its count.
+    #[test]
+    fn a_report_replaces_the_callers_own_open_one_and_counts_its_repeats() {
+        let (dir, server, h) = peers(&["a", "b"]);
+        h.update(|s| s.bind("b", Some("a")).unwrap());
+        banners();
+        let first = report_by(&h, "b", json!({"kind": "needs_human", "text": "Which key?"})).unwrap();
+        assert!(first.get("hint").is_none() && first.get("repeats").is_none(), "{first}");
+        let r1 = first["report"].as_str().unwrap().to_string();
+        let row = needed(&h)[&format!("report:{r1}")].clone();
+        assert!(row.get("repeats").is_none(), "{row}");
+        assert_eq!(banners().len(), 1);
+        h.update(|s| s.reports[0].created = 1_000);
+        // The same question again: the operator has it already
+        let again = report_by(&h, "b", json!({"kind": "needs_human", "text": "Which key?", "replaces": r1})).unwrap();
+        let r2 = again["report"].as_str().unwrap().to_string();
+        assert_eq!((&again["repeats"], again["note"].as_str().unwrap().contains("not notified again")), (&json!(1), true));
+        assert!(again.get("hint").is_none(), "{again}");
+        assert!(banners().is_empty());
+        let rows = needed(&h);
+        assert_eq!((rows.len(), &rows[&format!("report:{r2}")]["since"], &rows[&format!("report:{r2}")]["repeats"]), (1, &json!(1_000), &json!(1)));
+        {
+            let s = lock(&h.store);
+            let mark = json!(s.sessions["b"].attention);
+            // The mark's own time is the stamp a click on it names, so it is the newer one
+            assert_eq!((&mark["first"], &mark["repeats"], mark["since"].as_u64().unwrap() > 1_000), (&json!(1_000), &json!(1), true));
+            // Its supervisor reads it, and is not woken for it
+            let last = s.messages.values().max_by_key(|m| m.created).unwrap();
+            assert!(last.to == "a" && last.text.contains("Which key?") && last.notified, "{last:?}");
+        }
+        // A changed question is the same item, and the operator is told
+        let changed = report_by(&h, "b", json!({"kind": "needs_human", "text": "Which key, and whose?", "replaces": r2})).unwrap();
+        let r3 = changed["report"].as_str().unwrap().to_string();
+        assert_eq!(banners().len(), 1);
+        let rows = needed(&h);
+        assert_eq!((rows.len(), &rows[&format!("report:{r3}")]["since"], &rows[&format!("report:{r3}")]["repeats"]), (1, &json!(1_000), &json!(2)));
+        // At a prompt it is as open, and its mark comes back as the same item
+        h.update(|s| s.sessions.get_mut("b").unwrap().attention = Some(Attention { kind: "permission".into(), text: "Bash?".into(), since: 5, ..Attention::default() }));
+        h.update(|s| s.sessions.get_mut("b").unwrap().pending_report = Some(r3.clone()));
+        let r4 = report_by(&h, "b", json!({"kind": "needs_human", "text": "Which key, and whose?", "replaces": r3})).unwrap()["report"].as_str().unwrap().to_string();
+        assert_eq!(needed(&h)[&format!("report:{r4}")]["repeats"], 3);
+        h.update(|s| drop_prompt(s.sessions.get_mut("b").unwrap(), None));
+        let mark = json!(lock(&h.store).sessions["b"].attention);
+        assert_eq!((&mark["first"], &mark["repeats"]), (&json!(1_000), &json!(3)));
+        // Its choices come later: the need takes the item over
+        banners();
+        let asked = report_by(&h, "b", json!({"kind": "needs_human", "text": "Which key?", "replaces": r4, "need": {"id": "k", "ask": "question"}})).unwrap();
+        assert_eq!((&asked["repeats"], banners().len()), (&json!(4), 1));
+        let rows = needed(&h);
+        assert_eq!((rows.len(), &rows["k"]["since"], &rows["k"]["repeats"]), (1, &json!(1_000), &json!(4)));
+        stop_two_peers(dir, server);
+    }
+
+    /// MCR-702: `need.id` again is a repeat as `replaces` is, and both together say no more than one of them.
+    #[test]
+    fn a_need_asked_again_counts_as_a_replaced_report_does() {
+        let (dir, server, h) = peers(&["a", "b"]);
+        h.update(|s| s.bind("b", Some("a")).unwrap());
+        banners();
+        let ask = |text: &str, more: Value| {
+            let mut need = json!({"id": "q", "ask": "decision", "options": [{"id": "m", "label": "Use main", "risk": "reversible"}, {"id": "b", "label": "Use a branch", "risk": "reversible"}]});
+            let mut args = json!({"kind": "needs_human", "text": text});
+            for (k, v) in more.as_object().unwrap() {
+                match k.as_str() {
+                    "replaces" => args[k] = v.clone(),
+                    _ => need[k] = v.clone(),
+                }
+            }
+            args["need"] = need;
+            report_by(&h, "b", args)
+        };
+        let r1 = ask("Which?", json!({})).unwrap()["report"].as_str().unwrap().to_string();
+        assert_eq!(banners().len(), 1);
+        h.update(|s| s.cockpit.parts.get_mut("b").unwrap().needs[0].since = 1_000);
+        // How urgent it is and what it holds up are not the question
+        let again = ask("Which?", json!({"urgency": "now", "checkBy": 30})).unwrap();
+        assert_eq!((&again["repeats"], banners().len()), (&json!(1), 0));
+        let row = needed(&h)["q"].clone();
+        assert_eq!((&row["since"], &row["repeats"], &row["urgency"]), (&json!(1_000), &json!(1), &json!("now")));
+        assert_eq!(&json!(lock(&h.store).sessions["b"].attention)["first"], &json!(1_000));
+        // The action form a panel reads says the same
+        let all = h.tool("cockpit_read", &json!({})).unwrap();
+        assert_eq!(all["actions"].as_array().unwrap().iter().find(|a| a["id"] == "q").unwrap()["repeats"], 1);
+        // Named by its latest report as well: one repeat, not two
+        let r2 = again["report"].as_str().unwrap().to_string();
+        assert!(ask("Which?", json!({"replaces": r1})).unwrap_err().starts_with("Refused: replaces"), "an earlier report of it");
+        assert_eq!(ask("Which?", json!({"replaces": r2})).unwrap()["repeats"], 2);
+        // Other choices are another question
+        assert!(banners().is_empty());
+        let other = json!([{"id": "m", "label": "Use main", "risk": "reversible"}, {"id": "b", "label": "Drop it", "risk": "reversible"}]);
+        assert_eq!((ask("Which?", json!({"options": other})).unwrap()["repeats"].clone(), banners().len()), (json!(3), 1));
+        // The operator typed there since: whether that was the answer only the asker knows, so asking again tells them
+        h.update(|s| s.sessions.get_mut("b").unwrap().operator_sent = now_ms() + 60_000);
+        assert_eq!((ask("Which?", json!({"options": other})).unwrap()["repeats"].clone(), banners().len()), (json!(4), 1));
+        // Closed and asked again: a new item
+        h.agent_tool("b", "report", &json!({"kind": "closed", "need": "q", "outcome": "answered"})).unwrap();
+        assert!(ask("Which?", json!({})).unwrap().get("repeats").is_none());
+        assert!(needed(&h)["q"]["since"].as_u64().unwrap() > 1_000);
+        stop_two_peers(dir, server);
+    }
+
+    /// MCR-702: whatever `replaces` cannot replace is refused in the same
+    /// words, which tell nothing of another session's reports, and nothing is recorded.
+    #[test]
+    fn replaces_is_refused_for_anything_but_the_callers_open_question() {
+        let (dir, server, h) = peers(&["a", "b"]);
+        let theirs = report_by(&h, "a", json!({"kind": "needs_human", "text": "Mine?"})).unwrap()["report"].as_str().unwrap().to_string();
+        let mine = |args: Value| report_by(&h, "b", args).unwrap()["report"].as_str().unwrap().to_string();
+        let status = mine(json!({"kind": "status", "text": "fine"}));
+        let done = mine(json!({"kind": "done", "text": "built"}));
+        let answered = mine(json!({"kind": "needs_human", "text": "Which?"}));
+        h.update(|s| {
+            apply_hook(s, "b", "UserPromptSubmit", &json!({}));
+        });
+        let closed = mine(json!({"kind": "needs_human", "text": "Which way?", "need": {"id": "c", "ask": "question"}}));
+        h.agent_tool("b", "report", &json!({"kind": "closed", "need": "c", "outcome": "answered"})).unwrap();
+        let before = on_record(&h);
+        let mut said = BTreeSet::new();
+        for id in ["r000000000", "not an id", &theirs, &status, &done, &answered, &closed] {
+            let e = report_by(&h, "b", json!({"kind": "needs_human", "text": "Which?", "replaces": id})).unwrap_err();
+            assert!(!e.contains(id), "{e}");
+            said.insert(e);
+            assert!(report_by(&h, "b", json!({"kind": "needs_human", "text": "Which?", "replaces": id, "need": {"id": "n", "ask": "question"}})).is_err(), "{id}");
+        }
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said.first().unwrap().starts_with("Refused: replaces") && said.first().unwrap().contains("without replaces"));
+        assert_eq!(on_record(&h), before);
+        // Not a word, and not with another kind
+        assert!(report_by(&h, "b", json!({"kind": "needs_human", "text": "Which?", "replaces": [theirs]})).unwrap_err().contains("replaces"));
+        for kind in ["done", "status", "closed"] {
+            assert!(report_by(&h, "b", json!({"kind": kind, "text": "x", "need": if kind == "closed" { json!("c") } else { Value::Null }, "replaces": theirs, "outcome": "done"})).unwrap_err().contains("replaces goes with kind needs_human"), "{kind}");
+        }
+        assert_eq!(on_record(&h), before);
+        // A need's report is replaced by that need, and by nothing else
+        let r = mine(json!({"kind": "needs_human", "text": "Which way?", "need": {"id": "q", "ask": "question"}}));
+        let before = on_record(&h);
+        for args in [json!({"kind": "needs_human", "text": "Which way?", "replaces": r}), json!({"kind": "needs_human", "text": "Which way?", "replaces": r, "need": {"id": "other", "ask": "question"}})] {
+            let e = report_by(&h, "b", args).unwrap_err();
+            assert!(e.starts_with("Refused: replaces") && e.contains("need.id \"q\""), "{e}");
+        }
+        assert_eq!(on_record(&h), before);
+        // A plain report cannot be put on top of another need that is open
+        let plain = mine(json!({"kind": "needs_human", "text": "And the port?"}));
+        let e = report_by(&h, "b", json!({"kind": "needs_human", "text": "Which way?", "replaces": plain, "need": {"id": "q", "ask": "question"}})).unwrap_err();
+        assert!(e.contains("two open questions"), "{e}");
+        stop_two_peers(dir, server);
+    }
+
+    /// MCR-702: a second open question on the same references is accepted; the answer names the first.
+    #[test]
+    fn a_second_open_need_with_the_same_refs_is_accepted_with_a_hint() {
+        let (dir, server, h) = peers(&["a", "b"]);
+        let ask = |from: &str, id: &str, refs: Value| report_by(&h, from, json!({"kind": "needs_human", "text": format!("About {id}?"), "need": {"id": id, "ask": "question", "refs": refs}})).unwrap();
+        let first = ask("b", "one", json!(["MCR-1", "MCR-2"]));
+        assert!(first.get("hint").is_none(), "{first}");
+        let r1 = first["report"].as_str().unwrap();
+        let hint = ask("b", "two", json!(["MCR-2", "MCR-1"]))["hint"].as_str().unwrap().to_string();
+        assert!(hint.contains(r1) && hint.contains("\"one\""), "{hint}");
+        assert_eq!(needed(&h).len(), 2);
+        for (from, id, refs) in [("b", "three", json!(["MCR-1"])), ("b", "four", json!([])), ("b", "five", json!([])), ("a", "six", json!(["MCR-1", "MCR-2"]))] {
+            assert!(ask(from, id, refs).get("hint").is_none(), "{id}");
+        }
+        // Asked again by its id, or closed: no second one to speak of
+        assert!(ask("b", "two", json!(["MCR-1", "MCR-2"])).get("hint").is_none());
+        for id in ["one", "two"] {
+            h.agent_tool("b", "report", &json!({"kind": "closed", "need": id, "outcome": "done"})).unwrap();
+        }
+        assert!(ask("b", "seven", json!(["MCR-1", "MCR-2"])).get("hint").is_none());
+        // A session has one mark: a plain question that takes it from another plain one says so
+        let plain = report_by(&h, "a", json!({"kind": "needs_human", "text": "Which key?"})).unwrap();
+        assert!(plain.get("hint").is_none(), "a need's own report stays with its need: {plain}");
+        let second = report_by(&h, "a", json!({"kind": "needs_human", "text": "Which host?"})).unwrap();
+        assert!(second["hint"].as_str().unwrap().contains(plain["report"].as_str().unwrap()), "{second}");
+        // So does a need that takes it
+        let third = ask("a", "eight", json!([]));
+        assert!(third["hint"].as_str().unwrap().contains(second["report"].as_str().unwrap()), "{third}");
+        stop_two_peers(dir, server);
+    }
+
+    /// MCR-702: an answer the operator has in an input box, placed and not
+    /// sent, is never one to a question that changed under it.
+    #[test]
+    fn a_question_does_not_change_under_an_answer_placed_for_it() {
+        let (dir, server, h) = peers(&["a", "b"]);
+        *lock(&h.typed) = Some(Vec::new());
+        h.update(|s| s.sessions.values_mut().for_each(|t| (t.state, t.hooked, t.precise) = ("idle".into(), true, true)));
+        lock(&h.shown).insert("b".into(), claude_idle_screen());
+        let ask = |id: &str, label: &str| report_by(&h, "b", json!({"kind": "needs_human", "text": "Which?", "need": {"id": id, "ask": "decision", "options": [{"id": "x", "label": label, "risk": "reversible"}, {"id": "y", "label": "Neither", "risk": "reversible"}]}}));
+        let stamp = |id: &str| lock(&h.store).cockpit.parts["b"].needs.iter().find(|n| n.id == id).unwrap().updated;
+        ask("q", "Keep it").unwrap();
+        let old = stamp("q");
+        h.cockpit_act(None, "b", "q", old, cockpit::Act::Choose(0)).unwrap();
+        // The same question again keeps the line's meaning
+        ask("q", "Keep it").unwrap();
+        assert!(stamp("q") > old, "a click names one asking, also within a millisecond");
+        let before = on_record(&h);
+        let e = ask("q", "Drop it").unwrap_err();
+        assert!(e.starts_with("Refused: ") && e.contains("unsent") && e.contains("new need.id"), "{e}");
+        assert_eq!(on_record(&h), before);
+        // Nor by closing it first
+        h.agent_tool("b", "report", &json!({"kind": "closed", "need": "q", "outcome": "obsolete"})).unwrap();
+        assert!(ask("q", "Drop it").unwrap_err().contains("unsent"));
+        // Another id is another question, whose line names it
+        ask("q2", "Drop it").unwrap();
+        // The other way round, the question asked again while the click read the screen: nothing is placed
+        let at = stamp("q2");
+        let late = Placed { answers: Some(Answers { part: "b".into(), id: "q2".into(), updated: at - 1 }), ..Placed::of(cockpit::Act::Choose(0), now_ms()) };
+        lock(&h.shown).insert("a".into(), claude_idle_screen());
+        assert!(h.place("a", "Decision b/q2: Drop it", late).unwrap_err().contains("asked again or closed a moment ago"));
+        assert!(!lock(&h.store).sessions["a"].draft);
+        // Once the line is sent or gone the question may change, and an earlier click finds nothing
+        h.control(&json!({"op": "operator_input", "id": "b"})).unwrap();
+        ask("q", "Drop it").unwrap();
+        assert!(h.cockpit_act(None, "b", "q", old, cockpit::Act::Choose(0)).unwrap_err().contains("asked again"));
+        assert_eq!(lock(&h.typed).as_ref().unwrap().len(), 1);
+        stop_two_peers(dir, server);
+    }
+
+    /// MCR-702: who has the answer is one of two fixed words, kept with the
+    /// question in every form the operator reads it in; without it the answer is the operator's.
+    #[test]
+    fn a_report_says_who_has_the_answer_in_a_fixed_word() {
+        let (dir, server, h) = peers(&["a", "b"]);
+        let before = on_record(&h);
+        for (kind, word) in [("needs_human", json!("a colleague")), ("needs_human", json!(1)), ("done", json!("someone_else")), ("status", json!("operator"))] {
+            assert!(report_by(&h, "b", json!({"kind": kind, "text": "x", "answerFrom": word})).unwrap_err().contains("answerFrom"), "{kind} {word}");
+        }
+        assert!(report_by(&h, "b", json!({"kind": "needs_human", "text": "x", "need": {"id": "q", "ask": "question", "answerFrom": "someone_else"}})).unwrap_err().contains("answerFrom"));
+        assert_eq!(on_record(&h), before);
+        let r = report_by(&h, "b", json!({"kind": "needs_human", "text": "Ann's review?", "answerFrom": "someone_else"})).unwrap()["report"].as_str().unwrap().to_string();
+        assert_eq!(needed(&h)[&format!("report:{r}")]["answerFrom"], "someone_else");
+        assert_eq!(json!(lock(&h.store).sessions["b"].attention)["answerFrom"], "someone_else");
+        report_by(&h, "b", json!({"kind": "needs_human", "text": "Ann's review?", "replaces": r, "need": {"id": "q", "ask": "question"}, "answerFrom": "someone_else"})).unwrap();
+        assert_eq!(needed(&h)["q"]["answerFrom"], "someone_else");
+        let all = h.tool("cockpit_read", &json!({})).unwrap();
+        assert_eq!(all["actions"].as_array().unwrap().iter().find(|a| a["id"] == "q").unwrap()["answerFrom"], "someone_else");
+        // Asked again without it, the answer is the operator's: another question, so they are told
+        banners();
+        report_by(&h, "b", json!({"kind": "needs_human", "text": "Ann's review?", "need": {"id": "q", "ask": "question"}, "answerFrom": "operator"})).unwrap();
+        assert_eq!((needed(&h)["q"].get("answerFrom"), banners().len()), (None, 1));
+        stop_two_peers(dir, server);
+    }
+
+    /// MCR-702: a state file of before the count loads, and what was never repeated is written as before.
+    #[test]
+    fn a_report_a_mark_and_a_need_without_a_count_read_and_write_as_before() {
+        let old = json!({"id": "r1", "session": "a", "name": "A", "cwd": "/", "kind": "needs_human", "text": "Which?", "created": 5});
+        assert_eq!(json!(serde_json::from_value::<Report>(old.clone()).unwrap()), old);
+        let mark = json!(report_mark("needs_human", "Which?", 5));
+        assert_eq!(json!(serde_json::from_value::<Attention>(mark.clone()).unwrap()), mark);
+        let fields: Vec<&String> = mark.as_object().unwrap().keys().collect();
+        assert_eq!(fields, ["kind", "report", "since", "text"]);
+        let need = json!({"id": "q", "ask": "question", "text": "Which?", "where": {}, "since": 5, "updated": 5});
+        assert_eq!(json!(serde_json::from_value::<cockpit::Need>(need.clone()).unwrap()), need);
+    }
+
     /// Every stored message `minutes` older, as if that time had passed. A
     /// burst can stamp a few milliseconds ahead of the clock (`post`), so a
     /// test that leaves a window ages by a minute more.
@@ -26703,7 +27138,7 @@ Esc to cancel";
         let (asked, go) = runner.hold("write");
         let placed = std::thread::scope(|scope| {
             let go = go;
-            let placed = scope.spawn(|| h.place("p", "merge MCR-1", Placed { what: "the line", at: now_ms() }));
+            let placed = scope.spawn(|| h.place("p", "merge MCR-1", Placed::of(cockpit::Act::Place, now_ms())));
             asked.recv_timeout(crate::memory::tests::HEARD).unwrap();
             *runner.view.lock().unwrap() = Some((5, 0));
             go.send(()).unwrap();
@@ -26933,7 +27368,7 @@ Esc to cancel";
             *runner.view.lock().unwrap() = Some((4, quiet));
             runner.pending.store(pending, Ordering::SeqCst);
             *runner.fails.lock().unwrap() = fails;
-            assert!(h.place("p", "merge MCR-1", Placed { what: "the line", at: now_ms() }).unwrap_err().contains(click), "{why}");
+            assert!(h.place("p", "merge MCR-1", Placed::of(cockpit::Act::Place, now_ms())).unwrap_err().contains(click), "{why}");
             assert_eq!((h.submit("p", "x"), h.write_raw("p", "\r")), (Err(why.into()), Err(why.into())));
             // Given while a key is fresh: a task is refused by itself where the list fails
             *runner.fails.lock().unwrap() = "";
@@ -27006,7 +27441,7 @@ Esc to cancel";
             let (asked, go) = runner.hold("write");
             let placed = std::thread::scope(|scope| {
                 let go = go;
-                let placed = scope.spawn(|| h.place("p", "merge MCR-1", Placed { what: "the line", at: now_ms() }));
+                let placed = scope.spawn(|| h.place("p", "merge MCR-1", Placed::of(cockpit::Act::Place, now_ms())));
                 asked.recv_timeout(crate::memory::tests::HEARD).unwrap();
                 if told {
                     h.control(&json!({"op": "operator_draft", "id": "p", "draft": true})).unwrap();
