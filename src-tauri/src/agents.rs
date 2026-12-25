@@ -396,6 +396,21 @@ pub struct Launch<'a> {
     pub cwd: Option<&'a str>,
 }
 
+/// The codes of `willAsk` (docs/PERMISSION_PROMPTS_DESIGN.md, section 1). An
+/// answer carries these words only, never a reason, a path or a root
+pub const WILL_ASK: [&str; 4] = ["no_root", "trust", "operator_reviews", "sandbox_plain"];
+
+/// What `Launch::will_ask` needs to know besides the launch itself
+pub struct AskFacts<'a> {
+    pub os: &'a str,
+    /// A Unit's member
+    pub unit: bool,
+    /// Its role, ceiling and record would let it have automatic review
+    pub review_open: bool,
+    /// The harness could not record Claude's folder trust for it
+    pub trust_failed: bool,
+}
+
 impl<'a> Launch<'a> {
     /// The home of an endpoint launch, which every endpoint launch has
     fn endpoint_home(&self) -> Result<&str, String> {
@@ -685,9 +700,14 @@ impl Launch<'_> {
     /// already in place for the mode the operator chooses after the plan.
     /// Declared by `promotes_under_root` (MCR-407); the same as before
     pub fn claude_uses_auto(&self) -> bool {
+        self.auto_root.is_some() && self.root_promotes()
+    }
+
+    /// Its rung is one a root promotes to auto, whether or not it has a root
+    fn root_promotes(&self) -> bool {
         let surface = adapter(self.profile).envelope().surface;
         let rung = self.profile_mode().or(surface.bare_word()).and_then(|m| surface.rung(m));
-        self.auto_root.is_some() && rung.is_some_and(|r| surface.promotes_under_root.contains(&r))
+        rung.is_some_and(|r| surface.promotes_under_root.contains(&r))
     }
 
     /// A root gives this agent's sandbox Unix sockets (`UnderRoot::Sockets`)
@@ -760,6 +780,29 @@ impl Launch<'_> {
 
     fn profile_mode(&self) -> Option<&str> {
         self.agent.and_then(|p| p.permissions.mode.as_deref())
+    }
+
+    /// A root would open automatic review to this Codex session on `os`, as
+    /// far as is known without asking Codex
+    fn root_could_review(&self, known: &AskFacts) -> bool {
+        known.review_open && self.codex_could_auto_review() && self.codex_review_cwd_supported(known.os)
+    }
+
+    /// What is known to ask the operator in this session (MCR-703), as codes
+    /// of `WILL_ASK` in its order. Only from what the launch decided: this
+    /// asks no program and reads no file. Empty promises nothing
+    pub fn will_ask(&self, known: &AskFacts) -> Vec<&'static str> {
+        // A Unit's approval never brings a root, and the root Supervisor never has one
+        let may_have_root = !known.unit && !self.supervisor;
+        let no_root = self.auto_root.is_none()
+            && may_have_root
+            && (self.root_promotes() || self.codex_could_take_sockets(known.os) || self.root_could_review(known));
+        // Codex's approvals come to the operator, and a root is not what is missing for that
+        let operator_reviews = self.takes_sockets()
+            && !self.codex_uses_auto_review()
+            && !(self.auto_root.is_none() && may_have_root && self.root_could_review(known));
+        let holds = [no_root, known.trust_failed, operator_reviews, self.sockets_refused.is_some()];
+        WILL_ASK.into_iter().zip(holds).filter_map(|(code, holds)| holds.then_some(code)).collect()
     }
 
     pub fn effective_mode(&self, notes: &[String]) -> Option<String> {
@@ -4639,6 +4682,63 @@ mod tests {
         // The supervisor profile is for the root only, and the root takes no other
         check(&loaded.get("supervisor@claude-opus").unwrap().profile, "claude", false);
         check(&loaded.get("implementer@claude-opus").unwrap().profile, "claude", true);
+    }
+
+    /// MCR-703: each code present and absent, and every launch a root would
+    /// not change
+    #[test]
+    fn will_ask_names_only_what_the_launch_knows() {
+        let known = |os| AskFacts { os, unit: false, review_open: true, trust_failed: false };
+        let mac = known("macos");
+        let none: [&str; 0] = [];
+        let bare = |id: &str| crate::profiles::bare(id).unwrap().profile;
+        let with_mode = |id: &str, mode: &str| {
+            let mut p = bare(id);
+            p.permissions.mode = Some(mode.into());
+            p
+        };
+
+        // no_root: Claude's promoted rungs, planning first included
+        let claude = Launch { profile: "claude", ..Default::default() };
+        assert_eq!(claude.will_ask(&mac), ["no_root"]);
+        assert_eq!(Launch { plan_first: true, ..claude }.will_ask(&mac), ["no_root"]);
+        assert_eq!(Launch { auto_root: Some("~/work"), ..claude }.will_ask(&mac), none);
+        for mode in ["manual", "acceptEdits"] {
+            assert_eq!(Launch { agent: Some(&with_mode("claude", mode)), ..claude }.will_ask(&mac), ["no_root"], "{mode}");
+        }
+        // A root changes nothing for these
+        assert_eq!(Launch { agent: Some(&with_mode("claude", "plan")), ..claude }.will_ask(&mac), none);
+        assert_eq!(Launch { supervisor: true, ..claude }.will_ask(&mac), none);
+        assert_eq!(claude.will_ask(&AskFacts { unit: true, ..known("macos") }), none);
+        for a in adapters().filter(|a| !a.envelope().surface.uses_auto_root()) {
+            assert_eq!(Launch { profile: a.id(), ..Default::default() }.will_ask(&mac), none, "{}", a.id());
+        }
+
+        // trust: only where the harness failed to record it
+        assert_eq!(Launch { auto_root: Some("~/work"), ..claude }.will_ask(&AskFacts { trust_failed: true, ..known("macos") }), ["trust"]);
+
+        // Codex without a root: the root is what is missing, on each system
+        let codex = Launch { profile: "codex", cwd: Some("/work"), ..Default::default() };
+        for os in ["macos", "linux"] {
+            assert_eq!(codex.will_ask(&known(os)), ["no_root"], "{os}");
+        }
+        // Where the reviewer is closed to it whatever the root, it says that;
+        // on macOS a root would still give it sockets
+        let closed = |os| AskFacts { review_open: false, ..known(os) };
+        assert_eq!(codex.will_ask(&closed("macos")), ["no_root", "operator_reviews"]);
+        assert_eq!(codex.will_ask(&closed("linux")), ["operator_reviews"]);
+        assert_eq!(Launch { below_delivering_lead: true, ..codex }.will_ask(&known("linux")), ["operator_reviews"]);
+        assert_eq!(Launch { agent: Some(&with_mode("codex", "read-only")), ..codex }.will_ask(&mac), ["operator_reviews"]);
+        assert_eq!(Launch { supervisor: true, ..codex }.will_ask(&mac), ["operator_reviews"]);
+        assert_eq!(codex.will_ask(&AskFacts { unit: true, ..known("macos") }), ["operator_reviews"]);
+
+        // Under a root the launch's own checks decide
+        let rooted = Launch { auto_root: Some("~/work"), codex_socket_granted: true, codex_review: Some(Ok(())), ..codex };
+        assert_eq!(rooted.will_ask(&mac), none);
+        assert_eq!(Launch { codex_review: Some(Err("a reason")), ..rooted }.will_ask(&mac), ["operator_reviews"]);
+        let plain = Launch { codex_socket_granted: false, sockets_refused: Some("a reason"), network_off_checked: true, ..rooted };
+        assert_eq!(plain.will_ask(&mac), ["sandbox_plain"]);
+        assert_eq!(Launch { codex_review: Some(Err("a reason")), ..plain }.will_ask(&mac), ["operator_reviews", "sandbox_plain"]);
     }
 
     #[test]
