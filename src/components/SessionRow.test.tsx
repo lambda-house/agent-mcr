@@ -200,6 +200,19 @@ it('marks a session whose agent reports no limits, as its word and no need of th
   expect(badge()).toBeNull();
 });
 
+it('says that a shell keeps a handed-off unit member open, and not which (MCR-660)', async () => {
+  const kept = hosted({ keptByShell: true, shells: [{ pid: 7, command: 'secret-build --token', started: now }] });
+  const mark = () => [...host.querySelectorAll('.hs-can-end')].map(e => e.outerHTML).join('');
+  await act(async () => root.render(<HostedRow hosted={kept} label="build"/>));
+  expect(host.querySelector('.hs-can-end')!.textContent).toBe('Kept open by a shell');
+  expect(mark()).not.toContain('secret-build');
+  // At work again, or ended: nothing is said
+  await act(async () => root.render(<HostedRow hosted={{ ...kept, keptByShell: undefined }} label="build"/>));
+  expect(mark()).toBe('');
+  await act(async () => root.render(<HostedRow hosted={{ ...kept, exit: { code: 0, at: now } as Hosted['exit'] }} label="build"/>));
+  expect(mark()).toBe('');
+});
+
 it('shows that an executor can be ended beside its other marks, as no need of the person (MCR-702)', async () => {
   const idle = hosted({ canBeEnded: true, openTasks: 0 });
   idle.harness = { ...idle.harness!, state: 'idle', attention: { kind: 'notification', report: 'done', text: 'Built', since: now } } as Hosted['harness'];

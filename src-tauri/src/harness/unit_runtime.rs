@@ -3510,6 +3510,28 @@ mod tests {
         h.update(|s| s.sessions.get_mut(validator).unwrap().draft = false);
         h.close_units_with(runner::now_ms() + 6000, Vec::new);
         assert!(still_live()); // unavailable process table
+        // A shell below it keeps it, and its row says so and no more; working again, the mark goes (MCR-660)
+        h.update(|s| {
+            for r in s.reports.iter_mut().filter(|r| r.session == validator) {
+                r.created -= 10_000;
+            }
+            let t = s.sessions.get_mut(validator).unwrap();
+            t.turn_ended -= 10_000;
+            t.launched -= 10_000;
+            // Its launch's task still came before the report
+            s.tasks.values_mut().for_each(|task| task.created -= 10_000);
+        });
+        let process = |pid, parent, command: &str| super::super::Process { pid, parent, command: command.into(), ..Default::default() };
+        let table = vec![process(123456789, 1, "claude"), process(123456790, 123456789, "-zsh")];
+        *lock(&h.processes) = (Some(std::time::Instant::now() + std::time::Duration::from_secs(600)), Arc::new(table));
+        let kept = || h.session_rows(false).unwrap().into_iter().find(|row| row["id"] == validator).unwrap();
+        assert_eq!((&kept()["keptByShell"], &kept()["shells"]), (&json!(true), &json!([])));
+        h.close_units_with(runner::now_ms(), || panic!("sampled again for a shell already seen"));
+        assert!(still_live());
+        h.hook(validator, "UserPromptSubmit", &json!({}));
+        assert!(kept()["keptByShell"].is_null());
+        finish();
+        *lock(&h.processes) = (None, Arc::default());
         // Only an agent whose adapter allows it is closed (MCR-651)
         let agents: Vec<&str> = crate::agents::adapters().filter(|a| a.unit_cleanup()).map(|a| a.id()).collect();
         assert_eq!(agents, ["claude"]);
