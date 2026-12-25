@@ -28,6 +28,7 @@ mod secret_shape;
 mod changes;
 mod task_copy;
 mod harness;
+mod tracker;
 mod launch_gate;
 mod harness_perf;
 mod upgrade;

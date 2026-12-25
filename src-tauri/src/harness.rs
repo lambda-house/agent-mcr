@@ -40,6 +40,8 @@ pub(crate) mod unit_runtime;
 mod seq;
 #[path = "harness_prompts.rs"]
 mod prompts;
+#[path = "harness_tracks.rs"]
+mod tracks;
 #[cfg(test)]
 #[path = "harness_baseline.rs"]
 mod baseline;
@@ -2152,6 +2154,9 @@ pub struct Tracked {
     /// the numbering pass
     #[serde(skip)]
     tags: seq::Tags,
+    /// Its place in the session tracker (D20)
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "tracks::lenient_mark")]
+    track: Option<tracks::Mark>,
     /// A task or a notice was claimed for it, and its Enter is not written
     /// yet (MCR-339, `Store::claim`)
     #[serde(skip)]
@@ -2916,6 +2921,9 @@ struct Ended {
     conversations: Vec<String>,
     former_ids: Vec<String>,
     at: u64,
+    /// `Tracked.track` as it was
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "tracks::lenient_mark")]
+    track: Option<tracks::Mark>,
 }
 
 impl Tracked {
@@ -3081,6 +3089,12 @@ struct Store {
     /// This run's numbering: the reservation, the projection, the admitted waits
     #[serde(skip)]
     run: seq::Run,
+    /// What the session tracker was told of last (D20); none without a tracker
+    #[serde(skip)]
+    tracks: Option<BTreeMap<String, tracks::Place>>,
+    /// Sessions of the state file were not read in this run (MCR-99)
+    #[serde(skip)]
+    sessions_unread: bool,
 }
 
 /// A question's asker and asked peer, as `post` saw them (MCR-291).
@@ -3571,7 +3585,7 @@ impl Store {
     /// the oldest past `MAX_ENDED` and `ENDED_DAYS`
     fn remember_ended(&mut self, id: &str, now: u64) {
         let Some(t) = self.sessions.get(id) else { return };
-        let mut ended = Ended { unit_run: t.unit_run.clone(), cwd: t.cwd.clone(), conversations: t.conversations(), former_ids: t.former_ids.clone(), at: now, review_bar: self.review_bar(t), ..Ended::default() };
+        let mut ended = Ended { track: t.track.clone(), unit_run: t.unit_run.clone(), cwd: t.cwd.clone(), conversations: t.conversations(), former_ids: t.former_ids.clone(), at: now, review_bar: self.review_bar(t), ..Ended::default() };
         if !ended.conversations.is_empty() && registered(t) {
             ended.work = Some(SavedWork {
                 profile: t.profile.clone(), launched: t.launched, refs: t.refs.clone(),
@@ -7035,6 +7049,8 @@ pub struct Harness {
     frozen: bool,
     store: Mutex<Store>,
     changed: Condvar,
+    /// Set once the service has started (`Harness::track`)
+    tracker: std::sync::OnceLock<crate::tracker::Tracker>,
     connections: AtomicUsize,
     /// A runner restart of the person's is under way (MCR-251 S3)
     runner_restarting: std::sync::atomic::AtomicBool,
@@ -7396,6 +7412,8 @@ impl Harness {
             }
         }
         store.schema = STORE_SCHEMA;
+        // A list cut short may have named one
+        store.sessions_unread = found.as_ref().is_some_and(|(whole, lost, _)| *whole || lost.len() > NOTICE_ENTRIES || lost.iter().any(|l| l.starts_with("sessions")));
         let mut frozen = false;
         let noticed = found.is_some();
         if let Some((whole, lost, why)) = found {
@@ -7418,7 +7436,7 @@ impl Harness {
         // The run's part of the sign-in (MCR-427): made here, so that no
         // bridge thread waits for it at its first work call
         crate::work::identity(0);
-        let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] pauses: Mutex::new(BTreeMap::new()), #[cfg(test)] during_write: Mutex::new(None), #[cfg(test)] on_screen: Mutex::new(None), #[cfg(test)] after_ancestry: Mutex::new(None), #[cfg(test)] after_spawn: Mutex::new(None), #[cfg(test)] bind_step: Mutex::new(None), #[cfg(test)] bind_connect: Mutex::new(None), #[cfg(test)] folder_probe: Mutex::new(None), #[cfg(test)] resolve_probe: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] record_wait: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] review_check: Ok(()), #[cfg(test)] launch_os: None, outdated_told: Mutex::new(BTreeSet::new()), loop_told: Mutex::new(BTreeMap::new()), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), plugin_links: crate::plugin_links::PluginLinkManager::open(dir), observed: Default::default(), roles_known: crate::roles::known_vault(), screens: Mutex::new(BTreeMap::new()), look_tried: Mutex::new(BTreeMap::new()), own_text: Mutex::new(BTreeMap::new()), box_missing: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeMap::new()), rested: Mutex::new(BTreeMap::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), proof_marks: Mutex::new(BTreeMap::new()), #[cfg(test)] shown_stale: Mutex::new(BTreeSet::new()), #[cfg(test)] shown_mark: Mutex::new(BTreeMap::new()), #[cfg(test)] moved_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] timed_out_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), hints_looked: Mutex::new(0), contexts: crate::transcript_stats::Contexts::new(), perf: Perf::new() };
+        let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] pauses: Mutex::new(BTreeMap::new()), #[cfg(test)] during_write: Mutex::new(None), #[cfg(test)] on_screen: Mutex::new(None), #[cfg(test)] after_ancestry: Mutex::new(None), #[cfg(test)] after_spawn: Mutex::new(None), #[cfg(test)] bind_step: Mutex::new(None), #[cfg(test)] bind_connect: Mutex::new(None), #[cfg(test)] folder_probe: Mutex::new(None), #[cfg(test)] resolve_probe: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] record_wait: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] review_check: Ok(()), #[cfg(test)] launch_os: None, outdated_told: Mutex::new(BTreeSet::new()), loop_told: Mutex::new(BTreeMap::new()), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), plugin_links: crate::plugin_links::PluginLinkManager::open(dir), observed: Default::default(), roles_known: crate::roles::known_vault(), screens: Mutex::new(BTreeMap::new()), look_tried: Mutex::new(BTreeMap::new()), own_text: Mutex::new(BTreeMap::new()), box_missing: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeMap::new()), rested: Mutex::new(BTreeMap::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), proof_marks: Mutex::new(BTreeMap::new()), #[cfg(test)] shown_stale: Mutex::new(BTreeSet::new()), #[cfg(test)] shown_mark: Mutex::new(BTreeMap::new()), #[cfg(test)] moved_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] timed_out_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), hints_looked: Mutex::new(0), contexts: crate::transcript_stats::Contexts::new(), tracker: std::sync::OnceLock::new(), perf: Perf::new() };
         // What the first update is compared with (MCR-330): the store as read
         // and set up above, serialised as it would be written, so an update
         // that changes nothing after a start is no change. Before anything
@@ -7522,6 +7540,12 @@ impl Harness {
         store.number(&before);
         #[cfg(test)]
         store.check_numbers();
+        // After the numbers, which are the facts' evidence. Queued under the
+        // lock, so that the journal has them in the store's order (D20)
+        let facts = store.facts(now_ms());
+        if let Some(tracker) = self.tracker.get().filter(|_| !facts.is_empty()) {
+            tracker.push(facts);
+        }
         store.version += 1;
         let changed = self.write(&mut store);
         let held = held.elapsed();
@@ -7976,6 +8000,7 @@ impl Harness {
                 if !info["exit"].is_null() && gone.contains(info["cwd"].as_str().unwrap_or("")) {
                     out["cwdGone"] = json!(true);
                 }
+                tracked.track = None;
                 out["harness"] = json!(tracked);
                 // As answers show it, with its time and whether it is stale (MCR-702)
                 out["harness"]["modeNow"] = json!(tracked.seen_mode(now_ms()));
@@ -9439,6 +9464,7 @@ impl Harness {
             } else if let Some(conversation) = resume.filter(|_| replacing.is_none() && fork_of.is_none()) {
                 s.resume_work(conversation, &mut row);
             }
+            row.track = s.mark_for(replacing, resume.filter(|_| fork_of.is_none()));
             s.sessions.insert(id.clone(), row);
             if let (Some(text), Some(task_id)) = (task, first_task.clone()) {
                 s.tasks.insert(
@@ -13155,8 +13181,13 @@ impl Harness {
                 let mut stats = self.perf.stats();
                 // Work calls the passthrough could not record (MCR-427)
                 stats["observed"] = self.observed.stats();
+                if let Some(tracker) = self.tracker.get() {
+                    stats["tracker"] = tracker.stats();
+                }
                 Ok(json!({ "stats": stats }))
             }
+            // A page of a session's track (D20). The app's alone, as everything here
+            "track_history" => self.track_history(req),
             // Older services ignore conversationFor and return the full list.
             // Use the same reconciled runner rows and current store record for
             // both binding checks, without enriching every row on each poll.
@@ -14726,6 +14757,8 @@ fn start(dir: &Path) -> Result<Started, String> {
 pub fn serve(dir: &Path) -> Result<(), String> {
     // `_owner` is bound, not dropped: the lock is held until the process ends
     let Started { _owner, listener, harness } = start(dir)?;
+    // Before any thread or client can change the store
+    harness.track(crate::tracker::Tracker::open(dir));
 
     let watching = harness.clone();
     std::thread::spawn(move || watching.watch_runner());
@@ -14781,6 +14814,9 @@ pub fn serve(dir: &Path) -> Result<(), String> {
             ) {
                 if since.get_or_insert_with(Instant::now).elapsed() >= IDLE_EXIT {
                     let _ = std::fs::remove_file(socket(&idle.dir));
+                    if let Some(tracker) = idle.tracker.get() {
+                        tracker.drain(tracks::DRAIN);
+                    }
                     std::process::exit(0);
                 }
             } else {

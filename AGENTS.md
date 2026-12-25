@@ -13,7 +13,7 @@ npm install
 npm run build       # TypeScript check + Vite build
 npm test            # Frontend tests (Vitest)
 npm run build:app   # Agent MCR.app (release, ad-hoc signed)
-scripts/rebuild.sh  # macOS: pull main, build, restart service and window
+scripts/rebuild.sh  # pull main, build, restart service and window
 scripts/release-version.sh 202612.12.1  # set the release and package versions
 ```
 
@@ -34,7 +34,7 @@ scripts/release-version.sh 202612.12.1  # set the release and package versions
 - Never trust an id or path a caller sends: socket identity comes from the kernel (`peer.rs`); paths are granted only from Rust on a user action. These checks fail closed and are no wall between same-user programs; don't describe them as one.
 - Change the runner `PROTOCOL` only additively: the app speaks N−1.
 - Never hold the store's lock in an `if let` or `match` scrutinee around `update`: the mutex is not re-entrant and the service hangs.
-- Never ask the file system (is a folder there?) with the store locked: a share that went away hangs the service.
+- Never ask the file system (is a folder there?) or the tracker (only `push`) with the store locked: a share that went away hangs the service.
 - Never write the state file over what was not read (MCR-99): add each new store part to `read_store`; raise `STORE_SCHEMA` when an earlier build would misread. Never discard session history when directory enumeration fails.
 - Never type into an input box while the operator has an unsent line (MCR-85): go through `pump` or ask `held`, and add no time limit that types anyway. `terminal_write` skips only `pump`/`held` (each call approved) and is refused while a session has a draft, asked under the writer's lock. A cockpit click never adds Enter.
 - Only the app whose key count started a hold may count it clear; a cockpit placement owns no hold (MCR-148).
@@ -54,7 +54,7 @@ scripts/release-version.sh 202612.12.1  # set the release and package versions
 - Slack and memory belong to the harness service, never to the runner or the app. Only the app changes Slack policies or decides, and connects or disconnects memory; no agent or supervisor tool.
 - Memory: do not make `disconnect` take `refreshing`, the tool list or the session mutex (it deadlocked). Keep the MCP server name `mcr-memory`, never `memory`.
 - Never bring back the removed MDViewer features: file tree, cross-folder search, history, saved workspaces, Open File/Folder, drag and drop, "Open with".
-- Mount a `TerminalPane` only for a session a visible pane shows (MCR-139); never keep terminals as serialized text (review 17086).
+- Mount a `TerminalPane` only for a session a visible pane shows (MCR-139); never keep terminals as serialized text.
 - markdown-it runs with `html: false`; every custom renderer rule escapes with `escapeHtml`.
 
 ## Tests

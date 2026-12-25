@@ -277,7 +277,11 @@ pub fn fixed_numbers_only(stats: &Value) -> bool {
     let build = json!({"line": 0, "builds": 0});
     // MCR-427: the service adds the passthrough's record of work calls (`observed.rs`) to `Perf`'s
     let observed = shape.as_object_mut().and_then(|o| o.remove("observed"));
+    // D20: and the session tracker's, once it runs
+    let tracker = shape.as_object_mut().and_then(|o| o.remove("tracker"));
+    let counters = json!({"open": 0, "appends": 0, "appendMicros": 0, "longestAppendMicros": 0, "failed": 0, "dropped": 0, "waiting": 0, "longestQueue": 0});
     observed.is_none_or(|o| o == json!({"items": 0, "dropped": 0}))
+        && tracker.is_none_or(|t| t == counters)
         && sites.as_array().is_some_and(|all| all.iter().all(|s| *s == site))
         && builds.as_array().is_some_and(|all| all.iter().all(|s| *s == build))
         && shape

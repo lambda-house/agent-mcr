@@ -33,6 +33,7 @@ How to use it: read the index, then only the file for the code you touch. A chan
 - [opencode.md](architecture/opencode.md): OpenCode's conversation and usage: its plugin, what its hook carries, where the figures come from
 - [tools.md](architecture/tools.md): Tools between sessions (`mcr`): callers, reports and notes, `ask` and `listen`, agent adapters and typing; the Live list and terminals; the Profile and Changes panes; Supervision overview (MCR-72); Message loops: pair limit and hop count (MCR-296)
 - [sequence-numbers.md](architecture/sequence-numbers.md): State sequence numbers (MCR-293, `harness_seq.rs`): entries and sources, durability, the consumer's rules, invariants, what is not covered (N1 to N21)
+- [tracker.md](architecture/tracker.md): Session tracker (D20, `tracker/`, `harness_tracks.rs`): one journal per top-level session, facts and their numbers, the start, the engine
 - [context.md](architecture/context.md): Context figures (MCR-149, `transcript_stats.rs`)
 - [profiles.md](architecture/profiles.md): Agent profiles (MCR-126): roles in `roles.yaml` (MCR-400), launch by profile
 - [cockpit.md](architecture/cockpit.md): Cockpit (`cockpit.rs`, MCR-94 to MCR-97, MCR-103, MCR-124); Copy as task (MCR-125)
