@@ -3739,7 +3739,7 @@ mod tests {
             looked.set(looked.get() + 1);
             [101, 102, 103].map(|pid| super::super::Process { pid, command: "claude".into(), ..Default::default() }).to_vec()
         };
-        let tick = || h.close_units_with(runner::now_ms() + 6000, &quiet);
+        let tick = || h.close_units_with(runner::now_ms() + 6000, quiet);
         let look = || until_looked(&looked, tick);
         let signalled = || lock(&events).iter().filter_map(|e: &String| e.strip_prefix("signal ").map(str::to_owned)).collect::<Vec<_>>();
         // The list of subagents has its own worker
@@ -3756,7 +3756,7 @@ mod tests {
         // The second engineer closes. The first has a subagent at work, and the lead waits for it
         until(&[&second]);
         look();
-        assert_eq!(signalled(), [second.clone()]);
+        assert_eq!(signalled(), [second.as_str()]);
         let exited = |id: &str| h.runner_sessions().unwrap().iter().any(|row| row["id"] == id && !row["exit"].is_null());
         assert!(exited(&second) && !exited(&first) && !exited(&lead));
 
@@ -3776,7 +3776,7 @@ mod tests {
         for set in [json!({"viewQuiet":100}), json!({"viewQuiet":60_000,"inputPending":1}), json!({"viewQuiet":null,"inputPending":0})] {
             keys(set.clone());
             look();
-            assert_eq!(signalled(), [second.clone()], "{set}");
+            assert_eq!(signalled(), [second.as_str()], "{set}");
         }
 
         // Its process takes a while to exit. Only then is its checkout looked at, and only then does the lead close
@@ -3837,7 +3837,7 @@ mod tests {
             looked.set(looked.get() + 1);
             [101, 102].map(|pid| super::super::Process { pid, command: "claude".into(), ..Default::default() }).to_vec()
         };
-        let tick = || h.close_units_with(runner::now_ms() + 6000, &quiet);
+        let tick = || h.close_units_with(runner::now_ms() + 6000, quiet);
         let look = || until_looked(&looked, tick);
         let signalled = |id: &str| lock(&events).iter().any(|e: &String| *e == format!("signal {id}"));
         let until = |id: &str| {
