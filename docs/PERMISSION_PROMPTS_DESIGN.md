@@ -85,7 +85,7 @@ At the end of the day, 17 of the 20 executors were still open. Fifteen of them h
 
 **Part 2, not built: add the root on the operator's click.** The first `no_root` launch of a Supervisor raises one attention item: "Sessions in this folder will ask for each command. Add it as a root? Claude Code sessions below it then start in auto mode with their folders trusted, and Codex's own reviewer answers for eligible sessions. On macOS, Codex sessions may also use Unix sockets in one folder, listen on network ports if the firewall is on when they start, and write to the shared build caches." Its button opens a new setting. The operator confirms there in a native dialog and the app writes the file (decision 3). No agent tool can.
 
-Its security review passed on 25 Dec 2026 with conditions 4 to 20 of [comment 20876](https://teob.atlassian.net/browse/MCR-703?focusedCommentId=20876). In short:
+The security review of 25 Dec 2026 passed it with conditions: 4 to 20 of [comment 20876](https://teob.atlassian.net/browse/MCR-703?focusedCommentId=20876) bind this part. In short:
 
 - Only the app's main window can write, with no service op, MCP tool or CLI flag for it, and one dialog at a time. Enter typed ahead and Escape cancel.
 - The folder comes from a native picker that starts in the home folder with nothing filled in. The dialog shows the whole resolved path and every grant, and the folder is checked again after the click.
