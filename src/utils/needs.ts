@@ -1,11 +1,12 @@
-import { ROOT_PART, harnessSaw, needsYouRows, stillAwaits } from './cockpit';
-import { isSupervisor, type Cockpit, type CockpitAction, type Hosted, type RootOffer } from './harness';
+import { needsYouRows, stillAwaits } from './cockpit';
+import type { Cockpit, CockpitAction, CockpitRow, Hosted, RootOffer } from './harness';
 
 /**
  * What needs the operator (MCR-568): the one source for the number on the
  * "N need you" button and for the list it opens, so the two cannot disagree.
- * Pure: the cockpit's one read and the session list go in. Nothing here
- * decides what a click may do; the service does (cockpit.rs).
+ * What is in the list and what counts the service says, in the cockpit's one
+ * read (`needs.rs`, MCR-724); this file puts it in order and in words. What a
+ * click may do the service decides too (cockpit.rs).
  */
 
 /** `act`: the session waits for the operator. `notice`: something to look at, nothing waits. */
@@ -27,7 +28,7 @@ export function actionWord(a: CockpitAction): ActionWord {
   return a.kind === 'decision' || a.kind === 'question' || a.kind === 'report' ? 'Decide' : 'Unblock';
 }
 
-/** A row of "Needs you": a cockpit action, or one made from a session's own mark that no cockpit row speaks of. */
+/** A row of "Needs you": a cockpit action, or one the service made for a session that no action speaks of. */
 export interface Need {
   action: CockpitAction;
   word: ActionWord;
@@ -77,110 +78,40 @@ export function needGroups(needs: Need[]): { key: NeedGroup; title: string; need
 export const markText = (text: string) => text.replace(/^(Needs you|Done): /, '');
 
 /**
- * The published card that asks what a session's open report asks, or
- * none. Its own, and in the same words: a need asked with a report carries the
- * report's text as its question. Any other card is another question, and its
- * report keeps a row of its own, or one of the two would go unread.
+ * Without the service's rows (the cockpit was not read, or the service is of an
+ * earlier build): its actions, and a plain row for each session whose mark
+ * waits and that no counted action is about. It can say too much, never nothing.
  */
-function cardOf(h: Hosted, published: CockpitAction[]): CockpitAction | undefined {
-  const text = markText(h.harness!.attention!.text).trim();
-  const same = published.filter(a => (a.by === h.id || (a.by === ROOT_PART && isSupervisor(h))) && !a.derived && a.title.trim() === text);
-  return same.find(a => a.live?.reportOpen) ?? same[0];
+function rowsOf(cockpit: Cockpit | null, hosted: Hosted[]): CockpitRow[] {
+  const rows: CockpitRow[] = (cockpit?.actions ?? []).map(a => ({ ...a, waits: stillAwaits(a) }));
+  const about = new Set(rows.filter(a => a.waits).map(a => a.where?.session || a.by));
+  return rows.concat(hosted.filter(h => attentionLevel(h) === 'act' && !about.has(h.id)).map(h => {
+    const { kind, text, since, first, repeats, answerFrom } = h.harness!.attention!;
+    return {
+      id: `mark:${h.id}`, where: { session: h.id }, since: first ?? since, detail: markText(text), repeats, answerFrom, waits: true, ...(h.exit && { endedReport: h.id }),
+      ...(kind === 'permission' ? { title: 'It asks for your answer in its terminal', kind: 'answer_prompt' as const, derived: 'prompt' as const } : { title: 'It needs you', kind: 'report' as const, derived: 'report' as const }),
+    };
+  }));
 }
 
-/**
- * Running sessions whose open report a counted card of another kind stands for:
- * one that cites it (`reportOpen`), by the session itself or by one above it,
- * in words of its own. The page is not told whose report a card cites, so a
- * card speaks only where no other session could be meant; in doubt each report
- * gets a row, as one row too many is seen and one too few is not.
- */
-function spokenFor(counted: CockpitAction[], open: Hosted[], byWords: ReadonlySet<CockpitAction>, byId: ReadonlyMap<string, Hosted>): Set<Hosted> {
-  const above = (h: Hosted) => {
-    const up = new Set<string>();
-    for (let id = h.harness?.supervisor; id && !up.has(id); id = byId.get(id)?.harness?.supervisor) up.add(id);
-    return up;
-  };
-  const spoken = new Set<Hosted>();
-  for (const a of counted) {
-    if (a.derived || !a.live?.reportOpen) continue;
-    const could = open.filter(h => !spoken.has(h) && (a.by === ROOT_PART || a.by === h.id || above(h).has(a.by ?? '')));
-    const cites = Math.max(1, a.source?.filter(s => /^r[0-9a-z]+$/.test(s)).length ?? 0) - (byWords.has(a) ? 1 : 0);
-    if (could.length <= cites) could.forEach(h => spoken.add(h));
-  }
-  return spoken;
-}
-
-/**
- * What counts follows from the sessions' own marks: every session whose mark
- * is at `act` has at least one counted row. The cockpit's rows are taken first;
- * a mark none of them speaks for brings its card back, or gets a row of its own.
- * `offers`: the setting an offer leads to is on.
- */
+/** The service's rows in the order they are shown. */
 export function needsList(cockpit: Cockpit | null, hosted: Hosted[], offers = false): NeedsList {
-  const root = hosted.find(h => !h.exit && isSupervisor(h))?.id;
-  const about = (a: CockpitAction) => { const id = a.where?.session || a.by; return id === ROOT_PART ? root : id; };
   const byId = new Map(hosted.map(h => [h.id, h]));
-  const published = cockpit?.actions ?? [];
-  const counted = published.filter(stillAwaits);
-  // Whose state the harness has put into a counted row already: that session's own mark says the same once more
-  const seen = new Set(counted.filter(harnessSaw).map(about));
-  const prompted = new Set(counted.filter(a => a.derived === 'prompt' || a.live?.prompt).map(about));
-  const reported = new Set(counted.filter(a => a.derived === 'report' || a.live?.report).map(about));
-
-  // The card that holds a session's open report: one session each, also for two that published under the Supervisor's key
-  const holds = new Map<CockpitAction, Hosted>();
-  // A report's own row and the card that asks the same and no longer ranks by itself: one row, at the place of the first of the two
-  const card = new Map<CockpitAction, CockpitAction>();
-  const marks: CockpitAction[] = [];
-  const row = (h: Hosted, over: Pick<CockpitAction, 'title' | 'kind' | 'derived'>): CockpitAction => {
-    const { since, first, repeats, answerFrom, text } = h.harness!.attention!;
-    return { id: `mark:${h.id}`, where: { session: h.id }, since: first ?? since, detail: markText(text), ...(repeats && { repeats }), ...(answerFrom && { answerFrom }), ...over };
-  };
-  const needsYou = (h: Hosted) => row(h, { title: 'It needs you', kind: 'report', derived: 'report' });
-  const open: Hosted[] = [];
-  for (const h of hosted) {
-    if (attentionLevel(h) !== 'act') continue;
-    const { kind, report, since, text, untaken } = h.harness!.attention!;
-    if (h.exit) {
-      const own = { ...row(h, { title: 'It ended with an open report for you', kind: 'report', derived: 'report' }), id: `report:${h.id}:${since}` };
-      const same = cardOf(h, published.filter(a => !holds.has(a)));
-      if (same) card.set(own, same); else open.push(h);
-      holds.set(same ?? own, h);
-      marks.push(own);
-    } else if (kind === 'permission') {
-      if (!prompted.has(h.id)) marks.push({ ...row(h, { title: 'It asks for your answer in its terminal', kind: 'answer_prompt', derived: 'prompt' }), detail: text });
-    } else if (report) {
-      if (reported.has(h.id)) continue;
-      const free = published.filter(a => !holds.has(a));
-      const same = cardOf(h, free.filter(stillAwaits)) ?? cardOf(h, free);
-      if (!same) { open.push(h); continue; }
-      holds.set(same, h);
-      if (!stillAwaits(same)) { const own = needsYou(h); card.set(own, same); marks.push(own); }
-    // A notice that was not taken and a foreign conversation have no row in the cockpit; the other marks have theirs
-    } else if (!seen.has(h.id) || untaken || h.harness!.foreign) {
-      marks.push(row(h, { title: 'It needs a look in its terminal', kind: 'human_wait', derived: 'report' }));
-    }
-  }
-  const spoken = spokenFor(counted, open, new Set(holds.keys()), byId);
-  for (const h of open) if (!h.exit && !spoken.has(h)) marks.push(needsYou(h));
-
-  // A prompt's row names no reason of its own: what the agent asks is on the session's mark
-  const reason = (a: CockpitAction): CockpitAction => {
-    const mark = a.derived === 'prompt' && !a.detail ? byId.get(about(a) ?? '')?.harness?.attention : null;
+  const rows = cockpit?.rows ?? rowsOf(cockpit, hosted);
+  // What may hold a command line is on the session's mark only, not in the rows
+  const reason = (a: CockpitRow): CockpitRow => {
+    const mark = a.derived === 'prompt' && !a.detail ? byId.get(a.where?.session ?? '')?.harness?.attention : null;
     return mark?.kind === 'permission' ? { ...a, detail: mark.text } : a;
   };
-  const ranked = [...new Set(needsYouRows({ actions: [...published, ...marks] } as Cockpit).map(a => card.get(a) ?? a))];
-  // A card that is behind still waits for the operator while it holds an open report
-  const waits = (a: CockpitAction) => stillAwaits(a) || holds.has(a);
-  const held = (a: CockpitAction): Pick<Need, 'ended' | 'asker'> => {
-    const h = holds.get(a);
-    return !h ? {} : h.exit ? { ended: h } : stillAwaits(a) ? {} : { asker: h };
+  const ranked = needsYouRows({ actions: rows }) as CockpitRow[];
+  const need = (a: CockpitRow): Need => {
+    const ended = byId.get(a.endedReport ?? ''), asker = byId.get(a.asker ?? '');
+    return { action: reason(a), word: actionWord(a), ...(ended && { ended }), ...(asker && { asker }) };
   };
   return {
-    needs: ranked.filter(waits).map(a => ({ action: reason(a), word: actionWord(a), ...held(a) })),
+    needs: ranked.filter(a => a.waits).map(need),
     offer: (offers && cockpit?.rootOffer) || null,
-    behind: ranked.filter(a => !waits(a)),
+    behind: ranked.filter(a => !a.waits),
     done: hosted.filter(h => attentionLevel(h) === 'notice').sort((a, b) => b.harness!.attention!.since - a.harness!.attention!.since || a.id.localeCompare(b.id)),
   };
 }

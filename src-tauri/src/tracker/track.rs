@@ -1,6 +1,7 @@
 //! The aggregate of one track (D20): what happened to a top-level session and
 //! the sessions below it, as events. Pure: no clock, file, store or screen.
 //! Every time in it comes with a command.
+use super::items::{Change, Items};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use teob::runtime::{Aggregate, Effect};
@@ -15,6 +16,13 @@ pub struct Evidence {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub epoch: Option<String>,
     pub seq: u64,
+}
+
+/// A prompt that waits for the operator: the fact and its kind, never its text.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Prompt {
+    pub kind: String,
+    pub since: u64,
 }
 
 /// A member as the store holds it.
@@ -33,6 +41,8 @@ pub struct Seen {
     pub seat: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<Prompt>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,7 +57,7 @@ pub enum Leaving {
 }
 
 /// A fact of the store: what one update of it changed.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "kind")]
 pub enum Fact {
     Joined {
@@ -78,6 +88,25 @@ pub enum Fact {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         evidence: Option<Evidence>,
     },
+    /// The prompt it stands at now, none when the last one is answered
+    Prompt {
+        member: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt: Option<Prompt>,
+    },
+    /// What the store did to a report, a need or a wait
+    Item {
+        author: String,
+        item: Box<Change>,
+    },
+}
+
+impl Fact {
+    /// It changes the items: the store looks at the track's after it, and tells
+    /// again what is not there.
+    pub fn of_item(&self) -> bool {
+        matches!(self, Fact::Item { .. } | Fact::Left { leaving: Leaving::Moved { .. }, .. })
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -89,9 +118,11 @@ pub enum Command {
     /// differences are events. `unread`: the store's sessions could not be
     /// read (MCR-99), so what is missing from `members` says nothing.
     Sweep { at: u64, root: String, facts: u64, members: Vec<Seen>, unread: bool },
+    /// Writes nothing and has no id: the answer holds the state
+    Read,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "kind")]
 pub enum What {
     Opened { root: String },
@@ -128,11 +159,14 @@ pub enum What {
     Same { member: String },
     /// No member is live
     Ended,
-    /// A member is live again
+    /// A member is live again, or an item is open
     Reopened,
+    PromptRaised { member: String, prompt: Prompt },
+    PromptAnswered { member: String },
+    Item { author: String, item: Box<Change> },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Event {
     pub at: u64,
     /// The store's last fact this event takes the track to
@@ -158,6 +192,11 @@ pub struct Member {
     pub joined: u64,
     /// When it left, and none while it is live
     pub left: Option<u64>,
+    /// The track it went to when it left
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub moved_to: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<Prompt>,
     pub restarts: u64,
     /// Milliseconds spent in each state while live
     pub spent: BTreeMap<String, u64>,
@@ -183,7 +222,7 @@ impl Member {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct State {
     /// How many events made it
@@ -196,6 +235,7 @@ pub struct State {
     /// Facts that never arrived
     pub lost: u64,
     pub members: BTreeMap<String, Member>,
+    pub items: Items,
 }
 
 impl State {
@@ -203,13 +243,15 @@ impl State {
         self.members.get(member).filter(|m| m.left.is_none())
     }
 
+    #[cfg(test)]
     fn any_live(&self) -> bool {
         self.members.values().any(|m| m.left.is_none())
     }
 }
 
-/// The answer to a command. The engine keeps it in the state, so it is small.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// The answer to a command. The engine keeps the answer to one that has an id
+/// in the state, so it is small.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Ack {
     pub rev: u64,
     /// The store's last fact recorded: the store counts on from here
@@ -217,19 +259,28 @@ pub struct Ack {
     /// The fact's number was used before, for another fact: it is not recorded
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub behind: bool,
+    /// For `Read` only
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<Box<State>>,
+}
+
+impl Ack {
+    fn of(state: &State) -> Self {
+        Ack { rev: state.rev, facts: state.facts, behind: false, state: None }
+    }
 }
 
 /// Collects one turn's events, each applied before the next is decided.
-struct Turn {
-    state: State,
+pub(super) struct Turn {
+    pub(super) state: State,
     events: Vec<Event>,
-    at: u64,
+    pub(super) at: u64,
     fact: Option<u64>,
     swept: bool,
 }
 
 impl Turn {
-    fn push(&mut self, what: What) {
+    pub(super) fn push(&mut self, what: What) {
         let event = Event { at: self.at, fact: self.fact, swept: self.swept, what };
         apply(&mut self.state, &event);
         self.events.push(event);
@@ -282,9 +333,19 @@ impl Turn {
             return false;
         }
         self.push(What::Left { member: member.to_owned(), leaving });
-        if !self.state.any_live() {
-            self.push(What::Ended);
+        self.end_or_reopen();
+        true
+    }
+
+    fn prompt(&mut self, member: &str, prompt: Option<&Prompt>) -> bool {
+        if self.state.live(member).is_none_or(|m| m.prompt.as_ref() == prompt) {
+            return false;
         }
+        let member = member.to_owned();
+        self.push(match prompt {
+            Some(prompt) => What::PromptRaised { member, prompt: prompt.clone() },
+            None => What::PromptAnswered { member },
+        });
         true
     }
 
@@ -296,7 +357,8 @@ impl Turn {
         }
         let restarted = self.restart(&seen.member, &seen.session);
         let placed = self.place(&seen.member, &seen.profile, seen.under.as_deref());
-        self.state(&seen.member, &seen.state, None) || restarted || placed
+        let prompt = self.prompt(&seen.member, seen.prompt.as_ref());
+        self.state(&seen.member, &seen.state, None) || restarted || placed || prompt
     }
 
     fn fact(&mut self, fact: &Fact) {
@@ -306,10 +368,13 @@ impl Turn {
             Fact::Restarted { member, new, .. } => (member, self.restart(member, new)),
             Fact::Placed { member, profile, under } => (member, self.place(member, profile, under.as_deref())),
             Fact::State { member, to, evidence } => (member, self.state(member, to, evidence.clone())),
+            Fact::Prompt { member, prompt } => (member, self.prompt(member, prompt.as_ref())),
+            Fact::Item { author, item } => (author, self.item(author, item)),
         };
         if !changed {
             self.push(What::Same { member: member.clone() });
         }
+        self.end_or_reopen();
     }
 
     fn sweep(&mut self, members: &[Seen], unread: bool) {
@@ -355,12 +420,21 @@ fn apply(state: &mut State, event: &Event) {
             m.seat = seen.seat.clone();
             m.run = seen.run.clone();
             m.left = None;
+            m.moved_to = None;
+            m.prompt = seen.prompt.clone();
             m.enter(&seen.state, at);
         }
-        What::Left { member, .. } => {
+        What::Left { member, leaving } => {
             if let Some(m) = state.members.get_mut(member) {
                 m.leave_state(at);
                 m.left = Some(at);
+                m.prompt = None;
+                if let Leaving::Moved { to } = leaving {
+                    m.moved_to = Some(to.clone());
+                }
+            }
+            if matches!(leaving, Leaving::Moved { .. }) {
+                state.items.part(member);
             }
         }
         What::Restarted { member, new, .. } => {
@@ -385,6 +459,17 @@ fn apply(state: &mut State, event: &Event) {
         What::Ended => state.ended = Some(at),
         What::Reopened => state.ended = None,
         What::Unread | What::Same { .. } => {}
+        What::PromptRaised { member, prompt } => {
+            if let Some(m) = state.members.get_mut(member) {
+                m.prompt = Some(prompt.clone());
+            }
+        }
+        What::PromptAnswered { member } => {
+            if let Some(m) = state.members.get_mut(member) {
+                m.prompt = None;
+            }
+        }
+        What::Item { author, item } => state.items.apply(author, item, at),
     }
 }
 
@@ -410,9 +495,10 @@ impl Aggregate for Track {
     async fn decide(&self, state: &State, command: &Command) -> Result<Vec<Effect<Event, Ack, Command>>, String> {
         let turn = |at: u64, swept: bool| Turn { state: state.clone(), events: Vec::new(), at, fact: None, swept };
         let turn = match command {
+            Command::Read => return Ok(vec![Effect::Reply(Ack { state: Some(Box::new(state.clone())), ..Ack::of(state) })]),
             // Its id was not known to the engine, so this is no repeat
             Command::Fact { number, .. } if *number <= state.facts => {
-                return Ok(vec![Effect::Reply(Ack { rev: state.rev, facts: state.facts, behind: true })]);
+                return Ok(vec![Effect::Reply(Ack { behind: true, ..Ack::of(state) })]);
             }
             Command::Fact { number, at, root, fact } => {
                 let mut turn = turn(*at, false);
@@ -427,13 +513,12 @@ impl Aggregate for Track {
                 if state.opened.is_some() || !members.is_empty() {
                     turn.open(root);
                     turn.gap(*facts);
-                    turn.fact = None;
                     turn.sweep(members, *unread);
                 }
                 turn
             }
         };
-        let ack = Ack { rev: turn.state.rev, facts: turn.state.facts, behind: false };
+        let ack = Ack::of(&turn.state);
         let mut effects = Vec::new();
         if !turn.events.is_empty() {
             effects.push(Effect::Persist(turn.events));
@@ -444,15 +529,18 @@ impl Aggregate for Track {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
+    use super::super::items::End;
     use super::*;
+    use crate::cockpit::{Closed, Need};
+    use crate::harness::{Report, Wait};
     use teob_testkit::BehaviourTest;
 
-    fn seen(member: &str, session: &str, state: &str) -> Seen {
-        Seen { member: member.into(), session: session.into(), state: state.into(), profile: "claude".into(), under: None, seat: None, run: None }
+    pub fn seen(member: &str, session: &str, state: &str) -> Seen {
+        Seen { member: member.into(), session: session.into(), state: state.into(), profile: "claude".into(), under: None, seat: None, run: None, prompt: None }
     }
 
-    fn event(at: u64, fact: u64, what: What) -> Event {
+    pub fn event(at: u64, fact: u64, what: What) -> Event {
         Event { at, fact: Some(fact), swept: false, what }
     }
 
@@ -460,16 +548,16 @@ mod tests {
         Event { at, fact, swept: true, what }
     }
 
-    fn joined(s: Seen) -> What {
+    pub fn joined(s: Seen) -> What {
         What::Joined { seen: s, from: None }
     }
 
     /// A track with its root `m1` working as session `a` from 10 on.
-    fn opened() -> Vec<Event> {
+    pub fn opened() -> Vec<Event> {
         vec![Event { at: 10, fact: None, swept: false, what: What::Opened { root: "m1".into() } }, event(10, 1, joined(seen("m1", "a", "working")))]
     }
 
-    fn fact(number: u64, at: u64, fact: Fact) -> Command {
+    pub fn fact(number: u64, at: u64, fact: Fact) -> Command {
         Command::Fact { number, at, root: "m1".into(), fact }
     }
 
@@ -478,7 +566,7 @@ mod tests {
     }
 
     fn ack(rev: u64, facts: u64) -> Ack {
-        Ack { rev, facts, behind: false }
+        Ack { rev, facts, ..Ack::of(&State::default()) }
     }
 
     #[tokio::test]
@@ -523,7 +611,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_number_used_before_is_answered_and_not_recorded() {
-        BehaviourTest::new(Track).given(opened()).when(fact(1, 30, state_fact("idle"))).await.then_no_events().then_reply(Ack { rev: 2, facts: 1, behind: true });
+        BehaviourTest::new(Track).given(opened()).when(fact(1, 30, state_fact("idle"))).await.then_no_events().then_reply(Ack { behind: true, ..ack(2, 1) });
     }
 
     #[tokio::test]
@@ -638,13 +726,35 @@ mod tests {
             return sweep(at, *number, vec![one], random(seed) % 3 == 0);
         }
         *number += 1 + u64::from(random(seed) % 11 == 0);
-        let f = match random(seed) % 5 {
+        let f = match random(seed) % 20 {
+            6 => Fact::Prompt { member, prompt: (random(seed) % 2 == 0).then(|| Prompt { kind: "permission".into(), since: at }) },
+            7 => Fact::Left { member, leaving: Leaving::Moved { to: "trk-other".into() } },
+            8.. => Fact::Item { author: member, item: Box::new(any_change(seed, at)) },
             0 | 1 => Fact::State { member, to: one.state, evidence: None },
             2 => Fact::Joined { seen: one, from: None },
             3 => Fact::Restarted { member, old: "a".into(), new: one.session },
-            _ => Fact::Left { member, leaving: Leaving::Ended },
+            4 | 5 => Fact::Left { member, leaving: Leaving::Ended },
         };
         fact(*number, at, f)
+    }
+
+    fn any_change(seed: &mut u64, at: u64) -> Change {
+        let number = |seed: &mut u64| random(seed) % 90;
+        match random(seed) % 9 {
+            0 => {
+                let kind = ["needs_human", "done", "status", "plan"][(random(seed) % 4) as usize];
+                let closed = (random(seed) % 3 == 0).then(|| End { at, outcome: "seen".into() });
+                Change::ReportFiled { report: Box::new(Report { id: format!("r{}", number(seed)), kind: kind.into(), text: "words".into(), created: at, closed, ..Report::default() }) }
+            }
+            1 => Change::ReportClosed { report: format!("r{}", number(seed)), end: End { at, outcome: "answered".into() } },
+            2 => Change::PlanApproved { report: format!("r{}", number(seed)), at },
+            3 => Change::NeedAsked { need: Box::new(Need { id: format!("n{}", random(seed) % 3), updated: at, ..Need::default() }) },
+            4 => Change::NeedClosed { need: format!("n{}", random(seed) % 3), how: Closed { outcome: "answered".into(), at, ..Closed::default() } },
+            5 => Change::NeedOutdated { need: "n1".into(), asked: at.saturating_sub(random(seed) % 60), at },
+            6 => Change::WaitRegistered { wait: Box::new(Wait { id: format!("w{}", number(seed)), created: at, ..Wait::default() }) },
+            7 => Change::WaitCleared { wait: format!("w{}", number(seed)), at, outcome: "over".into(), by: String::new() },
+            _ => Change::WaitLate { wait: format!("w{}", number(seed)), level: 1, at, marked: false },
+        }
     }
 
     async fn run(commands: &[Command]) -> (Vec<Event>, State) {
@@ -688,7 +798,7 @@ mod tests {
                 apply(&mut folded, &e);
             }
             assert_eq!(folded, state, "seed {start}, cut {cut}");
-            assert_eq!(state.ended.is_some(), state.opened.is_some() && !state.any_live() && !state.members.is_empty(), "seed {start}");
+            assert_eq!(state.ended.is_some(), state.opened.is_some() && !state.any_live() && !state.members.is_empty() && !state.items.owes(), "seed {start}");
         }
     }
 }

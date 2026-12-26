@@ -6,7 +6,7 @@ import { ChevronDown, ChevronRight } from 'lucide-react';
 import { HostedRow } from './SessionRow';
 import { formatAge } from '../utils/agent';
 import { ACTION_KIND, ROOT_PART, actionSource, ageTitle, belowCount, clickable, hasEntries, ownBoard, harnessChips, harnessSaw, isOld, liveFacts, named, oneView, shownUrgency, staleMarks, stillAwaits, trackPublisher, trackStateShown, trackWaits, type Named, type NeedGroup } from '../utils/cockpit';
-import { harnessApi, isSupervisor, type Cockpit, type CockpitAct, type CockpitAction, type CockpitLink, type CockpitRefOn, type CockpitTrack, type Hosted } from '../utils/harness';
+import { harnessApi, isSupervisor, type Cockpit, type CockpitAct, type CockpitAction, type CockpitLink, type CockpitRefOn, type CockpitRow, type CockpitTrack, type Hosted } from '../utils/harness';
 import { markText, type ActionWord } from '../utils/needs';
 import { useReferenceResolver } from '../utils/referenceLinks';
 import { cockpitOpens } from '../utils/terminalLinks';
@@ -235,6 +235,8 @@ export function ActionRow({ action: a, cockpit, hosted, label, onSession, onPlac
   const opens = (at ?? publisher)?.hosted;
   const ended = a.derived ? inList?.ended : undefined;
   const left = a.derived ? undefined : inList?.ended;
+  // What waits at that session's input box too, whatever this row asks (MCR-693)
+  const work = (a as CockpitRow).work;
   const name = ended ? label(ended) : (at ?? publisher)?.name;
   // The harness already names the session in prompt and hold titles. Keep the
   // original sentence intact, and fall back to both labels after a rename.
@@ -268,6 +270,7 @@ export function ActionRow({ action: a, cockpit, hosted, label, onSession, onPlac
       {left && <p className="ck-fact">{label(left)} ended with this report open: {markText(left.harness?.attention?.text ?? '')}</p>}
       {!a.derived && a.live?.report && <p className="ck-fact">{at ? at.name : 'The session'} reported: {a.live.report.text}</p>}
       {!a.derived && a.live?.waits?.map(w => <p key={w.id} className="ck-fact">{at ? at.name : 'The session'} waits for you, past its time. It registered: {w.on}</p>)}
+      {work && <p className="ck-fact">{work}</p>}
       {a.why && <p>{a.why}</p>}
       {/* The whole line, never cut: what is read here is what a click places */}
       {a.say && (

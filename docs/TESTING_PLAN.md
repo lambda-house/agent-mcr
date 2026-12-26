@@ -157,6 +157,7 @@ Run after other nondisruptive cases. Record active, cold and ended session IDs, 
 | E14 | Compare full and compact inventories in at least three alternating fresh hosted Claude pairs using in-memory trial roles (MCR-609). Fix model, effort, version, checkout and task, such as reading VERSION once. | Record first and peak input medians, difference and failures. Check identical task results, required tools, hooks, reports, grants and server readiness. Mixed-agent leads retain defaults. Report standalone measurements separately. |
 | E15 | Open a long session menu including withdrawal at the narrow left edge, then at the wide right edge (MCR-629). | Every action stays visible, anchored to the trigger and keyboard reachable. |
 | E16 | With a lead and an executor running, restart the lead, end the executor, then restart the service. Read `stats` before and after (MCR-723). | Sessions, Reports and needs behave as before. `tracker.open` is 1, `failed` and `dropped` stay 0, `appends` grows, and `tracker/journal.sqlite` is in the config directory. |
+| E17 | Have a session ask with `needs_human`, then bring it to a permission prompt and answer that. Restart the service with the question open. Leave an unsent line in the session while a message waits (MCR-724, MCR-706). | The question stays in Needs you throughout, once, and Reports shows it open. The row says that a message waits. Your answer closes it in both places. `track_history` holds the question and its end, not the prompt's text. |
 
 ## F · Feature and environment coverage
 

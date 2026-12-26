@@ -6,7 +6,7 @@ import NeedsList, { NeedsButton, TARGET_MARK_MS, TARGET_WAIT_MS } from './NeedsL
 import { SETTLE_MS } from './useSettleGuard';
 import CockpitPanel, { CLOSED_POLL_MS, OPEN_POLL_MS, EXTRA_READ_GAP_MS, READ_TIMEOUT_MS, useCockpit } from './CockpitPanel';
 import { needsList } from '../utils/needs';
-import { harnessApi, type Cockpit, type CockpitAction, type CockpitLink, type Hosted } from '../utils/harness';
+import { harnessApi, type Cockpit, type CockpitAction, type CockpitLink, type CockpitRow, type Hosted } from '../utils/harness';
 import { useReferenceLinks } from '../utils/referenceLinks';
 
 vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<object>(), harnessApi: { cockpit: vi.fn(), cockpitAct: vi.fn(), clearDraft: vi.fn() } }));
@@ -18,6 +18,10 @@ const session = (id: string, name: string, attention: Mark | null = null, over: 
 const label = (h: Hosted) => h.harness?.name ?? h.id;
 const need = (id: string, by: string, over: Partial<CockpitAction> = {}): CockpitAction => ({ id, title: `About ${id}`, kind: 'decision', by, where: { session: by }, options: ['Yes', 'No'], risk: 'reversible', need: true, updated: 5, ...over });
 const cockpit = (...actions: CockpitAction[]): Cockpit => ({ schema: 2, version: 1, updated: 1, sessions: {}, tracks: [], actions });
+/** The same with the service's own rows (`needs.rs`), which alone say what counts */
+const served = (...rows: CockpitRow[]): Cockpit => ({ ...cockpit(...rows), rows });
+const counts = (a: CockpitAction, over: Partial<CockpitRow> = {}): CockpitRow => ({ ...a, waits: true, ...over });
+const goneReport: CockpitRow = { id: 'report:g1:7', title: 'It ended with an open report for you', kind: 'report', derived: 'report', where: { session: 'g1' }, since: 7, detail: 'the key is gone, and nobody can deploy', waits: true, endedReport: 'g1' };
 const builder = session('b1', 'Builder');
 const reviewer = session('r1', 'Reviewer');
 const gone = session('g1', 'Old lead', { kind: 'assessment', report: 'needs_human', text: 'Needs you: the key is gone, and nobody can deploy', since: 7 } as Mark, { exit: { code: 0, signal: null, at: 9 } });
@@ -69,6 +73,14 @@ describe('the number and the rows', () => {
     await show(cockpit(), [gone]);
     expect(opener().textContent).toBe('1 needs you');
     expect(box().querySelectorAll('[aria-label="Needs you"] [data-action]')).toHaveLength(1);
+  });
+
+  it('hold a row that is of no session: it says all of it and has no button (MCR-724)', async () => {
+    await show(served({ id: 'journal', kind: 'external', derived: 'report', title: 'The history of your sessions is not being recorded', detail: 'See if the disk is full.', waits: true }), [builder]);
+    expect(opener().textContent).toBe('1 needs you');
+    const row = box().querySelector('[data-action="journal"]')!;
+    expect(row.textContent).toContain('See if the disk is full.');
+    expect(row.querySelectorAll('button')).toHaveLength(0);
   });
 
   it('stand under what the person does with them, and the number stays the number of rows', async () => {
@@ -153,7 +165,7 @@ describe('a row', () => {
   });
 
   it('of an ended session says so, shows its report on a click and has nothing to answer: "Mark as seen", and the way to its terminal', async () => {
-    await show(cockpit(), [gone]);
+    await show(served(goneReport), [gone]);
     const row = box().querySelector('[data-action="report:g1:7"]')!;
     expect(row.textContent).toContain('ended');
     expect(row.querySelector('.ck-fact')!.classList.contains('nl-cut')).toBe(true);
@@ -168,7 +180,7 @@ describe('a row', () => {
 
   it('of a question an ended session left holds its report too, and "Mark as seen" takes the report alone', async () => {
     const title = 'the key is gone, and nobody can deploy';
-    await show(cockpit(need('q1', 'g1', { title, sessionEnded: true, updated: 5 })), [gone]);
+    await show(served(counts(need('q1', 'g1', { title, sessionEnded: true, updated: 5 }), { endedReport: 'g1' })), [gone]);
     expect(opener().textContent).toBe('1 needs you');
     const rows = box().querySelectorAll('[data-action]');
     expect([...rows].map(r => r.getAttribute('data-action'))).toEqual(['q1']);
@@ -179,7 +191,7 @@ describe('a row', () => {
     expect(calls.seen).toEqual([[{ id: 'g1', since: 7 }]]);
     expect(harnessApi.cockpitAct).not.toHaveBeenCalled();
     // Seen: the question itself is still there, apart and not counted
-    await show(cockpit(need('q1', 'g1', { title, sessionEnded: true, updated: 5 })), [{ ...gone, harness: { ...gone.harness!, attention: null } }]);
+    await show(served({ ...need('q1', 'g1', { title, sessionEnded: true, updated: 5 }), waits: false }), [{ ...gone, harness: { ...gone.harness!, attention: null } }]);
     expect(opener().textContent).toBe('0 need you');
     expect(box().querySelector('[aria-label="Answered or ended since"] [data-action="q1"]')!.textContent).not.toContain('Mark as seen');
   });
@@ -187,7 +199,7 @@ describe('a row', () => {
   it('of such a question keeps its choices and opens the session that answers, and never folds away', async () => {
     vi.mocked(harnessApi.cockpitAct).mockResolvedValue({ placed: 'b1' });
     const left = Array.from({ length: 5 }, (_, i) => need(`q${i}`, 'g1', { where: { session: 'b1' } }));
-    await show(cockpit(...left, need('z', 'g1', { title: 'the key is gone, and nobody can deploy', where: { session: 'b1' } })), [builder, gone]);
+    await show(served(...left.map(a => counts(a)), counts(need('z', 'g1', { title: 'the key is gone, and nobody can deploy', where: { session: 'b1' } }), { endedReport: 'g1' })), [builder, gone]);
     expect(opener().textContent).toBe('6 need you');
     const row = box().querySelector('[data-action="z"]')!;
     expect(text('2 more from Old lead')).toBeTruthy();
@@ -215,6 +227,12 @@ describe('a row', () => {
   });
 
   // The session opens after a placement and its terminal takes the keyboard: Enter still held would send the line
+  it('says what waits at that session\'s input box too, whatever the row asks (MCR-693)', async () => {
+    await show(served(counts(need('q1', 'b1'), { work: 'A message waits: the input box holds text' })), [builder]);
+    expect(box().querySelector('[data-action="q1"]')!.textContent).toContain('A message waits: the input box holds text');
+    expect(opener().textContent).toBe('1 needs you');
+  });
+
   it('swallows the repeats of an Enter that is still held after it placed a choice', async () => {
     vi.mocked(harnessApi.cockpitAct).mockResolvedValue({ placed: 'b1' });
     await show(cockpit(need('q1', 'b1')), [builder]);
@@ -235,7 +253,7 @@ describe('a row', () => {
   it('of an ended session opens its terminal, under Needs you, on a question it left and under Done', async () => {
     await show(cockpit(), [gone]);
     await settled(text('Open its terminal'));
-    await show(cockpit(need('q1', 'g1', { title: 'the key is gone, and nobody can deploy', sessionEnded: true })), [gone]);
+    await show(served(counts(need('q1', 'g1', { title: 'the key is gone, and nobody can deploy', sessionEnded: true }), { endedReport: 'g1' })), [gone]);
     await settled(text('Open its terminal', box().querySelector('[data-action="q1"]')!));
     await show(cockpit(), [{ ...built, exit: { code: 0, signal: null, at: 9 } }]);
     await settled(text('Open its terminal', box().querySelector('[data-done="d1"]')!));
@@ -249,7 +267,7 @@ describe('a row', () => {
     const title = 'Which of the two reviews holds?';
     const lead = session('l1', 'Lead', { kind: 'assessment', report: 'needs_human', text: `Needs you: ${title}`, since: 7 } as Mark);
     const others = Array.from({ length: 5 }, (_, i) => need(`q${i}`, 'l1', { where: { session: 'b1' } }));
-    await show(cockpit(...others, need('z', 'l1', { title, where: { session: 'b1' }, ownerTyped: 9, live: { reportOpen: true } as CockpitAction['live'] })), [builder, lead]);
+    await show(served(...others.map(a => counts(a)), counts(need('z', 'l1', { title, where: { session: 'b1' }, ownerTyped: 9, live: { reportOpen: true } as CockpitAction['live'] }), { asker: 'l1' })), [builder, lead]);
     expect(opener().textContent).toBe('6 need you');
     expect(text('2 more from Lead')).toBeTruthy();
     const row = box().querySelector('[aria-label="Needs you"] [data-action="z"]')!;

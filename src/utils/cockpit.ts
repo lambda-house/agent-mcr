@@ -65,7 +65,7 @@ export const stillAwaits = (a: CockpitAction) => !a.ownerTyped && !a.sessionEnde
  * it orders published rows among themselves and never puts one above the
  * harness's own. An action without a time comes last in its group.
  */
-export function needsYouRows(cockpit: Cockpit): CockpitAction[] {
+export function needsYouRows(cockpit: Pick<Cockpit, 'actions'>): CockpitAction[] {
   const age = (a: CockpitAction) => actionSince(a) || Number.MAX_SAFE_INTEGER;
   return [...cockpit.actions].sort((a, b) => Number(!harnessSaw(a)) - Number(!harnessSaw(b)) || Number(!stillAwaits(a)) - Number(!stillAwaits(b)) || urgencyRank(a) - urgencyRank(b) || age(a) - age(b) || a.id.localeCompare(b.id));
 }
