@@ -12,6 +12,7 @@ export const FEATURE = {
   supervision: 'supervision',
   planFirst: 'plan-first',
   memory: 'memory',
+  work: 'work',
   slack: 'slack',
   localModel: 'local-model',
   codexHooks: 'codex-hooks',
@@ -54,7 +55,7 @@ export const CHANNEL_LABEL: Record<Channel, string> = { stable: 'Stable', beta: 
 export const PRESET_SUMMARY: Record<Channel, string> = {
   stable: 'What is ready for everyone: agent sessions, Live, Past, Changes, Documents, Usage and the tools sessions use to talk to each other.',
   beta: 'Also roles and supervision (Supervisor, Cockpit, executors), plan first by default, links for tickets and pull requests, asking about a selection in a sub-session, and the Conversation view. Working, still being checked.',
-  alpha: 'Also memory, Slack, the local model server, Codex hooks, program status queries, outside supervisors, delivering leads, Agent Units, runtime plugins (each one still waits for your approval) and adding auto-mode roots. Early: expect rough edges.',
+  alpha: 'Also memory, the Work pane, Slack, the local model server, Codex hooks, program status queries, outside supervisors, delivering leads, Agent Units, runtime plugins (each one still waits for your approval) and adding auto-mode roots. Early: expect rough edges.',
 };
 
 export const featuresApi = {

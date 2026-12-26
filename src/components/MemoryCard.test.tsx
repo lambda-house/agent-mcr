@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { act } from 'react';
+import { act, Profiler } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { MemoryCard, memoryCardShown } from './MemoryCard';
@@ -152,4 +152,54 @@ it('shares one status and one poll with Settings', async () => {
   const before = vi.mocked(memoryApi.status).mock.calls.length;
   await act(async () => { await vi.advanceTimersByTimeAsync(MEMORY_POLL_MS * 3 + 100); });
   expect(vi.mocked(memoryApi.status).mock.calls.length - before).toBe(3);
+});
+
+it('leaves the card and Settings alone when a read says the same as the one before (MCR-223)', async () => {
+  // A fresh object each time, as the service's answers are
+  vi.mocked(memoryApi.status).mockImplementation(async () => ({ ...base }));
+  const commits = vi.fn();
+  await act(async () => root.render(<><Profiler id="card" onRender={commits}><MemoryCard/></Profiler><Profiler id="settings" onRender={commits}><MemoryConnection/></Profiler></>)); await flush();
+  const focus = async () => { commits.mockClear(); await act(async () => { window.dispatchEvent(new Event('focus')); }); await flush(); return new Set(commits.mock.calls.map(c => c[0])); };
+  const asked = vi.mocked(memoryApi.status).mock.calls.length;
+  expect(await focus()).toEqual(new Set());
+  expect(vi.mocked(memoryApi.status).mock.calls.length).toBe(asked + 1);
+  // Nor when the service cannot be asked, for the same reason as before
+  vi.mocked(memoryApi.status).mockRejectedValue('The harness service is not running');
+  expect(await focus()).toEqual(new Set(['card', 'settings']));
+  expect(card()!.querySelector('[role="alert"]')?.textContent).toBe('The harness service is not running');
+  expect(await focus()).toEqual(new Set());
+  // The same status after a failed read takes the error away, and another status is shown
+  vi.mocked(memoryApi.status).mockImplementation(async () => ({ ...base }));
+  expect(await focus()).toEqual(new Set(['card', 'settings']));
+  expect(card()!.querySelector('[role="alert"]')).toBeNull();
+  vi.mocked(memoryApi.status).mockImplementation(async () => ({ ...base, state: 'signed_out' }));
+  expect(await focus()).toEqual(new Set(['card', 'settings']));
+  expect(card()!.textContent).toContain('Sign in to memory again');
+});
+
+it('has a form\'s buttons: primary for the sign-in, secondary for "Not now" (MCR-223)', async () => {
+  vi.mocked(memoryApi.status).mockResolvedValue(base);
+  await act(async () => root.render(<MemoryCard/>)); await flush();
+  expect(button('Sign in…')!.classList.contains('ui-btn--primary')).toBe(true);
+  expect(button('Not now')!.classList.contains('ui-btn--secondary')).toBe(true);
+});
+
+it('has the memory service asked for its classes only while Settings shows the answer (MCR-223)', async () => {
+  vi.mocked(memoryApi.status).mockImplementation(async () => ({ ...base, state: 'connected', since: 5 }));
+  const focus = async () => { await act(async () => { window.dispatchEvent(new Event('focus')); }); await flush(); };
+  const checks = () => vi.mocked(memoryApi.status).mock.calls.map(c => c[0]);
+  // Live alone: the status is read, the memory service is not asked
+  await act(async () => root.render(<MemoryCard/>)); await flush();
+  await focus();
+  expect(checks()).toEqual([false, false]);
+  // Settings opens over it: asked at once and at each focus
+  vi.mocked(memoryApi.status).mockClear();
+  await act(async () => root.render(<><MemoryCard/><MemoryConnection/></>)); await flush();
+  await focus();
+  expect(checks()).toEqual([true, true]);
+  // And closes: a focus only reads again
+  vi.mocked(memoryApi.status).mockClear();
+  await act(async () => root.render(<MemoryCard/>)); await flush();
+  await focus();
+  expect(checks()).toEqual([false]);
 });

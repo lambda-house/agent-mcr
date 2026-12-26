@@ -58,7 +58,7 @@ export function MemoryCard() {
         </label>}
         <div className="hs-memory-card-actions">
           <Button variant="primary" size="sm" disabled={busy || !address.ok} onClick={() => void connectMemory(name.chosen, address.chosen)}>{signedOut ? 'Sign in again…' : 'Sign in…'}</Button>
-          <Button variant="ghost" size="sm" disabled={busy} onClick={() => setLiveList(prefs => ({ ...prefs, memoryCardDismissed: true }))}>Not now</Button>
+          <Button variant="secondary" size="sm" disabled={busy} onClick={() => setLiveList(prefs => ({ ...prefs, memoryCardDismissed: true }))}>Not now</Button>
         </div>
       </>}
     {error && <div className="hs-error" role="alert">{error}</div>}
