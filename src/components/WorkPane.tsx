@@ -104,6 +104,9 @@ export async function refreshWork(): Promise<void> {
 
 const useWorkPoll = sharedPoll(refreshWork, READ_EVERY_MS);
 
+/** A feature the pane needs went off: a read on its way asks memory nothing more, and its answer is not taken. The choice stays */
+const stopReading = () => { asked++; };
+
 /**
  * Show another project, bound to `under`: the sign-in the pane held when the
  * person submitted it (`WorkPanel`), never one looked up after; then kept and read
@@ -225,11 +228,15 @@ function Project({ answer }: { answer: WorkProject }) {
 
 /** The Work pane: the project, typed and kept; its items by group */
 export function WorkPanel() {
+  // Its own flag (MCR-431) and memory's, which it reads: its body and its reads need both
   const memoryOn = useFeature(FEATURE.memory);
+  const workOn = useFeature(FEATURE.work);
+  const on = memoryOn && workOn;
   const pane = usePane();
   const shown = useSurfaceShown() && (pane?.visible ?? true);
   useEffect(() => { if (!isTauri()) useWork.setState({ error: 'Open the desktop app to see the work graph.' }); }, []);
-  useWorkPoll(memoryOn && shown && isTauri());
+  useWorkPoll(on && shown && isTauri());
+  useEffect(() => { if (!on) stopReading(); }, [on]);
   const { project, chosenUnder, dropped, answer, error } = useWork();
   const [draft, setDraft] = useState(project ?? '');
   const [typo, setTypo] = useState('');
@@ -246,7 +253,11 @@ export function WorkPanel() {
 
   return <Pane as="section" className="hs-board hs-work" aria-label="Work" title="Work">
     <div className="hs-panel-body">
-      {!memoryOn ? <FeatureGate id={FEATURE.memory}>{null}</FeatureGate> : <>
+      {/* A gate for each that is off, memory's first: the pane is of no use without it */}
+      {!on ? <>
+        <FeatureGate id={FEATURE.memory}>{null}</FeatureGate>
+        <FeatureGate id={FEATURE.work}>{null}</FeatureGate>
+      </> : <>
         <header className="hs-board-head">
           <small>A work-graph project of memory {answer?.memory ?? 'mcr-agents'}, read only{answer?.state === 'ok' ? `, read ${formatAge(answer.readAt)}` : ''}</small>
         </header>

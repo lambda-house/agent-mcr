@@ -206,6 +206,6 @@ export function NotesPanel() {
 export const boardPanes: PaneType[] = [
   { type: 'board-reports', label: 'reports', title: 'Reports', icon: <ClipboardList size={14}/>, switchable: true, singleton: true, min: PANEL_MIN, render: () => <ReportsPanel/> },
   { type: 'board-notes', label: 'bulletin board', title: 'Bulletin board', icon: <StickyNote size={14}/>, switchable: true, singleton: true, min: PANEL_MIN, render: () => <NotesPanel/> },
-  // MCR-426: a work-graph project of memory, read only (WorkPane.tsx); its body only while memory is on
+  // MCR-426: a work-graph project of memory, read only (WorkPane.tsx); its body only while memory and the pane's own flag are on
   { type: 'board-work', label: 'work', title: 'Work', icon: <ListTodo size={14}/>, switchable: true, singleton: true, min: PANEL_MIN, render: () => <WorkPanel/> },
 ];

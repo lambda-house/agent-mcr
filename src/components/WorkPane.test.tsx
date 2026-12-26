@@ -6,7 +6,8 @@ import { WorkPanel, initialWork, refreshWork, useWork } from './WorkPane';
 import { harnessApi } from '../utils/harness';
 import { useReferenceLinks } from '../utils/referenceLinks';
 import { openExternal } from '../utils/tauri';
-import { useFeatures } from '../utils/features';
+import { invoke } from '@tauri-apps/api/core';
+import { useFeatures, type FeaturesStatus } from '../utils/features';
 import type { WorkItem, WorkProject } from '../utils/work';
 
 vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<object>(), harnessApi: { work: vi.fn(), workItem: vi.fn(), workSignIn: vi.fn() } }));
@@ -46,7 +47,7 @@ const jiraLinks = () => [...host.querySelectorAll<HTMLButtonElement>('.hs-work-j
 const rowOf = (id: string) => [...host.querySelectorAll('li')].find(li => li.querySelector('.hs-work-id')?.textContent === id)!;
 
 beforeEach(() => {
-  // Memory on, as with the Experimental preset (features.rs)
+  // Memory and the pane's own flag on, as with the Experimental preset (features.rs)
   useFeatures.setState({ status: { preset: 'alpha', chosen: true, features: [] } });
   vi.resetAllMocks();
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
@@ -318,13 +319,80 @@ describe('Work pane', () => {
     expect(host.querySelector('[role="alert"]')?.textContent).toContain('timed out');
   });
 
-  it('shows the off note in place of its body while memory is off, and asks nothing', async () => {
-    useFeatures.setState({ status: { preset: 'stable', chosen: true, features: [{ id: 'memory', channel: 'alpha', label: 'Memory', summary: '', on: false, inUse: false, own: null }] } });
+  // MCR-431: the pane has a flag of its own beside memory's, and needs both
+  const flags = (memory: boolean, work: boolean): FeaturesStatus => ({ preset: 'stable', chosen: true, features: [
+    { id: 'memory', channel: 'alpha', label: 'Memory for agents', summary: '', on: memory, inUse: false, own: null },
+    { id: 'work', channel: 'alpha', label: 'Work pane', summary: '', on: work, inUse: false, own: null },
+  ] });
+  const setFlags = (memory: boolean, work: boolean) => act(async () => useFeatures.setState({ status: flags(memory, work) }));
+  const offNotes = () => [...host.querySelectorAll('.hs-feature-off strong')].map(e => e.textContent);
+
+  it.each([
+    ['memory is off', false, true, ['Memory for agents']],
+    ['its own flag is off', true, false, ['Work pane']],
+    ['both are off', false, false, ['Memory for agents', 'Work pane']],
+  ])('shows an off note for what is missing in place of its body while %s, and asks nothing', async (_, memory, work, notes) => {
+    await setFlags(memory, work);
     await act(async () => root.render(<WorkPanel/>)); await flush();
     expect(host.querySelector('section[aria-label="Work"]')).not.toBeNull();
-    expect(host.querySelector('.hs-feature-off')).not.toBeNull();
+    expect(offNotes()).toEqual(notes);
+    expect(host.querySelector('form[aria-label="Project"]')).toBeNull();
     expect(harnessApi.work).not.toHaveBeenCalled();
     expect(harnessApi.workSignIn).not.toHaveBeenCalled();
+  });
+
+  it('is switched on from its two off notes, one after the other, and reads only then', async () => {
+    let [memory, work] = [false, false];
+    await setFlags(memory, work);
+    vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+      if (cmd !== 'features_set') throw new Error('not read here');
+      const { change } = args as { change: { id: string; on: boolean } };
+      if (change.id === 'memory') memory = change.on; else if (change.id === 'work') work = change.on;
+      return flags(memory, work);
+    });
+    await act(async () => root.render(<WorkPanel/>)); await flush();
+    const turnOn = async () => { await act(async () => host.querySelector<HTMLButtonElement>('.hs-feature-off button')!.click()); await flush(); };
+    await turnOn();
+    expect(offNotes()).toEqual(['Work pane']);
+    expect(harnessApi.workSignIn).not.toHaveBeenCalled();
+    await turnOn();
+    expect(offNotes()).toEqual([]);
+    expect(harnessApi.work).toHaveBeenCalledWith('main', 'run-a:1');
+  });
+
+  it('stops reading when its flag goes off, and shows the chosen project again when it is back on', async () => {
+    vi.mocked(harnessApi.work).mockResolvedValue({ ...project, project: 'teob-lean' });
+    // The poll's clock alone, from its start: `flush` keeps the real one
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    try {
+      await setFlags(true, true);
+      await act(async () => root.render(<WorkPanel/>)); await flush();
+      await choose('teob-lean');
+      vi.mocked(harnessApi.work).mockClear();
+      await act(async () => { vi.advanceTimersByTime(30_000); }); await flush();
+      expect(harnessApi.work).toHaveBeenCalledTimes(1);
+      vi.mocked(harnessApi.work).mockClear();
+      await setFlags(true, false);
+      expect(offNotes()).toEqual(['Work pane']);
+      await act(async () => { vi.advanceTimersByTime(120_000); }); await flush();
+      expect(harnessApi.work).not.toHaveBeenCalled();
+      await setFlags(true, true); await flush();
+      expect(vi.mocked(harnessApi.work).mock.calls).toEqual([['teob-lean', 'run-a:1']]);
+      expect(host.querySelector<HTMLInputElement>('input[aria-label="Project name"]')!.value).toBe('teob-lean');
+      expect(groups().length).toBe(5);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('does not go on to read memory when its flag goes off while the sign-in is looked up', async () => {
+    let lookedUp!: () => void;
+    vi.mocked(harnessApi.workSignIn).mockImplementationOnce(() => new Promise(resolve => { lookedUp = () => resolve({ state: 'ok', memory: 'mcr-agents', signIn: 'run-a:1' }); }));
+    await setFlags(true, true);
+    await act(async () => root.render(<WorkPanel/>)); await flush();
+    await setFlags(true, false);
+    await act(async () => lookedUp()); await flush();
+    expect(harnessApi.work).not.toHaveBeenCalled();
+    await setFlags(true, true); await flush();
+    expect(harnessApi.work).toHaveBeenCalledWith('main', 'run-a:1');
   });
 
   // Review round 8 P2, the exact sequence
