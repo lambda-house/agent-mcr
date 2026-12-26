@@ -231,13 +231,13 @@
 .hs-stats li:where(:not(.markdown-body *)) span:not(.hs-stats-name) { text-align: right; color: var(--text-muted); }
 .hs-stats-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .hs-stats li.hs-stats-more { display: block; color: var(--text-muted); }
-/* A plain button of a pane is written with a class before its own: `.session-cockpit .its-class`, or, in Changes and
-   Memory, `.hs-stats .its-class`: Spatial Grid draws those two outside .session-cockpit. The Journal's
+/* A plain button of a pane is written with a class before its own: `.session-cockpit .its-class`, or, in Changes,
+   Memory and Profile, `.hs-stats .its-class`: Spatial Grid draws those three outside .session-cockpit. The Journal's
    `.session-cockpit button:where(…)` (packages/journal/journal.css) weighs (0,1,1) and comes later in the built
    sheet, so a class alone, or a class and `button`, gets the Journal's border, padding and colours instead
    (MCR-557; plainButtons.test.ts) */
-.session-cockpit .hs-stats-toggle { display: inline-block; padding: 0; border: 0; border-radius: 0; background: transparent; color: var(--accent); font-size: var(--fs-11); cursor: pointer; text-align: left; }
-.session-cockpit .hs-stats-toggle:hover { text-decoration: underline; }
+.hs-stats .hs-stats-toggle { display: inline-block; padding: 0; border: 0; border-radius: 0; background: transparent; color: var(--accent); font-size: var(--fs-11); cursor: pointer; text-align: left; }
+.hs-stats .hs-stats-toggle:hover { text-decoration: underline; }
 .hs-stats-note { margin: 8px 0 0; color: var(--text-muted); font-size: 11px; line-height: 1.4; }
 
 /* The Profile pane (MCR-495), compact since MCR-557: the launch profile of the focused session, then what it
@@ -304,7 +304,8 @@
 .hs-changes-tree { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; font: inherit; font-weight: 600; color: var(--text); background: transparent; border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; }
 .hs-stats .hs-changes-refresh { margin-left: auto; flex: 0 0 auto; display: inline-flex; padding: 3px; border: 1px solid var(--line); border-radius: 4px; background: transparent; color: var(--text-muted); cursor: pointer; }
 .hs-stats .hs-changes-refresh:hover:not(:disabled) { color: var(--accent); border-color: var(--accent); }
-.hs-stats .hs-changes-refresh:disabled { opacity: .5; cursor: default; }
+/* The border again: the Journal's hover rule, which a disabled button meets too, outweighs the button's own */
+.hs-stats .hs-changes-refresh:disabled { border-color: var(--line); opacity: .5; cursor: default; }
 .hs-changes-tracks p { margin: 0 0 3px; }
 .hs-changes-label { display: inline-block; min-width: 62px; color: var(--text-muted); }
 .hs-changes-hidden { display: flex; align-items: flex-start; gap: 5px; margin: 6px 0 0; padding: 4px 6px; border-radius: 4px; background: var(--warn-bg); color: var(--warn); font-size: 11px; line-height: 1.4; }
@@ -359,7 +360,7 @@
 .hs-docs-place { margin-left: auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; }
 .hs-docs-content.document-content { flex: 1 1 auto; min-height: 0; padding: 10px 4px 16px; }
 /* Memory (MCR-462): one memory folder after another, and what a note says of itself above its text */
-.hs-docs-store + .hs-docs-store { margin-top: 8px; padding-top: 6px; border-top: 1px dashed var(--line); }
+.hs-stats .hs-docs-group .hs-docs-store + .hs-docs-store { margin-top: 8px; padding-top: 6px; border-top: 1px dashed var(--line); }
 .hs-docs-about { flex: 0 0 auto; padding: 6px 4px 8px; border-bottom: 1px solid var(--line); line-height: 1.4; }
 .hs-docs-about p { margin: 0 0 4px; }
 .hs-docs-about p:last-child { margin-bottom: 0; }
@@ -682,7 +683,7 @@ textarea.hs-local-ids { resize: vertical; line-height: 1.4; }
 /* MCR-427: the work items a session holds or works on, text only */
 /* A Live row's references (MCR-457): links on a line of their own after the row's button, never inside it */
 .hs-list p.hs-row-refs { flex: 0 0 calc(100% - 22px); display: flex; flex-wrap: wrap; gap: 2px 8px; margin: 0 0 4px 22px; min-width: 0; font-size: 10.5px; }
-.session-cockpit .hs-row-ref { padding: 0; border: 0; background: transparent; color: var(--accent); font: inherit; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; height: auto; min-width: 0; }
+.session-cockpit .hs-row-ref, .hs-stats .hs-row-ref { padding: 0; border: 0; background: transparent; color: var(--accent); font: inherit; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; height: auto; min-width: 0; }
 .hs-row-refs > span { min-width: 0; overflow-wrap: anywhere; color: var(--text-muted); }
 .hs-row-ref-failed { color: var(--danger); }
 /* Session details → Tickets: each key a whole click target, the list wraps instead of clipping (review of efec9c5) */
