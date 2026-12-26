@@ -3773,10 +3773,11 @@ impl Store {
         };
         // A mark that a turn or a closed report took away comes back while the work
         // waits, and nobody is told a second time (`held_told`, MCR-694). Behind
-        // another mark the present reason is kept, not the first one
+        // another mark the present reason of the line is kept, not the first one; a
+        // box that is not seen is a wait of its own, and a line does not end it
         let unsaid = |t: &Tracked| {
             let said = held_mark(t);
-            mark_free(&t.attention) || (t.attention.as_ref().is_some_and(|a| a.text != said) && t.waiting_work.as_deref() != Some(said))
+            mark_free(&t.attention) || (t.attention.as_ref().is_some_and(|a| a.text != said) && t.waiting_work.as_deref().is_none_or(|text| text != said && is_held_mark(text)))
         };
         // Only where the draft is what holds it: a working session takes nothing anyway
         self.sessions.iter().filter(|(id, t)| t.draft && old(t.typed) && t.state == "idle" && says_wait(t) && unsaid(t) && waits(id)).map(|(id, _)| id.clone()).collect()
@@ -13651,7 +13652,7 @@ impl Harness {
             "cockpit" => match req["session"].as_str().filter(|id| !id.is_empty()) {
                 Some(id) => self.cockpit_tool(Some(id), "cockpit_read", &json!({})),
                 None => {
-                    let root = Self::root_of(&self.sessions()?);
+                    let root = Self::root_of(&self.runner_sessions()?);
                     // The document and the sessions under one lock: a row and the mark it is about are of one moment
                     let store = lock(&self.store);
                     let mut facts = store.cockpit_facts(now_ms());
@@ -18012,7 +18013,7 @@ mod tests {
     }
 
     #[test]
-    fn supervision_report_filters_follow_the_board_mark() {
+    fn supervision_report_filters_follow_the_report() {
         let mut s = store_with("a", "working");
         for (id, kind, at) in [("r1", "needs_human", 1000), ("r2", "done", 30000), ("r3", "done", 60000), ("r4", "status", 90000)] {
             s.reports.push(Report { id: id.into(), session: "a".into(), kind: kind.into(), created: at, ..Report::default() });
@@ -18027,7 +18028,10 @@ mod tests {
         for args in [json!({"since": "expired"}), json!({"kind": "bad"}), json!({"open": "yes"})] {
             assert!(s.list_reports(&args, 100000).is_err());
         }
+        // The mark says nothing about it (MCR-694): the report itself does
         s.sessions.get_mut("a").unwrap().attention = None;
+        assert_eq!(s.list_reports(&json!({"open": true}), 100000).unwrap()["reports"][0]["id"], "r3");
+        ["r1", "r2", "r3"].iter().for_each(|id| s.close_report(id, SEEN));
         assert!(s.list_reports(&json!({"open": true}), 100000).unwrap()["reports"].as_array().unwrap().is_empty());
     }
 
@@ -27242,10 +27246,10 @@ Esc to cancel";
     fn the_note_promises_what_the_harness_then_tells() {
         let calls = [("send_message", json!({"to": "p", "text": "hello"})), ("task_assign", json!({"session": "p", "text": "Next"}))];
         let cases = [
-            ("claude", true, "nothing", Blocked::Told), ("claude", true, "report", Blocked::Told), ("claude", true, "late wait", Blocked::Untold),
-            ("claude", true, "foreign", Blocked::Untold), ("claude", true, "starting", Blocked::Untold), ("claude", false, "nothing", Blocked::Told),
-            ("claude", false, "report", Blocked::Told), ("claude", false, "late wait", Blocked::Untold), ("codex", true, "nothing", Blocked::Told),
-            ("codex", true, "notification", Blocked::Untold),
+            ("claude", true, "nothing", Blocked::Told), ("claude", true, "report", Blocked::Told), ("claude", true, "late wait", Blocked::Told),
+            ("claude", true, "foreign", Blocked::Told), ("claude", true, "starting", Blocked::Untold), ("claude", false, "nothing", Blocked::Told),
+            ("claude", false, "report", Blocked::Told), ("claude", false, "late wait", Blocked::Told), ("codex", true, "nothing", Blocked::Told),
+            ("codex", true, "notification", Blocked::Told),
         ];
         for (profile, line, stands, promised) in cases {
             for (tool, args) in &calls {
@@ -33468,7 +33472,7 @@ Esc to cancel";
         let told: Vec<String> = lock(&harness.store).messages.values().filter(|m| m.to == "up").map(|m| m.text.clone()).collect();
         assert_eq!(told.len(), 5, "{told:?}");
         assert!(told.iter().all(|t| !t.contains("SECRET-TOKEN-123") && !t.contains("curl")), "{told:?}");
-        assert_eq!(told.iter().filter(|t| t.contains("read it with session_status or terminal_read")).count(), 4);
+        assert!(told.iter().all(|t| t.contains("read it with session_status or terminal_read")), "{told:?}");
         // A service that starts again still shows the sessions as waiting, without the words
         let again = Harness::open(&dir);
         assert_eq!(lock(&again.store).sessions["hook"].attention.as_ref().unwrap().text, UNSAVED_PROMPT);

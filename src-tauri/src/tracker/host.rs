@@ -20,6 +20,14 @@ const OPEN: Duration = Duration::from_secs(10);
 const ASK: Duration = Duration::from_secs(5);
 /// Waits before a failed append is tried again, under the same id
 const AGAIN: [Duration; 2] = [Duration::from_millis(200), Duration::from_secs(1)];
+/// A track nobody asks for this long is let go, and read again when it is next asked
+const IDLE: Duration = if cfg!(test) { Duration::from_secs(1) } else { Duration::from_secs(30) };
+const IDLE_CHECK: Duration = if cfg!(test) { Duration::from_millis(200) } else { Duration::from_secs(5) };
+/// How long a track is left alone after the journal failed it. The engine
+/// keeps a failed write and answers with it, also once the disk is well again,
+/// until it lets the track go; each question would put that off. So this is
+/// longer than `IDLE` and `IDLE_CHECK` together.
+const REST: Duration = if cfg!(test) { Duration::from_secs(2) } else { Duration::from_secs(45) };
 /// Facts that wait for the journal at once. Past it they are dropped and
 /// counted, and the track records the gap.
 const QUEUE: u64 = 10_000;
@@ -103,6 +111,8 @@ struct Shared {
     fresh: Mutex<BTreeMap<String, State>>,
     /// Tracks that could not be read after a change of their items
     unread: Mutex<BTreeSet<String>>,
+    /// Tracks the journal failed, each with the time it may be asked again
+    resting: Mutex<BTreeMap<String, Instant>>,
     count: Counters,
 }
 
@@ -149,6 +159,7 @@ impl Tracker {
             failing: AtomicBool::new(false),
             fresh: Mutex::default(),
             unread: Mutex::default(),
+            resting: Mutex::default(),
             count: Counters::default(),
         });
         match builder.and_then(start) {
@@ -170,11 +181,14 @@ impl Tracker {
     /// only queues: nothing here waits for the journal.
     pub fn push(&self, facts: Vec<Numbered>) {
         for fact in facts {
+            let track = fact.track.clone();
             let waiting = self.shared.count.waiting.fetch_add(1, Relaxed) + 1;
             if waiting > QUEUE || !self.send(Job::Fact(fact)) {
                 self.shared.count.waiting.fetch_sub(1, Relaxed);
                 self.shared.count.dropped.fetch_add(1, Relaxed);
                 self.shared.count.failed.fetch_add(1, Relaxed);
+                // What it does not have is told again once it is read back
+                crate::runner::lock(&self.shared.unread).insert(track);
                 continue;
             }
             self.shared.count.longest_queue.fetch_max(waiting, Relaxed);
@@ -289,6 +303,7 @@ fn start(builder: Builder) -> Result<Engine, String> {
     // Refused only for a window without a bound
     Deduplicated::new(Track, window)?;
     let config = Config { snapshots: SnapshotPolicy { every: Some(1000), keep: 2 }, ..Config::default() };
+    let builder = builder.idle_after(IDLE).sweep_every(IDLE_CHECK);
     let class = Class::new(CLASS, move |_| Deduplicated::new(Track, window).expect("the window was checked")).entity(config);
     let started = runtime.block_on(async { tokio::time::timeout(OPEN, builder.class(class).start()).await });
     let host = started.map_err(|_| "The journal did not open in time")?.map_err(|e| e.to_string())?;
@@ -318,11 +333,12 @@ impl Shared {
             Job::Fact(f) => {
                 let write = Write { id: Id::fact(&f.track, f.number), track: f.track, command: Command::Fact { number: f.number, at: f.at, root: f.root, fact: f.fact } };
                 let items = matches!(&write.command, Command::Fact { fact, .. } if fact.of_item());
-                if !self.append(&write).is_ok_and(|ack| !ack.behind) {
+                let recorded = self.append(&write).is_ok_and(|ack| !ack.behind);
+                if !recorded {
                     self.count.failed.fetch_add(1, Relaxed);
                 }
                 // Also when it was not recorded: that is how the store learns of it
-                if items {
+                if items || !recorded {
                     self.read(&write.track);
                 }
             }
@@ -339,17 +355,35 @@ impl Shared {
                             drop(reply.send((write.track, state)));
                         }
                     }
-                    Err(_) => drop(self.count.failed.fetch_add(1, Relaxed)),
+                    Err(_) => {
+                        self.count.failed.fetch_add(1, Relaxed);
+                        // The store needs its count of facts, later if not now
+                        crate::runner::lock(&self.unread).insert(write.track);
+                    }
                 }
             }
         }
         self.count.waiting.fetch_sub(1, Relaxed);
     }
 
+    fn rests(&self, track: &str) -> bool {
+        let mut resting = crate::runner::lock(&self.resting);
+        resting.retain(|_, until| *until > Instant::now());
+        resting.contains_key(track)
+    }
+
+    fn rest(&self, track: &str) {
+        crate::runner::lock(&self.resting).insert(track.to_owned(), Instant::now() + REST);
+    }
+
     /// Puts the track's state where the service finds it. Only the feeder
     /// reads, so a later state never gives way to an earlier one.
     fn read(&self, track: &str) -> Option<State> {
         let engine = self.engine().ok()?;
+        if self.rests(track) {
+            crate::runner::lock(&self.unread).insert(track.to_owned());
+            return None;
+        }
         match engine.runtime.block_on(engine.tracks.ask(track, Command::Read, ASK)) {
             Ok(answer) => {
                 let state = *answer.reply?.state?;
@@ -358,6 +392,7 @@ impl Shared {
             }
             Err(e) => {
                 eprintln!("harness: the session tracker could not read a track: {e:?}");
+                self.rest(track);
                 crate::runner::lock(&self.unread).insert(track.to_owned());
                 None
             }
@@ -368,6 +403,9 @@ impl Shared {
     /// then gives the first answer or runs it for the first time.
     fn append(&self, write: &Write) -> Result<Ack, String> {
         let engine = self.engine()?;
+        if self.rests(&write.track) {
+            return Err("the journal failed this track a moment ago".into());
+        }
         let waits: &[Duration] = if self.failing.load(Relaxed) { &[] } else { &AGAIN };
         let mut last = String::new();
         for again in waits.iter().map(Some).chain([None]) {
@@ -397,6 +435,7 @@ impl Shared {
             }
             last = why;
         }
+        self.rest(&write.track);
         Err(last)
     }
 }
@@ -477,7 +516,7 @@ mod tests {
     fn a_fact_the_journal_does_not_take_is_recorded_when_it_comes_again() {
         let dir = tempfile::tempdir().unwrap();
         let tracker = Tracker::open(dir.path());
-        tracker.push(vec![joined("t")]);
+        tracker.push(vec![joined("t"), joined("u")]);
         assert!(tracker.drain(Duration::from_secs(30)));
         assert!(tracker.fresh().is_empty(), "only a change of an item is told back");
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
@@ -494,13 +533,43 @@ mod tests {
         assert!(tracker.drain(Duration::from_secs(30)));
         assert_eq!(tracker.stats()["failed"], 1);
         assert!(tracker.down());
-        assert_eq!(tracker.fresh()["t"].facts, 1);
+        let sweep = Sweep { track: "u".into(), root: "a".into(), facts: 5, members: vec![], unread: true };
+        assert!(tracker.sweep(vec![sweep], 9, Duration::from_secs(30)).is_empty());
+        // Nor can the track be read back meanwhile: it is asked for until it can
+        assert!(tracker.fresh().is_empty());
+        assert!(tracker.drain(Duration::from_secs(30)));
         sql("DROP TRIGGER full");
+        // The engine answers with the failed write until it let the track go. That
+        // comes about although the track is asked for all the time
+        let until = Instant::now() + Duration::from_secs(30);
+        let mut back = BTreeMap::new();
+        while back.len() < 2 {
+            assert!(Instant::now() < until, "a track did not come back");
+            back.extend(tracker.fresh());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!((back["t"].facts, back["u"].facts), (1, 1));
         tracker.push(vec![filed(2), filed(2), state("t", 3)]);
         let state = tracker.state("t");
         assert_eq!((state.facts, state.lost, state.items.reports.len()), (3, 0, 1));
         assert_eq!(tracker.fresh()["t"].items, state.items);
         assert!(tracker.fresh().is_empty() && !tracker.down());
+    }
+
+    #[test]
+    fn a_fact_past_the_queue_is_dropped_and_its_track_read_again() {
+        let tracker = Tracker::memory();
+        tracker.push(vec![joined("t")]);
+        assert!(tracker.drain(Duration::from_secs(30)));
+        tracker.shared.count.waiting.fetch_add(QUEUE, Relaxed);
+        tracker.push(vec![filed(2)]);
+        tracker.shared.count.waiting.fetch_sub(QUEUE, Relaxed);
+        assert_eq!((&tracker.stats()["dropped"], &tracker.stats()["failed"]), (&json!(1), &json!(1)));
+        assert!(tracker.fresh().is_empty());
+        assert!(tracker.drain(Duration::from_secs(30)));
+        assert_eq!(tracker.fresh()["t"].facts, 1);
+        tracker.push(vec![state("t", 4)]);
+        assert_eq!((tracker.state("t").facts, tracker.state("t").lost), (4, 2));
     }
 
     /// The files of the journal's folder with their bytes.

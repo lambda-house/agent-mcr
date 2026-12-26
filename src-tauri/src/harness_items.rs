@@ -250,11 +250,15 @@ impl Store {
     /// the file can have been unreadable: what is closed in either is closed,
     /// and what is open in the journal and not in the file comes back.
     pub(super) fn adopt(&mut self, known: Vec<(String, State)>) {
+        let mut closed = BTreeSet::new();
         for (track, state) in known {
             for filed in &state.items.reports {
                 let r = &filed.report;
                 match self.reports.iter_mut().find(|own| own.id == r.id) {
-                    Some(own) if own.asks() && r.closed.is_some() => own.closed = r.closed.clone(),
+                    Some(own) if own.asks() && r.closed.is_some() => {
+                        own.closed = r.closed.clone();
+                        closed.insert(own.session.clone());
+                    }
                     Some(_) => {}
                     None if r.asks() => {
                         let session = self.session_of(&filed.author).unwrap_or(&r.session).to_owned();
@@ -292,6 +296,10 @@ impl Store {
                 self.homes.entry(need_key(&asked.author, &asked.need.id)).or_insert_with(|| track.clone());
             }
             self.mirrors.insert(track, Mirror { items: state.items, whole: true });
+        }
+        // The mark was the closed report's; an open one puts its own there (`raise_open`)
+        for (_, t) in self.sessions.iter_mut().filter(|(id, _)| closed.contains(*id)) {
+            t.attention.take_if(|a| a.report.is_some());
         }
     }
 
@@ -341,8 +349,14 @@ impl Harness {
         looked.states.extend(tracker.fresh());
         let again = idle && looked.again.is_none_or(|at| at.elapsed() >= AGAIN);
         let mut lacking = Vec::new();
+        let mut ahead = Vec::new();
         {
             let mut store = lock(&self.store);
+            for (track, state) in &looked.states {
+                if store.holders(track).iter().map(|m| m.facts).max().is_some_and(|facts| facts < state.facts) {
+                    ahead.push((track.clone(), state.facts));
+                }
+            }
             looked.states.retain(|track, state| {
                 let behind = store.behind(track, state);
                 if behind && !again {
@@ -356,6 +370,11 @@ impl Harness {
                 }
                 false
             });
+        }
+        // The start learned nothing of a track: the journal has more than the
+        // store counted, and would refuse each number it already has
+        if !ahead.is_empty() {
+            self.update(|s| ahead.iter().for_each(|(track, facts)| s.holders(track).into_iter().for_each(|m| m.facts = m.facts.max(*facts))));
         }
         if !lacking.is_empty() {
             self.update(|s| s.mirrors.extend(lacking.into_iter().map(|(track, items)| (track, Mirror { items, whole: true }))));
@@ -398,6 +417,28 @@ mod tests {
             h.check_items(&mut looked);
         }
         assert!(h.tracker.get().unwrap().drain(Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn a_store_the_start_told_nothing_learns_how_far_its_journal_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = harness(dir.path());
+        h.update(|s| drop(s.sessions.insert("a".into(), row(None, 1))));
+        let track = lock(&h.store).track_of("a").unwrap();
+        for state in ["idle", "working", "idle"] {
+            h.update(|s| s.sessions.get_mut("a").unwrap().state = state.into());
+        }
+        settle(&h);
+        let before = state(&h, &track).facts;
+        assert!(before >= 4);
+        lock(&h.store).holders(&track).into_iter().for_each(|m| m.facts = 0);
+        // Its number is one the journal has
+        h.update(|s| s.reports.push(report("r1", "a", "needs_human", 5)));
+        settle(&h);
+        let after = state(&h, &track);
+        assert_eq!((after.items.reports.len(), after.lost), (1, 0));
+        assert_eq!(after.facts, before + 1);
+        assert_eq!(lock(&h.store).holders(&track)[0].facts, after.facts);
     }
 
     fn home(h: &Harness, key: &str) -> Option<String> {

@@ -513,6 +513,7 @@ impl Aggregate for Track {
                 if state.opened.is_some() || !members.is_empty() {
                     turn.open(root);
                     turn.gap(*facts);
+                    turn.fact = None;
                     turn.sweep(members, *unread);
                 }
                 turn

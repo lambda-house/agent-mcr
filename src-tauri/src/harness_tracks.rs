@@ -638,6 +638,46 @@ mod tests {
     }
 
     #[test]
+    fn a_track_one_member_leaves_while_another_joins_does_not_end() {
+        let d = tempfile::tempdir().unwrap();
+        let h = harness(d.path());
+        h.update(|s| {
+            s.sessions.insert("lead".into(), row("working", 1));
+            s.sessions.insert("first".into(), below("lead", 2));
+        });
+        let track = track_of(&h, "lead");
+        h.update(|s| s.end("lead"));
+        h.update(|s| {
+            s.end("first");
+            s.sessions.insert("second".into(), below("lead", 3));
+        });
+        assert_eq!(kinds(&h, &track), ["opened", "joined", "joined", "left", "joined", "left"]);
+        assert_eq!(live(&state(&h, &track)), ["second"]);
+    }
+
+    #[test]
+    fn a_track_whose_sessions_all_ended_meanwhile_ends_at_the_start() {
+        let d = tempfile::tempdir().unwrap();
+        let h = harness(d.path());
+        h.update(|s| {
+            s.sessions.insert("lead".into(), row("working", 1));
+            s.sessions.insert("exec".into(), below("lead", 2));
+        });
+        let track = track_of(&h, "lead");
+        assert!(h.tracker.get().unwrap().drain(Duration::from_secs(30)));
+        drop(h);
+        let file = d.path().join(STATE_FILE);
+        let mut value: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        ["lead", "exec"].iter().for_each(|id| value["sessions"][id]["state"] = json!(ENDED));
+        std::fs::write(&file, value.to_string()).unwrap();
+        let h = harness(d.path());
+        assert_eq!(kinds(&h, &track), ["opened", "joined", "joined", "left", "left", "ended"]);
+        // And once
+        drop(h);
+        assert_eq!(kinds(&harness(d.path()), &track).len(), 6);
+    }
+
+    #[test]
     fn a_session_the_service_could_not_read_is_not_recorded_as_gone() {
         let d = tempfile::tempdir().unwrap();
         let h = harness(d.path());
