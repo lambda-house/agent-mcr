@@ -2662,7 +2662,19 @@ impl Report {
 
     /// A record the harness makes of what it did: nobody has to act on it.
     fn recorded(at: u64) -> Option<crate::tracker::End> {
-        Some(crate::tracker::End { at, outcome: "recorded".into() })
+        Some(crate::tracker::End { at, outcome: RECORDED.into() })
+    }
+
+    /// Such a record: its text names sessions and folders
+    fn is_record(&self) -> bool {
+        self.closed.as_ref().is_some_and(|end| end.outcome == RECORDED)
+    }
+
+    /// One of a build before MCR-724, which says so in its words only
+    fn old_record(&self) -> bool {
+        let own = ["Closed by the operator. Its", "Ended by the Supervisor", "Ended by its supervisor \"", "Its worktree was checked by "];
+        let unit = self.text.starts_with("Unit ") && self.text.contains(" requested closure of its ");
+        self.kind == "done" && (unit || own.iter().any(|start| self.text.starts_with(start)))
     }
 
     /// Its mark on the session, set at `now`.
@@ -3157,12 +3169,13 @@ fn this_program() -> String {
     crate::peer::current_exe().map(|p| p.display().to_string()).unwrap_or_default()
 }
 
-/// The state of a session whose process ended. Kept in the store, so that
-/// what reads the store alone (a status report's executor lines) agrees with
-/// the runner's list (MCR-75).
 /// How a report closes that the operator answered in its session, or looked at.
 const ANSWERED: &str = "answered";
 const SEEN: &str = "seen";
+const RECORDED: &str = "recorded";
+/// The state of a session whose process ended. Kept in the store, so that
+/// what reads the store alone (a status report's executor lines) agrees with
+/// the runner's list (MCR-75).
 const ENDED: &str = "exited";
 
 fn label(t: &Tracked) -> String {
@@ -3504,7 +3517,7 @@ impl Store {
                     prompt: mark.filter(|a| a.kind == "permission").map(|a| (a.since, if a.unsaved { String::new() } else { a.text.clone() })),
                     mark: mark.filter(|a| a.kind != "permission" && a.kind != "notification" && a.report.is_none()).map(|a| (a.since, a.text.clone())),
                     unlisted: t.foreign.is_some() || mark.is_some_and(|a| a.untaken.is_some()),
-                    work: t.waiting_work.as_ref().map(|text| (mark.map_or(0, |a| a.since), text.clone())),
+                    work: t.waiting_work.as_ref().map(|text| (mark.map_or(t.typed, |a| a.since), text.clone())),
                 }
             })
             .collect()
@@ -3637,16 +3650,22 @@ impl Store {
         for id in &gone {
             self.remember_ended(id, now);
         }
-        // No row shows a report of a session that is not listed, and nobody could close it
-        for r in self.reports.iter_mut().filter(|r| r.asks() && gone.contains(&r.session)) {
-            r.closed = Some(crate::tracker::End { at: now, outcome: "its session is gone".into() });
-        }
         self.sessions.retain(|k, _| !gone.contains(k));
+        for i in self.strays(ids) {
+            self.reports[i].closed = Some(crate::tracker::End { at: now, outcome: "its session is gone".into() });
+        }
         // What a forgotten session published for the cockpit goes with it;
         // a part without a record goes as before
         let (sessions, restarting) = (&self.sessions, &self.restarting);
         let parts = self.cockpit.keep(|id| ids.contains(id) || restarting.contains(id) || (sessions.contains_key(id) && !known(id)));
         parts || self.sessions.len() != before
+    }
+
+    /// Open reports of sessions that are not listed, one the journal gave back
+    /// among them: no row shows them, and nobody could close them.
+    fn strays(&self, ids: &BTreeSet<&str>) -> Vec<usize> {
+        let listed = |id: &String| ids.contains(id.as_str()) || self.sessions.contains_key(id) || self.restarting.contains(id);
+        self.reports.iter().enumerate().filter(|(_, r)| r.asks() && !listed(&r.session)).map(|(i, _)| i).collect()
     }
 
     /// What keeps the operator from forgetting an ended session: its restart
@@ -3939,6 +3958,9 @@ impl Store {
         if std::mem::replace(&mut self.report_ends, true) {
             return;
         }
+        for r in self.reports.iter_mut().filter(|r| r.old_record()) {
+            r.closed = Report::recorded(r.created);
+        }
         let mut open = BTreeSet::new();
         // The mark is what is left of a report that build trimmed
         let mut trimmed = Vec::new();
@@ -3946,7 +3968,7 @@ impl Store {
             let Some(mark) = &t.attention else { continue };
             let found = match (&t.pending_report, &mark.report) {
                 (Some(pending), _) if mark.kind == "permission" => self.reports.iter().find(|r| r.id == *pending),
-                (_, Some(kind)) => self.reports.iter().rev().find(|r| r.session == *id && r.kind == *kind),
+                (_, Some(kind)) => self.reports.iter().rev().find(|r| r.session == *id && r.kind == *kind && r.closed.is_none()),
                 _ => None,
             };
             match (found, &mark.report) {
@@ -8099,7 +8121,11 @@ impl Harness {
         }
         // A session being restarted keeps its record while the runner has none
         // for it: a runner restart resumes it under a new id (MCR-251 S3)
-        if lock(&self.store).sessions.keys().any(|k| !ids.contains(k.as_str()) && known.contains(k)) {
+        let stale = {
+            let store = lock(&self.store);
+            store.sessions.keys().any(|k| !ids.contains(k.as_str()) && known.contains(k)) || !store.strays(&ids).is_empty()
+        };
+        if stale {
             self.update(|s| s.keep_listed_of(&ids, |id| known.contains(id)));
         }
         // An exit the service did not hear of (it was down, or restarting): the list says so
@@ -39143,7 +39169,7 @@ Esc to cancel";
         assert!(t.row(&exec).worktree.is_none());
         let again = t.restart(&exec);
         assert_eq!(t.row(&again).supervisor.as_deref(), Some(lead.as_str()));
-        assert!(t.h.tracker.get().unwrap().drain(Duration::from_secs(30)));
+        assert!(t.h.tracker.get().unwrap().emptied());
         let page = t.h.track_history(&json!({"session": lead})).unwrap();
         let events: Vec<&Value> = page["events"].as_array().unwrap().iter().map(|e| &e["what"]).collect();
         let count = |kind: &str| events.iter().filter(|e| e["kind"] == kind).count();
@@ -40689,6 +40715,34 @@ Esc to cancel";
         assert_eq!(s.reports.iter().map(|r| r.created).collect::<Vec<_>>(), [7, 9]);
         s.settle_old();
         assert_eq!(s.reports.len(), 2);
+    }
+
+    /// What the harness wrote of its own acts asks nobody, and is not what a
+    /// `done` mark stands for
+    #[test]
+    fn a_record_of_the_harness_in_an_old_file_is_closed_as_one() {
+        let mut s = store_with("a", "idle");
+        s.sessions.get_mut("a").unwrap().attention = Some(report_mark("done", "The fix", 7));
+        let texts = ["The fix", "Ended by its supervisor \"lead\" (mcr:1), which had started it as its executor. Its conversation is kept.", "Closed by the operator. Its conversation is kept. Removed worktree /w", "Unit u1 requested closure of its engineer after final handoff. "];
+        for (i, text) in texts.iter().enumerate() {
+            s.reports.push(Report { id: format!("r{i}"), session: "a".into(), kind: "done".into(), text: text.to_string(), created: 7 + i as u64, ..Report::default() });
+        }
+        s.report_ends = false;
+        s.settle_old();
+        assert_eq!(s.reports.iter().map(Report::is_record).collect::<Vec<_>>(), [false, true, true, true]);
+        assert_eq!(s.open_report("a").unwrap().id, "r0");
+    }
+
+    /// One the journal gave back for a session that no longer exists
+    #[test]
+    fn an_open_report_of_a_session_nobody_lists_is_closed() {
+        let mut s = store_with("a", "idle");
+        for (id, session) in [("mine", "a"), ("new", "listed"), ("stray", "gone"), ("back", "restarting")] {
+            s.reports.push(Report { id: id.into(), session: session.into(), kind: "needs_human".into(), ..Report::default() });
+        }
+        s.restarting.insert("restarting".into());
+        s.keep_listed(&BTreeSet::from(["a", "listed"]));
+        assert_eq!(s.reports.iter().filter(|r| !r.asks()).map(|r| r.id.as_str()).collect::<Vec<_>>(), ["stray"]);
     }
 
     /// MCR-694: an open report shows on its session again, whatever took its

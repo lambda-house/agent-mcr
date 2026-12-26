@@ -255,6 +255,21 @@ impl Tracker {
         true
     }
 
+    /// Waits as long as the queue moves, however slow the disk (MCR-757);
+    /// whether it is empty.
+    #[cfg(test)]
+    pub fn emptied(&self) -> bool {
+        loop {
+            let before = self.shared.count.waiting.load(Relaxed);
+            if self.drain(Duration::from_secs(30)) {
+                return true;
+            }
+            if self.shared.count.waiting.load(Relaxed) == before {
+                return false;
+            }
+        }
+    }
+
     /// A page of a track's events, oldest first. `next` is the `after` of the
     /// page that follows, null on the last one.
     pub fn history(&self, track: &str, after: u64, limit: usize) -> Result<Value, String> {
@@ -290,7 +305,7 @@ impl Tracker {
 
     #[cfg(test)]
     pub fn state(&self, track: &str) -> track::State {
-        assert!(self.drain(Duration::from_secs(30)), "the queue did not empty");
+        assert!(self.emptied(), "the queue did not empty");
         let engine = self.shared.engine().unwrap();
         let folded = engine.runtime.block_on(engine.tracks.fold_as_of(track, teob_local::AsOf::Head)).unwrap();
         folded.state.inner
@@ -472,7 +487,7 @@ mod tests {
         let dir = tempfile::Builder::new().prefix(name).tempdir().unwrap();
         let tracker = Tracker::open(dir.path());
         tracker.push(vec![joined("t"), state("t", 2), state("t", 3)]);
-        assert!(tracker.drain(Duration::from_secs(30)));
+        assert!(tracker.emptied());
         assert_eq!(tracker.stats()["failed"], 0, "{:?}", tracker.shared.refused.get());
         let first = tracker.history("t", 0, 3).unwrap();
         assert_eq!((kinds(&first), &first["head"], &first["next"]), (vec!["opened", "joined", "state"], &json!(4), &json!(3)));
@@ -517,7 +532,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let tracker = Tracker::open(dir.path());
         tracker.push(vec![joined("t"), joined("u")]);
-        assert!(tracker.drain(Duration::from_secs(30)));
+        assert!(tracker.emptied());
         assert!(tracker.fresh().is_empty(), "only a change of an item is told back");
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let sql = |text: &'static str| {
@@ -530,14 +545,14 @@ mod tests {
         };
         sql("CREATE TRIGGER full BEFORE INSERT ON teob_flow_batches BEGIN SELECT RAISE(ABORT, 'the disk is full'); END");
         tracker.push(vec![filed(2)]);
-        assert!(tracker.drain(Duration::from_secs(30)));
+        assert!(tracker.emptied());
         assert_eq!(tracker.stats()["failed"], 1);
         assert!(tracker.down());
         let sweep = Sweep { track: "u".into(), root: "a".into(), facts: 5, members: vec![], unread: true };
         assert!(tracker.sweep(vec![sweep], 9, Duration::from_secs(30)).is_empty());
         // Nor can the track be read back meanwhile: it is asked for until it can
         assert!(tracker.fresh().is_empty());
-        assert!(tracker.drain(Duration::from_secs(30)));
+        assert!(tracker.emptied());
         sql("DROP TRIGGER full");
         // The engine answers with the failed write until it let the track go. That
         // comes about although the track is asked for all the time
@@ -560,13 +575,13 @@ mod tests {
     fn a_fact_past_the_queue_is_dropped_and_its_track_read_again() {
         let tracker = Tracker::memory();
         tracker.push(vec![joined("t")]);
-        assert!(tracker.drain(Duration::from_secs(30)));
+        assert!(tracker.emptied());
         tracker.shared.count.waiting.fetch_add(QUEUE, Relaxed);
         tracker.push(vec![filed(2)]);
         tracker.shared.count.waiting.fetch_sub(QUEUE, Relaxed);
         assert_eq!((&tracker.stats()["dropped"], &tracker.stats()["failed"]), (&json!(1), &json!(1)));
         assert!(tracker.fresh().is_empty());
-        assert!(tracker.drain(Duration::from_secs(30)));
+        assert!(tracker.emptied());
         assert_eq!(tracker.fresh()["t"].facts, 1);
         tracker.push(vec![state("t", 4)]);
         assert_eq!((tracker.state("t").facts, tracker.state("t").lost), (4, 2));
@@ -584,7 +599,7 @@ mod tests {
         let before = files(dir);
         let tracker = Tracker::open(dir);
         tracker.push(vec![joined("t")]);
-        assert!(tracker.drain(Duration::from_secs(30)));
+        assert!(tracker.emptied());
         assert_eq!((&tracker.stats()["open"], &tracker.stats()["failed"]), (&json!(0), &json!(1)));
         assert!(tracker.down());
         assert!(tracker.history("t", 0, 1).unwrap_err().contains("no journal"));
@@ -610,7 +625,7 @@ mod tests {
             tracker.push(vec![if i < LIVE { state(&track, last) } else { numbered(&track, last, Fact::Left { member: "a".into(), leaving: Leaving::Ended }) }]);
             facts += last;
         }
-        assert!(tracker.drain(Duration::from_secs(300)));
+        assert!(tracker.emptied());
         let write = tracker.stats();
         drop(tracker);
         let bytes: usize = files(dir.path()).iter().map(|(_, b)| b.len()).sum();
@@ -636,7 +651,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let tracker = Tracker::open(dir.path());
         tracker.push(vec![joined("t")]);
-        assert!(tracker.drain(Duration::from_secs(30)));
+        assert!(tracker.emptied());
         drop(tracker);
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         runtime.block_on(async {

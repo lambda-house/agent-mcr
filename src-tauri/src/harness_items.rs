@@ -12,6 +12,8 @@ const DESK: &str = "service";
 /// A track that lacks a fact is asked to take it again at most this often
 const AGAIN: Duration = Duration::from_secs(30);
 const WITHHELD: &str = "The text is not kept: it looks as if it holds a token or a key.";
+/// For a record the harness made: its text names sessions and folders
+const OWN: &str = "The harness ended or closed this session. Reports has the details.";
 /// The store let go of an item that was open
 const GONE: &str = "gone";
 
@@ -74,6 +76,9 @@ impl Item<'_> {
                 let mut report = Box::new(Report { tool_use: None, name: String::new(), cwd: String::new(), supervisor: None, executors: Vec::new(), ..(*r).clone() });
                 if r.kind == "plan" && !plan_line(&r.text) {
                     report.text = PLAN_UNSAVED.into();
+                }
+                if r.is_record() {
+                    report.text = OWN.into();
                 }
                 clean(&mut report.text);
                 Change::ReportFiled { report }
@@ -431,11 +436,11 @@ mod tests {
     fn settle(h: &Harness) {
         let mut looked = Looked::default();
         for _ in 0..3 {
-            assert!(h.tracker.get().unwrap().drain(Duration::from_secs(30)));
+            assert!(h.tracker.get().unwrap().emptied());
             looked.again = None;
             h.check_items(&mut looked);
         }
-        assert!(h.tracker.get().unwrap().drain(Duration::from_secs(30)));
+        assert!(h.tracker.get().unwrap().emptied());
     }
 
     #[test]
@@ -539,6 +544,7 @@ mod tests {
             s.sessions.insert("a".into(), row(None, 1));
             s.reports.push(Report { text: "the plan itself".into(), tool_use: Some("call-7".into()), ..report("p", "a", "plan", 10) });
             s.reports.push(Report { text: format!("use {token}"), name: "a terminal title".into(), cwd: "/secret/place".into(), ..report("r", "a", "needs_human", 11) });
+            s.reports.push(Report { text: "Ended by its supervisor \"a lead's title\". Removed worktree /secret/tree".into(), closed: Report::recorded(12), ..report("own", "a", "done", 12) });
             s.waits.insert("w".into(), Wait { on: token.clone(), reference: token.clone(), ..wait("w", "a", 12) });
         });
         h.update(|s| {
@@ -548,10 +554,10 @@ mod tests {
         check(&h);
         let track = home(&h, "report:p").unwrap();
         let journal = h.track_history(&json!({ "track": track })).unwrap().to_string();
-        for text in ["the plan itself", "call-7", "a terminal title", "/secret/place", token.as_str()] {
+        for text in ["the plan itself", "call-7", "a terminal title", "/secret/place", "a lead's title", "/secret/tree", token.as_str()] {
             assert!(!journal.contains(text), "{text} is in {journal}");
         }
-        assert!(journal.contains(WITHHELD) && journal.contains(PLAN_UNSAVED));
+        assert!(journal.contains(WITHHELD) && journal.contains(OWN) && journal.contains(PLAN_UNSAVED));
     }
 
     /// The first start with a file of a build before MCR-724, and the next one.
