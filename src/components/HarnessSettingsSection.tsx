@@ -32,6 +32,14 @@ export function turnWaitDescription(seconds: number): string {
   return `After Agent MCR types a message notice or a task into a session, it waits ${minutes(seconds)} for the session to start a turn or read its inbox. If neither happens, the session is marked for you and you get a notification; where another mark stands, it stays, and this one follows when it goes. Nothing is typed again, and its state, tasks and messages stay as they are. A task counts as taken only when a turn starts, and is watched only where the agent reports each turn start (Claude, Codex with its own hooks). A longer time spares agents that think long before they start.`;
 }
 
+/** The times offered before a session that shows no sign of its work is flagged (MCR-726), in seconds; the service's default is 1800. */
+export const SILENT_CHOICES = [600, 1200, 1800, 3600, 7200, 14400];
+
+/** What the time without a sign does (MCR-726). */
+export function silentDescription(seconds: number): string {
+  return `When a session has worked for ${minutes(seconds)} and neither it nor a session it started sent a sign, its row and the needs list say that it may be stuck, and its supervisor gets a message. Nothing is stopped or typed in the session: one long tool call looks the same. Only for agents that report their steps.`;
+}
+
 const endedWithoutReports = async () => (await harnessApi.list())
   .filter(h => h.exit && !h.harness?.attention?.report).map(h => h.id);
 
@@ -105,6 +113,11 @@ export default function HarnessSettingsSection() {
       {typeof status?.turnWaitSeconds === 'number' && status.turnWaitSeconds > 0 && <SettingRow label="Wait for a notice or task to be taken" description={turnWaitDescription(status.turnWaitSeconds)} control={
         <select aria-label="Wait for a notice or task to be taken" value={status.turnWaitSeconds} onChange={e => { void harnessApi.turnWait(Number(e.target.value)).then(seconds => setStatus({ ...status, turnWaitSeconds: seconds })).catch(e => setError(String(e))); }}>
           {[...new Set([...TURN_WAIT_CHOICES, status.turnWaitSeconds])].sort((a, b) => a - b).map(s => <option key={s} value={s}>{minutes(s)}</option>)}
+        </select>
+      }/>}
+      {typeof status?.silentSeconds === 'number' && status.silentSeconds > 0 && <SettingRow label="Say that a session may be stuck" description={silentDescription(status.silentSeconds)} control={
+        <select aria-label="Say that a session may be stuck" value={status.silentSeconds} onChange={e => { void harnessApi.silent(Number(e.target.value)).then(seconds => setStatus({ ...status, silentSeconds: seconds })).catch(e => setError(String(e))); }}>
+          {[...new Set([...SILENT_CHOICES, status.silentSeconds])].sort((a, b) => a - b).map(s => <option key={s} value={s}>{minutes(s)}</option>)}
         </select>
       }/>}
       {status?.supervisorCommand && (outsideOn || status.outsideSupervisors) && <SettingRow label="Supervisor setup command" description={status.supervisorCommand} control={<button type="button" onClick={() => { void navigator.clipboard.writeText(status.supervisorCommand!).then(() => setCopied(true)).catch(e => setError(String(e))); }}>{copied ? 'Copied' : 'Copy'}</button>}/>}

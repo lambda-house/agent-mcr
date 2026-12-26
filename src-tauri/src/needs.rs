@@ -37,12 +37,14 @@ pub struct Look {
     pub unlisted: bool,
     /// Messages or tasks wait at its input box: since when, and why
     pub work: Option<(u64, String)>,
+    /// What the watchdog found (D20): since when, and the rule's words
+    pub flags: Vec<(u64, String)>,
 }
 
 impl Look {
     /// It waits for the operator. An ended session only by its open report
     pub fn waits(&self) -> bool {
-        self.report.is_some() || (!self.ended && (self.prompt.is_some() || self.mark.is_some() || self.work.is_some()))
+        self.report.is_some() || (!self.ended && (self.prompt.is_some() || self.mark.is_some() || self.work.is_some() || !self.flags.is_empty()))
     }
 }
 
@@ -129,6 +131,11 @@ pub fn rows(actions: &[Value], looks: &[Look]) -> Vec<Value> {
                 None => out.push(row(format!("work:{id}"), "human_wait", "report", "Messages or tasks wait at its input box", *since, text)),
             }
         }
+        // Last, and only of a session no other row brings the operator to: its own row in the list of sessions has each flag
+        if let Some((since, text)) = look.flags.first().filter(|_| !out.iter().any(|a| stands(a) && about(a))) {
+            let more: Vec<&str> = look.flags[1..].iter().map(|(_, text)| text.as_str()).collect();
+            out.push(row(format!("flag:{id}"), "human_wait", "report", text, *since, &more.join(". ")));
+        }
     }
     out
 }
@@ -209,6 +216,16 @@ mod tests {
         assert_eq!(counted(&rows(&[], &[Look { mark, unlisted: true, report: open("r1"), ..look("a") }])), ["report:r1", "mark:a"]);
     }
 
+    #[test]
+    fn what_the_watchdog_found_has_one_row_where_no_other_speaks_of_the_session() {
+        let flags = vec![(4, "May be stuck".to_string()), (6, "It waits".to_string())];
+        let a = Look { flags, ..look("a") };
+        let out = rows(&[], std::slice::from_ref(&a));
+        assert_eq!((counted(&out), &out[0]["title"], &out[0]["detail"], &out[0]["since"]), (vec!["flag:a"], &json!("May be stuck"), &json!("It waits"), &json!(4)));
+        assert_eq!(counted(&rows(&[], &[Look { report: open("r1"), ..a.clone() }])), ["report:r1"]);
+        assert!(rows(&[], &[Look { ended: true, ..a }]).is_empty());
+    }
+
     /// Any marks and any cards (MCR-568): each session that waits has a row
     /// that counts, each open report exactly one, and no row comes twice.
     #[test]
@@ -231,6 +248,7 @@ mod tests {
                     mark: (pick(4) == 0).then(|| (2, "m".into())),
                     unlisted: pick(2) == 0,
                     work: (pick(4) == 0).then(|| (3, "w".into())),
+                    flags: (0..pick(3)).map(|f| (f, format!("f{f}"))).collect(),
                 })
                 .collect();
             let actions: Vec<Value> = (0..pick(5))

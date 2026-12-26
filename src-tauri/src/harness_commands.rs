@@ -551,7 +551,7 @@ pub async fn harness_status() -> Result<Value, String> {
         // Every agent is on (MCR-406): `profiles` is every adapter's, `agents` what the page needs of each;
         // an older service that outlived the update still decides by its own switches
         let choices = launch_choices(&settings, crate::profiles::supervisor(&dir).ok().map(|l| l.profile.adapter), picker);
-        Ok(json!({ "runner": hello, "service": service_info, "profiles": choices.profiles, "agents": crate::agents::for_page(), "agentProfiles": choices.agent_profiles, "agentChannels": agent_channels, "supervisorAgent": choices.supervisor_agent, "legacyService": choices.legacy, "home": home, "supervisorCommand": supervisor, "outsideSupervisors": settings["outsideSupervisors"], "codexHooks": settings["codexHooks"], "codexHooksReporting": settings["codexHooksReporting"], "programQuery": settings["programQuery"], "turnWaitSeconds": settings["turnWaitSeconds"], "storeNotice": settings["storeNotice"] }))
+        Ok(json!({ "runner": hello, "service": service_info, "profiles": choices.profiles, "agents": crate::agents::for_page(), "agentProfiles": choices.agent_profiles, "agentChannels": agent_channels, "supervisorAgent": choices.supervisor_agent, "legacyService": choices.legacy, "home": home, "supervisorCommand": supervisor, "outsideSupervisors": settings["outsideSupervisors"], "codexHooks": settings["codexHooks"], "codexHooksReporting": settings["codexHooksReporting"], "programQuery": settings["programQuery"], "turnWaitSeconds": settings["turnWaitSeconds"], "silentSeconds": settings["silentSeconds"], "storeNotice": settings["storeNotice"] }))
     })
     .await
 }
@@ -1261,6 +1261,13 @@ pub async fn harness_program_query(app: tauri::AppHandle, on: bool) -> Result<bo
 #[tauri::command]
 pub async fn harness_turn_wait(seconds: u64) -> Result<u64, String> {
     blocking(move || service(json!({"op": "settings", "turnWaitSeconds": seconds})).map(|s| s["turnWaitSeconds"].as_u64().unwrap_or(0))).await
+}
+
+/// How long a session may work with no sign of it before the watchdog says
+/// so (MCR-726); 0 for the default. Resolves to the time in force.
+#[tauri::command]
+pub async fn harness_silent(seconds: u64) -> Result<u64, String> {
+    blocking(move || service(json!({"op": "settings", "silentSeconds": seconds})).map(|s| s["silentSeconds"].as_u64().unwrap_or(0))).await
 }
 
 /// Let agents outside the harness use the supervisor tools, or stop that.
