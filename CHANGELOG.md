@@ -20,6 +20,7 @@
 - The **Work** pane in Live has its own switch in Settings → Features, apart from **Memory for agents**, and needs both. It is experimental: if you use memory on the Stable or Beta preset, switch the pane on once, in the pane itself or in Settings → Features. After this update, type the project's name in the pane once more: the service restarts, and the pane reads no project chosen before that (MCR-431).
 - Three small faults of the panes beside a session are mended. In the Memory pane a second memory folder has its gap above its name again, the refresh button of Changes no longer lights up under the pointer while it cannot be used, and in Spatial Grid the ticket links of the Profile pane look like links (MCR-728, MCR-719).
 - A fault in the older `local-model-server.json` is now named by the field and the place it has in that file (MCR-752).
+- A session that starts while the secret store is locked now has its memory tools, if the Agent MCR service had listed them since it started and memory is still connected by the same sign-in. A call is refused until the store can be read, and then works without a reconnect. After a restart of the service, such a session still has to be reconnected (MCR-741).
 
 ## Agent MCR 202612.24.1 (2026-12-24)
 

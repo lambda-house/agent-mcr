@@ -1223,7 +1223,8 @@ impl Link {
     /// `go` is sent or dropped, after `came` heard it come. The points: "write"
     /// (a change before it writes the state file), "disk" (the writer, before
     /// the file is written), "tools" (`tool_list` before the list's lock),
-    /// "away" (`info` once a session's start ended), "disconnected" (a
+    /// "locked" (`kept_tools` before the list's lock), "away" (`info` once a
+    /// session's start ended), "disconnected" (a
     /// disconnect once `keeping` is let go), "kept" (a renewal once `keeping`
     /// is let go), "late" (`ask` once its time ran out, before it gives up)
     #[cfg(test)]
@@ -2217,6 +2218,8 @@ pub struct Memory {
     backend: Box<dyn Backend>,
     /// The connected memory's tools, with the sign-in (`Link.epoch`) they were listed under
     tools: Mutex<Option<(u64, Instant, Value)>>,
+    /// How long the tool list is given without asking the service again, ms (`TOOLS_FRESH`)
+    tools_fresh: AtomicU64,
     /// Whether the default memory is among what this sign-in reaches (MCR-196)
     look: Mutex<Look>,
     /// How long after one look the next asks the service again, ms (`LOOK_EVERY`)
@@ -2289,7 +2292,7 @@ impl Memory {
     fn with(dir: &Path, vault: Box<dyn Vault>, backend: Option<Box<dyn Backend>>) -> Arc<Self> {
         let link = Link::open(dir, vault);
         let backend = backend.unwrap_or_else(|| Box::new(RemoteMcp::new(link.clone())));
-        Arc::new(Self { link, backend, tools: Mutex::new(None), look: Mutex::new(Look::default()), look_every: AtomicU64::new(LOOK_EVERY.as_millis() as u64), flow: AtomicU64::new(0), work: Default::default(), #[cfg(test)] before_clear: Mutex::new(None) })
+        Arc::new(Self { link, backend, tools: Mutex::new(None), tools_fresh: AtomicU64::new(TOOLS_FRESH.as_millis() as u64), look: Mutex::new(Look::default()), look_every: AtomicU64::new(LOOK_EVERY.as_millis() as u64), flow: AtomicU64::new(0), work: Default::default(), #[cfg(test)] before_clear: Mutex::new(None) })
     }
 
     /// A memory whose `RemoteMcp` a test sets its own times on
@@ -2297,7 +2300,7 @@ impl Memory {
     fn tuned(dir: &Path, vault: Box<dyn Vault>, tune: impl FnOnce(RemoteMcp) -> RemoteMcp) -> Arc<Self> {
         let link = Link::open(dir, vault);
         let backend: Box<dyn Backend> = Box::new(tune(RemoteMcp::new(link.clone())));
-        Arc::new(Self { link, backend, tools: Mutex::new(None), look: Mutex::new(Look::default()), look_every: AtomicU64::new(LOOK_EVERY.as_millis() as u64), flow: AtomicU64::new(0), work: Default::default(), #[cfg(test)] before_clear: Mutex::new(None) })
+        Arc::new(Self { link, backend, tools: Mutex::new(None), tools_fresh: AtomicU64::new(TOOLS_FRESH.as_millis() as u64), look: Mutex::new(Look::default()), look_every: AtomicU64::new(LOOK_EVERY.as_millis() as u64), flow: AtomicU64::new(0), work: Default::default(), #[cfg(test)] before_clear: Mutex::new(None) })
     }
 
     /// For the app: where the connection stands. No token, no tool result.
@@ -2808,7 +2811,7 @@ impl Memory {
             let held = lock(&self.tools);
             let epoch = self.link.epoch();
             if let Some((_, at, tools)) = held.as_ref().filter(|(listed, _, _)| *listed == epoch) {
-                if at.elapsed() < TOOLS_FRESH {
+                if at.elapsed() < Duration::from_millis(self.tools_fresh.load(Ordering::Relaxed)) {
                     return Ok(tools.clone());
                 }
             }
@@ -2821,6 +2824,21 @@ impl Memory {
             *held = Some((epoch, Instant::now(), tools.clone()));
         }
         Ok(tools)
+    }
+
+    /// The list this service kept, for a session that asks while the vault
+    /// can't be read (MCR-741): without one it has no memory tools until it is
+    /// reconnected. Only for the sign-in the frame came under (`of`), and only
+    /// while that one stands: its end moves the number first. However old, as
+    /// a call made with it is still refused until the vault can be read
+    fn kept_tools(&self, of: u64, fail: &Fail) -> Option<Value> {
+        if !matches!(fail, Fail::Vault(_) | Fail::KeychainQuestion) {
+            return None;
+        }
+        self.link.gate("locked");
+        let held = lock(&self.tools);
+        let (listed, _, tools) = held.as_ref()?;
+        (*listed == of && self.link.epoch() == of).then(|| tools.clone())
     }
 
     /// The backend's answer, with what it says about the connection kept for
@@ -2909,7 +2927,10 @@ impl Memory {
                 Ok(_) => match self.noted(of, self.tool_list()) {
                     Ok(tools) => done(tools),
                     Err(Fail::Rpc(e)) => Some(json!({"jsonrpc": "2.0", "id": id, "error": e})),
-                    Err(fail) => error(-32000, &fail.at_start()),
+                    Err(fail) => match self.kept_tools(of, &fail) {
+                        Some(tools) => done(tools),
+                        None => error(-32000, &fail.at_start()),
+                    },
                 },
             },
             "tools/call" => {
@@ -3027,6 +3048,8 @@ pub(crate) mod tests {
         deaf: bool,
         /// The tool list cannot be had
         list_fails: bool,
+        /// The name of the last tool in the list, in place of `clock`
+        last_tool: Option<&'static str>,
         /// How long the token endpoint takes to answer
         token_slow: Duration,
         /// How long the revocation endpoint takes to answer
@@ -3194,7 +3217,7 @@ pub(crate) mod tests {
                     "tools/list" if message["params"]["cursor"].is_null() => json!({"nextCursor": "2", "tools": [
                         {"name": "memory_list", "description": "Facts", "inputSchema": {"type": "object", "properties": {"memory": {"type": "string"}, "limit": {"type": "integer"}}}},
                     ]}),
-                    "tools/list" => json!({"tools": [{"name": "clock", "description": "The time", "inputSchema": {"type": "object"}}]}),
+                    "tools/list" => json!({"tools": [{"name": w.last_tool.unwrap_or("clock"), "description": "The time", "inputSchema": {"type": "object"}}]}),
                     "tools/call" if w.answers.contains_key(message["params"]["name"].as_str().unwrap_or("")) => w.answers[message["params"]["name"].as_str().unwrap_or("")].clone(),
                     "tools/call" => match message["params"]["name"].as_str().unwrap_or("") {
                         "memory_classes" => match &w.classes {
@@ -4547,8 +4570,9 @@ pub(crate) mod tests {
         assert!(rig.memory.status()["problem"].is_null());
     }
 
-    /// MCR-203: a session that starts while the vault is locked gets no tools,
-    /// and none by itself later. Its agent and `/mcp` are told what to do
+    /// MCR-203: a session that starts while the vault is locked, before this
+    /// service had a list to keep (MCR-741), gets no tools, and none by itself
+    /// later. Its agent and `/mcp` are told what to do
     #[test]
     fn a_session_started_while_the_vault_is_locked_is_told_to_reconnect() {
         let rig = Rig::signed_in();
@@ -4569,6 +4593,120 @@ pub(crate) mod tests {
         // What a reconnect gets once the vault is open
         assert!(!late.ask("initialize", json!({}))["result"]["instructions"].as_str().unwrap().contains("reconnects"));
         assert!(!late.ask("tools/list", json!({}))["result"]["tools"].as_array().unwrap().is_empty());
+    }
+
+    const LOCKED: Unavailable = Unavailable("the vault is locked");
+
+    /// The names of the tools an answer to `tools/list` holds; none when it holds no list
+    fn names(answer: &Value) -> Option<Vec<String>> {
+        Some(answer["result"]["tools"].as_array()?.iter().map(|t| t["name"].as_str().unwrap().to_string()).collect())
+    }
+
+    /// Signed in, the list kept, and asked for again each time, as a minute later
+    fn listed_a_while_ago() -> Arc<Rig> {
+        let rig = Arc::new(Rig::signed_in());
+        rig.memory.tools_fresh.store(0, Ordering::Relaxed);
+        assert_eq!(names(&rig.ask("tools/list", json!({}))).unwrap(), ["memory_list", "clock"]);
+        rig
+    }
+
+    /// MCR-741: a session that starts while the vault is locked gets the list
+    /// the service kept, and the status still says what is wrong. Its calls
+    /// are refused and none is sent. Who may not see the tools gets none, and
+    /// the list had after the unlock takes the kept one's place
+    #[test]
+    fn a_session_started_while_the_vault_is_locked_gets_the_kept_tools() {
+        let rig = listed_a_while_ago();
+        rig.vault.refuse(Some(LOCKED));
+        let sent = lock(&rig.world).seen.len();
+        rig.ask("initialize", json!({}));
+        assert_eq!(names(&rig.ask("tools/list", json!({}))).expect("no kept list"), ["memory_list", "clock"]);
+        assert_eq!(rig.memory.status()["problem"]["kind"], "vault_unavailable");
+        for tool in ["clock", "memory_list"] {
+            let told = rig.call(tool, json!({}));
+            assert_eq!((&told["result"]["isError"], told["result"]["content"][0]["text"].as_str().unwrap()), (&json!(true), Fail::Vault(LOCKED).text().as_str()));
+        }
+        assert_eq!(lock(&rig.world).seen.len(), sent, "something was sent while the vault was locked");
+        let stranger = rig.memory.handle(&Err("not a session".into()), &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})).unwrap();
+        assert_eq!(names(&stranger).unwrap(), [""; 0]);
+
+        rig.vault.refuse(None);
+        lock(&rig.world).last_tool = Some("watch");
+        assert_eq!(names(&rig.ask("tools/list", json!({}))).unwrap(), ["memory_list", "watch"]);
+        assert!(rig.memory.status()["problem"].is_null());
+        rig.vault.refuse(Some(LOCKED));
+        assert_eq!(names(&rig.ask("tools/list", json!({}))).unwrap(), ["memory_list", "watch"]);
+    }
+
+    /// MCR-741: only a vault that can't be read brings the kept list. A
+    /// service that does not answer is told as before
+    #[test]
+    fn the_kept_tools_are_not_given_for_a_service_that_is_away() {
+        let rig = listed_a_while_ago();
+        lock(&rig.world).list_fails = true;
+        let told = rig.ask("tools/list", json!({}));
+        assert!(told["error"]["message"].as_str().unwrap().starts_with("The memory service could not be reached"), "{told}");
+    }
+
+    /// MCR-741: a sign-in that ended gives no kept list while the vault is
+    /// locked, neither to a frame under way, whose read failed before the end,
+    /// nor to a later one, nor under the next sign-in
+    #[test]
+    fn no_kept_tools_of_a_sign_in_that_ended_while_the_vault_is_locked() {
+        for refused in [false, true] {
+            let rig = listed_a_while_ago();
+            rig.vault.refuse(Some(LOCKED));
+            let (came, go) = rig.memory.link.hold("locked");
+            let frame = {
+                let rig = rig.clone();
+                std::thread::spawn(move || rig.ask("tools/list", json!({})))
+            };
+            came.recv_timeout(HEARD).expect("the frame never came");
+            if refused {
+                // The server refuses the renewal, as for a grant that is gone
+                rig.vault.refuse(None);
+                lock(&rig.world).token_error = Some((400, "invalid_grant"));
+                rig.memory.link.set(|s| s.access_expires = 1);
+                rig.call("clock", json!({}));
+                lock(&rig.world).token_error = None;
+                rig.vault.refuse(Some(LOCKED));
+            } else {
+                rig.memory.disconnect();
+            }
+            assert_eq!(rig.state(), if refused { "signed_out" } else { "disconnected" });
+            let _ = go.send(());
+            let told = frame.join().unwrap();
+            assert!(names(&told).is_none() && told["error"].is_object(), "{told}");
+            assert_eq!(names(&rig.ask("tools/list", json!({}))).unwrap(), [""; 0]);
+
+            rig.vault.refuse(None);
+            rig.sign_in();
+            rig.vault.refuse(Some(LOCKED));
+            let told = rig.ask("tools/list", json!({}));
+            assert!(names(&told).is_none() && told["error"]["message"].as_str().unwrap().contains("reconnects mcr-memory"), "{told}");
+        }
+    }
+
+    /// MCR-741: a list asked for under an earlier sign-in, which comes after
+    /// the next one's, does not take its place
+    #[test]
+    fn a_late_tool_list_of_an_earlier_sign_in_replaces_no_kept_one() {
+        let rig = listed_a_while_ago();
+        let (came, go) = rig.stall("/mcp");
+        let late = {
+            let rig = rig.clone();
+            std::thread::spawn(move || rig.ask("tools/list", json!({})))
+        };
+        came.recv_timeout(HEARD).expect("the request never came");
+        rig.memory.disconnect();
+        rig.sign_in();
+        lock(&rig.world).last_tool = Some("watch");
+        assert_eq!(names(&rig.ask("tools/list", json!({}))).unwrap(), ["memory_list", "watch"]);
+        lock(&rig.world).last_tool = None;
+        let _ = go.send(());
+        late.join().unwrap();
+        rig.vault.refuse(Some(LOCKED));
+        assert_eq!(names(&rig.ask("tools/list", json!({}))).expect("no kept list"), ["memory_list", "watch"]);
     }
 
     /// MCR-257: a vault read that waits for macOS's question. The renewal
