@@ -175,7 +175,7 @@ pub fn tool_once(path: &Path, channel: Channel, call: &Value, wait: Duration) ->
     let mut send = |v: &Value| ipc::write_line(&mut writer, v).and_then(|_| writer.flush()).map_err(|e| e.to_string());
     let mut receive = || -> Result<Value, String> {
         let mut line = String::new();
-        reader.read_line(&mut line).map_err(|e| e.to_string())?;
+        reader.read_line(&mut line).map_err(|e| format!("Harness service: {}", ipc::said(&e)))?;
         serde_json::from_str(&line).map_err(|_| "The harness service closed the connection".to_string())
     };
     send(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "clientInfo": {"name": "agent-mcr-cli"}, "capabilities": {}}}))?;
