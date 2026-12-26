@@ -179,8 +179,9 @@ fn task_key(id: &str) -> String {
     format!("task:{id}")
 }
 
+/// A line break inside a token hides it from `looks_secret` alone.
 fn clean(text: &mut String) {
-    if crate::secret_shape::looks_secret(text) {
+    if crate::secret_shape::looks_secret(text) || wait_secret(text) {
         *text = WITHHELD.into();
     }
 }
@@ -669,10 +670,22 @@ mod tests {
             let w = s.waits.get_mut("w").unwrap();
             (w.cleared, w.outcome) = (20, token.clone());
         });
+        // Broken by a line break, as a terminal wraps it
+        let (half, rest) = token.split_at(12);
+        let broken = format!("use {half}\n{rest}");
+        assert!(!crate::secret_shape::looks_secret(&broken));
+        h.update(|s| {
+            s.messages.insert("m4".into(), Message { text: broken.clone(), ..message("m4", "b", "a", 17) });
+            s.tasks.insert("t2".into(), Task { text: broken.clone(), ..task("t2", "a", 18) });
+        });
+        h.update(|s| {
+            let t = s.tasks.get_mut("t2").unwrap();
+            (t.state, t.result) = ("completed".into(), Some(broken.clone()));
+        });
         check(&h);
         let track = home(&h, "report:p").unwrap();
         let journal = h.track_history(&json!({ "track": track })).unwrap().to_string();
-        for text in ["the plan itself", "call-7", "a terminal title", "/secret/place", "a lead's title", "/secret/tree", "a sender's title", "a reader's title", "a third title", "a person's name", token.as_str()] {
+        for text in ["the plan itself", "call-7", "a terminal title", "/secret/place", "a lead's title", "/secret/tree", "a sender's title", "a reader's title", "a third title", "a person's name", token.as_str(), half] {
             assert!(!journal.contains(text), "{text} is in {journal}");
         }
         assert!([WITHHELD, OWN, PLAN_UNSAVED, OWN_MESSAGE, "text of m3", "slack-ref"].iter().all(|kept| journal.contains(kept)));
