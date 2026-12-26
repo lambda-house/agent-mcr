@@ -39,23 +39,35 @@ function SessionAccess() {
   );
 }
 
-/** The journal's Settings tabs; `memories` goes above the memory browser (Agent MCR's TEOB connection). */
-export function journalSettingsTabs(journal: Journal, { memories }: { memories?: ReactNode } = {}): SettingsTab[] {
-  return [
+export interface JournalSettingsOptions {
+  /** On top of the Memories tab (Agent MCR's TEOB connection). */
+  memories?: ReactNode;
+  /** The "User memories" section, a memory browser without a session. On by default; without it the tab shows `memories` only. */
+  userMemories?: boolean;
+}
+
+/** The journal's Settings tabs. The Memories tab is there only when it has something to show. */
+export function journalSettingsTabs(journal: Journal, { memories, userMemories = true }: JournalSettingsOptions = {}): SettingsTab[] {
+  const tabs: SettingsTab[] = [
     {
       id: 'session-access', label: 'Session access', icon: <Shield size={15} />, group: 'Journal', order: 60,
       render: () => <JournalProvider journal={journal}><SessionAccess /></JournalProvider>,
     },
-    {
+  ];
+  if (userMemories || (memories != null && memories !== false)) {
+    tabs.push({
       id: 'memories', label: 'Memories', icon: <Database size={15} />, group: 'Journal', order: 61,
       render: () => (
         <JournalProvider journal={journal}>
           {memories}
-          <SettingsSection title="User memories" description="Agent memories and instructions across recorded workspaces.">
-            <div className="session-cockpit settings-embedded-host"><MemoryBrowser /></div>
-          </SettingsSection>
+          {userMemories && (
+            <SettingsSection title="User memories" description="Agent memories and instructions across recorded workspaces.">
+              <div className="session-cockpit settings-embedded-host"><MemoryBrowser /></div>
+            </SettingsSection>
+          )}
         </JournalProvider>
       ),
-    },
-  ];
+    });
+  }
+  return tabs;
 }
