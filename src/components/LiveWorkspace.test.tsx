@@ -24,7 +24,7 @@ import { useReferenceLinks } from '../utils/referenceLinks';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { UpdateHistory } from './UpdateHistory';
 
-vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<object>(), harnessApi: { status: vi.fn(), list: vi.fn(), listSince: vi.fn(), spawn: vi.fn(), signal: vi.fn(), forget: vi.fn(), restart: vi.fn(), resumable: vi.fn(), storeNoticeSeen: vi.fn(), ack: vi.fn(), supervisor: vi.fn(), cockpit: vi.fn(), cockpitAct: vi.fn(), background: vi.fn(), allowBackground: vi.fn(), stopBackground: vi.fn(), agentCheck: vi.fn(), agentReady: vi.fn(), startAsks: vi.fn(), installedAgents: vi.fn(), install: vi.fn(), askNotifications: vi.fn(), copyText: vi.fn(), launchProfile: vi.fn(), clearDraft: vi.fn(), reviewGrant: vi.fn() }, memoryApi: { status: vi.fn(), connect: vi.fn(), disconnect: vi.fn() } }));
+vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<object>(), harnessApi: { status: vi.fn(), list: vi.fn(), listSince: vi.fn(), spawn: vi.fn(), signal: vi.fn(), forget: vi.fn(), restart: vi.fn(), resumable: vi.fn(), storeNoticeSeen: vi.fn(), ack: vi.fn(), supervisor: vi.fn(), cockpit: vi.fn(), cockpitAct: vi.fn(), background: vi.fn(), allowBackground: vi.fn(), stopBackground: vi.fn(), agentCheck: vi.fn(), agentReady: vi.fn(), startAsks: vi.fn(), installedAgents: vi.fn(), install: vi.fn(), askNotifications: vi.fn(), copyText: vi.fn(), launchProfile: vi.fn(), clearDraft: vi.fn(), reviewGrant: vi.fn(), autoRoots: { offerSeen: vi.fn() } }, memoryApi: { status: vi.fn(), connect: vi.fn(), disconnect: vi.fn() } }));
 vi.mock('./SessionRow', async importOriginal => {
   const original = await importOriginal<typeof import('./SessionRow')>();
   return { ...original, hostedDetail: vi.fn(original.hostedDetail) };
@@ -1780,6 +1780,23 @@ describe('Live workspace', () => {
     expect(harnessApi.ack).not.toHaveBeenCalled();
   });
 
+  // MCR-703: the offer opens the setting, which has the only button that adds
+  it('offers an auto-mode root while the feature is on, and opens Settings at Auto mode', async () => {
+    const roots = (on: boolean) => useFeatures.setState({ status: { preset: 'stable', chosen: true, features: [{ id: 'auto-mode-roots', channel: 'alpha', label: '', summary: '', on, inUse: false, own: null }] } });
+    vi.mocked(harnessApi.list).mockResolvedValue([running]);
+    vi.mocked(harnessApi.cockpit).mockResolvedValue({ schema: 2, version: 1, updated: 1, sessions: {}, tracks: [], actions: [], rootOffer: { session: running.id, at: 5 } });
+    roots(false);
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+    expect(host.querySelector('.hs-needs-open')?.textContent ?? '').not.toContain('1');
+    await act(async () => roots(true)); await flush();
+    expect(needsButton().textContent).toBe('1 needs you');
+    await act(async () => needsButton().click()); await flush();
+    await act(async () => [...document.querySelectorAll('button')].find(b => b.textContent === 'Open Settings → Auto mode')!.click());
+    expect(useStore.getState()).toMatchObject({ settingsOpen: true, settingsTarget: 'auto-mode' });
+    expect(harnessApi.autoRoots.offerSeen).not.toHaveBeenCalled();
+    useStore.getState().setSettingsOpen(false);
+  });
+
   it('lists what needs the person apart from what is done, and opens the chosen session without dismissing requests', async () => {
     const tracked = { name: '', profile: 'codex', state: 'idle' as const, since: 1, precise: true, agentSession: null, lastMessage: null };
     const request: Hosted = { ...running, id: 'request', harness: { ...tracked, name: 'Reviewer', attention: { kind: 'assessment', text: 'Which branch?', since: 5 } } };
@@ -2366,6 +2383,47 @@ describe('Live workspace', () => {
       await act(async () => { vi.advanceTimersByTime(2000); }); await flush();
       expect(vi.mocked(harnessApi.resumable).mock.calls.length).toBeGreaterThan(reads);
       expect([...host.querySelectorAll('[role="alert"]')].map(a => a.textContent)).toEqual([]);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('starts no second read of the earlier sessions beside one without an answer, and reads once more after it', async () => {
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+    const resumable = vi.mocked(harnessApi.resumable);
+    const before = resumable.mock.calls.length;
+    let answer!: () => void;
+    resumable.mockImplementation(() => new Promise(resolve => { answer = () => resolve([]); }));
+    for (let i = 0; i < 5; i++) await focus();
+    expect(resumable.mock.calls.length).toBe(before + 1);
+    resumable.mockResolvedValue([{ agent: 'claude', id: 'old-1', cwd: '/work/repo', modified: 5, title: 'First try' }]);
+    await act(async () => answer()); await flush();
+    expect(resumable.mock.calls.length).toBe(before + 2);
+    expect(host.textContent).toContain('Earlier · 1');
+    // A revoke waits for no read: it is refused, and the list goes, while one still has no answer
+    resumable.mockImplementation(() => new Promise(() => {}));
+    await focus();
+    refuse();
+    await act(async () => root.render(<LiveWorkspace active sessionAccess recentDirectories={[]}/>)); await flush();
+    expect(host.textContent).not.toContain('Earlier · 1');
+  });
+
+  it('starts no second poll of the list while one has no answer', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    try {
+      await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+      const listSince = vi.mocked(harnessApi.listSince);
+      const usual = listSince.getMockImplementation()!;
+      let fail!: (why: string) => void;
+      listSince.mockImplementation(() => new Promise((_, reject) => { fail = reject; }));
+      const before = listSince.mock.calls.length;
+      for (let i = 0; i < 5; i++) { await act(async () => { vi.advanceTimersByTime(2000); }); await flush(); }
+      expect(listSince.mock.calls.length).toBe(before + 1);
+      // It came late: said, and the next tick asks again
+      listSince.mockImplementation(usual);
+      await act(async () => fail('Harness service: no answer in time')); await flush();
+      expect(host.querySelector('.hs-list-body .hs-error')?.textContent).toBe('Harness service: no answer in time');
+      await act(async () => { vi.advanceTimersByTime(2000); }); await flush();
+      expect(listSince.mock.calls.length).toBe(before + 2);
+      expect(host.querySelector('.hs-list-body .hs-error')).toBeNull();
     } finally { vi.useRealTimers(); }
   });
 

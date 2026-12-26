@@ -41,7 +41,7 @@ The alias `@/*` is `src/*`, set in both `tsconfig.json` and `vite.config.ts`.
 - A link has no `href`: the navigation guard allows the app's own addresses, so with one the web view could navigate, preview or drag. Only an address that parses as `http`, `https` or `mailto` becomes a link. Its title is the parsed address, never the Markdown's title, and a click opens exactly that.
 - Bare text that only looks like a host (`README.md`) stays text.
 - In a message the service cut, the last line is plain text and only links that someone wrote stay links: what is gone can change where a bare address ends or whose issue `#88` is.
-- Known limit: in a cut message, a written link that goes over the line break before the last line, or stands in a table header whose separator row is cut, can open another address than in the whole message.
+- Known limit: in a cut message, a written link that crosses the last line break, or stands in a table header whose separator row is cut, can open another address than in the whole message.
 - No label shows who wrote a message (MCR-507): the person's own have a background, and hidden text names the speaker to a screen reader.
 
 ### Agent documents and the Memory pane
@@ -49,13 +49,13 @@ The alias `@/*` is `src/*`, set in both `tsconfig.json` and `vite.config.ts`.
 `SessionDocuments.tsx` shows a session folder's documents, then the agents' own (`documentsOf`, `utils/sessionDocs.ts`). Its ids are still `documents` (the SDK's `toggleDocuments`, the saved `hs-side`). No window shows the `agent-docs` pane (`AgentPane` of `packages/agents`).
 
 - Everything comes from the backend's one scan (`agent.rs`), so this adds nothing to the allowlist.
-- Known limits of the index check (`memoryIndex.ts`): past the scan's 2,000 documents it can call an existing file missing; only the folder's own `MEMORY.md` counts: a session is given no other.
+- Known limits of the index check (`memoryIndex.ts`): it can call an existing file missing past the scan's 2,000 documents, and in a link like `Makefile#x.md` (MCR-743); only the folder's own `MEMORY.md` counts: a session is given no other.
 - A file from the agents' folders belongs to a session's folder only by the `folder` the backend names, never by where it lies: a session inside `~/.claude` must not list other projects' memory.
 - Nothing about a folder above is listed, except a memory whose `sharedWith` (the backend's word only) names this folder.
 - A memory whose project is unknown (`folder` null) is shown nowhere. In the home folder or above it, only what is about that very folder is listed: every project lies below it.
 - A link opens only another document of the list; the window never navigates.
 - `AgentDocumentsAccess.tsx` in Settings is the grant's only off switch: keep it.
-- The copy from the last read goes through `noteLinks` like the note itself, or every `[[name]]` shows as changed. Keep one `changes` host while the same note is open: the reader takes a new one for leaving the document.
+- The last read's copy goes through `noteLinks` too, or every `[[name]]` shows as changed. Keep one `changes` host while a note is open: the reader takes a new one for leaving the document.
 - `memoryType` and `sharedWith` are typed in the app (`SessionDoc`) until `AgentEntry` in `packages/agents` has them (upstream first).
 
 **Shared memory** (MCR-462, `share_memory`). Claude Code keeps one memory for a git repository, so a session in a work tree or subfolder reads the main work tree's.

@@ -470,7 +470,7 @@ export interface CockpitRead {
  * read in flight, and at most one such read in EXTRA_READ_GAP_MS, however
  * many sessions changed.
  */
-export function useCockpit(active: boolean, shown = true, session?: string, quickWhen: (c: Cockpit | null) => boolean = () => true, also: { quick?: boolean; marks?: string } = {}): CockpitRead {
+export function useCockpit(active: boolean, shown = true, session?: string, quickWhen: (c: Cockpit | null) => boolean = () => true, also: { quick?: boolean; marks?: string } = {}): CockpitRead & { reload: () => void } {
   const closedKey = session ? BOARD_CLOSED_KEY : CLOSED_KEY;
   const [cockpit, setCockpit] = useState<Cockpit | null>(null);
   const [error, setError] = useIncidentState('cockpit.read.failed', '');
@@ -516,7 +516,8 @@ export function useCockpit(active: boolean, shown = true, session?: string, quic
   // Another session's board starts empty: the last one's text is never shown under this name
   useEffect(() => { setCockpit(null); setError(''); }, [session]);
   const toggle = useCallback(() => setClosed(c => { store(closedKey, c ? '0' : '1'); return !c; }), [closedKey]);
-  return { cockpit, error, closed, toggle };
+  const reload = useCallback(() => reader.current?.changed(), []);
+  return { cockpit, error, closed, toggle, reload };
 }
 
 /**

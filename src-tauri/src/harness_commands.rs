@@ -4,6 +4,7 @@
 //! user opened, a directory from session history, or the home folder
 //! (docs/AGENT_HARNESS_DESIGN.md, 05 · Trust).
 
+use crate::auto_roots;
 use crate::harness;
 use crate::runner::{self, Client};
 use crate::session_commands::SessionState;
@@ -728,6 +729,107 @@ pub async fn roles_accept() -> Result<(), String> {
     blocking(|| service(json!({"op": "roles_saved"})).map(|_| ())).await
 }
 
+#[cfg(target_os = "macos")]
+static ROOT_QUESTION: auto_roots::gate::Gate = auto_roots::gate::Gate::new();
+
+/// Settings → Auto mode (MCR-703): every root of auto-mode.json, and whether
+/// the file changed outside the app
+#[tauri::command]
+pub async fn auto_roots_list(window: tauri::WebviewWindow) -> Result<Value, String> {
+    auto_roots::main_window(window.label())?;
+    blocking(|| {
+        let (dir, home) = (config_dir()?, dirs::home_dir().ok_or("No home folder")?);
+        // A root on a share that went away must not hold the screen
+        let mut all = crate::start_asks::within(crate::start_asks::WAIT, move || Some(auto_roots::list(&dir, &home))).ok_or("The folders in auto-mode.json did not answer in time. Try again.")?;
+        all["outside"] = service(json!({"op": "auto_mode_changed"})).unwrap_or_else(|e| json!({ "unknown": e }));
+        Ok(all)
+    })
+    .await
+}
+
+/// Add a root: the native picker, then the native question that names what a
+/// root gives, then the write. The page gives no folder, no text and no yes
+#[tauri::command]
+pub async fn auto_roots_add(app: tauri::AppHandle, window: tauri::WebviewWindow) -> Result<Value, String> {
+    auto_roots::main_window(window.label())?;
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
+        Err("Adding a root in the app is on macOS only for now. Edit auto-mode.json yourself.".into())
+    }
+    #[cfg(target_os = "macos")]
+    blocking(move || {
+        use auto_roots::add::{self as question, Outcome};
+        use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind, MessageDialogResult};
+        let pass = ROOT_QUESTION.enter(std::time::Instant::now())?;
+        let (dir, home) = (config_dir()?, dirs::home_dir().ok_or("No home folder")?);
+        // Grants no document access: the path goes nowhere but to the checks and the question
+        let picked = app.dialog().file().set_title("Choose a folder for auto mode").set_directory(&home).set_parent(&window).blocking_pick_folder();
+        let Some(picked) = picked else {
+            pass.cancelled(std::time::Instant::now());
+            return Ok(json!({ "cancelled": true }));
+        };
+        let picked = picked.into_path().map_err(|e| e.to_string())?;
+        let around = question::Around::this_mac(&dir, &home)?;
+        // Three buttons, so that neither Return nor Escape adds (`question::DONT`)
+        let outcome = auto_roots::add::add(&around, &picked, |text| {
+            let answer = app
+                .dialog()
+                .message(text)
+                .title(question::TITLE)
+                .kind(MessageDialogKind::Warning)
+                .buttons(MessageDialogButtons::YesNoCancelCustom(question::DONT.into(), question::ADD.into(), question::CANCEL.into()))
+                .parent(&window)
+                .blocking_show_with_result();
+            matches!(answer, MessageDialogResult::Custom(pressed) if pressed == question::ADD)
+        })?;
+        Ok(match outcome {
+            Outcome::Cancelled => {
+                pass.cancelled(std::time::Instant::now());
+                json!({ "cancelled": true })
+            }
+            Outcome::Covered { path, by } => json!({ "covered": path, "by": by }),
+            Outcome::Added(path) => {
+                pass.added();
+                let _ = service(json!({"op": "settings", "rootOfferSeen": true}));
+                json!({ "added": path, "notNoted": roots_noted().err() })
+            }
+        })
+    })
+    .await
+}
+
+/// Remove the entries spelled exactly as `entry`. No question: it only takes
+/// a grant away
+#[tauri::command]
+pub async fn auto_roots_remove(window: tauri::WebviewWindow, entry: String) -> Result<Value, String> {
+    auto_roots::main_window(window.label())?;
+    blocking(move || {
+        auto_roots::remove(&config_dir()?, &dirs::home_dir().ok_or("No home folder")?, &entry)?;
+        Ok(json!({ "notNoted": roots_noted().err() }))
+    })
+    .await
+}
+
+/// The service keeps the digest of the file as it is now
+fn roots_noted() -> Result<(), String> {
+    service(json!({"op": "auto_mode_saved"})).map(|_| ())
+}
+
+/// The operator read the list and takes the file as theirs: the notice goes
+#[tauri::command]
+pub async fn auto_mode_accept(window: tauri::WebviewWindow) -> Result<(), String> {
+    auto_roots::main_window(window.label())?;
+    blocking(roots_noted).await
+}
+
+/// The operator dismissed the offer to add a root: it is not made again
+#[tauri::command]
+pub async fn auto_mode_offer_seen(window: tauri::WebviewWindow) -> Result<(), String> {
+    auto_roots::main_window(window.label())?;
+    blocking(|| service(json!({"op": "settings", "rootOfferSeen": true})).map(|_| ())).await
+}
+
 /// Whether Homebrew has a newer Agent MCR than the one running (MCR-401):
 /// asked by the app only, never the service; Homebrew makes the request
 #[tauri::command]
@@ -1012,7 +1114,7 @@ pub async fn harness_runner_restart(app: tauri::AppHandle) -> Result<Option<Valu
         settle_service();
         harness::ensure(&dir)?;
         // Ending, restarting and resuming take longer than an ordinary call
-        let done = Client::connect_with_timeout(&harness::socket(&dir), std::time::Duration::from_secs(120))?.call(with_window_generation(json!({"op": "runner_restart", "preview": counts["preview"]})))?;
+        let done = Client::connect_to("Harness service", &harness::socket(&dir), std::time::Duration::from_secs(120))?.call(with_window_generation(json!({"op": "runner_restart", "preview": counts["preview"]})))?;
         Ok(Some(json!({"moved": moved_ids(&done["moved"])})))
     })
     .await

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { actionWord, attentionLevel, marksKey, markText, needGroup, needGroups, needsList } from './needs';
+import { actionWord, attentionLevel, marksKey, markText, needGroup, needGroups, needsCount, needsList } from './needs';
 import type { Cockpit, CockpitAction, Hosted } from './harness';
 
 type Mark = NonNullable<NonNullable<Hosted['harness']>['attention']>;
@@ -237,6 +237,19 @@ describe('needsList', () => {
   it('rests on the sessions\' own marks while the cockpit is not read', () => {
     expect(ids(null, [session('p', permission), session('a', asks), session('d', doneReport)]).sort()).toEqual(['mark:a', 'mark:p']);
   });
+});
+
+it('counts the offer of an auto-mode root as one more, and only while its setting is on (MCR-703)', () => {
+  const offered: Cockpit = { ...cockpit(decision('d', 'a')), rootOffer: { session: 'a', at: 3 } };
+  const on = needsList(offered, [session('a')], true);
+  expect(on.offer).toEqual({ session: 'a', at: 3 });
+  expect(on.needs.map(n => n.action.id)).toEqual(['d']);
+  expect(needsCount(on)).toBe(2);
+  const off = needsList(offered, [session('a')]);
+  expect(off.offer).toBeNull();
+  expect(needsCount(off)).toBe(1);
+  expect(needsList({ ...offered, rootOffer: null }, [], true).offer).toBeNull();
+  expect(needsList(null, [], true).offer).toBeNull();
 });
 
 it('changes the key of the extra read with a mark, its time or the session\'s end, and with nothing else', () => {

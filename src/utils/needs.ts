@@ -1,5 +1,5 @@
 import { ROOT_PART, harnessSaw, needsYouRows, stillAwaits } from './cockpit';
-import { isSupervisor, type Cockpit, type CockpitAction, type Hosted } from './harness';
+import { isSupervisor, type Cockpit, type CockpitAction, type Hosted, type RootOffer } from './harness';
 
 /**
  * What needs the operator (MCR-568): the one source for the number on the
@@ -40,6 +40,8 @@ export interface Need {
 export interface NeedsList {
   /** Waits for the operator, in the order of `needsYouRows`. The button counts exactly these. */
   needs: Need[];
+  /** The one offer to add an auto-mode root (MCR-703). It counts as one more */
+  offer: RootOffer | null;
   /** Published, but behind what happened since (`stillAwaits`), and without an unseen report: shown apart, never counted */
   behind: CockpitAction[];
   /** Sessions with a done report or a plain notice, newest first */
@@ -113,8 +115,9 @@ function spokenFor(counted: CockpitAction[], open: Hosted[], byWords: ReadonlySe
  * What counts follows from the sessions' own marks: every session whose mark
  * is at `act` has at least one counted row. The cockpit's rows are taken first;
  * a mark none of them speaks for brings its card back, or gets a row of its own.
+ * `offers`: the setting an offer leads to is on.
  */
-export function needsList(cockpit: Cockpit | null, hosted: Hosted[]): NeedsList {
+export function needsList(cockpit: Cockpit | null, hosted: Hosted[], offers = false): NeedsList {
   const root = hosted.find(h => !h.exit && isSupervisor(h))?.id;
   const about = (a: CockpitAction) => { const id = a.where?.session || a.by; return id === ROOT_PART ? root : id; };
   const byId = new Map(hosted.map(h => [h.id, h]));
@@ -176,10 +179,14 @@ export function needsList(cockpit: Cockpit | null, hosted: Hosted[]): NeedsList 
   };
   return {
     needs: ranked.filter(waits).map(a => ({ action: reason(a), word: actionWord(a), ...held(a) })),
+    offer: (offers && cockpit?.rootOffer) || null,
     behind: ranked.filter(a => !waits(a)),
     done: hosted.filter(h => attentionLevel(h) === 'notice').sort((a, b) => b.harness!.attention!.since - a.harness!.attention!.since || a.id.localeCompare(b.id)),
   };
 }
+
+/** The number on the button and over the rows. */
+export const needsCount = (list: NeedsList) => list.needs.length + (list.offer ? 1 : 0);
 
 /** What of the session list the cockpit's rows follow from: when it changes, the cockpit is read again at once, not at its slow turn. */
 export const marksKey = (hosted: Hosted[]) => hosted.filter(attentionLevel).map(h => `${h.id}:${h.harness!.attention!.kind}:${h.harness!.attention!.since}:${h.exit ? 1 : 0}`).join(' ');

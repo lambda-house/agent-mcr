@@ -75,7 +75,7 @@ The lock serializes launches, restarts, binds and cleanup so a checkout stays pu
 **Accepted limits**
 - Rights follow paths. Replacing a directory at the same path passes.
 - These still ask the disk under the lock: the second look at the folder, `worktrees::create` (Git gets 8 s in all), every root of `auto-mode.json`, the folder of a resumed or restarted conversation, and a cleanup.
-- `finish_worktree` connects to the runner under the lock. One end can hold it for about 12 s: 1 s for the list, 5 s for the exit (`EXIT_WAIT`, MCR-525), 6 s for the cleanup. An app call behind it can pass the app's 10 s limit while the service still completes it (MCR-191).
+- `finish_worktree` connects to the runner under the lock. One end can hold it for about 12 s: 1 s for the list, 5 s for the exit (`EXIT_WAIT`, MCR-525), 6 s for the cleanup. An app call behind it waits 120 s (`LAUNCH_WAIT`); a later one the service still completes (MCR-191).
 
 ### Limits and what is not built
 

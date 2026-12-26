@@ -43,6 +43,8 @@ describe('a memory’s index against its notes', () => {
   // MCR-735
   it('names a line whose file with a raw # or ? is not there, by its whole name', () => {
     expect(check('- [C#](c#-rules.md)\n- [Why](sub/why?.md)\n- [Again](c%23-rules.md)\n').missing).toEqual([{ title: 'C#', file: 'c#-rules.md' }, { title: 'Why', file: 'sub/why?.md' }]);
+    // The known limit: no extension before the mark tells the part of another file from a note's name (MCR-743)
+    expect(check('- [m](Makefile#x.md)\n').missing).toEqual([{ title: 'm', file: 'Makefile#x.md' }]);
     // A part of the index itself, a query, and a file the scan would not list are still no file that is gone
     expect(check('- [x](#gone.md)\n- [y](?gone.md)\n- [z](data.json#part.md)\n- [q](run.sh?note=a.md)\n- [h](.c#-rules.md)\n').missing).toEqual([]);
   });

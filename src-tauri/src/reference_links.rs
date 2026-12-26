@@ -85,23 +85,25 @@ pub struct Rules<'a> {
 }
 
 impl Settings {
-    /// Fails closed: one entry that is not right refuses the whole setting
+    /// Fails closed: one entry that is not right refuses the whole setting.
+    /// Says where in the setting and what fits there, never what stands there:
+    /// it can be a credential, and an agent can be given the text (MCR-743)
     pub fn validate(&self) -> Result<(), String> {
         if self.jira.len() > MAX_SITES {
             return Err(format!("At most {MAX_SITES} Jira sites"));
         }
         let mut keys: Vec<&str> = Vec::new();
-        for j in &self.jira {
-            address(&j.site).map_err(|why| format!("Jira site {:?}: {why}", j.site))?;
+        for (i, j) in self.jira.iter().enumerate() {
+            address(&j.site).map_err(|why| format!("jira[{i}].site: {why}"))?;
             if j.projects.is_empty() || j.projects.len() > MAX_PROJECTS {
-                return Err(format!("Jira site {:?}: 1 to {MAX_PROJECTS} project keys", j.site));
+                return Err(format!("jira[{i}].projects: 1 to {MAX_PROJECTS} project keys"));
             }
-            for key in &j.projects {
+            for (k, key) in j.projects.iter().enumerate() {
                 if !project_key(key) {
-                    return Err(format!("Project key {key:?}: a capital letter, then 1 to 11 capital letters, digits or _"));
+                    return Err(format!("jira[{i}].projects[{k}]: a project key is a capital letter, then 1 to 11 capital letters, digits or _"));
                 }
                 if keys.contains(&key.as_str()) {
-                    return Err(format!("Project key {key:?} is named twice: a key opens one site"));
+                    return Err(format!("jira[{i}].projects[{k}]: this project key is named twice: a key opens one site"));
                 }
                 keys.push(key);
             }
@@ -112,12 +114,12 @@ impl Settings {
         for (i, r) in self.repos.iter().enumerate() {
             let folder = Path::new(&r.folder);
             if r.folder.len() > MAX_FOLDER || r.folder.chars().any(char::is_control) || !folder.is_absolute() {
-                return Err(format!("Folder {:?}: an absolute path of at most {MAX_FOLDER} characters", r.folder));
+                return Err(format!("repos[{i}].folder: an absolute path of at most {MAX_FOLDER} characters"));
             }
             if self.repos[..i].iter().any(|other| Path::new(&other.folder) == folder) {
-                return Err(format!("Folder {:?} is named twice: a folder has one repository", r.folder));
+                return Err(format!("repos[{i}].folder: this folder is named twice: a folder has one repository"));
             }
-            project(r.kind, &r.url)?;
+            project(r.kind, &r.url).map_err(|why| format!("repos[{i}].url: {why}"))?;
         }
         Ok(())
     }
@@ -302,14 +304,14 @@ impl Rules<'_> {
 /// A repository's address is its project's page: owner and repository on
 /// GitHub, a group path and a project on GitLab
 fn project(kind: Kind, url: &str) -> Result<(), String> {
-    let parts = address(url).map_err(|why| format!("Repository {url:?}: {why}"))?;
+    let parts = address(url)?;
     let fits = match kind {
         Kind::Github => parts.len() == 2,
         Kind::Gitlab => parts.len() >= 2,
     };
     if !fits || !parts.iter().all(|p| segment(p)) || parts.last().is_some_and(|p| p.ends_with(".git")) {
         return Err(format!(
-            "Repository {url:?}: the project's page, {}, without .git",
+            "the project's page, {}, without .git",
             match kind {
                 Kind::Github => "https://<host>/<owner>/<repo>",
                 Kind::Gitlab => "https://<host>/<group>/<project>",
@@ -446,7 +448,7 @@ fn address(s: &str) -> Result<Vec<String>, String> {
     }
     // What is kept is what is opened: no other spelling of the same address
     if url.as_str().trim_end_matches('/') != s.trim_end_matches('/') {
-        return Err(format!("write it as the browser shows it: {}", url.as_str().trim_end_matches('/')));
+        return Err("write it as the browser's address bar shows it (the host in small letters, no port that is the usual one, no `.` or `..` in the path)".into());
     }
     Ok(url.path().split('/').filter(|p| !p.is_empty()).map(String::from).collect())
 }
@@ -514,7 +516,7 @@ pub(crate) mod tests {
     #[test]
     fn refuses_bad_keys_folders_and_project_pages() {
         for key in ["mcr", "M", "1MCR", "MCR-1", "MC R", "ABCDEFGHIJKLM", ""] {
-            refused(|s| s.jira[0].projects = vec![key.into()], "Project key");
+            refused(|s| s.jira[0].projects = vec![key.into()], "a project key is");
         }
         refused(|s| s.jira[0].projects.clear(), "project keys");
         refused(|s| s.jira[0].projects.push("MCR".into()), "named twice");

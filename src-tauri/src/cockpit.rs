@@ -546,6 +546,12 @@ const MARKS: [char; 9] = ['\u{2013}', '\u{2014}', '\u{2018}', '\u{2019}', '\u{20
 /// Letters by `char::is_alphanumeric` that draw nothing (the Hangul fillers).
 const BLANK_LETTERS: [char; 4] = ['\u{115f}', '\u{1160}', '\u{3164}', '\u{ffa0}'];
 
+/// A character that can be seen: the allow-list of `visible_line`, also for a
+/// path the app asks about (`auto_roots`)
+pub(crate) fn seen(c: char) -> bool {
+    (c.is_alphanumeric() && !BLANK_LETTERS.contains(&c)) || c == ' ' || c.is_ascii_punctuation() || MARKS.contains(&c)
+}
+
 /// Text that may leave the panel through a click: one line of characters
 /// that can all be seen. An allow-list, not a list of what is known to be
 /// bad: a letter or digit, the space U+0020, ASCII punctuation, or one of
@@ -561,8 +567,7 @@ fn visible_line(s: &str, max: usize) -> Result<(), String> {
     if s.chars().count() > max {
         return Err(format!("is longer than {max} characters"));
     }
-    let allowed = |c: char| (c.is_alphanumeric() && !BLANK_LETTERS.contains(&c)) || c == ' ' || c.is_ascii_punctuation() || MARKS.contains(&c);
-    if let Some(c) = s.chars().find(|c| !allowed(*c)) {
+    if let Some(c) = s.chars().find(|c| !seen(*c)) {
         return Err(format!("holds a character that is not let through (U+{:04X}): letters, digits, single spaces and common punctuation only", c as u32));
     }
     if s.contains("  ") {
@@ -788,13 +793,18 @@ fn required(path: &str, s: &str, max: usize) -> Result<(), String> {
 
 /// A new id must not look like a credential either: a token in lower case has
 /// the form of one. An id the caller's stored part (`old`) holds stays, or
-/// nothing else of that part could be changed (MCR-737).
+/// nothing else of that part could be changed (MCR-737), and a need could not
+/// be asked again (MCR-743).
 fn ident(path: &str, s: &str, old: Option<&Part>) -> Result<(), String> {
     let ok = !s.is_empty() && s.len() <= 40 && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-') && !s.starts_with(['_', '-']);
     if !ok {
         return refuse(path, "must be 1 to 40 of a-z, 0-9, - and _, starting with a letter or digit");
     }
-    let stored = |o: &Part| o.actions.iter().any(|a| a.id == s) || o.tracks.iter().any(|t| t.id == s || t.items.iter().any(|i| i.id == s));
+    let stored = |o: &Part| {
+        o.actions.iter().any(|a| a.id == s)
+            || o.tracks.iter().any(|t| t.id == s || t.items.iter().any(|i| i.id == s))
+            || o.needs.iter().any(|n| n.id == s || n.options.iter().any(|c| c.id == s))
+    };
     if looks_secret(s) && !old.is_some_and(stored) { refuse(path, SECRET) } else { Ok(()) }
 }
 
@@ -1075,7 +1085,7 @@ fn need_ref(r: &str) -> Option<(&str, &str)> {
 /// Whether a need may stand as a session declares it (MCR-124). `part` is
 /// the publisher's part as it is now, `all` every part.
 fn check_need(path: &str, n: &Need, key: &str, part: &Part, who: &Who, facts: &Facts, all: &BTreeMap<String, Part>) -> Result<(), String> {
-    ident(&format!("{path}.id"), &n.id, None)?;
+    ident(&format!("{path}.id"), &n.id, Some(part))?;
     if part.actions.iter().any(|a| a.id == n.id) {
         return refuse(&format!("{path}.id"), "is the id of one of your cockpit actions");
     }
@@ -1110,9 +1120,9 @@ fn check_need(path: &str, n: &Need, key: &str, part: &Part, who: &Who, facts: &F
     let mut ids = BTreeSet::new();
     for (i, o) in n.options.iter().enumerate() {
         let at = format!("{path}.options[{i}]");
-        ident(&format!("{at}.id"), &o.id, None)?;
+        ident(&format!("{at}.id"), &o.id, Some(part))?;
         if !ids.insert(o.id.as_str()) {
-            return refuse(&format!("{at}.id"), format!("{:?} is used twice", o.id));
+            return refuse(&format!("{at}.id"), format!("{:?} is used twice", shown(&o.id)));
         }
         one_of(&format!("{at}.risk"), &o.risk, &CHOICE_RISKS)?;
         text(&format!("{at}.amount"), &o.amount, MAX_REF, false)?;
@@ -1123,7 +1133,7 @@ fn check_need(path: &str, n: &Need, key: &str, part: &Part, who: &Who, facts: &F
         // What a click places is the whole line with the service's frame: it must
         // pass and fit, or the choice would get a button that always refuses
         placeable(&o.label).or_else(|why| refuse(&format!("{at}.label"), why))?;
-        placeable(&need_line(key, n, o)).or_else(|why| refuse(&format!("{at}.label"), format!("{why} (as the line placed: {})", if n.exact { "the label alone".to_string() } else { format!("\"{} {key}/{}: \" before it", if ask == "go" { "Go" } else { "Decision" }, n.id) })))?;
+        placeable(&need_line(key, n, o)).or_else(|why| refuse(&format!("{at}.label"), format!("{why} (as the line placed: {})", if n.exact { "the label alone".to_string() } else { format!("\"{} {key}/{}: \" before it", if ask == "go" { "Go" } else { "Decision" }, shown(&n.id)) })))?;
     }
     if n.options.iter().filter(|o| o.recommended).count() > 1 {
         return refuse(&format!("{path}.options"), "recommend at most one choice");
@@ -3453,6 +3463,25 @@ mod tests {
             }
             c.patch(&SUP, &facts(), &json!({ "remove": "action", "id": secret }), NOW + 4).unwrap();
             c.patch(&SUP, &facts(), &json!({ "remove": "track", "id": secret }), NOW + 5).unwrap();
+
+            // A need an earlier build stored under such an id, and one with such a choice, are asked
+            // again as the same need (MCR-743)
+            let step = |id: &str| json!({ "id": id, "ask": "live_check", "detail": "1. Look" });
+            let choices = |ids: [&str; 2]| need(json!({ "id": "n2", "options": ids.map(|id| json!({ "id": id, "label": "Yes", "risk": "reversible" })) }));
+            let mut c = Cockpit::default();
+            c.declare(&SUP, &facts(), &step("n1"), "Does it look right?", NOW).unwrap();
+            c.declare(&SUP, &facts(), &choices(["a", "b"]), "Which one?", NOW).unwrap();
+            let needs = &mut c.parts.get_mut("sup").unwrap().needs;
+            needs[0].id = secret.clone();
+            needs[1].options[0].id = secret.clone();
+            c.declare(&SUP, &facts(), &step(&secret), "Does it look right now?", NOW + 1).unwrap();
+            c.declare(&SUP, &facts(), &choices([&secret, "b"]), "Which one now?", NOW + 1).unwrap();
+            assert_eq!(c.parts["sup"].needs.iter().map(|n| (n.repeats, n.since)).collect::<Vec<_>>(), [(1, NOW), (1, NOW)]);
+            let e = c.declare(&SUP, &facts(), &choices([&secret, &secret]), "Which one now?", NOW + 2).unwrap_err();
+            assert!(e.contains("(name not shown)") && e.contains("used twice") && !e.contains(&secret), "{e}");
+            // As a decision it stays refused: a click would place the id in an input box
+            let e = c.declare(&SUP, &facts(), &need(json!({ "id": secret })), "Which one?", NOW + 2).unwrap_err();
+            assert!(e.contains("need.options[0].label ") && e.contains("(name not shown)") && !e.contains(&secret), "{e}");
         }
     }
 
