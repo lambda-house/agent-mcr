@@ -36,7 +36,7 @@ The memory service spends a refresh token at its use, and ends the whole grant w
 
 **Rules**
 - One renewal at a time, under `refreshing`. The rotated refresh token is kept first.
-- A renewal never gets a shorter timeout to fit a call: it runs on beside one that is short of time.
+- A renewal never gets a shorter timeout to fit a call: once sent, it runs on after a call gave up.
 - Only two things sign out: `invalid_grant`, and the vault's word that a token isn't there. A store that is locked, refuses, stays silent or holds no text is `vault::Unavailable`, and the sign-in stays.
 - A failed vault write never signs out. An unsaved access token still goes to the call, and the next call renews. An unsaved refresh token is held in memory (`unkept`), renews next and is written again at the next call.
 - That problem has a kind of its own, `vault_unsaved`, which offers no unlock: memory works. `vault_unavailable` means a store that can't be read.
@@ -59,7 +59,7 @@ The memory service spends a refresh token at its use, and ends the whole grant w
 ## Locks and the disk (MCR-434, MCR-432)
 
 **Rules**
-- Order: `session` → `refreshing` → `keeping` → one of `names`, `meta`, `unkept`, `state`; also `state` → `unkept` and `session` → `away`. `tools`, `look`, `writer`, `orphans` and the lock of a read of the description are taken alone.
+- Order: `session` → `refreshing` → `keeping` → one of `names`, `meta`, `unkept`, `state`; also `state` → `unkept` and `session` → `away`. `tools`, `look`, `writer`, `orphans`, `Caller`'s and the lock of a read of the description are taken alone.
 - The memory-only locks (`state`, `meta`, `names`, `unkept`, `tools`, `away`, `look`, `writer`, `orphans`) are never held across a vault, disk or network call. `refreshing` and `keeping` are, by design.
 - The description is read from the vault with no lock held, one read at a time, so macOS never asks twice at once. Others wait for its answer; a sign-in and a disconnect don't.
 - **R3, the disk never decides who waits.** A change is made in memory and numbered (`Unwritten`). Readers, every agent frame among them, wait for no disk.
@@ -70,19 +70,19 @@ The memory service spends a refresh token at its use, and ends the whole grant w
 
 ## The Work pane's calls beside agents' calls (MCR-426)
 
-- An agent's call takes the sign-in there is. One refused while the owner reconnects is asked again with the new token, and its renewal waits for its turn without a limit.
+- An agent's call takes the sign-in there is. One that waited through a new sign-in, or was refused then, uses the new one, unless its renewal was sent.
 - The Work pane's reads go through `Memory::read_for_app_under` and the other `*_under` functions, under one numbered sign-in. Nothing is sent once another is the one.
-- A renewal on a worker waits for its turn only until the call's deadline.
-- Every renewal, an agent's too, looks at the number once more after its tokens are read and just before the request (`refresh`): otherwise one account's grant could go to another's authorization server.
+- Every renewal looks at the number again after its tokens are read, just before the request (`refresh`): otherwise one account's grant could go to another's authorization server. If it changed, nothing is sent; an agent's lookup starts over once.
 
 ## Deadlines (MCR-434)
 
-ureq 2 bounds no name lookup and no whole TLS handshake. So `Link::ask` sends each request on its own thread, and the caller waits until its deadline, whatever stalls.
+ureq 2 bounds no name lookup and no whole TLS handshake. So `Link::ask` sends each request on its own thread, and the caller waits until its deadline.
 
 - A request given up on (an orphan) holds no lock, and its answer goes nowhere. While 8 run (`MOST_ORPHANS`) only a sign-in's code exchange is sent.
 - Caller and thread settle under `orphans`, so the count can't leak.
+- A call waits for its token, looked up on a worker (`RemoteMcp::lookup`), in its own time only. A renewal starts only while it waits (`Caller`).
 
-**Known limit:** a token exchange is waited for, as what it sent is spent, so a stalled one may have no bound. A renewal holds `refreshing` meanwhile, and `session` too when `RemoteMcp::session` starts one. A sign-in's code exchange holds no lock.
+**Known limit:** a token exchange runs to its end, so a stalled one may be unbounded. A renewal's holds `refreshing`: calls that need a token fail in their own time. A sign-in's code exchange holds no lock.
 
 ## macOS's Keychain question (MCR-257)
 
@@ -90,7 +90,7 @@ After a change of build macOS may ask whether Agent MCR may use a Keychain item,
 
 **Rules**
 - A vault call open for 2 s (`QUESTION_AFTER`, macOS only) counts as the question: a local read takes milliseconds. A call whose time runs out then gets `Fail::KeychainQuestion`, which is neither `unreachable` nor `vault_unavailable`: there is nothing to reconnect or unlock.
-- A call that waits for the question itself gets its time back afterwards (`RemoteMcp::token` moves `until`), so a late answer isn't taken for a service that is away.
+- A long call doesn't count that time and gets its wait back (`lookup`), so a late answer isn't taken for an outage.
 - `Memory::status` never waits on the vault while macOS asks. It shows what `Link::held` has; `Link::warm` looks the rest up on a thread of its own, and never while another vault call is open.
 - The app's short calls (`looked`, the Work pane) note only an answer and the question: so short a wait doesn't judge a slow service.
 
