@@ -23,6 +23,7 @@ How to use it: read the index, then only the file for the code you touch. A chan
 - [features.md](architecture/features.md): Feature channels (`features.rs`); Update history
 - [harness-service.md](architecture/harness-service.md): The harness service (`harness.rs`): hooks and reading the terminal; a session's conversation (MCR-179); the state file and session ends (MCR-99, MCR-75); facts about the agents
 - [units.md](architecture/units.md): Feature Delivery runs (`harness/unit_runtime.rs`): consent and history, the `unit` tool, delivery by the lead, recorded verdicts (MCR-666)
+- [delivery.md](architecture/delivery.md): How a notice or a task's text is typed once: the attempt in the state file, ends that are not known, unread messages
 - [typing-holds.md](architecture/typing-holds.md): When nothing is typed into a session: the operator's unsent line (`held`, drafts); which key answers a question (MCR-375); the proof of Codex's empty box (MCR-355)
 - [auto-mode.md](architecture/auto-mode.md): Auto-mode roots (MCR-152, MCR-162): `auto-mode.json`, Codex approval review under a root; Codex sockets (`codex_sockets.rs`)
 - [auto-roots.md](architecture/auto-roots.md): Settings → Auto mode (`auto_roots.rs`, MCR-703): the list, the native question and the one write of `auto-mode.json`

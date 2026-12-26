@@ -434,6 +434,9 @@ describe('heldNote', () => {
     const unsent = (over: Partial<Hosted> = {}) => hosted({ harness: { name: '', profile: 'shell', state: 'waiting', draft: true, unsent: { what: 'task', at: 1 } } as Hosted['harness'], ...over });
     expect(heldNote(unsent())).toBe('held: text was typed here but not sent, a prompt opened or a key was pressed here; look at the input box');
     expect(heldNote(unsent({ exit: { code: 0, signal: null, at: 1 } }))).toBe('');
+    // How its typing ended is not known (MCR-725)
+    expect(heldNote(hosted({ harness: { name: '', profile: 'claude', state: 'working', draft: true, unsent: { what: 'task', at: 1, unsure: true } } as Hosted['harness'] })))
+      .toBe('held: text was being typed here, and nobody knows whether it was sent; look at the input box');
   });
 });
 

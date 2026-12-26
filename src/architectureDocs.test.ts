@@ -22,6 +22,7 @@ const LIMITS: Record<string, number> = {
   'cockpit.md': 12_800,
   'consent.md': 10_496,
   'context.md': 3_328,
+  'delivery.md': 2_816,
   'features.md': 5_632,
   'frontend.md': 12_032,
   'harness-service.md': 8_960,
