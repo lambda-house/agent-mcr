@@ -56,10 +56,27 @@ pub fn modified_ms(path: &Path) -> u64 {
 /// The first JSON string value of `key` in the head of a transcript. Lines
 /// can be megabytes long, so this never parses whole lines.
 pub fn head_value(path: &Path, key: &str, limit: u64) -> Option<String> {
-    let mut head = Vec::new();
     // A regular file only: a named pipe in an agent's folder would wait for good
-    crate::transcript_stats::open_regular(path).ok()?.take(limit).read_to_end(&mut head).ok()?;
-    value_in(&head, key)
+    value_from(&mut crate::transcript_stats::open_regular(path).ok()?.take(limit), key)
+}
+
+/// `value_in` for a reader, read only as far as the value: it mostly stands in
+/// the first few kB, and the earlier sessions ask hundreds of files at once.
+/// A value cut off by the end of a step does not parse and is read further
+fn value_from(reader: &mut impl Read, key: &str) -> Option<String> {
+    let mut head = Vec::new();
+    let mut step = 16 * 1024;
+    loop {
+        let read = reader.by_ref().take(step).read_to_end(&mut head).ok()?;
+        if let Some(value) = value_in(&head, key) {
+            return Some(value);
+        }
+        if (read as u64) < step {
+            return None;
+        }
+        // As much again as there is, so the bytes searched stay below twice the head
+        step = head.len() as u64;
+    }
 }
 
 /// The first JSON string value of `key` in these bytes of a transcript's head.
@@ -3059,6 +3076,28 @@ pub const ENDPOINT_NOT_ON_WINDOWS: &str = "An inference endpoint is not used on 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_head_value_is_read_only_as_far_as_it_stands() {
+        struct Counted<'a>(&'a [u8], usize);
+        impl Read for Counted<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.0.read(buf)?;
+                self.1 += n;
+                Ok(n)
+            }
+        }
+        let tail = "x".repeat(4 * 1024 * 1024);
+        // Early, over the end of the first step (key or value), and behind a long line
+        for (before, most) in [(0, 16), (16 * 1024 - 4, 32), (16 * 1024 - 12, 32), (650_000, 1024)] {
+            let text = format!("{}\"cwd\":\"/work/\\\"q\\\"\"{tail}", " ".repeat(before));
+            let mut file = Counted(text.as_bytes(), 0);
+            assert_eq!(value_from(&mut file, "cwd").as_deref(), Some("/work/\"q\""), "{before}");
+            assert!(file.1 <= most * 1024, "{before}: read {}", file.1);
+        }
+        assert_eq!(value_from(&mut tail.as_bytes(), "cwd"), None);
+        assert_eq!(value_from(&mut &b""[..], "cwd"), None);
+    }
 
     /// MCR-408: an endpoint's launch carries no credential. Every variable
     /// that can hold one is the fixed `KEYLESS`, any key flag is

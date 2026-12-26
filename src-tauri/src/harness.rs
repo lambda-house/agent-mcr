@@ -858,17 +858,20 @@ fn jsonl_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
 }
 
 /// Top-level sessions changed since `since` (ms), newest first. Ids, folders
-/// and times only; no transcript content.
+/// and times only; no transcript content. Files are opened newest first and
+/// only until `limit` is reached: a Mac with many sessions has hundreds.
 pub fn resumable(home: &Path, since: u64, limit: usize) -> Vec<Resumable> {
-    let mut out = Vec::new();
+    let mut recent = Vec::new();
     for agent in adapters() {
         let Some((folder, depth)) = agent.transcripts() else { continue };
         let mut files = Vec::new();
         jsonl_files(&home.join(folder), depth, &mut files);
-        out.extend(files.iter().filter(|p| modified_ms(p) >= since).filter_map(|p| agent.resumable(p)));
+        recent.extend(files.into_iter().map(|p| (modified_ms(&p), agent, p)).filter(|(modified, ..)| *modified >= since));
     }
+    recent.sort_by_key(|(modified, ..)| std::cmp::Reverse(*modified));
+    let mut out: Vec<Resumable> = recent.iter().filter_map(|(_, agent, p)| agent.resumable(p)).take(limit).collect();
+    // A file written to meanwhile has a later time by now
     out.sort_by_key(|r| std::cmp::Reverse(r.modified));
-    out.truncate(limit);
     out
 }
 
@@ -7272,17 +7275,51 @@ pub fn call(dir: &Path, req: Value) -> Result<Value, String> {
     call_through(&socket(dir), req)
 }
 
+/// How long the app waits for a request that takes the launches' lock
+/// (`worktree_lifecycle`): launches go one at a time, a checkout alone may
+/// take 8 s and an end 12 s, so behind a few others `CONTROL_WAIT` runs out
+/// while the service still starts the session. As `runner_restart` waits
+const LAUNCH_WAIT: Duration = Duration::from_secs(120);
+
+/// Whether the control request `req` waits for its turn behind the launches
+fn waits_its_turn(req: &Value) -> bool {
+    launch_gate::launch_of(Channel::Control, req) || matches!(req["op"].as_str(), Some("bind" | "review_grant" | "review_withdraw" | "forget_ended"))
+}
+
+/// Whether the control request `req` starts a session, so one whose answer
+/// is late may still start it. `launch_of` is wider: it holds every request
+/// of a unit's, also those that only read or write its record
+fn starts_a_session(req: &Value) -> bool {
+    launch_gate::launch_of(Channel::Control, req)
+        && (req["op"] != "unit_runtime"
+            || !matches!(req["request"]["action"].as_str(), Some("status" | "optIn" | "approve" | "revoke" | "recover" | "reconcile" | "closeMissing")))
+}
+
 /// One control request to the service at `path`. A launch is admitted by
 /// the `hello` of the very connection it is then written to, so no other
 /// service decides for it (MCR-407 review round 4, P1-1); an answer that
 /// names no ladder, or none, refuses it (`launch_gate`)
 fn call_through(path: &Path, req: Value) -> Result<Value, String> {
-    let mut client = Client::connect(path)?;
+    call_within(path, req, runner::CONTROL_WAIT, LAUNCH_WAIT)
+}
+
+/// `call_through`, with `wait` for an answer and `turn` for one that waits
+/// its turn. The `hello` before a launch waits for no lock: it gets `wait`
+fn call_within(path: &Path, req: Value, wait: Duration, turn: Duration) -> Result<Value, String> {
+    let mut client = Client::connect_to("Harness service", path, wait)?;
+    let starts = starts_a_session(&req);
     if launch_gate::launch_of(Channel::Control, &req) {
         let ladder = client.call(json!({"op": "hello"})).is_ok_and(|hello| launch_gate::ladder_of(&hello));
         launch_gate::admit(Channel::Control, &req, ladder)?;
     }
-    client.call(req)
+    if waits_its_turn(&req) {
+        client.wait_for_answer(turn);
+    }
+    client.call(req).map_err(|e| match starts && e.ends_with(ipc::LATE) {
+        // The service goes on with it: a second try would start a second session
+        true => format!("{e}. The session may still start: look for it in the list before you try again"),
+        false => e,
+    })
 }
 
 /// A macOS banner under the app's own name; a click on it opens `session` (MCR-180).
@@ -8446,7 +8483,7 @@ impl Harness {
                 std::thread::sleep(Duration::from_millis(150));
             }
         };
-        // Leave room in the ten-second control timeout for trust preparation.
+        // Bounded: the launches behind this one wait for it (`LAUNCH_WAIT`)
         if !ended(Duration::from_secs(5)) {
             signal("KILL")?;
             if !ended(Duration::from_secs(2)) {
@@ -23465,6 +23502,11 @@ mod tests {
         assert!(find_resumable(&home, c).is_none());
         assert!(find_resumable(&home, "../../etc/passwd").is_none());
         assert!(resumable(&home, now_ms() + 60_000, 10).is_empty());
+        // The limit keeps the newest of all agents, and a file that is no session takes no place in it
+        for (path, age) in [(claude.join(format!("{a}.jsonl")), 30), (codex.join(format!("rollout-2026-11-12T10-00-00-{b}.jsonl")), 10), (codex.join(format!("rollout-2026-11-12T10-00-01-{c}.jsonl")), 0), (qwen.join(format!("{d}.jsonl")), 20)] {
+            std::fs::File::options().write(true).open(path).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(age)).unwrap();
+        }
+        assert_eq!(resumable(&home, 0, 2).iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), [b, d]);
         // A first task goes to the agent of the resumed transcript, whatever `profile` says (MCR-76)
         assert_eq!(asked_profile(Path::new("/nonexistent-config-dir"), &home, &json!({"resume": a, "task": "go"})).as_deref(), Some("claude"));
         assert_eq!(asked_profile(Path::new("/nonexistent-config-dir"), &home, &json!({"resume": b, "profile": "shell"})).as_deref(), Some("codex"));
@@ -29501,6 +29543,68 @@ Esc to cancel";
         }).collect();
         assert_eq!(sent, [codex, json!({"resume": "x-1"})]);
         drop(service);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Launches go one at a time, so one behind a few others is answered
+    /// later than an ordinary request may be. It waits its turn;
+    /// any other request, and a launch whose turn never comes, ends with
+    /// words a person can use, naming the service
+    #[test]
+    fn a_launch_waits_its_turn_and_a_late_answer_is_said_plainly() {
+        let dir = socket_test_dir("late-");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("h.sock");
+        let listener = Listener::bind(&path).unwrap();
+        const SHORT: Duration = Duration::from_secs(2);
+        // Answers a `hello` at once, a request marked `never` not at all,
+        // and any other after more than `SHORT`; each connection on its own,
+        // as the service does. No answer races a limit, whatever the load
+        let answer = |stream: Stream| {
+            let mut writer = stream.try_clone().unwrap();
+            for line in BufReader::new(stream).lines() {
+                let Ok(line) = line else { break };
+                let v: Value = serde_json::from_str(&line).unwrap();
+                if v["never"] == true {
+                    continue;
+                }
+                if v["op"] != "hello" {
+                    std::thread::sleep(SHORT + SHORT / 2);
+                }
+                if ipc::write_line(&mut writer, &json!({"ladder": crate::agents::envelope::LADDER, "did": v["op"]})).is_err() {
+                    break;
+                }
+            }
+        };
+        let service = std::thread::spawn(move || {
+            let each: Vec<_> = (0..6).map(|_| listener.accept().unwrap().0).map(|stream| std::thread::spawn(move || answer(stream))).collect();
+            each.into_iter().for_each(|one| one.join().unwrap());
+        });
+        let long = Duration::from_secs(60);
+        let unit = |action: &str| json!({"op": "unit_runtime", "request": {"action": action}, "never": true});
+        // All at once, so the test takes little longer than one of them
+        std::thread::scope(|calls| {
+            let ask = |req: Value, turn: Duration| {
+                let path = &path;
+                calls.spawn(move || call_within(path, req, SHORT, turn))
+            };
+            let create = ask(json!({"op": "create", "profile": "shell", "cwd": "/w"}), long);
+            let forget = ask(json!({"op": "forget_ended", "id": "s"}), long);
+            let list = ask(json!({"op": "sessions", "never": true}), long);
+            let late = ask(json!({"op": "create", "profile": "shell", "cwd": "/w", "never": true}), SHORT);
+            let (start, status) = (ask(unit("start"), SHORT), ask(unit("status"), SHORT));
+            assert_eq!(create.join().unwrap().unwrap()["did"], "create");
+            assert_eq!(forget.join().unwrap().unwrap()["did"], "forget_ended");
+            // Only a request that starts a session says that one may still start
+            for plain in [list, status] {
+                assert_eq!(plain.join().unwrap().unwrap_err(), "Harness service: no answer in time");
+            }
+            for launch in [late, start] {
+                let late = launch.join().unwrap().unwrap_err();
+                assert!(late.starts_with("Harness service: no answer in time. The session may still start"), "{late}");
+            }
+        });
+        service.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
