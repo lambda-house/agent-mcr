@@ -20,7 +20,7 @@ impl Store {
             || !t.precise
             || t.turn_ended < report.created
             || t.foreign.is_some()
-            || t.pending_report.is_some()
+            || self.open_report(id).is_some_and(|r| r.kind != "done")
             || !t.child_asks.is_empty()
             || t.claimed.is_some()
             || !t.awaits.is_empty()
@@ -229,6 +229,7 @@ impl Harness {
                         .as_ref()
                         .is_some_and(|a| a.report.as_deref() == Some("done"))
                     {
+                        t.closing = Some("seen");
                         t.attention = None;
                     }
                     store.reports.push(crate::harness::Report {
@@ -240,6 +241,7 @@ impl Harness {
                         text: format!("Unit {run} requested closure of its {member} after final handoff. {cleanup}"),
                         created: now_ms(),
                         supervisor: t.supervisor.clone(),
+                        closed: crate::harness::Report::recorded(now_ms()),
                         ..Default::default()
                     });
                 }

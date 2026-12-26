@@ -12,11 +12,13 @@
       },
       "codex_hooks": false,
       "codex_hooks_seen": "",
+      "homes": {},
       "messages": {},
       "notes": {},
       "notice": null,
       "outside_supervisors": false,
       "program_query": false,
+      "report_ends": true,
       "reports": [],
       "sessions": {
         "a": {
@@ -130,11 +132,13 @@
       },
       "codex_hooks": false,
       "codex_hooks_seen": "",
+      "homes": {},
       "messages": {},
       "notes": {},
       "notice": null,
       "outside_supervisors": false,
       "program_query": false,
+      "report_ends": true,
       "reports": [],
       "sessions": {
         "a": {
@@ -248,11 +252,13 @@
       },
       "codex_hooks": false,
       "codex_hooks_seen": "",
+      "homes": {},
       "messages": {},
       "notes": {},
       "notice": null,
       "outside_supervisors": false,
       "program_query": false,
+      "report_ends": true,
       "reports": [],
       "sessions": {
         "a": {
@@ -366,11 +372,13 @@
       },
       "codex_hooks": false,
       "codex_hooks_seen": "",
+      "homes": {},
       "messages": {},
       "notes": {},
       "notice": null,
       "outside_supervisors": false,
       "program_query": false,
+      "report_ends": true,
       "reports": [],
       "sessions": {
         "a": {
@@ -489,11 +497,13 @@
       },
       "codex_hooks": false,
       "codex_hooks_seen": "",
+      "homes": {},
       "messages": {},
       "notes": {},
       "notice": null,
       "outside_supervisors": false,
       "program_query": false,
+      "report_ends": true,
       "reports": [],
       "sessions": {
         "a": {
@@ -607,11 +617,13 @@
       },
       "codex_hooks": false,
       "codex_hooks_seen": "",
+      "homes": {},
       "messages": {},
       "notes": {},
       "notice": null,
       "outside_supervisors": false,
       "program_query": false,
+      "report_ends": true,
       "reports": [],
       "sessions": {
         "a": {
@@ -725,11 +737,13 @@
       },
       "codex_hooks": false,
       "codex_hooks_seen": "",
+      "homes": {},
       "messages": {},
       "notes": {},
       "notice": null,
       "outside_supervisors": false,
       "program_query": false,
+      "report_ends": true,
       "reports": [],
       "sessions": {
         "a": {
@@ -843,11 +857,13 @@
       },
       "codex_hooks": false,
       "codex_hooks_seen": "",
+      "homes": {},
       "messages": {},
       "notes": {},
       "notice": null,
       "outside_supervisors": false,
       "program_query": false,
+      "report_ends": true,
       "reports": [],
       "sessions": {
         "a": {
@@ -961,11 +977,13 @@
       },
       "codex_hooks": false,
       "codex_hooks_seen": "",
+      "homes": {},
       "messages": {},
       "notes": {},
       "notice": null,
       "outside_supervisors": false,
       "program_query": false,
+      "report_ends": true,
       "reports": [],
       "sessions": {
         "a": {
@@ -1088,11 +1106,13 @@
       },
       "codex_hooks": false,
       "codex_hooks_seen": "",
+      "homes": {},
       "messages": {},
       "notes": {},
       "notice": null,
       "outside_supervisors": false,
       "program_query": false,
+      "report_ends": true,
       "reports": [],
       "sessions": {
         "a": {
@@ -1215,11 +1235,13 @@
       },
       "codex_hooks": false,
       "codex_hooks_seen": "",
+      "homes": {},
       "messages": {},
       "notes": {},
       "notice": null,
       "outside_supervisors": false,
       "program_query": false,
+      "report_ends": true,
       "reports": [],
       "sessions": {
         "a": {
@@ -1342,11 +1364,13 @@
       },
       "codex_hooks": false,
       "codex_hooks_seen": "",
+      "homes": {},
       "messages": {},
       "notes": {},
       "notice": null,
       "outside_supervisors": false,
       "program_query": false,
+      "report_ends": true,
       "reports": [],
       "sessions": {
         "a": {
@@ -1460,11 +1484,13 @@
       },
       "codex_hooks": false,
       "codex_hooks_seen": "",
+      "homes": {},
       "messages": {},
       "notes": {},
       "notice": null,
       "outside_supervisors": false,
       "program_query": false,
+      "report_ends": true,
       "reports": [],
       "sessions": {
         "a": {
@@ -1578,11 +1604,13 @@
       },
       "codex_hooks": false,
       "codex_hooks_seen": "",
+      "homes": {},
       "messages": {},
       "notes": {},
       "notice": null,
       "outside_supervisors": false,
       "program_query": false,
+      "report_ends": true,
       "reports": [],
       "sessions": {
         "a": {
@@ -1703,11 +1731,13 @@
       },
       "codex_hooks": false,
       "codex_hooks_seen": "",
+      "homes": {},
       "messages": {},
       "notes": {},
       "notice": null,
       "outside_supervisors": false,
       "program_query": false,
+      "report_ends": true,
       "reports": [],
       "sessions": {
         "a": {
@@ -1831,11 +1861,13 @@
       },
       "codex_hooks": false,
       "codex_hooks_seen": "",
+      "homes": {},
       "messages": {},
       "notes": {},
       "notice": null,
       "outside_supervisors": false,
       "program_query": false,
+      "report_ends": true,
       "reports": [],
       "sessions": {
         "a": {
@@ -1956,11 +1988,13 @@
       },
       "codex_hooks": false,
       "codex_hooks_seen": "",
+      "homes": {},
       "messages": {},
       "notes": {},
       "notice": null,
       "outside_supervisors": false,
       "program_query": false,
+      "report_ends": true,
       "reports": [],
       "sessions": {
         "a": {
@@ -2074,11 +2108,13 @@
       },
       "codex_hooks": false,
       "codex_hooks_seen": "",
+      "homes": {},
       "messages": {},
       "notes": {},
       "notice": null,
       "outside_supervisors": false,
       "program_query": false,
+      "report_ends": true,
       "reports": [],
       "sessions": {
         "a": {
@@ -2218,11 +2254,13 @@
       },
       "codex_hooks": false,
       "codex_hooks_seen": "",
+      "homes": {},
       "messages": {},
       "notes": {},
       "notice": null,
       "outside_supervisors": false,
       "program_query": false,
+      "report_ends": true,
       "reports": [],
       "sessions": {
         "a": {
@@ -2356,11 +2394,13 @@
       },
       "codex_hooks": false,
       "codex_hooks_seen": "",
+      "homes": {},
       "messages": {},
       "notes": {},
       "notice": null,
       "outside_supervisors": false,
       "program_query": false,
+      "report_ends": true,
       "reports": [],
       "sessions": {
         "a": {
@@ -2494,11 +2534,13 @@
       },
       "codex_hooks": false,
       "codex_hooks_seen": "",
+      "homes": {},
       "messages": {},
       "notes": {},
       "notice": null,
       "outside_supervisors": false,
       "program_query": false,
+      "report_ends": true,
       "reports": [],
       "sessions": {
         "a": {
@@ -2642,11 +2684,13 @@
       },
       "codex_hooks": false,
       "codex_hooks_seen": "",
+      "homes": {},
       "messages": {},
       "notes": {},
       "notice": null,
       "outside_supervisors": false,
       "program_query": false,
+      "report_ends": true,
       "reports": [],
       "sessions": {
         "a": {
@@ -2790,6 +2834,7 @@
       },
       "codex_hooks": false,
       "codex_hooks_seen": "",
+      "homes": {},
       "messages": {
         "#0": {
           "answered": false,
@@ -2810,6 +2855,7 @@
       "notice": null,
       "outside_supervisors": false,
       "program_query": false,
+      "report_ends": true,
       "reports": [],
       "sessions": {
         "a": {
@@ -2967,6 +3013,7 @@
       },
       "codex_hooks": false,
       "codex_hooks_seen": "",
+      "homes": {},
       "messages": {
         "#0": {
           "answered": false,
@@ -2987,6 +3034,7 @@
       "notice": null,
       "outside_supervisors": false,
       "program_query": false,
+      "report_ends": true,
       "reports": [],
       "sessions": {
         "a": {
@@ -3149,6 +3197,7 @@
       },
       "codex_hooks": false,
       "codex_hooks_seen": "",
+      "homes": {},
       "messages": {
         "#0": {
           "answered": false,
@@ -3169,6 +3218,7 @@
       "notice": null,
       "outside_supervisors": false,
       "program_query": false,
+      "report_ends": true,
       "reports": [],
       "sessions": {
         "a": {
@@ -3331,6 +3381,7 @@
       },
       "codex_hooks": false,
       "codex_hooks_seen": "",
+      "homes": {},
       "messages": {
         "#0": {
           "answered": false,
@@ -3351,6 +3402,7 @@
       "notice": null,
       "outside_supervisors": false,
       "program_query": false,
+      "report_ends": true,
       "reports": [],
       "sessions": {
         "a": {
@@ -3513,6 +3565,7 @@
       },
       "codex_hooks": false,
       "codex_hooks_seen": "",
+      "homes": {},
       "messages": {
         "#0": {
           "answered": false,
@@ -3533,6 +3586,7 @@
       "notice": null,
       "outside_supervisors": false,
       "program_query": false,
+      "report_ends": true,
       "reports": [],
       "sessions": {
         "a": {
@@ -3695,6 +3749,7 @@
       },
       "codex_hooks": false,
       "codex_hooks_seen": "",
+      "homes": {},
       "messages": {
         "#0": {
           "answered": false,
@@ -3715,6 +3770,7 @@
       "notice": null,
       "outside_supervisors": false,
       "program_query": false,
+      "report_ends": true,
       "reports": [],
       "sessions": {
         "a": {
@@ -3877,6 +3933,7 @@
       },
       "codex_hooks": false,
       "codex_hooks_seen": "",
+      "homes": {},
       "messages": {
         "#0": {
           "answered": false,
@@ -3897,6 +3954,7 @@
       "notice": null,
       "outside_supervisors": false,
       "program_query": false,
+      "report_ends": true,
       "reports": [],
       "sessions": {
         "a": {
@@ -4059,6 +4117,7 @@
       },
       "codex_hooks": false,
       "codex_hooks_seen": "",
+      "homes": {},
       "messages": {
         "#0": {
           "answered": false,
@@ -4079,6 +4138,7 @@
       "notice": null,
       "outside_supervisors": false,
       "program_query": false,
+      "report_ends": true,
       "reports": [],
       "sessions": {
         "a": {
@@ -4241,6 +4301,7 @@
       },
       "codex_hooks": false,
       "codex_hooks_seen": "",
+      "homes": {},
       "messages": {
         "#0": {
           "answered": false,
@@ -4261,6 +4322,7 @@
       "notice": null,
       "outside_supervisors": false,
       "program_query": false,
+      "report_ends": true,
       "reports": [],
       "sessions": {
         "a": {
@@ -4430,6 +4492,7 @@
           "formerIds": []
         }
       },
+      "homes": {},
       "messages": {
         "#0": {
           "answered": false,
@@ -4450,6 +4513,7 @@
       "notice": null,
       "outside_supervisors": false,
       "program_query": false,
+      "report_ends": true,
       "reports": [],
       "sessions": {
         "a": {

@@ -19,6 +19,7 @@ use tauri_plugin_opener::OpenerExt;
 
 mod agent;
 mod ipc;
+mod needs;
 mod peer;
 mod runner;
 mod program;

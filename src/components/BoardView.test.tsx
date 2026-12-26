@@ -76,7 +76,8 @@ describe('Board view', () => {
     const onOpen = vi.fn();
     await act(async () => renderBoard(onOpen)); await flush();
     const rows = () => [...host.querySelectorAll('section[aria-label="Reports"] li')];
-    expect(rows().map(li => li.className)).toEqual(['open plan', '', 'plan']);
+    // Its earlier report is still open behind the prompt
+    expect(rows().map(li => li.className)).toEqual(['open plan', 'open', 'plan']);
     const [waiting, , approved] = rows();
     expect(waiting.textContent).toContain('waiting for you');
     expect(waiting.querySelector('.hs-board-go')?.textContent).toBe('Answer');
@@ -117,8 +118,8 @@ describe('Board view', () => {
     vi.mocked(harnessApi.list).mockResolvedValue([session, lead, worker]);
     vi.mocked(harnessApi.board).mockResolvedValue({ ...board, reports: [
       ...board.reports,
-      { id: 'r4', session: 'w1', name: 'Worker', cwd: '/Users/me/repo', kind: 'done', text: 'Parser fixed', created: 4, supervisor: 'lead' },
-      { id: 'r5', session: 'lead', name: 'Lead', cwd: '/Users/me/repo', kind: 'done', text: 'Round one reviewed', created: 5 },
+      { id: 'r4', session: 'w1', name: 'Worker', cwd: '/Users/me/repo', kind: 'done', text: 'Parser fixed', created: 4, supervisor: 'lead', closed: { at: 5, outcome: 'seen' } },
+      { id: 'r5', session: 'lead', name: 'Lead', cwd: '/Users/me/repo', kind: 'done', text: 'Round one reviewed', created: 5, closed: { at: 6, outcome: 'seen' } },
       { id: 'r6', session: 'lead', name: 'Lead', cwd: '/Users/me/repo', kind: 'status', text: 'One executor at work', created: 6, executors: [{ session: 'w1', name: 'Worker', state: 'working', needsOperator: false, waits: ['CI run 42'] }, { session: 'w2', name: 'Builder', state: 'waiting', needsOperator: true, waits: [] }] },
     ] });
     const onOpen = vi.fn();
@@ -173,11 +174,16 @@ describe('Board view', () => {
 });
 
 describe('board helpers', () => {
-  it('counts a report as open only while its session still carries it', () => {
+  it('counts a report as open until it is closed, whatever its session is marked with, and only of a listed session', () => {
     const ended = { ...session, exit: { code: 0, signal: null, at: 9 } };
     expect([...openReports(board.reports, [session])]).toEqual(['r3']);
     expect([...openReports(board.reports, [ended])]).toEqual(['r3']);
-    expect(openReports(board.reports, [{ ...ended, harness: { ...ended.harness!, attention: null } }]).size).toBe(0);
+    const prompt = { ...session, harness: { ...session.harness!, attention: { kind: 'permission' as const, text: 'May I?', since: 9 } } };
+    expect([...openReports(board.reports, [prompt])]).toEqual(['r3']);
+    expect(openReports(board.reports, []).size).toBe(0);
+    expect(openReports(board.reports.map(r => ({ ...r, closed: { at: 9, outcome: 'seen' } })), [session]).size).toBe(0);
+    const record = { ...board.reports.find(r => r.id === 'r3')!, id: 'r9', kind: 'done' as const, closed: { at: 9, outcome: 'recorded' } };
+    expect([...openReports([...board.reports, record], [session])]).toEqual(['r3']);
   });
   it('says how long until a moment', () => {
     expect([30_000, 20 * 60_000, 5 * 3_600_000, 72 * 3_600_000].map(ms => formatUntil(ms, 0))).toEqual(['in 1 min', 'in 20 min', 'in 5 h', 'in 3 days']);

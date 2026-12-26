@@ -175,7 +175,11 @@ export default function NeedsList({ list, read, hosted, label, anchor, focus, on
   const [busy, setBusy] = useState(false);
   const alive = useRef(true);
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
-  const seen = (rows: Hosted[]) => take(() => onSeen(rows.map(h => ({ id: h.id, since: h.harness!.attention!.since }))));
+  // The session list can be newer than the row: its mark is gone, and so is the row at the next read
+  const seen = (rows: Hosted[]) => {
+    const marks = rows.flatMap(h => h.harness?.attention ? [{ id: h.id, since: h.harness.attention.since }] : []);
+    if (marks.length) take(() => onSeen(marks));
+  };
   const take = (put: () => Promise<void>) => {
     if (busy) return;
     setBusy(true); setSaid('');

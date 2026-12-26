@@ -2132,11 +2132,12 @@ describe('Live workspace', () => {
       expect(needsButton().textContent).toBe('0 need you');
     });
 
-    // The service cites the lead's report on its card, so the lead has no row of its own there
+    // The service puts the lead's open report on its card, so the lead has no row of its own there
     for (const [name, behind] of [['ended', { sessionEnded: true }], ['was typed in', { ownerTyped: 9 }]] as const) it(`counts a running lead whose question points at a worker that ${name}, and opens the lead`, async () => {
       const lead = withReport({ ...running, id: 'l1', title: 'Lead' }, 'needs_human', 'Needs you: Which way?', 4);
       vi.mocked(harnessApi.list).mockResolvedValue(name === 'ended' ? [lead] : [lead, running]);
-      cockpitReads(cockpitOf({ ...own, by: 'l1', where: { session: 'r1' }, live: { reportOpen: true }, ...behind } as CockpitAction));
+      const card = { ...own, by: 'l1', where: { session: 'r1' }, live: { reportOpen: true }, ...behind } as CockpitAction;
+      cockpitReads({ ...cockpitOf(card), rows: [{ ...card, waits: true, asker: 'l1' }] });
       await start();
       expect(needsButton().textContent).toBe('1 needs you');
       await open();

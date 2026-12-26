@@ -78,7 +78,7 @@ A need is a session's question to the operator; the answer goes to it or the `ac
 - `cockpit_publish` keeps the part's needs; only `report` (`closed`, or `done` with `need`) ends one. Ids belong to their publisher, so built lines name the part.
 - `exact` places a label alone, only for a reversible go without an owner word.
 - `read` also gives each need as an action, for a panel that knows only actions (`compat_action`). Nothing of that form is trusted at the click.
-- A report made at a permission prompt stays open in `Tracked.pending_report`. `raise_pending`, at every store write, marks it once the prompt is gone, so no place that clears a prompt can forget it.
+- A report is open until its own `closed` says otherwise; no mark decides it. `raise_open`, at every store write, brings its mark back once what stood before it is gone; what clears a prompt need not.
 
 **Decisions** (owner; Jira MCR-124 comments 16581, 16587, 16603, 16604)
 - There is no `need` tool: asking the operator stays one tool, `report`.
