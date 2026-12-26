@@ -73,8 +73,9 @@ const FINDINGS: usize = 40;
 const FACTS: usize = 400;
 const STALE: &str = "The project, preset, sign-in or roles changed. Review the current charter again.";
 const MAX_BYTES: u64 = 8 * 1024 * 1024;
-/// Nothing prunes a history (MCR-678), so the way on is another one: a Local unit's belongs to its folder, a Work unit's to its project
-const FULL: &str = "This Units history is full (8 MB): nothing more can be recorded or started in it, and what it holds is kept. End its sessions in Live. For new work start a Local unit in another checkout or folder, or use another Work project.";
+/// Nothing prunes a history (MCR-678), so the way on is another one: a Local unit's belongs to its folder, a Work unit's to its project.
+/// A new charter takes the most room by far, so a run whose charter is held can often go on (MCR-753)
+const FULL: &str = "This Units history is full (8 MB). This step was not saved and started nothing, and what the history holds is kept. A run under way can go on as long as its own steps are still saved: end its sessions in Live only once they are refused too. A start under a new or changed charter needs the most room. For new work start a Local unit in another checkout or folder, or use another Work project.";
 static SERIAL: Mutex<()> = Mutex::new(());
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
@@ -2694,6 +2695,19 @@ mod tests {
         let r = Request::parse(request(temp.path())).unwrap();
         let Opened::Ready(kept) = journal.open(&r).unwrap() else { panic!() };
         assert!(kept.binding.as_deref() == Some("bound") && kept.pins.is_empty());
+        // Too full for one more charter, it still takes the small records of a run whose charter it holds (MCR-753)
+        let mut book = kept;
+        let base = serde_json::to_vec(&book).unwrap().len();
+        book.pins.insert("held".into(), json!("x".repeat(MAX_BYTES as usize - base - 2_000)));
+        journal.save(&book).unwrap();
+        book.pins.insert("new".into(), json!("x".repeat(19_000)));
+        let refused = journal.save(&book).unwrap_err();
+        assert!(refused.contains("This step was not saved") && refused.contains("A run under way can go on"), "{refused}");
+        let Opened::Ready(mut book) = journal.open(&r).unwrap() else { panic!() };
+        book.ready("run", "engineer", "a".repeat(40));
+        journal.save(&book).unwrap();
+        let Opened::Ready(book) = journal.open(&r).unwrap() else { panic!() };
+        assert!(book.facts.len() == 1 && book.pins.contains_key("held") && !book.pins.contains_key("new"));
         // Another folder and another project each have a history of their own
         assert_ne!(local_project("/one"), local_project("/two"));
     }
@@ -3624,6 +3638,20 @@ mod tests {
         h.runner(json!({"op":"test-lose-spawn"})).unwrap();
         ask(engineer.clone()).unwrap();
         assert_eq!(latest()["confirmed"], true);
+
+        // The service stopped between the launch and the word that confirms it: the harness knows the session, the
+        // history does not yet. Checked, the launch is confirmed, and the run goes on (MCR-753)
+        let id = latest()["session"].as_str().unwrap().to_owned();
+        let journal = h.unit_journal(&local_project(req["repository"].as_str().unwrap())).unwrap();
+        let Opened::Ready(mut book) = journal.open_for(Action::Status, None, "").unwrap() else { panic!("no history") };
+        book.records.last_mut().unwrap().confirmed = false;
+        journal.save(&book).unwrap();
+        assert!(ask(json!({})).unwrap()["blockers"].to_string().contains(unchecked));
+        assert!(h.agent_tool(&id, "unit", &json!({"action":"status"})).is_err());
+        assert!(ask(engineer.clone()).unwrap_err().contains(unchecked));
+        let checked = ask(json!({"action":"reconcile","runId":run,"target":id})).unwrap();
+        assert_eq!((&checked["blockers"], &latest()["session"], &latest()["confirmed"]), (&json!([]), &json!(id), &json!(true)));
+        assert_eq!(h.agent_tool(&id, "unit", &json!({"action":"status"})).unwrap()["member"], "engineer");
 
         // The session is published later than the list the launch looked at
         h.runner(json!({"op":"test-lose-spawn","hide":true})).unwrap();

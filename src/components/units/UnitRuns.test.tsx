@@ -247,6 +247,8 @@ describe('a recovery offer (MCR-663)', () => {
   it.each([
     ['the Work project', () => type(field('Work project')!, 'other')],
     ['the base branch', () => type(field('Base branch')!, 'release')],
+    ['the local build', () => type(field('Local build')!, 'make')],
+    ['the CI environment', () => type(field('CI environment')!, 'staging')],
     ['the mode', () => click('Local')],
     ['the repository', async () => { vi.mocked(pickDirectory).mockResolvedValueOnce('/other'); await click('Change…'); }],
   ])('is taken back once %s changes', async (_, change) => {
