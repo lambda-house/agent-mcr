@@ -1147,11 +1147,11 @@ E1 to E3 widen nothing a profile may hold. E1 is first so that the editor of E3 
 
 ## Session tracker (D20, MCR-721)
 
-**Status:** design of 2026-12-25, revised the same day after six reviews (MCR-722 comments 20871, 20899, 20909, 20920, 20923 and 20927). Nothing of it is built. It waits on the first commit of the engine's public mirror (CORE-1025). Slices: MCR-722 (prerequisites), MCR-723 to MCR-727.
+**Status:** design of 2026-12-25, revised the same day after six reviews (MCR-722 comments 20871, 20899, 20909, 20920, 20923 and 20927). Built so far: the engine and the lifecycle (MCR-723), see `docs/architecture/tracker.md`. Slices: MCR-722 (prerequisites), MCR-723 to MCR-727.
 
 **Goal.** The needs list, Reports and messaging give one answer for one situation, and that answer can be traced. Each top-level session has a tracker beside it that records its lifecycle and what it said to the owner, to other sessions and to memory, judges by rules whether the session is stuck, and holds the history of a unit's work in one ordered journal. The session log stays the source of detail.
 
-**Words.** In this section a *track* is the journal entity of one tracker. The cockpit's tracks are called *cockpit tracks*. The name in code and on screen is settled before the first slice.
+**Words.** In this section a *track* is the journal entity of one tracker. The cockpit's tracks are called *cockpit tracks*. In code it is `Track`; on screen it will be *Timeline*.
 
 ### What is there today, and why it gives different answers
 
@@ -1305,7 +1305,7 @@ What follows from it:
 - The engine sets SQLite's `synchronous=FULL` and not `fullfsync`, so on macOS an append survives the end of the service but not certainly a power cut. The state file is written with no fsync, so what it promises today is less.
 - The six crates an application depends on build on Rust 1.97.1; no toolchain change is needed on this Mac.
 
-Not checked, and owed by the first slice (MCR-723):
+Left open by the spike and checked by the first slice (MCR-723), in its tests and in CI:
 
 - a journal file past the engine's SQL schema baseline;
 - the crates under the Windows compile gate and on Linux;

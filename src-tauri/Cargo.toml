@@ -31,6 +31,13 @@ encoding_rs = "0.8"
 dunce = "1.0"
 sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "sqlite"] }
 tokio = { version = "1", features = ["rt-multi-thread"] }
+# The session tracker's engine (D20): the public mirror of the embeddable
+# crates, by commit. A new commit is a change of its own: it can refuse the
+# journal an earlier one wrote
+teob = { git = "https://github.com/teob-cc/teob-rs", rev = "e8c279edeef6d3a78a2f27652574dbba9eeccc18" }
+teob-local = { git = "https://github.com/teob-cc/teob-rs", rev = "e8c279edeef6d3a78a2f27652574dbba9eeccc18" }
+async-trait = "0.1"
+uuid = "1"
 portable-pty = "0.9"
 libc = "0.2"
 vt100 = "0.18.1"
@@ -38,6 +45,10 @@ ureq = { version = "2", default-features = false, features = ["tls", "json"] }
 tungstenite = { version = "0.30.0", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
 fontdb = "0.24.0"
 ttf-parser = "0.25.1"
+
+[dev-dependencies]
+teob-testkit = { git = "https://github.com/teob-cc/teob-rs", rev = "e8c279edeef6d3a78a2f27652574dbba9eeccc18" }
+tokio = { version = "1", features = ["macros"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
