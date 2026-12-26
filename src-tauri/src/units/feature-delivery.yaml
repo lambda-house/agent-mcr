@@ -22,11 +22,11 @@ spec:
       activation: on-demand       # the supervisor starts one to three
       max_sessions: 3
       skills: [implement, focused-work]
-      requests: [edit-worktree, build, test, read-ci, push-branch, open-pr, update-pr]
+      requests: [edit-worktree, build, test, read-ci]
     validator:
       role: validator-claude
       activation: harness         # never started by the sessions it reviews
-      max_sessions: 1             # at once; each new head has a new session
+      max_sessions: 1             # one without a verdict at a time; each new head has a new session
       skills: [verify, focused-work]
       requests: [read-diff, read-ci, run-checks, inspect-deployment, test-ci-environment, post-verdict]
     evaluator:
@@ -51,7 +51,7 @@ spec:
     ci: all
     max_rounds: 4                 # counted over the run, the first verdict included
     at_max_rounds: ask-operator
-    review_session: fresh-per-head  # same role, one at a time, handed the earlier findings
+    review_session: fresh-per-head  # same role, one without a verdict at a time, handed the earlier findings
     evidence: per-head            # a new head needs a new verdict and new checks
     complete_after: deployed-tests
 
