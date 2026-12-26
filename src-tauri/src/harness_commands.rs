@@ -1483,6 +1483,22 @@ pub async fn harness_cockpit(session: Option<String>) -> Result<Value, String> {
     blocking(move || service(json!({"op": "cockpit", "session": session}))).await
 }
 
+/// The Timeline of a session's track (MCR-727): its newest events with the
+/// track in numbers, or the events ahead of `before`. From the tracker's
+/// journal, not from a transcript.
+#[tauri::command]
+pub async fn harness_timeline(id: String, before: Option<u64>) -> Result<Value, String> {
+    valid_id(&id)?;
+    blocking(move || {
+        let mut page = service(json!({"op": "track_history", "session": id, "before": before, "limit": 100}))?;
+        if before.is_none() {
+            page["stats"] = service(json!({"op": "track_stats", "session": id}))?;
+        }
+        Ok(page)
+    })
+    .await
+}
+
 /// A click in the cockpit (MCR-97). The page names the action (`by`, `id`,
 /// the stamp it showed) and what was clicked; it supplies no text, no
 /// session, no link and no command. The service resolves all of those from

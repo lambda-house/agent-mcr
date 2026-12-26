@@ -35,6 +35,7 @@ vi.mock('../utils/sessions', async importOriginal => { const real = await import
 // The panes beside a terminal: which session each was shown for (MCR-176)
 const sidePanes = vi.hoisted(() => [] as string[]);
 vi.mock('./ChangesPane', () => ({ default: ({ session, active }: { session: { id: string }; active: boolean }) => { sidePanes.push(`changes:${session.id}:${active}`); return <aside data-changes={session.id}/>; } }));
+vi.mock('./TimelinePane', () => ({ default: ({ session }: { session: { id: string } }) => <aside data-timeline={session.id}/> }));
 vi.mock('./SessionDocuments', () => ({ DocumentsPane: ({ folder }: { folder: string }) => { sidePanes.push(`documents:${folder}`); return <aside data-documents={folder}/>; } }));
 vi.mock('./SessionStats', () => ({ default: ({ session }: { session: { id: string } }) => { sidePanes.push(`usage:${session.id}`); return <aside data-usage={session.id}/>; } }));
 // Terminals need a real canvas; the pane itself is exercised in the app
@@ -2493,6 +2494,23 @@ describe('the pane beside the terminal (MCR-176)', () => {
     await act(async () => toggle('Profile').click());
     expect(host.querySelector('[aria-label="Session profile"], [data-changes]')).toBeNull();
     expect(localStorage.getItem('hs-side')).toBe('');
+  });
+
+  it('offers the Timeline only while its flag is on, also to who had it open (MCR-727)', async () => {
+    const flag = (on: boolean) => useFeatures.setState({ status: { preset: 'stable', chosen: true, features: [{ id: 'track', channel: 'alpha', label: '', summary: '', on, inUse: false, own: null }] } });
+    localStorage.setItem('hs-side', 'timeline');
+    vi.mocked(harnessApi.list).mockResolvedValue([ended, running]);
+    await act(async () => { flag(false); root.render(<LiveWorkspace active recentDirectories={[]}/>); });
+    await act(async () => rows().find(r => r.textContent?.includes('Fixing tests'))!.querySelector('button')!.click());
+    expect(toggle('Timeline')).toBeUndefined();
+    expect(host.querySelector('[data-timeline]')).toBeNull();
+    await act(async () => flag(true));
+    expect(host.querySelector('[data-timeline]')?.getAttribute('data-timeline')).toBe('r1');
+    await act(async () => toggle('Changes').click());
+    expect(host.querySelector('[data-timeline]')).toBeNull();
+    await act(async () => toggle('Timeline').click());
+    expect(host.querySelector('[data-changes]')).toBeNull();
+    expect(host.querySelector('[data-timeline]')).not.toBeNull();
   });
 
   it('opens Memory (the documents pane) beside Changes, not under it, for the folder of the session the pane shows', async () => {

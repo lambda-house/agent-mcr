@@ -323,6 +323,14 @@
 .hs-changes-status.s-A { color: var(--ok); }
 .hs-changes-status.s-D { color: var(--danger); }
 .hs-changes-counts { font-variant-numeric: tabular-nums; color: var(--text-muted); font-size: 11px; }
+/* The Timeline of a session (MCR-727) */
+.hs-timeline-events { list-style: none; margin: 0 0 var(--sp-2); padding: 0; }
+.hs-stats .hs-timeline-events li { grid-template-columns: minmax(44px, auto) minmax(0, 1fr); overflow-wrap: anywhere; }
+.hs-timeline-events time { color: var(--text-muted); font-size: 11px; line-height: 18px; white-space: nowrap; }
+.hs-timeline-events p { display: -webkit-box; margin: 0; overflow: hidden; color: var(--text-muted); -webkit-box-orient: vertical; -webkit-line-clamp: 3; }
+.hs-timeline-events .is-ask strong { color: var(--accent); }
+.hs-timeline-events .is-warn strong { color: var(--warn); }
+.hs-stats .hs-timeline-members li { display: block; overflow-wrap: anywhere; }
 .hs-changes-untracked { overflow-wrap: anywhere; }
 .hs-changes-diff { border-bottom: 0; min-height: 0; }
 .hs-changes-diff h4 { text-transform: none; letter-spacing: 0; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

@@ -12,6 +12,7 @@ import AgentMark from './AgentMark';
 import SessionProfile from './SessionProfile';
 import { readSidePane, saveSidePane, type SidePane } from '../utils/sidePane';
 import ChangesPane from './ChangesPane';
+import TimelinePane from './TimelinePane';
 import { DocumentsPane } from './SessionDocuments';
 import CockpitPanel, { SessionBoard, useCockpit } from './CockpitPanel';
 import NeedsList, { NeedsButton } from './NeedsList';
@@ -481,6 +482,7 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
   const [newAgentOpen, setNewAgentOpen] = useState(false);
   // Units (MCR-670, MCR-676): Live starts a saved unit's lead as it starts a session, and shows its runs. Off, no choice is drawn and no Units command is sent
   const unitsOn = useFeature(FEATURE.workUnits);
+  const timelineOn = useFeature(FEATURE.track);
   /** A unit asked from a folder's + or a member's row, in a dialog of its own: whatever a plugin draws for New agent */
   const [unit, setUnit] = useState<UnitDialog | null>(null);
   // An answer the service owes opens only the dialog that waits for it: whatever is opened, closed or turned off meanwhile makes it stale
@@ -2063,6 +2065,7 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
                       <ViewSwitchPlace/>
                       <Button variant="ghost" size="xs" icon={<GitCompare size={13}/>} {...sideButton('changes', side === 'changes' && isFocused)} aria-label="Changes" title="Changes: this session's git work tree, with its branch, commits, uncommitted work and diffs (read only)"><span className="hs-tool-label">Changes</span></Button>
                       <Button variant="ghost" size="xs" icon={<Brain size={13}/>} {...sideButton('documents', side === 'documents' && isFocused)} aria-label="Memory" title="Memory: the notes of this session's folder, then its CLAUDE.md, AGENTS.md, rules, plans and skills"><span className="hs-tool-label">Memory</span></Button>
+                      {timelineOn && <Button variant="ghost" size="xs" icon={<ListTree size={13}/>} {...sideButton('timeline', side === 'timeline' && isFocused)} aria-label="Timeline" title="Timeline: what this session and those it works with did, asked and waited for (read only)"><span className="hs-tool-label">Timeline</span></Button>}
                       <Button variant="ghost" size="xs" icon={<IdCard size={13}/>} {...sideButton('profile', stats && isFocused)} aria-label="Profile" title="Profile: what this session was started with, and its usage: tokens, context size, tools and skills"><span className="hs-tool-label">Profile</span></Button>
                       {paneTools?.({ leafId: node.id, multiPane, controller })}
                       <PaneMenu/>
@@ -2112,6 +2115,7 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
                     }}>
                       {() => <>
                         {!parked && stats && isFocused && <SessionProfile session={h} active={active} all={{ hosted, data: metrics, label: sessionLabel, onSession: select }}/>}
+                        {!parked && timelineOn && side === 'timeline' && isFocused && <TimelinePane session={h} hosted={hosted} active={active}/>}
                         {!parked && side === 'changes' && isFocused && <ChangesPane session={h} active={active} hint={indexedSession(h, metrics)?.cwd}/>}
                         {!parked && side === 'documents' && isFocused && <DocumentsPane folder={h.cwd} active={active}/>}
                       </>}

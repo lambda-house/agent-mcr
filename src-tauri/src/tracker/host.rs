@@ -39,6 +39,14 @@ const QUEUE: u64 = 10_000;
 const ANSWERS: usize = 256;
 pub const PAGE: usize = 200;
 
+/// Which part of a track is read, by sequence number
+#[derive(Clone, Copy, Debug)]
+pub enum Page {
+    After(u64),
+    /// The events right before this one, or the newest
+    Before(Option<u64>),
+}
+
 /// What the store holds of one track when the service starts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sweep {
@@ -296,11 +304,26 @@ impl Tracker {
     }
 
     /// A page of a track's events, oldest first. `next` is the `after` of the
-    /// page that follows, null on the last one.
-    pub fn history(&self, track: &str, after: u64, limit: usize) -> Result<Value, String> {
+    /// page that follows, null on the last one; `prev` the `before` of the one
+    /// ahead of it, null on the first.
+    pub fn history(&self, track: &str, page: Page, limit: usize) -> Result<Value, String> {
         let engine = self.shared.engine()?;
-        let page = engine.host.journal();
-        let page = engine.wait(async { page.events(CLASS, track, after, limit.clamp(1, PAGE)).await })?.map_err(|e| e.to_string())?;
+        let journal = engine.host.journal();
+        let limit = limit.clamp(1, PAGE);
+        let read = |after: u64, limit: usize| engine.wait(async { journal.events(CLASS, track, after, limit).await })?.map_err(|e| e.to_string());
+        let (after, limit) = match page {
+            Page::After(after) => (after, limit),
+            Page::Before(before) => {
+                let last = match before {
+                    Some(before) => before.saturating_sub(1),
+                    None => read(0, 1)?.head,
+                };
+                let after = last.saturating_sub(limit as u64);
+                (after, (last - after) as usize)
+            }
+        };
+        let page = read(after, limit.max(1))?;
+        let prev = (after > 0).then_some(after + 1);
         let mut events = Vec::with_capacity(page.events.len());
         for stored in page.events {
             let Some(record) = dedup::inner_record(&stored.record).map_err(|e| e.to_string())? else { continue };
@@ -309,7 +332,18 @@ impl Tracker {
             event["seq"] = json!(stored.seq);
             events.push(event);
         }
-        Ok(json!({ "track": track, "events": events, "head": page.head, "next": page.next }))
+        Ok(json!({ "track": track, "events": events, "head": page.head, "next": page.next, "prev": prev }))
+    }
+
+    /// The track in numbers. Not through `read`: only the feeder fills `fresh`.
+    pub fn numbers(&self, track: &str, now: u64) -> Result<Value, String> {
+        let engine = self.shared.engine()?;
+        let answer = engine.wait(engine.tracks.ask(track, Command::Read, ASK))?.map_err(|_| "The journal could not be read")?;
+        let state = answer.reply.and_then(|ack| ack.state).ok_or("The journal gave no answer")?;
+        if state.rev == 0 {
+            return Err("There is no such track".into());
+        }
+        Ok(super::summary(&state, now))
     }
 
     /// Numbers only: `stats` is answered without a session's names in it.
@@ -539,14 +573,23 @@ mod tests {
         tracker.push(vec![joined("t"), state("t", 2), state("t", 3)]);
         assert!(tracker.emptied());
         assert_eq!(tracker.stats()["failed"], 0, "{:?}", tracker.shared.refused.get());
-        let first = tracker.history("t", 0, 3).unwrap();
+        let first = tracker.history("t", Page::After(0), 3).unwrap();
         assert_eq!((kinds(&first), &first["head"], &first["next"]), (vec!["opened", "joined", "state"], &json!(4), &json!(3)));
         drop(tracker);
         assert!(dir.path().join("tracker/journal.sqlite").is_file());
 
         let tracker = Tracker::open(dir.path());
-        let rest = tracker.history("t", 3, 3).unwrap();
+        let rest = tracker.history("t", Page::After(3), 3).unwrap();
         assert_eq!((kinds(&rest), &rest["events"][0]["seq"], &rest["next"]), (vec!["state"], &json!(4), &Value::Null));
+        // Back from the newest
+        let page = |before| tracker.history("t", Page::Before(before), 3).unwrap();
+        let seqs = |page: &Value| page["events"].as_array().unwrap().iter().map(|e| e["seq"].as_u64().unwrap()).collect::<Vec<_>>();
+        assert_eq!((seqs(&page(None)), &page(None)["prev"]), (vec![2, 3, 4], &json!(2)));
+        assert_eq!((seqs(&page(Some(2))), &page(Some(2))["prev"]), (vec![1], &Value::Null));
+        // And the numbers, of which the service's own reading learns nothing
+        let numbers = tracker.numbers("t", 50).unwrap();
+        assert_eq!((&numbers["counts"]["turns"], &numbers["time"]["working"]), (&json!(2), &json!(10 + 20)));
+        assert!(tracker.numbers("other", 50).is_err() && tracker.fresh().is_empty());
         let sweep = Sweep { track: "t".into(), root: "a".into(), facts: 1, members: vec![], unread: false };
         assert_eq!(tracker.sweep(vec![sweep], 99, Duration::from_secs(30)).iter().map(|(t, s)| (t.as_str(), s.facts)).collect::<Vec<_>>(), [("t", 3)]);
         assert_eq!(tracker.state("t").ended, Some(99));
@@ -563,7 +606,7 @@ mod tests {
         assert!(tracker.fresh().is_empty(), "nothing of it is told back");
         drop(tracker);
         let tracker = Tracker::open(dir.path());
-        assert_eq!(tracker.history("t", 0, 5).unwrap()["head"], 0);
+        assert_eq!(tracker.history("t", Page::After(0), 5).unwrap()["head"], 0);
         assert_eq!((tracker.state("t").facts, tracker.state("u").facts), (0, 1));
         // To delete it again is safe, and its number 1 is a new one
         assert_eq!(tracker.delete(vec!["t".into()], Duration::from_secs(60)), ["t"]);
@@ -671,7 +714,7 @@ mod tests {
         assert!(tracker.emptied());
         assert_eq!((&tracker.stats()["open"], &tracker.stats()["failed"]), (&json!(0), &json!(1)));
         assert!(tracker.down());
-        assert!(tracker.history("t", 0, 1).unwrap_err().contains("no journal"));
+        assert!(tracker.history("t", Page::After(0), 1).unwrap_err().contains("no journal"));
         assert!(tracker.sweep(vec![Sweep { track: "t".into(), root: "a".into(), facts: 0, members: vec![], unread: false }], 1, Duration::from_secs(30)).is_empty());
         drop(tracker);
         assert_eq!(files(dir), before);
