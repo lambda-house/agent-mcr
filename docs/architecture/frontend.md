@@ -65,7 +65,7 @@ The alias `@/*` is `src/*`, set in both `tsconfig.json` and `vite.config.ts`.
 - Known limit: on Windows `small_text` opens without the flags that refuse a link or pipe put there between its two checks.
 - Only Claude Code's memories are shared: how Qwen Code names a work tree's is unknown.
 
-**Facts.** Claude Code keeps `MEMORY.md` (the index each session gets) and one note a fact in `~/.claude/projects/<encoded path>/memory`. A note's frontmatter has `name`, `description` and, under `metadata`, `type` and `originSessionId`; earlier notes have `type` at the top level. Qwen Code does the same in `~/.qwen/projects`. Neither is the journal's "User memories" (`session_memory.rs`) or the memory service (`memory.rs`).
+**Facts.** Claude Code keeps `MEMORY.md` (the index each session gets) and one note a fact in `~/.claude/projects/<encoded path>/memory`. A note's frontmatter has `name`, `description` and, under `metadata`, `type` and `originSessionId`; earlier notes have `type` at the top level. Qwen Code does the same in `~/.qwen/projects`. Past's Memories tab (`session_memory.rs`) lists Claude's; the memory service (`memory.rs`) doesn't.
 
 ### Commands, settings and the window's top row
 

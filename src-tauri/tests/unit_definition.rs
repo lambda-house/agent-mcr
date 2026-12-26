@@ -63,6 +63,10 @@ fn a_hand_in_gives_evidence_for_each_acceptance_criterion() {
             "Use the pull request text the engineer hands in. Check that it says what to look at, what was verified and what was not verified.",
         ][..]),
         ("implement", &[
+            // MCR-753: the runtime lets only the lead push
+            "When both pass, record it with the unit tool and tell the supervisor which commit is ready for review.",
+            "Never push, and never open or update a pull request: the supervisor does both.",
+            "After a finding, fix it, then build, test, commit and record again without asking.",
             "Hand in one line per acceptance criterion, under its number: where it is met (file or behaviour), the test or command that shows it, and the result.",
             "List a criterion with no evidence as not verified.",
             "Hand in the pull request text for the supervisor to use, in three parts: what to look at, what was verified and what was not verified.",
