@@ -800,6 +800,9 @@ pub struct Link {
     /// The point where the next thread to come panics (`trip`)
     #[cfg(test)]
     trips: Mutex<Option<&'static str>>,
+    /// The time each wait for a removal was given (`removed`)
+    #[cfg(test)]
+    waited: Mutex<Vec<Duration>>,
 }
 
 /// A point a test holds a thread at (`Link::hold`): the word that one came, the wait for the go
@@ -1279,7 +1282,7 @@ impl Link {
         }
         let open = Arc::new(Open::default());
         let vault = Box::new(Watched { vault, open: open.clone() });
-        let link = Arc::new(Self { dir: dir.to_path_buf(), frozen, names: Mutex::new(None), agent: agent(), orphans: Arc::default(), vault, open, question_after: Mutex::new(QUESTION_AFTER), warming: std::sync::atomic::AtomicBool::new(false), warmed: AtomicU64::new(0), state: Mutex::new(Published { state, problem: 0 }), meta: Mutex::new(MetaCache::default()), refreshing: Mutex::new(()), keeping: Keeping::default(), unkept: Mutex::new(None), epoch: AtomicU64::new(0), copies: AtomicU64::new(0), writer: Mutex::new(Writer::default()), wrote: std::sync::Condvar::new(), me: std::sync::OnceLock::new(), #[cfg(test)] ended: Mutex::new(None), #[cfg(test)] gates: Mutex::new(Default::default()), #[cfg(test)] trips: Mutex::new(None) });
+        let link = Arc::new(Self { dir: dir.to_path_buf(), frozen, names: Mutex::new(None), agent: agent(), orphans: Arc::default(), vault, open, question_after: Mutex::new(QUESTION_AFTER), warming: std::sync::atomic::AtomicBool::new(false), warmed: AtomicU64::new(0), state: Mutex::new(Published { state, problem: 0 }), meta: Mutex::new(MetaCache::default()), refreshing: Mutex::new(()), keeping: Keeping::default(), unkept: Mutex::new(None), epoch: AtomicU64::new(0), copies: AtomicU64::new(0), writer: Mutex::new(Writer::default()), wrote: std::sync::Condvar::new(), me: std::sync::OnceLock::new(), #[cfg(test)] ended: Mutex::new(None), #[cfg(test)] gates: Mutex::new(Default::default()), #[cfg(test)] trips: Mutex::new(None), #[cfg(test)] waited: Mutex::default() });
         let _ = link.me.set(Arc::downgrade(&link));
         if decided {
             // Written once, so the decision is the file's from now on
@@ -1468,17 +1471,34 @@ impl Link {
         turn.asked
     }
 
-    /// For the turn's holder whose sign-in ended while it wrote: the removal
-    /// that follows also revokes the token it has in hand, which the vault may
-    /// not give
+    /// Forget what was found in the vault meanwhile, once the sign-in under
+    /// way failed: a description read then and a token left behind may be of
+    /// two services. The number moves as well, so what a read still under way
+    /// brings counts for nothing either (R2). Only where no other sign-in can
+    /// have been kept since: with the turn, or for the flow that is the last
+    fn forget_found(&self, kept: &Kept<'_>) {
+        // The state is as it was: nothing for the file
+        let _ = self.next_epoch(kept, |_| {});
+        *lock(&self.names) = None;
+        lock(&self.meta).held = None;
+        *lock(&self.unkept) = None;
+    }
+
+    /// For the turn's holder whose sign-in ended or failed while it wrote: the
+    /// removal that follows also revokes the token it has in hand, which the
+    /// vault may not give
     fn hand_over(&self, kept: &mut Kept<'_>, grant: Grant) -> u64 {
         match &mut kept.0.owed {
+            // Its end moved the number and took what was found (`end_sign_in`)
             Some(owed) => {
                 owed.grant = grant;
                 owed.revoke = true;
                 owed.ticket
             }
-            None => self.owe(kept, Owed { revoke: true, grant, ..Owed::quiet() }),
+            None => {
+                self.forget_found(kept);
+                self.owe(kept, Owed { revoke: true, grant, ..Owed::quiet() })
+            }
         }
     }
 
@@ -1499,6 +1519,8 @@ impl Link {
 
     /// Wait for the removal `ticket` until `until` at the latest: it goes on by itself
     fn removed(&self, ticket: u64, until: Instant) {
+        #[cfg(test)]
+        lock(&self.waited).push(left(until));
         let mut kept = self.keeping.take();
         while kept.0.done < ticket && Instant::now() < until {
             kept = self.keeping.wait(kept, Some(until));
@@ -3104,7 +3126,7 @@ impl Memory {
                     // over. A failure stops nothing: no sign-in uses them once this one is kept
                     let _ = turn.clear(ACCOUNTS.map(|account| names_of(0, account)), VAULT_SHARE);
                     // No lock is held over the writes. Until the number moves below, "connecting"
-                    // refuses every call, and what is read of them is kept for the number before
+                    // refuses every call, and what is read of them counts for the number before
                     let still = || if called_off() { Err(CALLED_OFF.to_string()) } else { Ok(()) };
                     let written = still()
                         .and_then(|()| turn.set("client", &client).map_err(kept_text))
@@ -3159,7 +3181,10 @@ impl Memory {
                     if called_off() {
                         return;
                     }
-                    removal.get().unwrap_or_else(|| link.owe(&mut kept, Owed::quiet()))
+                    removal.get().unwrap_or_else(|| {
+                        link.forget_found(&kept);
+                        link.owe(&mut kept, Owed::quiet())
+                    })
                 };
                 link.remove_owed();
                 link.removed(ticket, Instant::now() + REMOVAL_WAIT);
@@ -5321,6 +5346,69 @@ pub(crate) mod tests {
         }
     }
 
+    /// MCR-439 with MCR-767: no kept list while a vault call of the sign-in
+    /// that ended still has the turn, neither for a frame that came before the
+    /// end nor for a later one: after a disconnect, off, a refused renewal, and
+    /// while the next sign-in writes
+    #[test]
+    fn no_kept_tools_while_a_vault_call_of_an_ended_sign_in_has_the_turn() {
+        for how in ["disconnected", "off", "refused", "next"] {
+            let (rig, go, end) = listed_behind_a_stalled_renewal(Duration::ZERO);
+            let (began, held) = if how == "refused" {
+                lock(&rig.world).token_error = Some((400, "invalid_grant"));
+                rig.vault.hold_delete("meta.2")
+            } else {
+                rig.vault.hold_set("refresh.2")
+            };
+            let (came, on) = rig.memory.link.hold("locked");
+            let frame = aside(&rig, |rig| rig.ask("tools/list", json!({})));
+            came.recv_timeout(HEARD).expect("the frame never came");
+            go.send(()).unwrap();
+            began.recv_timeout(HEARD).expect("the renewal never came to the vault");
+            if how != "refused" {
+                // The sign-in stands: the list is kept for a session behind the held write
+                assert_eq!(names(&rig.ask("tools/list", json!({}))).expect("no kept list"), ["memory_list", "clock"], "{how}");
+            }
+            let mut writes = None;
+            match how {
+                "refused" => assert_eq!(rig.state(), "signed_out"),
+                "off" => drop(aside(&rig, |rig| rig.memory.switch(false)).recv_timeout(HEARD).unwrap()),
+                _ => drop(aside(&rig, |rig| rig.memory.disconnect()).recv_timeout(HEARD).unwrap()),
+            }
+            if how == "next" {
+                held.send(()).unwrap();
+                while !end.recv_timeout(HEARD).expect("the renewal never ended") {}
+                removal_ended(&rig);
+                let url = rig.memory.connect(None, None).unwrap()["url"].as_str().unwrap().to_string();
+                let (began, go) = rig.vault.hold_set("client.2");
+                let browser = aside(&rig, move |rig| rig.browse(&url, |_| {}));
+                began.recv_timeout(HEARD).expect("the sign-in never wrote");
+                writes = Some((browser, go));
+            }
+            assert!(link_busy(&rig), "{how}: nobody has the turn");
+            on.send(()).unwrap();
+            let told = frame.recv_timeout(HEARD).unwrap();
+            assert!(names(&told).is_none() && told["error"].is_object(), "{how}: {told}");
+            let told = rig.ask("tools/list", json!({}));
+            assert!(names(&told).unwrap_or_default().is_empty(), "{how}: {told}");
+            assert!(link_busy(&rig), "{how}: the turn was given back meanwhile");
+            if let Some((browser, go)) = writes {
+                go.send(()).unwrap();
+                assert!(browser.recv_timeout(HEARD).unwrap().contains("Memory is connected"));
+                rig.settle();
+                // The list kept is the ended sign-in's, under the next one too
+                rig.vault.refuse(Some(LOCKED));
+                let told = rig.ask("tools/list", json!({}));
+                assert!(names(&told).is_none(), "{told}");
+            }
+        }
+    }
+
+    /// Whether somebody has the turn to write to the vault
+    fn link_busy(rig: &Rig) -> bool {
+        rig.memory.link.keeping.take().0.busy
+    }
+
     /// MCR-257: a vault read that waits for macOS's question. The renewal
     /// beside the calls is started here and held in the vault, so the open
     /// read is there before the short call begins: the clock decides nothing.
@@ -6083,10 +6171,28 @@ pub(crate) mod tests {
     /// ten seconds: it gets its share, and what it did not do is said
     #[test]
     fn a_disconnect_with_a_slow_vault_answers_within_its_time_and_says_what_is_left() {
-        let rig = Rig::signed_in();
+        let rig = Arc::new(Rig::signed_in());
         rig.vault.slow(Some(Duration::from_millis(200)));
+        lock(&rig.memory.link.waited).clear();
+        // Held before it waits, for as long as the vault takes over its first read
+        let (came, go) = rig.memory.link.hold("disconnected");
+        let reads = rig.vault.7.load(Ordering::SeqCst);
         let asked = Instant::now();
-        let status = rig.memory.disconnect();
+        let told = aside(&rig, |rig| rig.memory.disconnect());
+        came.recv_timeout(HEARD).unwrap();
+        let held = Instant::now();
+        while rig.vault.7.load(Ordering::SeqCst) < reads + 2 {
+            assert!(held.elapsed() < HEARD, "the vault was not asked");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let held = held.elapsed();
+        go.send(()).unwrap();
+        let status = told.recv_timeout(HEARD).unwrap();
+        // The time it waits for its removal is what is left of its own, counted from the request.
+        // Told by the time it was given, not by the clock (a loaded runner), as for a revocation below
+        let given = lock(&rig.memory.link.waited).clone();
+        assert_eq!(given.len(), 1, "{given:?}");
+        assert!(given[0] + held <= DISCONNECT, "given {given:?} after {held:?}");
         // Only against a hang: what is left is tried once more, so the time may be used to its end
         assert!(asked.elapsed() < DISCONNECT + Duration::from_secs(2), "{:?}", asked.elapsed());
         assert_eq!((status["state"].as_str(), status["problem"]["kind"].as_str()), (Some("disconnected"), Some("not_removed")));
@@ -6286,6 +6392,9 @@ pub(crate) mod tests {
         removal_ended(&rig);
         assert_eq!(rig.state(), "connected");
         assert_eq!(lock(&rig.world).revoked, ["refresh-secret-1", "refresh-secret-2"]);
+        // What is kept in memory of the second is not the first's to clear
+        let link = &rig.memory.link;
+        assert_eq!((link.names_now(), lock(&link.meta).held.as_ref().map(|(of, _)| *of)), (Some(NAMES_2), Some(link.epoch())));
         let held: Vec<(String, String)> = rig.vault.0.lock().unwrap().iter().filter(|(k, _)| k.starts_with("refresh") || k.starts_with("access")).map(|(k, v)| (k.clone(), v.clone())).collect();
         assert_eq!(held, [("access.2".into(), "access-secret-3".into()), ("refresh.2".to_string(), "refresh-secret-3".to_string())]);
         assert_eq!(rig.call("clock", json!({}))["result"]["isError"], false);
@@ -6321,6 +6430,88 @@ pub(crate) mod tests {
         assert_eq!(link.bearer(None), Ok(("access-secret-1".to_string(), address)));
         let held: Vec<String> = rig.vault.0.lock().unwrap().keys().cloned().collect();
         assert_eq!(held, ["access.2", "client.2", "meta.2", "refresh.2"]);
+    }
+
+    /// The description of the memory service `world`, as a sign-in to it keeps it
+    fn described(world: &Mutex<World>) -> String {
+        let base = lock(world).base.clone();
+        let at = |path: &str| format!("{base}{path}");
+        json!({"resource": at("/mcp"), "issuer": base, "authorizationEndpoint": at("/authorize"), "tokenEndpoint": at("/oauth/token"), "registrationEndpoint": at("/oauth/register"), "revocationEndpoint": at("/oauth/revoke")}).to_string()
+    }
+
+    /// Another memory service, whose sign-in is still in `rig`'s vault under
+    /// the set `names`: the removal of its tokens failed
+    fn left_by_another(rig: &Rig, names: u8) -> Arc<Mutex<World>> {
+        let other = serve();
+        for account in ACCOUNTS {
+            let left = if account == "meta" { described(&other) } else { format!("{account}-of-another") };
+            rig.vault.set(&names_of(names, account), &left).unwrap();
+        }
+        other
+    }
+
+    /// Each memory service got only its own tokens, and no call at all
+    fn each_its_own(rig: &Rig, other: &Mutex<World>, when: &str) {
+        for (world, own) in [(&*rig.world, "refresh-secret-1"), (other, "refresh-of-another")] {
+            let world = lock(world);
+            assert!(world.revoked.iter().all(|token| token == own), "{when}: {own}'s service got {:?}", world.revoked);
+            assert_eq!(world.count("POST /mcp"), 0, "{when}");
+        }
+    }
+
+    /// What was found while a sign-in wrote (another service's description,
+    /// what an ended sign-in left) counts for nothing once that sign-in
+    /// failed, also for a read that ends only then: a Connect called off
+    /// later sends no token there. The same for one that failed before it wrote
+    #[test]
+    fn what_was_found_while_a_sign_in_wrote_counts_for_nothing_once_it_failed() {
+        for how in ["read before", "read across", "never wrote"] {
+            let rig = Arc::new(Rig::new());
+            let link = rig.memory.link.clone();
+            let other = left_by_another(&rig, NAMES_2);
+            for account in ACCOUNTS {
+                rig.vault.refuse_delete(&names_of(NAMES_2, account), Some(LOCKED));
+            }
+            let url = rig.memory.connect(None, None).unwrap()["url"].as_str().unwrap().to_string();
+            assert_eq!(link.names(), Ok(Some(NAMES_2)));
+            // A read that macOS holds from here until after the failure, or one that ended before
+            let late = if how == "read across" {
+                let (began, go) = rig.vault.hold_get("meta.2");
+                let late = aside(&rig, |rig| rig.memory.link.meta().map(|meta| meta.is_some()));
+                began.recv_timeout(HEARD).unwrap();
+                Some((late, go))
+            } else {
+                assert!(link.meta().unwrap().is_some());
+                None
+            };
+            rig.vault.refuse_set("refresh.2", Some(LOCKED));
+            lock(&rig.world).token_fails = how == "never wrote";
+            assert!(!rig.browse(&url, |_| {}).contains("Memory is connected"));
+            rig.settle();
+            removal_ended(&rig);
+            assert_eq!(rig.memory.status()["problem"]["kind"], "sign_in");
+            if let Some((late, go)) = late {
+                rig.vault.set("meta.2", &described(&other)).unwrap();
+                go.send(()).unwrap();
+                assert_eq!(late.recv_timeout(HEARD).unwrap(), Ok(true));
+            }
+            let now = link.epoch();
+            assert!(!lock(&link.meta).held.as_ref().is_some_and(|(of, _)| *of == now), "{how}");
+            assert_eq!(link.names_now(), None, "{how}");
+
+            // The description is gone, a token is not: nowhere to send it
+            rig.vault.0.lock().unwrap().remove("meta.2");
+            rig.vault.0.lock().unwrap().insert("refresh.2".into(), "refresh-of-a-third".into());
+            for account in ACCOUNTS {
+                rig.vault.refuse_delete(&names_of(NAMES_2, account), None);
+                rig.vault.refuse_set(&names_of(NAMES_2, account), None);
+            }
+            rig.memory.connect(None, None).unwrap();
+            rig.memory.disconnect();
+            removal_ended(&rig);
+            each_its_own(&rig, &other, how);
+            assert!(rig.vault.0.lock().unwrap().is_empty());
+        }
     }
 
     /// The service ends while a sign-in writes, or before the file holds its
@@ -7351,7 +7542,7 @@ pub(crate) mod tests {
             }
         }
         assert_eq!(kept, ["open", "switch", "connect", "connect", "connect"]);
-        assert_eq!(moved, ["next_epoch", "end_sign_in", "connect"]);
+        assert_eq!(moved, ["next_epoch", "end_sign_in", "forget_found", "connect"]);
         assert_eq!(ends, ["signed_out", "disconnect_within"]);
         assert_eq!(locked.into_iter().collect::<Vec<_>>(), ["apply", "on", "problem_seen", "resource", "snapshot", "write_rounds"]);
     }

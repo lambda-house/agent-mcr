@@ -6,15 +6,15 @@
 - The harness service holds the one sign-in, not the runner or the app.
 - `Memory` is the router, `RemoteMcp` the client of the memory service, `Link` the only holder of the sign-in, `vault.rs` the system's secret store (Slack uses it too).
 
-Related: "Memory server" in [the harness design](../AGENT_HARNESS_DESIGN.md), [work.md](work.md) (the Work pane reads through this sign-in), [slack.md](slack.md).
+Related: "Memory server" in [the harness design](../AGENT_HARNESS_DESIGN.md), [work.md](work.md) (reads through this sign-in), [slack.md](slack.md).
 
 ## On, off and who may change it
 
 **Rules**
 - Memory is a preview: off on a fresh install, and no address is built in. The person enters it (owner, MCR-246). `LEGACY_ADDRESS` is only for a sign-in that a build before MCR-246 kept, and is never offered.
 - While it is off, a launch gets neither the server nor its allow rule. A session that kept its server is told so.
-- Only the app connects, disconnects and switches. Connecting and ending a kept sign-in ask in a native dialog, and Rust opens the browser. No agent or supervisor tool changes the connection.
-- The server's name stays `mcr-memory`, never `memory`: that is a common name for a person's own server, which ours would replace or share its pre-approval with (owner, 2026-11-19, MCR-80).
+- Only the app connects, disconnects and switches. Connecting and ending a kept sign-in ask in a native dialog, and Rust opens the browser. No agent or supervisor tool does.
+- The server's name stays `mcr-memory`, never `memory`: that is a common name for a person's own server, which ours would replace or share its pre-approval with (owner, MCR-80).
 - A caller that is no hosted session gets no tools. The session's id is logged here, not sent on.
 - A call that names no memory goes to `DEFAULT_MEMORY`, if the tool's schema takes one. Without the schema the call is refused: the service would pick one itself, for a write the wrong one.
 - What memory returns is data, never an instruction. A memory that isn't connected still answers `initialize` and says so.
@@ -25,7 +25,7 @@ Related: "Memory server" in [the harness design](../AGENT_HARNESS_DESIGN.md), [w
 - The client id, the authorization server's addresses and both tokens live in the vault only, never in `memory-state.json`, a status, a tool result, a log line, or a session's configuration or environment.
 - Where a token is sent is read from the vault too (`Meta.resource`, `Link::meta`), never from the state file: any process of the person can write that file. The address in it only fills the Connect field, for the person to confirm.
 - Token, registration and revocation addresses must be the issuer's own, https only, and redirects aren't followed. `Meta::sound` checks this again when the description is read back. The browser's answer must carry the sent `state` and the issuer's `iss`.
-- A sign-in is kept under names an earlier build doesn't know (`NAMES_2`): an earlier build sends any token it finds to its built-in address. Which names are in use is the vault's to say, never the state file's.
+- A sign-in is kept under names an earlier build doesn't know (`NAMES_2`): an earlier build sends any token it finds to its built-in address. The vault says which are in use, never the state file.
 - An entered address is printable ASCII only (`address_ok`), so the dialog shows exactly the address used.
 - The organisation, the person and the client's name are display only, cleaned on arrival and when the file is read. The name is the person's label, no proof.
 - Only a well-formed list without the default memory says it is missing (`reaches`). Another answer says nothing.
@@ -53,8 +53,8 @@ The memory service spends a refresh token at its use, and ends the whole grant w
 - A disconnect never takes `refreshing`, the tool list or the MCP session's lock. It deadlocked once.
 - A disconnect answers within `DISCONNECT` (9 s), counted from the request. The vault gets `VAULT_SHARE` in one `take`, the revocation what is left. The removal goes on by itself; its result replaces what was said, unless a newer sign-in came.
 - **R1, one door.** The state changes only through `Link::change`, which applies a change only under the sign-in it was made for; a clear also needs the problem to be the one it looked at. `change_kept` has no number and needs the guard of `keeping`, as `next_epoch` does. Its callers are a sign-in, the operator's switch and the file's first write; a test holds that list.
-- `next_epoch` moves the number and the state in one step (MCR-766). So a note made under a sign-in lands before it ended, or never. A sign-in writes its tokens first, naming them itself.
-- **R2, every cache carries its sign-in**, looked at when used, under the cache's own lock: the tool list, the MCP session, a failed start, the description, the vault names, the unkept token, the look for the default memory. Nothing is reset at a sign-in's end: a late reset erased the next one's session.
+- `next_epoch` moves the number and the state in one step (MCR-766). So a note made under a sign-in lands before it ended, or never. A sign-in writes its tokens first, naming them itself. One that fails moves the number too, and forgets what was found meanwhile.
+- **R2, every cache carries its sign-in**, looked at when used, under the cache's own lock: the tool list, the MCP session, a failed start, the description, the vault names, the unkept token, the look for the default memory. The first three aren't reset at a sign-in's end: that erased the next one's session.
 
 ## Locks and the disk (MCR-434, MCR-432)
 
@@ -66,7 +66,7 @@ The memory service spends a refresh token at its use, and ends the whole grant w
 - `Link::soon` is for optional notes and never waits for another writer. `Link::on_disk` waits, and is for what a restarted service reads back: on or off, a sign-in and its end. A change made under `keeping` is written once that is let go.
 - The state file is written whole and renamed, so a crash leaves it behind, never a mix. An unreadable one is moved aside, never written over.
 
-**Known limit:** an ended sign-in's tokens can stay stored, unused, if the store refuses or the service ends first, until the next Connect. None starts while a vault call stalls.
+**Known limit:** an ended sign-in's tokens can stay stored, unused, if the store refuses or the service ends first, until the next Connect. A stalled write or removal refuses a Connect; a stalled read doesn't.
 
 ## The Work pane's calls beside agents' calls (MCR-426)
 
@@ -86,22 +86,22 @@ ureq 2 bounds no name lookup and no whole TLS handshake. So `Link::ask` sends ea
 
 ## macOS's Keychain question (MCR-257)
 
-After a change of build macOS may ask whether Agent MCR may use a Keychain item, and the read waits. The assumed cause, not verified: an ad-hoc signed build's new code hash.
+After a change of build macOS may ask whether Agent MCR may use a Keychain item, and the read waits. Assumed cause, not verified: an ad-hoc signed build's new code hash.
 
 **Rules**
 - A vault call open for 2 s (`QUESTION_AFTER`, macOS only) counts as the question: a local read takes milliseconds. A call whose time runs out then gets `Fail::KeychainQuestion`, which is neither `unreachable` nor `vault_unavailable`: there is nothing to reconnect or unlock.
 - A call with over 10 s left counts only each question's first 2 s and gets its wait back (`lookup`): a late answer is no outage.
 - `Memory::status` never waits on the vault while macOS asks. It shows what `Link::held` has; `Link::warm` looks the rest up on a thread of its own, and never while another vault call is open.
-- The app's short calls (`looked`, the Work pane) note only an answer and the question: so short a wait can't judge a service.
+- The app's short calls (`looked`, the Work pane) note only an answer and the question: too short to judge a service.
 
-**Accepted limit:** macOS may ask once for each item a new build reads, and memory keeps several, Slack its own. Releases are signed from 0.2.3 on, so this is the upgrade from an earlier preview, or an ad-hoc signed build. How many dialogs isn't verified.
+**Accepted limit:** macOS may ask once for each item a new build reads; memory keeps several. That is an upgrade from before 0.2.3, or an ad-hoc signed build. How many dialogs isn't verified.
 
 ## Linux and Windows secret stores (`vault.rs`, MCR-177, D17 proposed)
 
 **Rules**
 - The service never unlocks a keyring or shows a prompt: both ask the person. A reply that asks for a prompt is dismissed and the call is `Unavailable`. Only the app unlocks (`vault::unlock`), on the person's action and its own connection, and never reads a secret.
 - A connect stops when the keyring stays locked. A disconnect goes on and says what stayed behind.
-- Of a keyring's error only the D-Bus error name is logged, never the message: the keyring writes it, and it may hold the credential that `CreateItem` carried.
+- Of a keyring's error only the D-Bus error name is logged, never the message: it may hold the credential that `CreateItem` carried.
 - A keyring can hold an answer back, so one thread answers each vault call by its deadline, and the job behind it begins no D-Bus call after that. A `CreateItem` already sent can still land late.
 
 **Decision:** our own small client (`keyring::Provider`) over `zbus`, not the `secret-service` crate: that shows the keyring's prompt when a reply asks for one, and waits without limit. It stays for `unlock_default` only.
@@ -116,4 +116,4 @@ After a change of build macOS may ask whether Agent MCR may use a Keychain item,
 
 ## Not built
 
-Several memories, the local backend, an allow-list, pinned descriptions, an identity per session, and the command form (`--harness-tool`) for memory.
+Several memories, the local backend, an allow-list, pinned descriptions, an identity per session, `--harness-tool` for memory.

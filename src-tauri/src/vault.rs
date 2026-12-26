@@ -842,6 +842,8 @@ pub struct Held(
     std::sync::Mutex<Option<HeldGet>>,
     /// The next `set` of one account waits until it is let go, after saying it began (`hold_set`)
     std::sync::Mutex<Option<HeldGet>>,
+    /// The accounts whose `delete` is refused, and why (`refuse_delete`)
+    std::sync::Mutex<std::collections::BTreeMap<String, Unavailable>>,
 );
 
 /// One account's next read, held (`Held::hold_get`): the account, the word that it began, the wait for the go
@@ -886,6 +888,15 @@ impl Held {
     /// (`None`); everything else is answered normally.
     pub fn refuse_set(&self, account: &str, why: Option<Unavailable>) {
         let mut refused = self.2.lock().unwrap();
+        match why {
+            Some(why) => refused.insert(account.into(), why),
+            None => refused.remove(account),
+        };
+    }
+
+    /// Refuse to remove what is kept under `account` only (`Some`), or remove it again (`None`)
+    pub fn refuse_delete(&self, account: &str, why: Option<Unavailable>) {
+        let mut refused = self.10.lock().unwrap();
         match why {
             Some(why) => refused.insert(account.into(), why),
             None => refused.remove(account),
@@ -984,6 +995,9 @@ impl Vault for Held {
             let _ = go.recv();
         }
         self.refused()?;
+        if let Some(why) = self.10.lock().unwrap().get(account) {
+            return Err(*why);
+        }
         self.0.lock().unwrap().remove(account);
         Ok(())
     }
