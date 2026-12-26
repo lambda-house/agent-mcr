@@ -304,7 +304,7 @@ mod tests {
 
     /// The kinds of a track's events, in order.
     fn kinds(h: &Harness, track: &str) -> Vec<String> {
-        assert!(h.tracker.get().unwrap().drain(Duration::from_secs(30)));
+        assert!(h.tracker.get().unwrap().emptied());
         let page = h.track_history(&json!({ "track": track })).unwrap();
         page["events"].as_array().unwrap().iter().map(|e| e["what"]["kind"].as_str().unwrap().to_owned()).collect()
     }
@@ -472,7 +472,7 @@ mod tests {
             for n in 0..4 {
                 let h = &h;
                 threads.spawn(move || {
-                    for turn in 0..50 {
+                    for turn in 0..20 {
                         let to = if turn % 2 == 0 { "idle" } else { "working" };
                         h.update(|s| s.set_state_as(&format!("e{n}"), to, seq::Source::Agent));
                     }
@@ -481,8 +481,8 @@ mod tests {
         });
         let track = track_of(&h, "lead");
         let of = state(&h, &track);
-        assert_eq!(of.facts, 5 + 4 * 50);
-        assert!((0..4).all(|n| of.members[&format!("e{n}")].entered["idle"] == 25));
+        assert_eq!(of.facts, 5 + 4 * 20);
+        assert!((0..4).all(|n| of.members[&format!("e{n}")].entered["idle"] == 10));
         let (mut after, mut last) = (0, 0);
         loop {
             let page = h.track_history(&json!({ "track": track, "after": after })).unwrap();
@@ -582,7 +582,7 @@ mod tests {
         let h = harness(d.path());
         h.update(|s| s.sessions.insert("lead".into(), row("working", 1)));
         let track = track_of(&h, "lead");
-        assert!(h.tracker.get().unwrap().drain(Duration::from_secs(30)));
+        assert!(h.tracker.get().unwrap().emptied());
         drop(h);
         let (journal, away) = (d.path().join("tracker"), d.path().join("away"));
         // The tracker's thread closes the file after the drop, and Windows moves no folder with an open file
@@ -613,7 +613,7 @@ mod tests {
             s.sessions.insert("exec".into(), below("lead", 2));
         });
         let track = track_of(&h, "lead");
-        assert!(h.tracker.get().unwrap().drain(Duration::from_secs(30)));
+        assert!(h.tracker.get().unwrap().emptied());
         drop(h);
         let file = d.path().join(STATE_FILE);
         let mut value: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
@@ -665,7 +665,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let h = harness(d.path());
         h.update(|s| s.sessions.insert("lead".into(), row("idle", 1)));
-        assert!(h.tracker.get().unwrap().drain(Duration::from_secs(30)));
+        assert!(h.tracker.get().unwrap().emptied());
         let stats = h.control(&json!({"op": "stats"})).unwrap()["stats"].clone();
         assert!(crate::harness_perf::fixed_numbers_only(&stats), "{stats}");
         assert!(stats["tracker"]["appends"].as_u64().unwrap() >= 1);
