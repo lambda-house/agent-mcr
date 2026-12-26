@@ -2366,6 +2366,10 @@ struct Attempt {
     /// Its Enter is about to be written, or was
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     entering: bool,
+    /// A turn of the session's own that this did not start runs (`Claimed::Turn`,
+    /// which a service start does not know): that turn's end is not this one's
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    behind: bool,
     /// It has no known end: a write failed without saying what went in, or
     /// the service stopped before the end was written down
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -2374,7 +2378,7 @@ struct Attempt {
 
 impl Attempt {
     fn new(what: &str) -> Option<Self> {
-        Some(Self { what: what.into(), at: now_ms(), entering: false, unsure: false })
+        Some(Self { what: what.into(), at: now_ms(), entering: false, behind: false, unsure: false })
     }
 }
 
@@ -2382,7 +2386,7 @@ impl Attempt {
 /// something may have been typed: only nothing is no attempt
 fn lenient_attempt<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Attempt>, D::Error> {
     let v = Value::deserialize(d)?;
-    Ok((!v.is_null()).then(|| Attempt { what: v["what"].as_str().unwrap_or("task").into(), at: v["at"].as_u64().unwrap_or(0), entering: v["entering"] == true, unsure: v["unsure"] == true }))
+    Ok((!v.is_null()).then(|| Attempt { what: v["what"].as_str().unwrap_or("task").into(), at: v["at"].as_u64().unwrap_or(0), entering: v["entering"] == true, behind: v["behind"] == true, unsure: v["unsure"] == true }))
 }
 
 /// Why a write into a terminal failed, and what is known of its bytes (D20)
@@ -4364,13 +4368,17 @@ impl Store {
     fn resume_attempts(&mut self) {
         let open: Vec<String> = self.sessions.iter().filter(|(_, t)| t.attempt.is_some()).map(|(id, _)| id.clone()).collect();
         for id in open {
+            let mut claimed = Claimed::Alone;
             if let Some(t) = self.sessions.get_mut(&id) {
+                if t.attempt.as_ref().is_some_and(|a| a.behind) {
+                    claimed = Claimed::Turn;
+                }
                 // No sign is awaited for an Enter that may not have gone in
                 let since = t.attempt.as_ref().map_or(0, |a| a.at);
                 t.awaits.retain(|a| a.since < since);
             }
             let agent = self.sessions.get(&id).is_some_and(|t| adapter(&t.profile).is_agent());
-            self.unsure(&id, agent.then_some(Claimed::Alone));
+            self.unsure(&id, agent.then_some(claimed));
         }
     }
 
@@ -4378,13 +4386,21 @@ impl Store {
     /// whose task started no turn in that time after the one it went in behind.
     fn unsure_over(&self, now: u64) -> Vec<String> {
         let over = |since: u64| now.saturating_sub(since) >= UNSURE_MS;
-        self.sessions.iter().filter(|(_, t)| t.attempt.as_ref().is_some_and(|a| a.unsure && over(a.at)) || (t.state == "idle" && t.behind_turn.is_some_and(|at| at != 0 && over(at)))).map(|(id, _)| id.clone()).collect()
+        let due = |t: &Tracked| match &t.attempt {
+            Some(a) => a.unsure && over(a.at),
+            None => t.state == "idle" && t.behind_turn.is_some_and(|at| at != 0 && over(at)),
+        };
+        self.sessions.iter().filter(|(_, t)| due(t)).map(|(id, _)| id.clone()).collect()
     }
 
     /// The claimed work is not typed, or not known to be: the claim ends.
     fn end_attempt(&mut self, session: &str) {
         let claimed = self.sessions.get_mut(session).is_some_and(|t| {
-            t.attempt = None;
+            // Its Enter took the mark of the other turn, which may have ended
+            // while the service was away: the screen says so (`turn_unended`)
+            if t.attempt.take().is_some_and(|a| a.unsure) && t.claimed == Some(Claimed::Turn) {
+                t.turn_heard = true;
+            }
             t.claimed.is_some()
         });
         if claimed {
@@ -5761,6 +5777,18 @@ fn turn_took(tracked: &mut Tracked) {
     }
 }
 
+/// A turn of the session's own started while work was claimed whose Enter is
+/// not on its way yet: another one's. In the state file too, for a service
+/// that stops before the end of the typing (`resume_attempts`).
+fn turn_beside(tracked: &mut Tracked) {
+    if tracked.claimed.is_some() {
+        tracked.claimed = Some(Claimed::Turn);
+        if let Some(a) = tracked.attempt.as_mut() {
+            a.behind = true;
+        }
+    }
+}
+
 /// The session's own agent ran a tool while the end of a typing is not known:
 /// it is at work, perhaps on that text. No proof that it took it (an old turn
 /// can still send this), but `UNSURE_MS` counts from here.
@@ -5780,6 +5808,9 @@ fn turn_was_another(tracked: &mut Tracked) -> bool {
     }
     if tracked.claimed == Some(Claimed::Turn) {
         tracked.claimed = Some(Claimed::Alone);
+    }
+    if let Some(a) = tracked.attempt.as_mut() {
+        a.behind = false;
     }
     // Its first end is the other turn's; a second one with no start heard is the task's
     let behind = tracked.behind_turn.take() == Some(0);
@@ -6961,9 +6992,7 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
                 if payload["invocation_num"].as_u64() == Some(0) {
                     took(tracked, true);
                     turn_took(tracked);
-                    if tracked.claimed.is_some() {
-                        tracked.claimed = Some(Claimed::Turn);
-                    }
+                    turn_beside(tracked);
                     if !asked_since && now_ms().saturating_sub(tracked.injected) > INJECTED_PROMPT_MS {
                         tracked.attention = tracked.attention.take().filter(untaken_mark);
                         tracked.closing = Some(ANSWERED);
@@ -7232,9 +7261,7 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
         took(tracked, true);
         turn_took(tracked);
         tracked.turn_heard = true;
-        if tracked.claimed.is_some() {
-            tracked.claimed = Some(Claimed::Turn);
-        }
+        turn_beside(tracked);
         // A new turn of the session's own ends every subagent's dialog, as
         // main's prompt mark ends there: a subagent whose dialog was denied
         // may end without another hook of its own (MCR-285 review 18038). Its
@@ -10896,17 +10923,18 @@ impl Harness {
         }
         self.update(|s| {
             for id in s.unsure_over(now) {
-                if s.sessions.get_mut(&id).is_some_and(|t| t.behind_turn.take().is_some()) {
-                    if s.awaiting(&id).is_empty() {
-                        let last = s.sessions[&id].last_message.clone();
-                        s.finish(&id, "completed", last);
+                let Some(t) = s.sessions.get_mut(&id) else { continue };
+                t.behind_turn = None;
+                // Not known to be typed: another turn's end says nothing of it
+                if let Some(what) = t.attempt.as_ref().map(|a| a.what.clone()) {
+                    if what != "notice" {
+                        s.finish(&id, "failed", Some(NOT_KNOWN.into()));
                     }
-                    continue;
+                    s.end_attempt(&id);
+                } else if s.awaiting(&id).is_empty() {
+                    let last = s.sessions[&id].last_message.clone();
+                    s.finish(&id, "completed", last);
                 }
-                if s.sessions.get(&id).and_then(|t| t.attempt.as_ref()).is_some_and(|a| a.what != "notice") {
-                    s.finish(&id, "failed", Some(NOT_KNOWN.into()));
-                }
-                s.end_attempt(&id);
             }
         });
     }
@@ -23177,12 +23205,71 @@ mod tests {
         }
     }
 
+    /// D20: another turn runs when the Enter is lost, or with `restart` when
+    /// the service stops at the text or at the Enter. That turn's end, or its
+    /// last message, never becomes the task's: only a turn of its own does.
+    #[test]
+    fn a_task_with_no_known_end_never_takes_another_turns_answer() {
+        let cases = [(false, true), (true, false), (true, true)].into_iter().flat_map(|at| [(at, true, true), (at, true, false), (at, false, false)]);
+        for ((restart, entering), ends, own) in cases {
+            let what = format!("restart {restart}, entering {entering}, ends {ends}, own turn {own}");
+            let (dir, mut h) = typing("lost-behind");
+            h.update(|s| s.add_task_for_test("a", "do it"));
+            // The state file as the service left it when it stopped there
+            let kept = Arc::new(Mutex::new(Vec::new()));
+            let (keep, file) = (kept.clone(), dir.join(STATE_FILE));
+            *lock(&h.during_write) = Some(Box::new(move |s, data| {
+                if data != "\r" {
+                    apply_hook(s, "a", "UserPromptSubmit", &json!({"session_id": "conv", "prompt": "mine"}));
+                }
+                if (data == "\r") == entering {
+                    let mut state: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+                    state["sessions"]["a"] = serde_json::to_value(&s.sessions["a"]).unwrap();
+                    *lock(&keep) = state.to_string().into_bytes();
+                }
+            }));
+            if !restart {
+                *lock(&h.lost_write) = Some(("\r".into(), WriteError::Unknown("Timed out waiting for the runner".into())));
+            }
+            h.pump("a");
+            *lock(&h.during_write) = None;
+            if restart {
+                let path = dir.join(STATE_FILE);
+                drop(h);
+                std::fs::write(&path, &*lock(&kept)).unwrap();
+                h = Harness::open(&dir);
+                *lock(&h.typed) = Some(Vec::new());
+            }
+            assert!(tracked_a(&h).attempt.is_some_and(|a| a.unsure), "{what}");
+            if ends {
+                h.update(|s| apply_hook(s, "a", "Stop", &json!({"session_id": "conv", "last_assistant_message": "yours"})));
+                let t = tracked_a(&h);
+                assert!(t.draft && t.unsent.is_some_and(|u| u.unsure) && t.attempt.is_some(), "{what}: the hold stays");
+            }
+            assert_eq!(the_task(&h).state, "working", "{what}");
+            if own {
+                h.update(|s| apply_hook(s, "a", "UserPromptSubmit", &json!({"session_id": "conv", "prompt": "do it"})));
+                h.update(|s| apply_hook(s, "a", "Stop", &json!({"session_id": "conv", "last_assistant_message": "done"})));
+                assert_eq!((the_task(&h).state.as_str(), the_task(&h).result.as_deref()), ("completed", Some("done")), "{what}");
+                let _ = std::fs::remove_dir_all(&dir);
+                continue;
+            }
+            half_a_minute_later(&h);
+            assert_eq!((the_task(&h).state.as_str(), the_task(&h).result.as_deref()), ("failed", Some(NOT_KNOWN)), "{what}");
+            let t = tracked_a(&h);
+            // No end of the other turn was heard: the screen may still tell of it
+            assert_eq!(turn_unended(&t), !ends, "{what}");
+            assert_eq!((t.state.as_str(), t.attempt, t.behind_turn, t.claimed, t.draft), (if ends { "idle" } else { "working" }, None, None, None, true), "{what}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     /// Another build's form of an attempt still says that something may have been typed.
     #[test]
     fn an_attempt_this_build_does_not_know_is_one() {
         let read = |v: Value| serde_json::from_value::<Tracked>(v).unwrap().attempt;
         assert_eq!(read(json!({"attempt": 7})).map(|a| a.what), Some("task".into()));
-        assert_eq!(read(json!({"attempt": {"what": "notice", "at": 3, "entering": true, "later": []}})), Some(Attempt { what: "notice".into(), at: 3, entering: true, unsure: false }));
+        assert_eq!(read(json!({"attempt": {"what": "notice", "at": 3, "entering": true, "later": []}})), Some(Attempt { what: "notice".into(), at: 3, entering: true, behind: false, unsure: false }));
         assert_eq!((read(json!({"attempt": null})), read(json!({}))), (None, None));
         assert!(serde_json::to_value(Tracked::default()).unwrap().get("attempt").is_none());
     }
@@ -32304,22 +32391,23 @@ Esc to cancel";
         let menu = "Select model\n\u{276f} 1. Opus\n  2. Sonnet".to_string();
         let unfinished = hint.rsplit_once(&"\u{2500}".repeat(80)).unwrap().0.to_string();
         let row = json!({"inputPending": 0});
-        // (what, the screen at the last key, what was drawn after it, the runner's row, the harness's own text, ended)
+        // (what, the screen at the last key, what was drawn after it, the runner's row, the harness's own text (`unsure`), ended)
         let cases = [
-            ("text typed and removed", typed.clone(), redraw(&hint), row.clone(), false, true),
-            ("drawn into the empty box", claude_idle_screen(), redraw(&hint), row.clone(), false, true),
-            ("another suggestion before", claude_suggests("later", true), redraw(&hint), row.clone(), false, true),
-            ("stalled", hint.clone(), String::new(), row.clone(), false, false),
-            ("stalled, a title drawn", hint.clone(), "\x1b]0;busy\x07".into(), row.clone(), false, false),
-            ("a key that changed nothing", hint.clone(), redraw(&hint), row.clone(), false, false),
-            ("only the cursor went", hint.clone(), redraw(&claude_suggests("run the tests", false)), row.clone(), false, false),
-            ("the cursor back on a typed letter", claude_draws("r\x1b[7mu\x1b[27m\x1b[2mn the tests\x1b[22m"), redraw(&hint), row.clone(), false, false),
-            ("the box on another row", typed.clone(), redraw(&format!("(more)\n{hint}")), row.clone(), false, false),
-            ("a menu at the last key", menu, redraw(&hint), row.clone(), false, false),
-            ("a frame finished after the key", unfinished.clone(), hint[unfinished.len()..].into(), row.clone(), false, false),
-            ("a write under way", typed.clone(), redraw(&hint), json!({"inputPending": 1}), false, false),
-            ("a runner without a mark", typed.clone(), redraw(&hint), json!({"inputPending": 0, "inputMark": null}), false, false),
-            ("the harness's own text", typed, redraw(&hint), row, true, false),
+            ("text typed and removed", typed.clone(), redraw(&hint), row.clone(), None, true),
+            ("drawn into the empty box", claude_idle_screen(), redraw(&hint), row.clone(), None, true),
+            ("another suggestion before", claude_suggests("later", true), redraw(&hint), row.clone(), None, true),
+            ("stalled", hint.clone(), String::new(), row.clone(), None, false),
+            ("stalled, a title drawn", hint.clone(), "\x1b]0;busy\x07".into(), row.clone(), None, false),
+            ("a key that changed nothing", hint.clone(), redraw(&hint), row.clone(), None, false),
+            ("only the cursor went", hint.clone(), redraw(&claude_suggests("run the tests", false)), row.clone(), None, false),
+            ("the cursor back on a typed letter", claude_draws("r\x1b[7mu\x1b[27m\x1b[2mn the tests\x1b[22m"), redraw(&hint), row.clone(), None, false),
+            ("the box on another row", typed.clone(), redraw(&format!("(more)\n{hint}")), row.clone(), None, false),
+            ("a menu at the last key", menu, redraw(&hint), row.clone(), None, false),
+            ("a frame finished after the key", unfinished.clone(), hint[unfinished.len()..].into(), row.clone(), None, false),
+            ("a write under way", typed.clone(), redraw(&hint), json!({"inputPending": 1}), None, false),
+            ("a runner without a mark", typed.clone(), redraw(&hint), json!({"inputPending": 0, "inputMark": null}), None, false),
+            ("the harness's own text", typed.clone(), redraw(&hint), row.clone(), Some(false), false),
+            ("the harness's own text, not known whether sent", typed, redraw(&hint), row, Some(true), false),
         ];
         for (what, then, after, extra, own, ended) in cases {
             let dir = socket_test_dir("mcr-761-drawn-");
@@ -32331,7 +32419,7 @@ Esc to cancel";
             row.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
             let (_, server) = list_runner(&dir, Arc::new(Mutex::new(vec![row])), bytes);
             let h = Harness::open(&dir);
-            let unsent = own.then(|| Unsent { what: "input".into(), at: 1, unsure: false });
+            let unsent = own.map(|unsure| Unsent { what: "input".into(), at: 1, unsure });
             h.update(|s| drop(s.sessions.insert("s".into(), Tracked { profile: "claude".into(), state: "idle".into(), draft: true, unsent, typed: now_ms() - DRAFT_CHECK_MS - 1, ..Tracked::default() })));
             // The proof is wanted for the drawing, not refused for the screen itself
             assert!(h.claude_screen("s").unwrap().suggests(), "{what}");
