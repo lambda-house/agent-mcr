@@ -1378,7 +1378,7 @@ impl Book {
                             let judged = self.judged(id, &v.session);
                             // Its verdict is in and it can leave no other, so it may stay open (owner, MCR-742)
                             if active(v) && !judged {
-                                return Err("The previous validator is still running. It ends after it reports done.".into());
+                                return Err("The previous validator has no verdict yet. The next review waits for its verdict, or for its end without one.".into());
                             }
                             if v.head == asked && judged {
                                 return Err("That head already has a verdict. Review a new commit.".into());
@@ -2216,10 +2216,15 @@ mod tests {
         let p = prepare(dir, &r, "first");
         assert!(p.blockers.is_empty(), "{:?}", p.blockers);
         assert_eq!(p.roles.keys().collect::<Vec<_>>(), ["engineer", "supervisor", "validator"]);
-        // What the tool and the lead's own right carry is no limit any more;
-        // an engineer's push still is one, and so is everything of the evaluator
+        // What the tool and the lead's own right carry is no limit any more, and no engineer asks for delivery (MCR-760)
         let limits = p.limitations.join("\n");
-        assert!(limits.contains("push-branch") && !limits.contains("merge-pr") && !limits.contains("post-verdict"));
+        for action in ["push-branch", "open-pr", "update-pr", "merge-pr", "post-verdict"] {
+            assert!(!limits.contains(action), "{action}: {limits}");
+        }
+        // A saved preset may still ask for it, and is told that nothing gives it
+        let mut asking = units::parse_pilot(&with_backlog()).unwrap();
+        asking.spec.members["engineer"].requests.push(units::definition::Action::PushBranch);
+        assert!(plan(dir, &r, asking, "first").unwrap().limitations.iter().any(|l| l.contains("engineer") && l.contains("push-branch")));
         assert!(!limits.contains("evaluator ·") && !limits.contains("post-evaluation"), "{limits}");
         for (id, l) in &p.roles {
             // Only the lead delivers; an engineer and a validator can neither push nor merge
@@ -2418,7 +2423,7 @@ mod tests {
         book.verdict(&run, &judge, &b, &reject).unwrap();
         // The one it replaces must have ended; a later one that left its verdict may still be open (MCR-742)
         let with = |id: &str| [live.clone(), vec![json!({"id":id})]].concat();
-        assert!(ask(&mut book, &mut r, Action::ReplaceValidator, &a, Some(&first), &with(&first)).unwrap_err().contains("still running"));
+        assert!(ask(&mut book, &mut r, Action::ReplaceValidator, &a, Some(&first), &with(&first)).unwrap_err().contains("The next review waits for its verdict"));
         let again = ask(&mut book, &mut r, Action::ReplaceValidator, &a, Some(&first), &with(&judge)).unwrap();
         assert_eq!(book.records.last().unwrap().replaces.as_ref(), Some(&first));
         // Of two lost at one head the later one is replaced

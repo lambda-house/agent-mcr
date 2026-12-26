@@ -403,15 +403,15 @@ mod tests {
 
     #[test]
     fn a_right_needs_the_app_the_operator_and_the_role() {
-        let push = Action::PushBranch;
-        let at = |why: &str| vec![format!("members.engineer.requests: push-branch: {why}")];
+        let build = Action::Build;
+        let at = |why: &str| vec![format!("members.engineer.requests: build: {why}")];
         let role = |here: &mut Installation, change: fn(&mut Rights)| change(&mut here.roles.get_mut("implementer").unwrap().rights);
         // The grant is still there: a denial wins
-        assert_eq!(blocked(|_, h| role(h, |r| r.denied.push(Action::PushBranch))), at("the role implementer denies it, and a charter does not override a role"));
-        assert_eq!(blocked(|_, h| role(h, |r| r.granted.retain(|a| *a != Action::PushBranch))), at("the role implementer does not grant it"));
-        assert_eq!(blocked(|_, h| h.operator.denied.push(push)), at("denied to the operator, and a unit never has more than the operator's rights"));
-        assert_eq!(blocked(|_, h| h.operator.granted.retain(|a| *a != push)), at("nothing says that the operator has this right"));
-        assert_eq!(blocked(|_, h| h.supported.retain(|a| *a != push)), at("this installation does not support it"));
+        assert_eq!(blocked(|_, h| role(h, |r| r.denied.push(Action::Build))), at("the role implementer denies it, and a charter does not override a role"));
+        assert_eq!(blocked(|_, h| role(h, |r| r.granted.retain(|a| *a != Action::Build))), at("the role implementer does not grant it"));
+        assert_eq!(blocked(|_, h| h.operator.denied.push(build)), at("denied to the operator, and a unit never has more than the operator's rights"));
+        assert_eq!(blocked(|_, h| h.operator.granted.retain(|a| *a != build)), at("nothing says that the operator has this right"));
+        assert_eq!(blocked(|_, h| h.supported.retain(|a| *a != build)), at("this installation does not support it"));
     }
 
     #[test]

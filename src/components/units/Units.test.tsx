@@ -45,8 +45,14 @@ it('previews the shipped unit: members, relations, skills and requested rights',
   const members = [...host.querySelectorAll<HTMLElement>('[data-member]')];
   expect(members.map(m => m.dataset.member)).toEqual(['supervisor', 'engineer', 'validator', 'evaluator']);
   const engineer = members[1].textContent!;
-  for (const part of ['implementer', '3 sessions', 'implement, focused-work', 'Push branch', 'Open PR']) expect(engineer).toContain(part);
-  expect(engineer).not.toContain('Merge PR');
+  for (const part of ['implementer', '3 sessions', 'implement, focused-work', 'Edit worktree', 'Test']) expect(engineer).toContain(part);
+  // Only the lead delivers (MCR-760)
+  for (const part of ['Push branch', 'Open PR', 'Update PR', 'Merge PR']) expect(engineer).not.toContain(part);
+  // MCR-760: a validator that left its verdict may still run beside the next one
+  const validator = members[2].textContent!;
+  expect(validator).toContain('One per review; the next waits for its verdict');
+  expect(validator).not.toContain('At once');
+  expect(members[0].textContent).toContain('At once1 session');
   expect([...host.querySelectorAll('.units-relations li')].map(li => li.textContent)).toEqual([
     'supervisor directs engineer', 'validator reviews supervisor, engineer', 'evaluator observes supervisor, engineer, validator',
   ]);
