@@ -668,6 +668,10 @@ mod tests {
         check(&h);
         assert_eq!(open(&h).into_iter().map(|(_, key)| key).collect::<Vec<_>>(), ["need:supervisor/n1"]);
         assert_eq!(state(&h, &lead).items.reports[0].report.closed.as_ref().map(|e| e.outcome.as_str()), Some(ANSWERED));
+        // Nobody is ever in the service's own track, and it does not end by that
+        h.update(|s| s.cockpit.parts.get_mut(cockpit::ROOT).unwrap().needs[0].closed = Some(cockpit::Closed { outcome: "done".into(), at: now_ms(), ..Default::default() }));
+        check(&h);
+        assert!(open(&h).is_empty() && !lock(&h.store).ended_tracks.contains_key(&desk));
     }
 
     #[test]

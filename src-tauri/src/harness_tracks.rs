@@ -971,26 +971,39 @@ mod tests {
 
     #[test]
     fn a_track_the_journal_did_not_delete_is_deleted_later() {
-        let d = tempfile::tempdir().unwrap();
-        let (journal, away) = (d.path().join("tracker"), d.path().join("away"));
+        let (d, broken) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let h = harness(d.path());
         h.update(|s| s.sessions.insert("a".into(), row("idle", 1)));
         let track = track_of(&h, "a");
         close(&h, "a");
+        assert!(length(&h, &track) > 0);
         drop(h);
-        std::fs::rename(&journal, &away).unwrap();
-        std::fs::write(&journal, "no folder").unwrap();
-        let h = harness(d.path());
+        // A run whose journal does not open: a file is where its folder goes.
+        // The real one is not moved: the run before may still be closing it
+        std::fs::write(broken.path().join("tracker"), "no folder").unwrap();
+        let h = Harness::open(d.path());
+        h.track(Tracker::open(broken.path()));
         let due = now_ms() + KEPT;
         h.delete_old_tracks(due);
         assert!(dated(&h).contains_key(&track));
         assert!(lock(&h.store).holders(&track).is_empty(), "nothing is told to it any more");
         drop(h);
-        std::fs::remove_file(&journal).unwrap();
-        std::fs::rename(&away, &journal).unwrap();
         let h = harness(d.path());
         assert!(length(&h, &track) > 0);
         h.delete_old_tracks(due);
+        assert_eq!((length(&h, &track), dated(&h).len()), (0, 0));
+    }
+
+    #[test]
+    fn a_track_whose_last_record_is_gone_at_once_is_dated_too() {
+        let d = tempfile::tempdir().unwrap();
+        let h = harness(d.path());
+        h.update(|s| s.sessions.insert("a".into(), row("idle", 1)));
+        let track = track_of(&h, "a");
+        // Nothing remembers that it ended, so nothing takes its last fact
+        h.update(|s| s.sessions.remove("a"));
+        assert!(dated(&h).contains_key(&track));
+        h.delete_old_tracks(now_ms() + KEPT);
         assert_eq!((length(&h, &track), dated(&h).len()), (0, 0));
     }
 

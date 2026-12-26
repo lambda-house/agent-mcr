@@ -44,7 +44,7 @@ The session tracker (D20, MCR-721). Code: `tracker/` (`track.rs` the aggregate, 
 
 **The end of a track**
 - Deleted 90 days after its last fact (`delete_old_tracks`). `Store::ended_tracks` dates it, as its records go earlier; the start dates the rest from now. A date never goes back. One with an open item is kept while a record names it.
-- First the state file no longer names it, so nothing more is told to it; then the journal deletes it, at each look until done. A later resume gets a new track.
+- First no record names it, so nothing more is told to it; then the journal deletes it, at each look until done. A later resume gets a new track.
 
 **What the journal never holds:** an unsent line, plan text, terminal output, a token, a session's name, folder or status text.
 
