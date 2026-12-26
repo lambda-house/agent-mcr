@@ -30,6 +30,7 @@ const type = (input: HTMLInputElement, value: string) => act(async () => {
   Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
   input.dispatchEvent(new Event('input', { bubbles: true }));
 });
+const field = (label: string) => host.querySelector<HTMLInputElement>(`#${CSS.escape([...host.querySelectorAll('label')].find(l => l.textContent === label)!.htmlFor)}`);
 const asked = () => vi.mocked(invoke).mock.calls.filter(([command]) => command === 'unit_runtime').map(([, args]) => (args as { request: Record<string, unknown> }).request);
 const last = () => asked()[asked().length - 1];
 const offered = () => [...host.querySelectorAll<HTMLButtonElement>('.units-runs-bases button')];
@@ -223,6 +224,54 @@ it('keeps launches unavailable across revocation, failed recovery and verified r
   vi.mocked(invoke).mockImplementation(async command => command === 'unit_runtime' ? status : { shipped, yaml: shipped, revision, runtime: true });
   await click('Check project');
   expect(button('Opt in…')).toBeDefined();
+});
+
+// MCR-663: the receipt offered belongs to one project's history. Any other project named here has its own
+describe('a recovery offer (MCR-663)', () => {
+  const offer = { revision: 'r', recovery: { digest: 'receipt', backup: 'unit-test.backup' } };
+  const gone = () => {
+    expect(button('Restore verified history…')).toBeUndefined();
+    expect(host.textContent).not.toContain('unit-test.backup');
+    expect(asked().some(request => request.action === 'recover')).toBe(false);
+  };
+  beforeEach(() => {
+    vi.mocked(invoke).mockImplementation(async command => {
+      switch (command) {
+        case 'units_load': return { shipped, yaml: shipped, revision, runtime: true };
+        case 'units_preview': return { definition, gaps: [] };
+        default: throw 'Units history damaged';
+      }
+    });
+  });
+
+  it.each([
+    ['the Work project', () => type(field('Work project')!, 'other')],
+    ['the base branch', () => type(field('Base branch')!, 'release')],
+    ['the mode', () => click('Local')],
+    ['the repository', async () => { vi.mocked(pickDirectory).mockResolvedValueOnce('/other'); await click('Change…'); }],
+  ])('is taken back once %s changes', async (_, change) => {
+    await show();
+    vi.mocked(invoke).mockResolvedValueOnce(offer);
+    await click('Revoke opt-in…');
+    expect(button('Restore verified history…')).toBeDefined();
+    await change();
+    gone();
+  });
+
+  it('is not made for a folder picked while the answer was on its way', async () => {
+    await show();
+    // The form is closed while a request runs. A picker opened before it is the one way left to change the project
+    let pick = (_: string) => {};
+    let answer = (_: unknown) => {};
+    vi.mocked(pickDirectory).mockImplementationOnce(() => new Promise(resolve => { pick = resolve; }));
+    await click('Change…');
+    vi.mocked(invoke).mockImplementationOnce(() => new Promise(resolve => { answer = resolve; }));
+    await click('Revoke opt-in…');
+    expect(last()).toEqual(expect.objectContaining({ action: 'revoke', repository: '/repo' }));
+    await act(async () => pick('/other'));
+    await act(async () => answer(offer));
+    gone();
+  });
 });
 
 it('revokes a project\'s opt-in with no live member and no task', async () => {

@@ -38,6 +38,7 @@ mod git;
 mod worktrees;
 mod session_tmp;
 mod auto_mode;
+mod auto_roots;
 mod start_asks;
 mod codex_review;
 mod codex_review_policy;
@@ -1448,6 +1449,11 @@ fn main() {
             harness_commands::roles_render,
             harness_commands::roles_save,
             harness_commands::roles_accept,
+            harness_commands::auto_roots_list,
+            harness_commands::auto_roots_add,
+            harness_commands::auto_roots_remove,
+            harness_commands::auto_mode_accept,
+            harness_commands::auto_mode_offer_seen,
             harness_commands::update_check,
             harness_commands::update_replaced,
             harness_commands::update_restart,

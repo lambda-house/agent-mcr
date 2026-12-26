@@ -12,11 +12,11 @@ Related: [agent-contract.md](agent-contract.md) (rungs), [profiles.md](profiles.
 `{"roots":["~/work"]}` in the Agent MCR config directory: `~/Library/Application Support/agent-mcr`, `%LOCALAPPDATA%\agent-mcr` or `${XDG_CONFIG_HOME:-~/.config}/agent-mcr`. No file or an empty list: no roots.
 
 **Rules**
-- Only the operator edits the file; each launch reads it.
-- A root is absolute or starts with `~/`. One that resolves to the home folder, to a folder above it, or to one that holds Agent MCR's config directory is logged and ignored: it would cover everything, the file itself included.
+- Only the operator changes the file, by hand or in [Settings](auto-roots.md); no agent does, or gets another to. Each launch reads it.
+- A root is absolute or starts with `~/`. One at or above the home folder, or above, at or inside Agent MCR's config directory, is logged and ignored: it would cover too much.
 - The first root left that holds the canonical folder of the session, by whole path components, counts.
 - Never the root Supervisor, and only an agent whose envelope says what a root does to it (`Surface::uses_auto_root`).
-- An error about it is fixed words; details go to the service's log.
+- Its errors are fixed words; details go to the log.
 - A file that can't be read or is invalid refuses a Claude launch. A Codex launch keeps its plain line and says so in `effectiveMode`, and it reads the file only where a root could change its line.
 - `effectiveMode` (`whoami`, `overview`, the Live row) describes the launch, with failures and, of the file, only roots, matched or ignored. The operator can change it later (`modeNow`: the agent's own word). Null for a session older than the field.
 

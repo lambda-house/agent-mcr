@@ -130,42 +130,45 @@ pub(crate) fn model_id(s: &str) -> bool {
 }
 
 impl Endpoint {
-    /// Fails closed. An endpoint no role or default names is still checked
+    /// Fails closed. An endpoint no role or default names is still checked.
+    /// `Err` names the field and what fits there, never what stands there: it
+    /// can be a credential, and an agent that starts an executor is given the
+    /// text (MCR-743)
     pub fn validate(&self) -> Result<(), String> {
         if !endpoint_id(&self.id) {
-            return Err(format!("Endpoint id {:?}: 1 to {MAX_ID} of lower-case letters, digits and -", self.id));
+            return Err(format!("id: 1 to {MAX_ID} of lower-case letters, digits and -"));
         }
         let name = self.name.trim();
         if name.is_empty() || name.chars().count() > MAX_NAME || !crate::profiles::shown(name) {
-            return Err(format!("{}: a name of 1 to {MAX_NAME} printable characters", self.id));
+            return Err(format!("name: 1 to {MAX_NAME} printable characters"));
         }
         // OpenCode reads `{env:…}` and `{file:…}` in its config (`substitutes`):
         // no brace in a name, so none can bring a variable or a file into it
         if name.contains(['{', '}']) {
-            return Err(format!("{}: a name without {{ or }}", self.id));
+            return Err("name: a name without { or }".into());
         }
-        check_url(&self.base_url).map_err(|e| format!("{}: {e}", self.id))?;
+        check_url(&self.base_url).map_err(|e| format!("baseUrl: {e}"))?;
         // Claude Code adds `/v1/messages` to the base URL itself
         if self.api == Api::AnthropicMessages && self.base_url.trim_end_matches('/').ends_with("/v1") {
-            return Err(format!("{}: Base URL: for anthropic-messages, the address without /v1 (the agent adds /v1/messages)", self.id));
+            return Err("baseUrl: for anthropic-messages, the address without /v1 (the agent adds /v1/messages)".into());
         }
         if self.keyed {
-            return Err(format!("{}: endpoints that need a key are not supported yet (MCR-409); use one that needs none", self.id));
+            return Err("keyed: endpoints that need a key are not supported yet (MCR-409); use one that needs none".into());
         }
         if self.models.is_empty() || self.models.len() > MAX_MODELS {
-            return Err(format!("{}: 1 to {MAX_MODELS} model ids", self.id));
+            return Err(format!("models: 1 to {MAX_MODELS} model ids"));
         }
         for (i, id) in self.models.iter().enumerate() {
             if !model_id(id) {
-                return Err(format!("{}: model id {id:?}: 1 to {MAX_MODEL_ID} of letters, digits and . _ : / @ -, not starting with -", self.id));
+                return Err(format!("models[{i}]: 1 to {MAX_MODEL_ID} of letters, digits and . _ : / @ -, not starting with -"));
             }
             if self.models[..i].contains(id) {
-                return Err(format!("{}: model id {id:?} is listed twice", self.id));
+                return Err(format!("models[{i}]: this model id is listed twice"));
             }
         }
         if let Some(d) = &self.default_model {
             if !self.models.contains(d) {
-                return Err(format!("{}: default model {d:?} is not one of its model ids", self.id));
+                return Err("defaultModel: not one of the endpoint's model ids".into());
             }
         }
         Ok(())
@@ -175,7 +178,7 @@ impl Endpoint {
     fn model(&self, model: Option<&str>) -> Result<String, String> {
         match model {
             Some(m) if self.models.iter().any(|x| x == m) => Ok(m.to_owned()),
-            Some(m) => Err(format!("inference.model: {m:?} is not one of the models of endpoint {:?} ({})", self.id, self.models.join(", "))),
+            Some(_) => Err("inference.model: not one of the models of its endpoint in Settings → Inference".into()),
             None => Ok(self.default_model.clone().unwrap_or_else(|| self.models[0].clone())),
         }
     }
@@ -187,14 +190,16 @@ impl Settings {
             return Err(format!("At most {MAX_ENDPOINTS} endpoints"));
         }
         for (i, e) in self.endpoints.iter().enumerate() {
-            e.validate()?;
+            e.validate().map_err(|why| format!("endpoints[{i}].{why}"))?;
             if self.endpoints[..i].iter().any(|o| o.id == e.id) {
-                return Err(format!("Endpoint id {:?} is used twice", e.id));
+                return Err(format!("endpoints[{i}].id: this id is used twice"));
             }
         }
         for (agent, id) in &self.defaults {
-            let e = self.get(id).ok_or_else(|| format!("{agent}: no endpoint {id:?}"))?;
-            fits(agent, e)?;
+            // The agent is a name in the file, so it is shown as `misfit` shows one
+            let at = |why: String| format!("defaults.{}: {why}", if crate::secret_shape::looks_secret(agent) { "(name not shown)" } else { agent });
+            let e = self.get(id).ok_or_else(|| at("names no endpoint of this setting".into()))?;
+            fits(agent, e).map_err(at)?;
         }
         Ok(())
     }
@@ -220,7 +225,7 @@ impl Settings {
                 None => return Ok(None),
             },
         };
-        let e = self.get(id).ok_or_else(|| format!("inference.endpoint: no endpoint {id:?} in Settings → Inference"))?;
+        let e = self.get(id).ok_or("inference.endpoint: Settings → Inference has no endpoint of that id")?;
         fits(adapter, e)?;
         Ok(Some(Resolved { endpoint: e.clone(), model: e.model(model)? }))
     }
@@ -301,13 +306,13 @@ impl Settings {
 
 /// The agent takes the endpoint's API, and is no terminal
 fn fits(agent: &str, e: &Endpoint) -> Result<(), String> {
-    let a = adapters().find(|a| a.id() == agent).ok_or_else(|| format!("No agent {agent:?} in this build"))?;
+    let a = adapters().find(|a| a.id() == agent).ok_or("No agent of that name in this build")?;
     let takes = a.envelope().inference;
     if !takes.contains(&e.api) {
         let names: Vec<&str> = takes.iter().map(|a| a.as_str()).collect();
         return Err(match names.as_slice() {
             [] => format!("{} cannot be pointed at an endpoint", a.envelope().label),
-            _ => format!("{} speaks {}, and endpoint {:?} is {}", a.envelope().label, names.join(" or "), e.id, e.api.as_str()),
+            _ => format!("{} speaks {}, and that endpoint is {}", a.envelope().label, names.join(" or "), e.api.as_str()),
         });
     }
     Ok(())
@@ -358,7 +363,8 @@ impl Valid for Settings {
 }
 impl Valid for Legacy {
     fn valid(&self) -> Result<(), String> {
-        self.clone().into_settings().validate()
+        // Its fields stand in no list and have the endpoint's names
+        self.clone().into_settings().validate().map_err(|e| e.trim_start_matches("endpoints[0].").to_string())
     }
 }
 
@@ -420,7 +426,7 @@ fn legacy_name(name: &str) -> String {
 /// path of plain characters only. Written out rather than parsed loosely:
 /// what passes goes into the agent's configuration as it is
 fn check_url(url: &str) -> Result<(), String> {
-    let bad = |why: &str| Err(format!("Base URL: {why}"));
+    let bad = |why: &str| Err(why.to_string());
     if url.len() > MAX_URL {
         return bad(&format!("at most {MAX_URL} characters"));
     }
@@ -540,6 +546,26 @@ pub(crate) mod tests {
         s.defaults.clear();
         s.endpoints.push(endpoint("chat", Api::OpenaiChat));
         assert!(s.validate().unwrap_err().contains("used twice"));
+    }
+
+    /// MCR-743: a launch is refused by the field. An agent that starts an executor is given the text
+    #[test]
+    fn a_launch_no_endpoint_fits_is_refused_by_the_field_and_not_its_value() {
+        let secret = ["sk", "-", "abcdefghijklmnopqrstuv"].concat();
+        assert!(endpoint_id(&secret) && model_id(&secret) && crate::secret_shape::looks_secret(&secret));
+        let mut s = Settings { endpoints: vec![endpoint(&secret, Api::OpenaiResponses)], ..Default::default() };
+        s.endpoints[0].models = vec![secret.clone()];
+        s.endpoints[0].default_model = None;
+        assert_eq!(s.validate(), Ok(()));
+        for (adapter, id, model, said) in [("codex", "gone", None, "inference.endpoint"), ("codex", secret.as_str(), Some("other"), "inference.model"), ("claude", secret.as_str(), None, "speaks anthropic-messages")] {
+            let e = s.resolve(adapter, Some(&Inference { endpoint: Some(id.into()), model: model.map(Into::into), ..Default::default() })).unwrap_err();
+            assert!(e.contains(said) && !e.contains(&secret), "{e}");
+        }
+        s.endpoints[0].models = vec!["m".into()];
+        for (id, model) in [("gone-".to_string() + &secret[..23], None), (secret.clone(), Some(secret.clone()))] {
+            let e = s.resolve("codex", Some(&Inference { endpoint: Some(id), model, ..Default::default() })).unwrap_err();
+            assert!(e.starts_with("inference.") && !e.contains(&secret), "{e}");
+        }
     }
 
     #[test]

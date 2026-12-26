@@ -16,6 +16,11 @@ it('offers the terminal font in the main window only: a memory window has no ter
   expect(await tabIds('/work/repo/MEMORY.md')).not.toContain('terminal');
 });
 
+it('offers the auto-mode roots in the main window only: the app refuses their commands from any other', async () => {
+  expect(await tabIds(null)).toContain('auto-mode');
+  expect(await tabIds('/work/repo/MEMORY.md')).not.toContain('auto-mode');
+});
+
 it('distinguishes the developer from the publisher in About', async () => {
   const { appSettingsTabs } = await import('./SettingsTabs');
   const about = appSettingsTabs().find(tab => tab.id === 'about')!;

@@ -73,6 +73,8 @@ const FINDINGS: usize = 40;
 const FACTS: usize = 400;
 const STALE: &str = "The project, preset, sign-in or roles changed. Review the current charter again.";
 const MAX_BYTES: u64 = 8 * 1024 * 1024;
+/// Nothing prunes a history (MCR-678), so the way on is another one: a Local unit's belongs to its folder, a Work unit's to its project
+const FULL: &str = "This Units history is full (8 MB): nothing more can be recorded or started in it, and what it holds is kept. End its sessions in Live. For new work start a Local unit in another checkout or folder, or use another Work project.";
 static SERIAL: Mutex<()> = Mutex::new(());
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
@@ -727,7 +729,7 @@ impl Journal<'_> {
     fn save(&self, book: &Book) -> Result<(), String> {
         let bytes = serde_json::to_vec(book).map_err(|e| e.to_string())?;
         if bytes.len() as u64 > MAX_BYTES {
-            return Err("Units history full".into());
+            return Err(FULL.into());
         }
         let hash = digest(&bytes);
         let old = self.vault.get(&self.account).map_err(|e| e.0)?;
@@ -2676,6 +2678,81 @@ mod tests {
         assert_eq!(std::fs::read_to_string(path).unwrap(), "{}");
         assert_eq!(std::fs::read(backup).unwrap(), bytes);
     }
+
+    #[test]
+    fn a_full_history_says_what_to_do_and_keeps_what_it_holds() {
+        let temp = tempfile::tempdir().unwrap();
+        let vault = crate::vault::Held::default();
+        let journal = Journal { dir: temp.path(), vault: &vault, account: "test".into() };
+        let mut book = Book { binding: Some("bound".into()), ..Book::default() };
+        journal.save(&book).unwrap();
+        let held = vault.get("test").unwrap().unwrap();
+        book.pins.insert("one".into(), json!("x".repeat(MAX_BYTES as usize)));
+        let full = journal.save(&book).unwrap_err();
+        assert!(full.contains("full (8 MB)") && full.contains("another checkout or folder") && full.contains("another Work project"), "{full}");
+        assert_eq!(vault.get("test").unwrap().unwrap(), held);
+        let r = Request::parse(request(temp.path())).unwrap();
+        let Opened::Ready(kept) = journal.open(&r).unwrap() else { panic!() };
+        assert!(kept.binding.as_deref() == Some("bound") && kept.pins.is_empty());
+        // Another folder and another project each have a history of their own
+        assert_ne!(local_project("/one"), local_project("/two"));
+    }
+
+    // MCR-663: a history written before the backups has its receipt and its file, and no copy until the next save
+    #[test]
+    fn a_history_from_before_the_backups_opens_and_is_never_reset_without_one() {
+        let temp = tempfile::tempdir().unwrap();
+        let vault = crate::vault::Held::default();
+        let journal = Journal { dir: temp.path(), vault: &vault, account: "test".into() };
+        let r = Request::parse(request(temp.path())).unwrap();
+        let ask = |action| journal.open_for(action, None, "shipped");
+        let record = json!({"runId":"r","digest":"d","issue":"i","member":"validator","session":"v","head":"a".repeat(40),"at":1,"confirmed":true,"closed":false,"replaces":null});
+        let bytes = serde_json::to_vec(&json!({"records":[record],"pins":{},"binding":"bound","approved":"charter"})).unwrap();
+        let file = |hash: &str, suffix: &str| temp.path().join(format!("test-{hash}.{suffix}"));
+        let hash = digest(&bytes);
+        std::fs::write(file(&hash, "json"), &bytes).unwrap();
+        vault.set("test", &hash).unwrap();
+
+        // It opens as it is, with the consent it holds, and the look writes nothing
+        let Opened::Ready(mut book) = journal.open(&r).unwrap() else { panic!() };
+        assert_eq!((book.binding.as_deref(), book.approved.as_deref(), book.records.len()), (Some("bound"), Some("charter"), 1));
+        assert!(!file(&hash, "backup").exists());
+
+        // Damaged now, there is no exact copy: blocked, it stays blocked, and neither the runs nor the consent start anew
+        std::fs::write(file(&hash, "json"), "damaged").unwrap();
+        assert!(ask(Action::Status).err().unwrap().contains("missing or damaged"));
+        assert_eq!(vault.get("test").unwrap().unwrap(), hash);
+        let Opened::Recovery(offer) = ask(Action::Revoke).unwrap() else { panic!() };
+        assert_eq!(offer["recovery"], json!({"digest":hash,"backup":format!("test-{hash}.backup")}));
+        let blocked = format!("revoked:{hash}");
+        for _ in 0..2 {
+            let refused = journal.open_for(Action::Recover, Some(&hash), "shipped").err().unwrap();
+            assert!(refused.contains("No matching backup") && refused.contains(&format!("test-{hash}.backup")), "{refused}");
+            for action in [Action::OptIn, Action::Approve, Action::Start] {
+                assert!(ask(action).err().unwrap().contains("Restore verified Units history first"));
+            }
+            let Opened::Recovery(again) = ask(Action::Status).unwrap() else { panic!() };
+            assert_eq!((again, vault.get("test").unwrap().unwrap()), (offer.clone(), blocked.clone()));
+        }
+        assert_eq!(std::fs::read_to_string(file(&hash, "json")).unwrap(), "damaged");
+        assert!(!file(&hash, "backup").exists());
+
+        // Had it been saved once before the damage, that save would have left the copy
+        std::fs::write(file(&hash, "json"), &bytes).unwrap();
+        vault.set("test", &hash).unwrap();
+        book.records[0].closed = true;
+        journal.save(&book).unwrap();
+        let next = vault.get("test").unwrap().unwrap();
+        assert_ne!(next, hash);
+        assert_eq!(std::fs::read(file(&next, "backup")).unwrap(), std::fs::read(file(&next, "json")).unwrap());
+        assert!(!file(&hash, "json").exists());
+        std::fs::write(file(&next, "json"), "damaged").unwrap();
+        ask(Action::Revoke).unwrap();
+        journal.open_for(Action::Recover, Some(&next), "shipped").unwrap();
+        let Opened::Ready(restored) = ask(Action::Status).unwrap() else { panic!() };
+        assert!(restored.records[0].closed && restored.binding.is_none() && restored.approved.is_none());
+    }
+
     #[test]
     fn recovery_restores_history_but_requires_new_opt_in_and_charter_approval() {
         let temp = tempfile::tempdir().unwrap();
@@ -3060,6 +3137,27 @@ mod tests {
         let next = unit(&lead, json!({"action":"engineer"})).unwrap()["started"].as_str().unwrap().to_owned();
         assert!(next != engineer && here(&next));
         assert_eq!(lock(&spawned).len(), 7);
+        // MCR-745: a changed charter ends the tool for the members already running, with no approval to give it back.
+        // The engineer left from before it can record nothing, and still holds the folder's only place
+        let mut file = crate::roles::read(&dir).roles.unwrap();
+        file.roles["lead"].permissions.deny.push("WebFetch".into());
+        std::fs::write(dir.join("roles.yaml"), crate::roles::render(&file).unwrap()).unwrap();
+        for (who, args) in [(&lead, json!({"action":"status"})), (&lead, json!({"action":"engineer"})), (&next, json!({"action":"ready"}))] {
+            assert!(unit(who, args).unwrap_err().contains("Stop and ask the operator"));
+        }
+        h.runner(json!({"op":"signal","id":lead,"signal":"HUP"})).unwrap();
+        for key in ["runId", "target", "digest"] {
+            req.as_object_mut().unwrap().remove(key);
+        }
+        req["action"] = json!("status");
+        req["digest"] = call(&req).unwrap()["digest"].clone();
+        (req["action"], req["runId"], req["target"]) = (json!("replaceLead"), row(&lead)["runId"].clone(), json!(lead));
+        let heir = call(&req).unwrap()["started"]["session"].as_str().unwrap().to_owned();
+        assert!(unit(&heir, json!({"action":"engineer"})).unwrap_err().contains("one engineer works at a time"));
+        assert!(unit(&next, json!({"action":"ready"})).unwrap_err().contains("Stop and ask the operator"));
+        h.runner(json!({"op":"signal","id":next,"signal":"HUP"})).unwrap();
+        let fresh = unit(&heir, json!({"action":"engineer"})).unwrap()["started"].as_str().unwrap().to_owned();
+        unit(&fresh, json!({"action":"ready"})).unwrap();
         // The same folder's runs from a branch, if it ever has one, are another base's
         assert_eq!(h.control(&json!({"op":"unit_context","repository":folder})).unwrap()["contexts"][0]["base"], "");
         super::super::tests::stop_test_runner(&dir, server);
@@ -3480,6 +3578,272 @@ mod tests {
         super::super::tests::stop_test_runner(&dir, server);
     }
 
+    // MCR-645: the runner took the spawn, and neither its reply nor the session in its list came back. The seat stays
+    // taken until the operator checks the launch or closes it, and a lost validator counts like any other
+    #[cfg(unix)]
+    #[test]
+    fn a_launch_lost_after_dispatch_holds_its_seat_until_it_is_checked_or_closed() {
+        use crate::runner::lock;
+        use std::sync::Arc;
+        let base = crate::ipc::test_socket_dir("unitlost");
+        std::fs::create_dir_all(&base).unwrap();
+        let temp = tempfile::tempdir_in(base).unwrap();
+        let dir = dunce::canonicalize(temp.path()).unwrap();
+        let repo = dir.join("track/repo");
+        let commit = crate::worktrees::tests::init(&repo);
+        runner::set_consent(&dir, true).unwrap();
+        std::fs::write(dir.join("features.json"), r#"{"preset":"alpha"}"#).unwrap();
+        let (spawned, server) = super::super::tests::recording_runner(&dir, Arc::new(Mutex::new(Vec::new())), std::time::Duration::ZERO, false);
+        let mut h = Harness::open(&dir);
+        h.launch_home = Some(dir.join("home"));
+        let mut req = request(&repo);
+        (req["local"], req["project"]) = (json!(true), json!(""));
+        let ask = |set: Value| {
+            let mut req = req.clone();
+            req.as_object_mut().unwrap().extend(set.as_object().unwrap().clone());
+            h.control(&json!({"op":"unit_runtime","request":req}))
+        };
+        let digest = ask(json!({})).unwrap()["digest"].clone();
+        let ask = |mut set: Value| {
+            set["digest"] = digest.clone();
+            ask(set)
+        };
+        let latest = || ask(json!({})).unwrap()["runs"].as_array().unwrap().last().unwrap().clone();
+        let unchecked = "Check the unconfirmed launch before starting another session";
+        let started = ask(json!({"action":"start","issue":"Correct addition"})).unwrap();
+        let (lead, run) = (started["started"]["session"].as_str().unwrap().to_owned(), started["started"]["runId"].clone());
+        let engineer = json!({"action":"engineer","runId":run});
+
+        // Only the reply is lost: the runner's list shows the session, and that confirms it
+        h.runner(json!({"op":"test-lose-spawn"})).unwrap();
+        ask(engineer.clone()).unwrap();
+        assert_eq!(latest()["confirmed"], true);
+
+        // The session is published later than the list the launch looked at
+        h.runner(json!({"op":"test-lose-spawn","hide":true})).unwrap();
+        let error = ask(engineer.clone()).unwrap_err();
+        let lost = latest();
+        let id = lost["session"].as_str().unwrap();
+        assert!(error.contains(&format!("Unit launch unconfirmed. Check Live for {id}")), "{error}");
+        assert_eq!((&lost["member"], &lost["confirmed"], &lost["closed"]), (&json!("engineer"), &json!(false), &json!(false)));
+        // Nobody starts another session meanwhile: neither the operator nor the lead
+        let refused = || {
+            assert!(ask(json!({})).unwrap()["blockers"].to_string().contains(unchecked));
+            assert!(ask(engineer.clone()).unwrap_err().contains(unchecked));
+            assert!(ask(json!({"action":"start","issue":"Another task"})).unwrap_err().contains(unchecked));
+            assert!(h.agent_tool(&lead, "unit", &json!({"action":"engineer"})).unwrap_err().contains(unchecked));
+            assert_eq!((lock(&spawned).len(), latest()), (3, lost.clone()));
+        };
+        refused();
+        let settle = |action: &str, id: &str| ask(json!({"action":action,"runId":run,"target":id}));
+        assert!(settle("reconcile", id).unwrap_err().contains("The reservation stays blocked"));
+        refused();
+        // Published now, it can no longer be called missing. The harness never recorded it, so it cannot be confirmed either
+        h.runner(json!({"op":"test-show"})).unwrap();
+        assert!(settle("closeMissing", id).unwrap_err().contains("Cannot close a listed session"));
+        assert!(settle("reconcile", id).unwrap_err().contains("End the session before closing the missing launch"));
+        refused();
+        // Ended but listed, it still holds the seat; gone from the list, the operator's word closes it
+        h.runner(json!({"op":"signal","id":id,"signal":"HUP"})).unwrap();
+        assert!(settle("closeMissing", id).unwrap_err().contains("Cannot close a listed session"));
+        refused();
+        h.control(&json!({"op":"forget_ended","id":id})).unwrap();
+        refused();
+        let closed = settle("closeMissing", id).unwrap();
+        assert_eq!((&closed["blockers"], &latest()["closed"]), (&json!([]), &json!(true)));
+
+        // Each validator lost that way counts, though none left a verdict or a session
+        let mut review = json!({"action":"validate","runId":run,"head":commit});
+        for n in 1..=4 {
+            h.runner(json!({"op":"test-lose-spawn","hide":true})).unwrap();
+            assert!(ask(review.clone()).unwrap_err().contains("Unit launch unconfirmed"), "{n}");
+            let id = latest()["session"].as_str().unwrap().to_owned();
+            (review["action"], review["target"]) = (json!("replaceValidator"), json!(id));
+            assert!(ask(review.clone()).unwrap_err().contains(unchecked), "{n}");
+            settle("closeMissing", &id).unwrap();
+        }
+        assert!(ask(review).unwrap_err().contains("Four validators left no verdict"));
+        assert_eq!(lock(&spawned).len(), 7);
+        super::super::tests::stop_test_runner(&dir, server);
+    }
+
+    /// Ticks until it is done. A close defers to a launch, and in a full run another test nearly always launches:
+    /// each tick first queues behind it, as one that only asks finds the lock taken for seconds on end
+    #[cfg(unix)]
+    fn until(tick: impl Fn(), done: impl Fn() -> bool) {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        while !done() {
+            assert!(std::time::Instant::now() < end, "not done after two minutes of ticks");
+            drop(crate::runner::lock(&SERIAL));
+            tick();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// Ticks until one looked at a member. One that asked for the processes was not deferred: its member is ready but
+    /// for what the test holds back
+    #[cfg(unix)]
+    fn until_looked(looked: &std::cell::Cell<u32>, tick: impl Fn()) {
+        let before = looked.get();
+        until(tick, || looked.get() > before);
+    }
+
+    // MCR-652: a member that handed off is closed only once its subagents and the operator's keys are quiet, and the
+    // lead only once every other member's exit shows
+    #[cfg(unix)]
+    #[test]
+    fn a_finished_unit_closes_its_members_and_its_lead_last() {
+        use crate::runner::lock;
+        use std::sync::Arc;
+        let base = crate::ipc::test_socket_dir("unitclose");
+        std::fs::create_dir_all(&base).unwrap();
+        let temp = tempfile::tempdir_in(base).unwrap();
+        let dir = dunce::canonicalize(temp.path()).unwrap();
+        let repo = dir.join("track/repo");
+        crate::worktrees::tests::init(&repo);
+        runner::set_consent(&dir, true).unwrap();
+        std::fs::write(dir.join("features.json"), r#"{"preset":"alpha"}"#).unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let (_spawned, server) = super::super::tests::recording_runner(&dir, events.clone(), std::time::Duration::ZERO, false);
+        let mut h = Harness::open(&dir);
+        let home = dir.join("home");
+        h.launch_home = Some(home.clone());
+        let mut req = request(&repo);
+        (req["local"], req["project"]) = (json!(true), json!(""));
+        let call = |req: &Value| h.control(&json!({"op":"unit_runtime","request":req}));
+        req["digest"] = call(&req).unwrap()["digest"].clone();
+        (req["action"], req["issue"]) = (json!("start"), json!("Correct addition"));
+        let lead = call(&req).unwrap()["started"]["session"].as_str().unwrap().to_owned();
+        let start = || h.agent_tool(&lead, "unit", &json!({"action":"engineer"})).unwrap()["started"].as_str().unwrap().to_owned();
+        let (first, second) = (start(), start());
+        for (id, pid) in [(&lead, 101), (&first, 102), (&second, 103)] {
+            // Nothing typed, as the runner counts the keys of a session's view
+            h.runner(json!({"op":"test-set","id":id,"set":{"pid":pid,"viewInputs":0,"inputPending":0}})).unwrap();
+        }
+        // One subagent of the first engineer runs, in Claude Code's own files
+        let transcript = home.join(".claude/projects/-example/first.jsonl");
+        let agents = transcript.with_extension("").join("subagents");
+        std::fs::create_dir_all(&agents).unwrap();
+        let subagent = |reason: Value| {
+            let line = json!({"type":"assistant","message":{"stop_reason":reason}});
+            std::fs::write(agents.join("agent-a1.jsonl"), format!("{line}\n")).unwrap();
+        };
+        subagent(json!("tool_use"));
+        h.update(|s| s.sessions.get_mut(&first).unwrap().transcript = Some(transcript.display().to_string()));
+        let finish = |id: &str| {
+            h.agent_tool(id, "set_status", &json!({"role":"member"})).unwrap();
+            h.agent_tool(id, "read_inbox", &json!({})).unwrap();
+            h.agent_tool(id, "report", &json!({"kind":"done","text":format!("Final handoff of {id}")})).unwrap();
+            h.hook(id, "Stop", &json!({"last_assistant_message":"handoff"}));
+        };
+        for id in [&first, &second, &lead] {
+            finish(id);
+        }
+
+        let looked = std::cell::Cell::new(0);
+        let quiet = || {
+            looked.set(looked.get() + 1);
+            [101, 102, 103].map(|pid| super::super::Process { pid, command: "claude".into(), ..Default::default() }).to_vec()
+        };
+        let tick = || h.close_units_with(runner::now_ms() + 6000, quiet);
+        let look = || until_looked(&looked, tick);
+        let signalled = || lock(&events).iter().filter_map(|e: &String| e.strip_prefix("signal ").map(str::to_owned)).collect::<Vec<_>>();
+        // The list of subagents has its own worker
+        let closed = |ids: &[&String]| {
+            until(tick, || signalled().len() >= ids.len());
+            assert_eq!(signalled().iter().collect::<Vec<_>>(), ids);
+        };
+        // The second engineer closes. The first has a subagent at work, and the lead waits for it
+        closed(&[&second]);
+        look();
+        assert_eq!(signalled(), [second.as_str()]);
+        let exited = |id: &str| h.runner_sessions().unwrap().iter().any(|row| row["id"] == id && !row["exit"].is_null());
+        assert!(exited(&second) && !exited(&first) && !exited(&lead));
+
+        // A key a moment ago, or one still on its way in, may be the operator's next line
+        subagent(json!("end_turn"));
+        let keys = |set: Value| h.runner(json!({"op":"test-set","id":first,"set":set})).unwrap();
+        // Read past the list's own age, so that only the keys keep it
+        let served = || h.session_rows(false).unwrap().into_iter().find(|row| row["id"] == first).unwrap()["subagents"][0]["finished"] == true;
+        keys(json!({"viewInputs":1,"viewQuiet":100}));
+        until(|| {}, served);
+        for set in [json!({"viewQuiet":100}), json!({"viewQuiet":60_000,"inputPending":1}), json!({"viewQuiet":null,"inputPending":0})] {
+            keys(set.clone());
+            look();
+            assert_eq!(signalled(), [second.as_str()], "{set}");
+        }
+
+        // Its process takes a while to exit. Only then is its checkout looked at, and only then does the lead close
+        let checkout = lock(&h.store).sessions[&first].worktree.clone().unwrap().path;
+        h.runner(json!({"op":"test-late-exit","lists":3})).unwrap();
+        keys(json!({"viewQuiet":60_000}));
+        closed(&[&second, &first]);
+        assert!(exited(&first) && !checkout.exists());
+        let closing = |id: &str| lock(&h.store).reports.iter().rfind(|r| r.session == id).unwrap().text.clone();
+        assert!(closing(&first).contains("closure of its engineer") && closing(&first).contains("Removed worktree"), "{}", closing(&first));
+        closed(&[&second, &first, &lead]);
+        // What each handed in stays to be read
+        for id in [&lead, &first, &second] {
+            let handoff = format!("Final handoff of {id}");
+            assert!(lock(&h.store).reports.iter().any(|r| r.session == *id && r.text == handoff));
+        }
+        super::super::tests::stop_test_runner(&dir, server);
+    }
+
+    // MCR-652: in a folder with no checkout nothing waits for a member's exit, so the lead must see it in the list
+    #[cfg(unix)]
+    #[test]
+    fn a_lead_stays_while_a_closed_members_process_still_runs() {
+        use crate::runner::lock;
+        use std::sync::Arc;
+        let base = crate::ipc::test_socket_dir("unitslow");
+        std::fs::create_dir_all(&base).unwrap();
+        let temp = tempfile::tempdir_in(base).unwrap();
+        let dir = dunce::canonicalize(temp.path()).unwrap();
+        let folder = dir.join("track/notes");
+        std::fs::create_dir_all(&folder).unwrap();
+        runner::set_consent(&dir, true).unwrap();
+        std::fs::write(dir.join("features.json"), r#"{"preset":"alpha"}"#).unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let (_spawned, server) = super::super::tests::recording_runner(&dir, events.clone(), std::time::Duration::ZERO, false);
+        let mut h = Harness::open(&dir);
+        h.launch_home = Some(dir.join("home"));
+        let mut req = request(&folder);
+        (req["local"], req["project"], req["base"]) = (json!(true), json!(""), json!(""));
+        let call = |req: &Value| h.control(&json!({"op":"unit_runtime","request":req}));
+        req["digest"] = call(&req).unwrap()["digest"].clone();
+        (req["action"], req["issue"]) = (json!("start"), json!("Tidy the notes"));
+        let lead = call(&req).unwrap()["started"]["session"].as_str().unwrap().to_owned();
+        let engineer = h.agent_tool(&lead, "unit", &json!({"action":"engineer"})).unwrap()["started"].as_str().unwrap().to_owned();
+        for (id, pid) in [(&lead, 101), (&engineer, 102)] {
+            h.runner(json!({"op":"test-set","id":id,"set":{"pid":pid}})).unwrap();
+        }
+        for id in [&engineer, &lead] {
+            h.agent_tool(id, "set_status", &json!({"role":"member"})).unwrap();
+            h.agent_tool(id, "read_inbox", &json!({})).unwrap();
+            h.agent_tool(id, "report", &json!({"kind":"done","text":"Final handoff"})).unwrap();
+            h.hook(id, "Stop", &json!({"last_assistant_message":"handoff"}));
+        }
+        // Until the test says so, no list shows an exit
+        h.runner(json!({"op":"test-late-exit","lists":1_000_000})).unwrap();
+        let looked = std::cell::Cell::new(0);
+        let quiet = || {
+            looked.set(looked.get() + 1);
+            [101, 102].map(|pid| super::super::Process { pid, command: "claude".into(), ..Default::default() }).to_vec()
+        };
+        let tick = || h.close_units_with(runner::now_ms() + 6000, quiet);
+        let look = || until_looked(&looked, tick);
+        let signalled = |id: &str| lock(&events).iter().any(|e: &String| *e == format!("signal {id}"));
+        until(tick, || signalled(&engineer));
+        // Even if the store already took the engineer for ended, the runner's list decides
+        h.update(|s| s.sessions.get_mut(&engineer).unwrap().state = super::super::ENDED.into());
+        look();
+        assert!(!signalled(&lead));
+        h.runner(json!({"op":"test-set","id":engineer,"set":{"exit":{"code":0,"signal":null,"at":1}}})).unwrap();
+        until(tick, || signalled(&lead));
+        super::super::tests::stop_test_runner(&dir, server);
+    }
+
     #[cfg(unix)]
     #[test]
     fn operator_control_uses_real_worktrees_and_a_recording_runner() {
@@ -3705,14 +4069,7 @@ mod tests {
             assert!(still_live(), "{other}");
         }
         h.update(|s| s.sessions.get_mut(validator).unwrap().profile = "claude".into());
-        // A close defers to a launch, and another test's launch may hold that lock
-        for _ in 0..400 {
-            h.close_units_with(runner::now_ms() + 6000, quiet);
-            if !still_live() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(25));
-        }
+        until(|| h.close_units_with(runner::now_ms() + 6000, quiet), || !still_live());
         let rows = h.runner_sessions().unwrap();
         assert!(rows.iter().any(|row| row["id"] == validator && !row["exit"].is_null()));
         assert!(rows.iter().any(|row| row["id"] == worker && row["exit"].is_null()));

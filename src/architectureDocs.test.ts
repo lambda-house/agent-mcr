@@ -15,6 +15,7 @@ const LIMITS: Record<string, number> = {
   'agent-contract.md': 13_312,
   'antigravity.md': 9_984,
   'auto-mode.md': 13_056,
+  'auto-roots.md': 3_328,
   'backend.md': 3_328,
   'banner-hold.md': 5_120,
   'build.md': 7_936,

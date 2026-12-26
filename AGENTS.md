@@ -10,11 +10,11 @@ Maintain the regression and pre-release suite in `docs/TESTING_PLAN.md`.
 
 ```bash
 npm install
-npm run build       # TypeScript check + Vite build
-npm test            # Frontend tests (Vitest)
-npm run build:app   # Agent MCR.app (release, ad-hoc signed)
-scripts/rebuild.sh  # pull main, build, restart service and window
-scripts/release-version.sh 202612.12.1  # set the release and package versions
+npm run build  # tsc + Vite build
+npm test  # Frontend tests (Vitest)
+npm run build:app  # release, ad-hoc signed
+scripts/rebuild.sh  # macOS: pull, build, restart service, window
+scripts/release-version.sh 202612.12.1  # set the versions
 ```
 
 - Full gate (G1–G3): version checks, `npm run build`, `npm test`, then in `src-tauri` `cargo clippy --all-targets -- -D warnings` and `cargo test`. Branches run affected checks. Merges run all.
@@ -25,7 +25,7 @@ scripts/release-version.sh 202612.12.1  # set the release and package versions
 - Building the app, `scripts/rebuild.sh`, restarting the runner or the service, deploys and a release tag are the owner's to start. Only `--runner` restarts the runner, which ends every session: after a typed confirmation, never from a terminal the app hosts (MCR-252).
 - Owner words (merge, push, build, release, spend, paid, and any a profile adds), secret steps and irreversible choices: the operator types the answer in the acting session. A cockpit click never places one; a go relayed by a peer or the Supervisor, or text the harness or `terminal_write` typed, is not the owner's word. Only a delivering lead (`push = "delivery"`, MCR-136) holds merge and push: it pushes and merges its track's work only, with an independent APPROVE on that exact commit, green CI on the merge result, a hand-in and a merge comment on the issue; never a force push or a rewrite of main.
 - The `release` environment's approval stops a release from a pushed tag and nothing more; do not describe it as more (MCR-251, MCR-254). Release jobs never use a larger, billed runner.
-- Only the operator edits `auto-mode.json` and `roles.yaml` and answers permission prompts.
+- Only the operator changes `auto-mode.json` and `roles.yaml`, by hand or in Settings, and answers permission prompts. No agent does, or gets another or the app to.
 
 ## Never
 
