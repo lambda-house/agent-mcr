@@ -1430,7 +1430,7 @@ fn unverified(row: &Value, tracked: Option<&super::Tracked>) -> String {
     } else if tracked.is_some_and(|t| t.worktree.is_some()) {
         // Settings forgets neither a session that holds a checkout nor a report nobody saw
         "It has ended and is still in Live, in its folder or under Ended executors: mark its report as seen if it has one and close it there, then resume again."
-    } else if tracked.is_some_and(|t| t.pending_report.is_some() || t.attention.as_ref().is_some_and(|a| a.report.is_some())) {
+    } else if tracked.is_some_and(|t| t.attention.as_ref().is_some_and(|a| a.report.is_some())) {
         // Live offers a close for an ended session only with a checkout (MCR-736)
         "It has ended, and nobody has marked its report as seen: mark its report as seen in Live, then forget it with Settings → Harnesses → Forget ended sessions, then resume again."
     } else {
@@ -2552,7 +2552,7 @@ mod tests {
         assert!(!said.contains("close it") && !said.contains("private"), "{said}");
         h.update(|s| {
             let t = s.sessions.get_mut("0123456789ab").unwrap();
-            (t.attention, t.pending_report) = (None, None);
+            (t.attention, t.closing) = (None, Some("seen"));
         });
         assert!(refused(row.clone()).contains("Forget ended sessions"));
         let held = json!({"path":"/private/wt","repo":"/private","admin":"/private/admin","owner":"o","checkout":{"Scratch":{"commit":"c"}}});

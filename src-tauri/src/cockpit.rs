@@ -49,7 +49,7 @@ const WORDS: [&str; 1 + crate::profiles::OWNER_WORDS.len()] = {
 };
 const CHOICE_RISKS: [&str; 3] = ["reversible", "irreversible", "spend"];
 const OUTCOMES: [&str; 4] = ["answered", "done", "obsolete", "withdrawn"];
-const MAX_NEEDS: usize = 30;
+pub const MAX_NEEDS: usize = 30;
 /// The longest a publisher may promise to look at a need again: two weeks, in minutes
 const MAX_CHECK_BY: u64 = 14 * 24 * 60;
 /// A closed need stays readable this long ("Closed today")
@@ -317,7 +317,7 @@ impl Need {
         }
     }
 
-    fn open(&self) -> bool {
+    pub(crate) fn open(&self) -> bool {
         self.closed.is_none()
     }
 }

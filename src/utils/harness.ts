@@ -572,6 +572,8 @@ export interface Report {
   supervisor?: string;
   /** On a status report of a supervising session */
   executors?: ExecutorLine[];
+  /** A question or a done report: when it stopped waiting for the person, and how (MCR-724) */
+  closed?: { at: number; outcome: string };
 }
 /** A note on the bulletin board, read by sessions until it expires. */
 export interface Note {
@@ -647,6 +649,17 @@ export interface CockpitAction {
    */
   live?: CockpitLive;
 }
+/** A row of the service's list of what needs the operator (`needs.rs`, MCR-724): an action, or one made for a session that no action speaks of */
+export interface CockpitRow extends CockpitAction {
+  /** It counts; else it is behind what happened since */
+  waits: boolean;
+  /** The ended session whose open report this row holds */
+  endedReport?: string;
+  /** The running session whose report is still open though its card is behind */
+  asker?: string;
+  /** Why messages or tasks wait at that session's input box too */
+  work?: string;
+}
 /** What the harness knows of the session a published action points at (`Cockpit::read`). */
 export interface CockpitLive {
   reportOpen?: boolean;
@@ -684,6 +697,8 @@ export interface Cockpit {
   /** One up per accepted change: unchanged means nothing was published since */
   version: number; updated: number;
   tracks: CockpitTrack[]; actions: CockpitAction[]; sessions: Record<string, CockpitSession>;
+  /** Only on the whole cockpit; none from a service before MCR-724 */
+  rows?: CockpitRow[];
   /** The one offer to add an auto-mode root (MCR-703): the session that raised it, and no words of anyone's */
   rootOffer?: RootOffer | null;
 }
@@ -716,16 +731,16 @@ export function formatUntil(ms: number, now = Date.now()): string {
 }
 
 /**
- * Reports the person has not acted on: the newest report of each session that
- * still carries its own report as its mark.
+ * Reports the person has not acted on: of each session the newest question or
+ * done report, unless the service says it is closed. The session's mark can be
+ * about something else meanwhile and decides nothing (MCR-724). A record the
+ * service made of a session's end stands in front of no question.
  */
 export function openReports(reports: Report[], hosted: Hosted[]): Set<string> {
   const open = new Set<string>();
   for (const h of hosted) {
-    const kind = h.harness?.attention?.report;
-    if (!kind) continue;
-    const last = reports.filter(r => r.session === h.id && r.kind === kind).pop();
-    if (last) open.add(last.id);
+    const last = reports.filter(r => r.session === h.id && ['needs_human', 'done'].includes(r.kind) && r.closed?.outcome !== 'recorded').pop();
+    if (last && !last.closed) open.add(last.id);
   }
   return open;
 }
