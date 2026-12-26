@@ -1271,7 +1271,7 @@ Reports, messages, tasks, waits and the needs that sessions declare become track
 
 ### Watchdog
 
-> **Changed on 2026-12-26 with MCR-726, proposed to the owner in its pull request.** This follows from "the store decides, the track records" (above). The rules, their times and who is told stay as they are below.
+> **Changed on 2026-12-26 with MCR-726, approved by the owner that day.** This follows from "the store decides, the track records" (above). The rules, their times and who is told stay as they are below.
 >
 > - **A flag is state of the session's record**, and the track records when it was raised, when it ended and which message a rule sent. The flag and its message are one write of the state file. So a message needs no id made from its verdict, and there is nothing to confirm.
 > - **A row of the needs list** stands for a session's flags only where no other row speaks of that session. The session's own row shows every flag.

@@ -4,7 +4,7 @@
 //! session or answers a prompt: `nudge` announces the message, with its own
 //! rules, in the session that receives it.
 use super::*;
-use crate::tracker::watchdog::{judge, may_act, Entered, Flag, Member, Rule, Spans, OWING_MS};
+use crate::tracker::watchdog::{judge, may_act, Clock, Entered, Flag, Member, Rule, Spans, OWING_MS};
 use crate::tracker::Change;
 
 pub(super) const SILENT_DEFAULT_S: u64 = 1800;
@@ -28,17 +28,24 @@ impl Store {
         seconds.clamp(*SILENT_RANGE_S.start(), *SILENT_RANGE_S.end()) * 1000
     }
 
+    /// Also while it restarts: its messages go over to its new id.
     fn lives(&self, id: &str) -> bool {
-        self.sessions.get(id).is_some_and(|t| t.state != ENDED)
+        self.restarting.contains(id) || self.sessions.get(id).is_some_and(|t| t.state != ENDED)
     }
 
     /// What the rules get to know of a session.
-    fn member(&self, id: &str, t: &Tracked, unsure: &[String]) -> Member {
+    fn member(&self, id: &str, t: &Tracked, unsure: &[String], now: u64) -> Member {
+        let real = |at: u64| self.clock.real(at, now);
         let of_task = |what: &str| (what == "task").then(|| self.tasks.values().find(|x| x.session == id && x.state == "working")).flatten();
         let mail = || self.messages.values().filter(|m| m.to == id && m.read == 0);
         let tasks = || self.tasks.values().filter(|x| x.session == id);
-        // A session at work takes nothing, and of one without hooks nobody can say that it does not work
-        let takes = ["idle", "waiting", "starting"].contains(&t.state.as_str()) || (t.state != "working" && (t.draft || prompt_mark(t).is_some()));
+        // Since when it could take something. A session at work takes nothing, and of one without
+        // hooks nobody can say that it does not work: there what holds it is the only witness
+        let could = match t.state.as_str() {
+            "idle" | "waiting" | "starting" => Some(real(t.since)),
+            "working" => None,
+            _ => t.draft.then_some(t.typed).into_iter().chain(prompt_mark(t).map(|a| a.since)).map(real).min(),
+        };
         let undelivered = mail().filter(|m| !m.notified).map(|m| m.created).chain(tasks().filter(|x| x.state == "queued").map(|x| x.created)).min();
         let below = if t.state == "working" { self.below(id) } else { BTreeSet::new() };
         let tells = |a: &Attention| !untaken_mark(a) && a.kind != "notification";
@@ -51,14 +58,13 @@ impl Store {
             heard: below.iter().filter_map(|b| self.sessions.get(b)).map(|b| b.heard_at).fold(t.heard_at, u64::max),
             asks: t.attention.as_ref().is_some_and(tells) || self.open_report(id).is_some(),
             entered: t.awaits.iter().map(|a| Entered { since: a.since, task: of_task(&a.what).map(|x| x.id.clone()), told: a.told }).collect(),
-            untaken: t.attention.as_ref().is_some_and(untaken_mark),
             uncertain: t.attempt.as_ref().filter(|_| unsure.iter().any(|u| u == id)).and_then(|a| match of_task(&a.what) {
                 // Its assigner is told that it failed
                 Some(task) if !task.by.is_empty() => None,
                 task => Some((a.at, task.map(|x| x.id.clone()))),
             }),
             unread: mail().next().is_some(),
-            undelivered: undelivered.filter(|_| takes).map(|created| created.max(t.since)),
+            undelivered: undelivered.zip(could).map(|(created, could)| real(created).max(could)),
             task: tasks().find(|x| x.state == "working").map(|x| (x.id.clone(), x.started)),
             // It is woken when a task it gave ends, and when its question is answered
             waits: !self.open_waits(id).is_empty() || self.tasks.values().any(|x| x.by == id && x.open()) || !self.awaiting(id).is_empty(),
@@ -88,7 +94,7 @@ impl Store {
         let unsure = self.unsure_over(now);
         let live = self.sessions.iter().filter(|(id, t)| t.state != ENDED && !self.restarting.contains(*id));
         live.filter_map(|(id, t)| {
-            let flags = judge(&self.member(id, t, &unsure), &t.flags, spans, &self.clock, now);
+            let flags = judge(&self.member(id, t, &unsure, now), &t.flags, spans, &self.clock, now);
             let goes = flags.iter().any(|f| f.owed) && self.can_act(id, now);
             (goes || flags != t.flags).then(|| (id.clone(), flags))
         })
@@ -121,12 +127,12 @@ impl Store {
 
     /// The same, asked before the state file is written for it.
     pub(super) fn can_act(&self, id: &str, now: u64) -> bool {
-        self.sessions.get(id).is_none_or(|t| may_act(&mut t.acts.clone(), now))
+        self.sessions.get(id).is_none_or(|t| may_act(&mut t.acts.clone(), &self.clock, now))
     }
 
     /// Whether this session may cause one more message or banner this hour.
     pub(super) fn act(&mut self, id: &str, now: u64) -> bool {
-        self.sessions.get_mut(id).is_none_or(|t| may_act(&mut t.acts, now))
+        self.sessions.get_mut(id).is_none_or(|t| may_act(&mut t.acts, &self.clock, now))
     }
 
     /// Posts a rule's message about `id`, and has the journal say why.
@@ -140,13 +146,14 @@ impl Store {
         self.remarks.push((id.to_owned(), change));
     }
 
-    /// `id` ends now and nobody asked for it: who registered a wait on it is
-    /// told (MCR-517). Not about a task of theirs, which `tell_assigners` says
+    /// `id` ends now and nobody asked for it, or it could not be restarted
+    /// (`how`): who registered a wait on it is told (MCR-517). Not about a
+    /// task of theirs, which `tell_assigners` says
     /// failed, nor about a validator to its lead (`tell_lost_validators`).
-    pub(super) fn lost(&mut self, id: &str) {
+    pub(super) fn lost(&mut self, id: &str, how: &str) {
         let now = now_ms();
         let Some(t) = self.sessions.get(id) else { return };
-        if self.restarting.contains(id) || t.end_asked.is_some_and(|at| now.saturating_sub(at) < END_ASKED_MS) {
+        if self.restarting.contains(id) || t.end_asked.is_some_and(|at| now.saturating_sub(self.clock.real(at, now)) < END_ASKED_MS) {
             return;
         }
         let names = |on: &str| {
@@ -163,7 +170,7 @@ impl Store {
         let waits: BTreeMap<String, String> =
             self.waits.values().filter(|w| w.cleared == 0 && w.session != id && names(&w.reference) && self.lives(&w.session) && !knows(&w.session)).map(|w| (w.session.clone(), w.id.clone())).collect();
         for (holder, wait) in waits {
-            self.tell_judged(id, Rule::LostMember, &holder, format!("The session mcr:{id} ended, and nobody asked for it. Your wait {wait} is on it and stays open: look at what it left, then end the wait with wait_clear."));
+            self.tell_judged(id, Rule::LostMember, &holder, format!("The session mcr:{id} {how}. Your wait {wait} is on it and stays open: look at what it left, then end the wait with wait_clear."));
         }
     }
 }
@@ -179,6 +186,36 @@ impl Harness {
         for to in self.update(|s| s.flag(now)) {
             self.nudge(&to);
         }
+    }
+
+    /// The service's loop begins. The clock may have been set back since the
+    /// service before this one.
+    pub(super) fn begin(&self, now: u64) {
+        lock(&self.store).clock = Clock::begin(now);
+        self.cut_times(now);
+    }
+
+    /// One turn of that loop begins: whether it stood still (`Clock::pass`).
+    pub(super) fn pass(&self, now: u64) -> bool {
+        let back = lock(&self.store).clock.is_back(now);
+        if back {
+            self.cut_times(now);
+        }
+        lock(&self.store).clock.pass(now)
+    }
+
+    /// Cuts times ahead of a clock that was set back to its new time: they
+    /// would look new when it gets to them again, and one hang would be told
+    /// twice (MCR-770). Only times that say how long ago something was: one
+    /// that something is known by is left as it is.
+    fn cut_times(&self, now: u64) {
+        self.update(|s| {
+            for t in s.sessions.values_mut() {
+                t.heard_at = t.heard_at.min(now);
+                t.end_asked = t.end_asked.map(|at| at.min(now));
+                t.acts.iter_mut().for_each(|at| *at = (*at).min(now));
+            }
+        });
     }
 
     /// Hangs a session up because an agent, or the harness for a finished
@@ -387,6 +424,8 @@ mod tests {
         // Asked for, and it did not end: this end is another
         assert_eq!(lost(&|s| s.sessions.get_mut("ex").unwrap().end_asked = Some(now_ms() - HOUR)).len(), 1);
         assert_eq!(lost(&|s| s.restarting.extend(["ex".to_string()])).len(), 0);
+        // Who waits is just being restarted: its messages go over to its new id
+        assert_eq!(lost(&|s| { s.restarting.insert("lead".into()); s.sessions.get_mut("lead").unwrap().state = ENDED.into(); }).len(), 1);
         assert_eq!(lost(&|s| s.waits.values_mut().for_each(|w| w.cleared = 1)).len(), 0);
         // A unit's lead hears of its validator from `tell_lost_validators`, and nobody else does
         for (member, told) in [("supervisor", 0), ("implementer", 1)] {
@@ -400,6 +439,194 @@ mod tests {
         }
         // Its task fails, and the assigner is told of that (`tell_assigners`)
         assert_eq!(lost(&|s| s.tasks.extend([("t1".to_string(), working_task("lead", 1))])).len(), 0);
+    }
+
+    #[test]
+    fn a_restart_that_fails_is_told_once_to_who_waits_for_the_session() {
+        use crate::upgrade::RunnerRestart;
+        // The exit was heard before the restart was given up, or only then
+        for ended in [true, false] {
+            let (_dir, h) = rig(agent("working", None));
+            h.update(|s| {
+                s.waits.insert("w".into(), Wait { id: "w".into(), session: "lead".into(), reference: "ex".into(), expect_by: u64::MAX, ..Wait::default() });
+                s.restarting.insert("ex".into());
+                if ended {
+                    s.end("ex");
+                }
+            });
+            assert_eq!(inbox(&h, "lead"), Vec::<String>::new());
+            h.give_up("ex");
+            h.give_up("ex");
+            let told = inbox(&h, "lead");
+            assert!(told.len() == 1 && told[0].contains("mcr:ex") && told[0].contains("wait w"), "{told:?}");
+        }
+    }
+
+    /// Its message is not lost with the old process (MCR-770).
+    #[test]
+    fn a_supervisor_that_is_being_restarted_is_told_in_its_new_session() {
+        let (_dir, h) = rig(Tracked { since: now_ms() - 31 * MIN, ..agent("working", Some("lead")) });
+        h.update(|s| {
+            s.restarting.insert("lead".into());
+            s.end("lead");
+        });
+        h.raise_flags(now_ms());
+        assert_eq!(rules(&h, "ex"), [(Rule::Silent, false)]);
+        h.update(|s| {
+            s.sessions.insert("lead2".into(), agent("idle", None));
+            s.restarting.remove("lead");
+            s.move_messages("lead", "lead2");
+        });
+        assert_eq!(inbox(&h, "lead2").len(), 1);
+    }
+
+    /// The clock reaches its old time again, where what was heard before it
+    /// was set back would look like a new sign (MCR-770).
+    #[test]
+    fn a_session_that_hangs_is_told_of_once_also_when_the_clock_was_set_back() {
+        let (_dir, h) = rig(agent("working", Some("lead")));
+        let old = now_ms() + 9 * HOUR;
+        h.pass(old);
+        h.update(|s| {
+            let t = s.sessions.get_mut("ex").unwrap();
+            (t.since, t.heard_at, t.acts) = (old - MIN, old - 2_000, vec![old; 4]);
+        });
+        let back = old - HOUR;
+        let mut raised = Vec::new();
+        for now in (0..3 * 60).map(|n| back + n * MIN) {
+            // Each minute in steps in which the loop does not stand still
+            for step in 0..3 {
+                h.pass(now + step * MIN / 3);
+            }
+            h.raise_flags(now + 2 * MIN / 3);
+            let flags = lock(&h.store).sessions["ex"].flags.iter().map(|f| f.at).collect::<Vec<_>>();
+            assert!(flags.len() <= 1);
+            raised.extend(flags);
+        }
+        raised.dedup();
+        assert_eq!(raised.len(), 1);
+        // The four messages from before the step count for an hour from it
+        assert_eq!(inbox(&h, "lead").len(), 1);
+    }
+
+    /// Asked for long ago, by a clock that was set back since: it does not
+    /// count as asked for when the clock gets there again.
+    #[test]
+    fn an_end_asked_for_before_the_clock_was_set_back_is_soon_forgotten() {
+        // Seen by the running service, or by the next one as it starts
+        for (after, restart, told) in [(MIN, false, 0), (HOUR, false, 1), (MIN, true, 0), (HOUR, true, 1)] {
+            let (_dir, h) = rig(agent("idle", None));
+            let now = now_ms();
+            h.pass(now + HOUR - after);
+            h.update(|s| {
+                s.waits.insert("w".into(), Wait { id: "w".into(), session: "lead".into(), reference: "ex".into(), expect_by: u64::MAX, ..Wait::default() });
+                s.sessions.get_mut("ex").unwrap().end_asked = Some(now + HOUR - after);
+            });
+            if restart {
+                h.begin(now - after);
+            } else {
+                h.pass(now - after);
+            }
+            h.update(|s| s.end("ex"));
+            assert_eq!(inbox(&h, "lead").len(), told);
+        }
+    }
+
+    /// One write: a service that stops between two would tell it again, or not at all.
+    #[test]
+    fn the_mark_and_the_message_of_a_held_session_are_one_write() {
+        let (_dir, h) = rig(Tracked { draft: true, typed: now_ms() - 9 * MIN, since: 1, ..agent("idle", Some("lead")) });
+        h.update(|s| {
+            s.messages.insert("m".into(), Message { id: "m".into(), to: "ex".into(), created: now_ms() - 9 * MIN, ..Message::default() });
+        });
+        let before = lock(&h.store).version;
+        h.tell_held();
+        let store = lock(&h.store);
+        assert!(store.sessions["ex"].attention.is_some());
+        assert_eq!((store.version - before, store.messages.values().filter(|m| m.to == "lead").count()), (1, 1));
+    }
+
+    /// The signal did not go out: an end that comes now is one nobody asked for.
+    #[test]
+    fn an_end_that_could_not_be_asked_for_is_not_remembered() {
+        let (_dir, h) = rig(agent("working", None));
+        assert!(h.hang_up("ex").is_err());
+        assert_eq!(lock(&h.store).sessions["ex"].end_asked, None);
+    }
+
+    /// A task of the operator's own: the flag is the one place that says it.
+    #[test]
+    fn a_task_with_no_assigner_whose_typing_is_not_known_fails_and_leaves_the_flag() {
+        let (_dir, h) = rig(agent("working", Some("lead")));
+        let now = now_ms();
+        h.update(|s| {
+            s.tasks.insert("t1".into(), working_task("", now - MIN));
+            let t = s.sessions.get_mut("ex").unwrap();
+            t.attempt = Attempt::new("task").map(|a| Attempt { at: now - UNSURE_MS, unsure: true, ..a });
+        });
+        h.raise_flags(now);
+        h.judge_attempts(now);
+        h.raise_flags(now);
+        assert_eq!(rules(&h, "ex"), [(Rule::Uncertain, false)]);
+        let store = lock(&h.store);
+        assert_eq!((store.tasks["t1"].state.as_str(), store.tasks["t1"].result.as_deref()), ("failed", Some(NOT_KNOWN)));
+        assert_eq!(store.messages.len(), 0);
+    }
+
+    /// The operator's mark is one, and other marks take its place: neither
+    /// says whether the notice or the task was taken (MCR-770).
+    #[test]
+    fn an_untaken_flag_stands_until_that_very_thing_is_taken() {
+        let (_dir, h) = rig(agent("idle", Some("lead")));
+        let now = now_ms();
+        h.update(|s| {
+            s.tasks.insert("t1".into(), working_task("lead", now));
+            for (what, ago) in [("task", 7), ("notice", 6)] {
+                arm(s.sessions.get_mut("ex").unwrap(), what, now - ago * MIN);
+            }
+        });
+        let flags = || lock(&h.store).sessions["ex"].flags.iter().map(|f| f.task.clone()).collect::<Vec<_>>();
+        h.raise_flags(now);
+        h.check_notices(now);
+        assert_eq!(flags(), [Some("t1".into()), None]);
+        // A prompt in place of the mark takes nothing
+        let mark = lock(&h.store).sessions["ex"].attention.clone();
+        assert!(mark.as_ref().is_some_and(untaken_mark));
+        h.update(|s| s.sessions.get_mut("ex").unwrap().attention = Some(Attention { kind: "permission".into(), since: now, ..Attention::default() }));
+        h.raise_flags(now);
+        assert_eq!(flags().len(), 2);
+        // The inbox is read: the notice is taken, and the task is not
+        h.update(|s| {
+            s.sessions.get_mut("ex").unwrap().attention = mark;
+            s.take_unread("ex");
+        });
+        h.raise_flags(now);
+        assert_eq!(flags(), [Some("t1".into())]);
+        let left = lock(&h.store).sessions["ex"].flags.clone();
+        h.update(|s| took(s.sessions.get_mut("ex").unwrap(), true));
+        h.raise_flags(now);
+        assert_eq!(flags(), []);
+        // The operator's line there ends it too, also right after another and with no mark left
+        h.update(|s| {
+            let t = s.sessions.get_mut("ex").unwrap();
+            (t.flags, t.attention, t.operator_sent) = (left, None, now_ms());
+        });
+        h.control(&json!({"op": "operator_input", "id": "ex", "draft": false, "one": false})).unwrap();
+        assert_eq!(flags(), []);
+    }
+
+    /// Of an agent whose state is not known only what holds the message is
+    /// seen, so the minute begins with that.
+    #[test]
+    fn an_unsent_line_holds_a_message_a_minute_before_there_is_a_flag() {
+        let (_dir, h) = rig(Tracked { draft: true, typed: now_ms(), since: 1, ..agent("unknown", None) });
+        h.update(|s| {
+            s.messages.insert("m".into(), Message { id: "m".into(), to: "ex".into(), created: now_ms() - 9 * MIN, ..Message::default() });
+        });
+        h.raise_flags(now_ms());
+        assert_eq!(rules(&h, "ex"), []);
+        h.raise_flags(now_ms() + MIN);
+        assert_eq!(rules(&h, "ex"), [(Rule::Held, false)]);
     }
 
     #[test]
