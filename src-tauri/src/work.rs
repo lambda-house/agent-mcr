@@ -37,8 +37,7 @@ const FRESH: Duration = Duration::from_secs(30);
 const AFTER_FAIL: Duration = Duration::from_secs(10);
 /// Each read is answered inside the control client's ten seconds
 /// (`runner::CONTROL_WAIT`), connections included: no request to memory starts
-/// after `WAIT` (`RemoteMcp::signed_under`, `within`), and one that started outlasts
-/// it by a connection's time at most (`CONNECT_LIVE`, 4 s), so 5 s + 4 s < 10 s
+/// after `WAIT`, and none is waited for after it (`RemoteMcp::signed_under`, `within`)
 const WAIT: Duration = if cfg!(test) { Duration::from_secs(2) } else { WAIT_LIVE };
 const WAIT_LIVE: Duration = Duration::from_secs(5);
 /// Closed items are shown for this long after they closed
@@ -380,10 +379,7 @@ fn kept_under(memory: &Memory, sign_in: u64, project: &str) -> Option<Result<Val
     Some(if memory.sign_in_number() == sign_in { kept } else { Ok(rows_changed(project)) })
 }
 
-/// A call to memory only while some of the read's time is left. A
-/// connection's time is not asked for here: it is already kept between
-/// `WAIT` and the control client's ten seconds (`WAIT`), and an open
-/// connection needs none
+/// A call to memory only while some of the read's time is left
 fn within(until: Instant, call: impl FnOnce() -> Result<Value, Fail>) -> Result<Value, Fail> {
     if until.saturating_duration_since(Instant::now()).is_zero() {
         return Err(Fail::Unreachable("this read's time ran out before memory was asked again".into()));
@@ -999,8 +995,8 @@ mod tests {
 
     #[test]
     fn the_whole_read_fits_the_control_clients_time() {
-        // The last request may start just before the deadline and take a whole connection's time; a second of margin
-        assert!(WAIT_LIVE + crate::memory::CONNECT_LIVE + Duration::from_secs(1) <= crate::runner::CONTROL_WAIT);
+        // No request is waited for after the deadline; a second of margin
+        assert!(WAIT_LIVE + Duration::from_secs(1) <= crate::runner::CONTROL_WAIT);
     }
 
     #[test]
