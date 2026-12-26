@@ -832,8 +832,8 @@ pub struct Held(
     std::sync::Mutex<Option<std::time::Duration>>,
     /// The time each `take` was given, in order
     pub std::sync::Mutex<Vec<std::time::Duration>>,
-    /// How long the next call alone takes
-    std::sync::Mutex<Option<std::time::Duration>>,
+    /// The next `delete` of one account waits until it is let go, after saying it began (`hold_delete`)
+    std::sync::Mutex<Option<HeldGet>>,
     /// Every `get` from now waits until it is let go; the first says it began (`block_next`)
     std::sync::Mutex<Option<std::sync::Arc<Gate>>>,
     /// How many `get`s were begun
@@ -897,11 +897,6 @@ impl Held {
         *self.3.lock().unwrap() = each;
     }
 
-    /// Take this long over the next call only
-    pub fn slow_next(&self, by: std::time::Duration) {
-        *self.5.lock().unwrap() = Some(by);
-    }
-
     /// Make every `get` from now wait, as a Keychain read waits while macOS
     /// asks whether this program may use the item (MCR-257; on macOS a second
     /// read waits as well). The receiver hears when the first such read began;
@@ -932,9 +927,17 @@ impl Held {
         (began_heard, go)
     }
 
+    /// The next `delete` of `account` alone waits until `go` is sent or dropped,
+    /// after `began` heard it; then it removes
+    pub fn hold_delete(&self, account: &str) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (began, began_heard) = std::sync::mpsc::channel();
+        let (go, wait) = std::sync::mpsc::channel();
+        *self.5.lock().unwrap() = Some((account.to_string(), began, wait));
+        (began_heard, go)
+    }
+
     fn refused(&self) -> Result<(), Unavailable> {
-        let next = self.5.lock().unwrap().take();
-        let slow = next.or(*self.3.lock().unwrap());
+        let slow = *self.3.lock().unwrap();
         if let Some(slow) = slow {
             std::thread::sleep(slow);
         }
@@ -975,6 +978,11 @@ impl Vault for Held {
         Ok(())
     }
     fn delete(&self, account: &str) -> Result<(), Unavailable> {
+        let held = self.5.lock().unwrap().take_if(|(of, _, _)| of == account);
+        if let Some((_, began, go)) = held {
+            let _ = began.send(());
+            let _ = go.recv();
+        }
         self.refused()?;
         self.0.lock().unwrap().remove(account);
         Ok(())

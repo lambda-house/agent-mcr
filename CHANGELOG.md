@@ -25,6 +25,7 @@
 - A fault in the older `local-model-server.json` is now named by the field and the place it has in that file (MCR-752).
 - A session that starts while the secret store is locked now has its memory tools, if the Agent MCR service had listed them since it started and memory is still connected by the same sign-in. A call is refused until the store can be read, and then works without a reconnect. After a restart of the service, such a session still has to be reconnected (MCR-741).
 - The **User memories** list is gone from Settings → Memories, which now holds only the connection to a memory service. To read the memories of a session, open it in **Past** and choose its **Memories** tab: it has those of the session, of its project and the user-wide ones, and asks you the first time (MCR-470).
+- Disconnecting from memory, switching it off and connecting again no longer hang while the system's secret store is busy, for example while macOS asks about the Keychain. A disconnect ends the sign-in at once and answers within ten seconds; the tokens are removed when the store answers, and Settings then says if anything stayed behind. Until then a new Connect is refused and says why (MCR-439).
 
 ## Agent MCR 202612.24.1 (2026-12-24)
 
