@@ -1,5 +1,5 @@
 //! Synchronous facade for the SQLite worker, called only on blocking threads.
-use sqlx::{sqlite::SqliteConnectOptions, Column, Connection, Row, SqliteConnection};
+use sqlx::{sqlite::SqliteConnectOptions, Column, Connection, Row, SqlSafeStr, SqliteConnection};
 use std::{path::Path, sync::OnceLock, time::Duration};
 fn runtime() -> &'static tokio::runtime::Runtime {
     static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
@@ -41,13 +41,13 @@ impl Database {
             })
             .map_err(|e| e.to_string())
     }
-    pub fn batch(&mut self, sql: &str) -> Result<(), String> {
+    pub fn batch(&mut self, sql: impl SqlSafeStr) -> Result<(), String> {
         runtime()
             .block_on(sqlx::raw_sql(sql).execute(self.conn()))
             .map(|_| ())
             .map_err(|e| e.to_string())
     }
-    pub fn execute(&mut self, sql: &str, args: &[&str]) -> Result<(), String> {
+    pub fn execute(&mut self, sql: impl SqlSafeStr, args: &[&str]) -> Result<(), String> {
         let mut q = sqlx::query(sql);
         for arg in args {
             q = q.bind(*arg);
@@ -57,7 +57,7 @@ impl Database {
             .map(|_| ())
             .map_err(|e| e.to_string())
     }
-    pub fn rows(&mut self, sql: &str, args: &[&str]) -> Result<Vec<Vec<String>>, String> {
+    pub fn rows(&mut self, sql: impl SqlSafeStr, args: &[&str]) -> Result<Vec<Vec<String>>, String> {
         let mut q = sqlx::query(sql);
         for arg in args {
             q = q.bind(*arg);

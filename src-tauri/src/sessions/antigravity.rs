@@ -4,6 +4,7 @@
 // workspace URIs, parent links and live run state sit in
 // `conversation_summaries.db`. Both are read-only here.
 use crate::session_db::Database;
+use sqlx::AssertSqlSafe;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -146,7 +147,8 @@ pub fn load_summaries(home: &Path) -> HashMap<String, Summary> {
 pub fn lookup_summary(home: &Path, id: &str) -> Option<Summary> {
     let mut db = open_summaries_db(home)?;
     let sql = format!("{SUMMARY_COLS} WHERE conversation_id=?1 LIMIT 1");
-    let rows = db.rows(&sql, &[id]).ok()?;
+    // Constants only; the id is bound
+    let rows = db.rows(AssertSqlSafe(sql), &[id]).ok()?;
     rows.first().and_then(|r| row_to_summary(r))
 }
 
@@ -156,7 +158,8 @@ pub fn list_subagent_summaries(home: &Path, parent_id: &str, since: u64) -> Vec<
         return Vec::new();
     };
     let sql = format!("{SUMMARY_COLS} WHERE parent_conversation_id=?1 ORDER BY last_modified_time DESC LIMIT 40");
-    let Ok(rows) = db.rows(&sql, &[parent_id]) else {
+    // Constants only; the id is bound
+    let Ok(rows) = db.rows(AssertSqlSafe(sql), &[parent_id]) else {
         return Vec::new();
     };
     let mut out: Vec<Summary> = rows

@@ -4,7 +4,7 @@
 use super::items::{Change, Items};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use teob::runtime::{Aggregate, Effect};
+use teob::runtime::{Aggregate, Effect, TurnContext};
 
 pub const MANIFEST: &str = "agent-mcr.track.v1";
 
@@ -475,7 +475,6 @@ fn apply(state: &mut State, event: &Event) {
 
 pub struct Track;
 
-#[async_trait::async_trait]
 impl Aggregate for Track {
     type State = State;
     type Command = Command;
@@ -492,7 +491,9 @@ impl Aggregate for Track {
         Ok(())
     }
 
-    async fn decide(&self, state: &State, command: &Command) -> Result<Vec<Effect<Event, Ack, Command>>, String> {
+    /// The turn has a time of its own, the engine's clock. The track's times
+    /// are the store's and come with the command.
+    fn decide(&self, state: &State, command: &Command, _: &TurnContext) -> Result<Vec<Effect<Event, Ack, Command>>, String> {
         let turn = |at: u64, swept: bool| Turn { state: state.clone(), events: Vec::new(), at, fact: None, swept };
         let turn = match command {
             Command::Read => return Ok(vec![Effect::Reply(Ack { state: Some(Box::new(state.clone())), ..Ack::of(state) })]),
@@ -764,7 +765,7 @@ pub(super) mod tests {
     async fn run(commands: &[Command]) -> (Vec<Event>, State) {
         let (mut events, mut state) = (Vec::new(), State::default());
         for c in commands {
-            for effect in Track.decide(&state, c).await.unwrap() {
+            for effect in Track.decide(&state, c, &TurnContext::at(1)).unwrap() {
                 match effect {
                     Effect::Persist(new) => {
                         new.iter().for_each(|e| apply(&mut state, e));
