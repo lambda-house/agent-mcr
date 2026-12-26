@@ -1,11 +1,12 @@
 //! What the sessions of a track told the operator and wait for (D20, MCR-724):
-//! reports, needs and waits, each opened and closed by events of its own. Pure,
-//! as `track.rs` is. The store decides what happens to an item, under its lock
+//! reports, needs and waits, and the messages and tasks they gave each other
+//! (MCR-725), each opened and closed by events of its own. Pure, as `track.rs` is. The store decides what happens to an item, under its lock
 //! and with all it sees; the track records that, and says nothing twice.
 use super::track::{State, Turn, What};
 use crate::cockpit::{Closed, Need, CLOSED_KEPT_MS};
-use crate::harness::{Report, Wait};
+use crate::harness::{Message, Report, Task, Wait};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// A later report of the same session took its place
 pub const REPLACED: &str = "replaced";
@@ -49,13 +50,30 @@ impl Waiting {
     }
 }
 
-/// Each list oldest first.
+/// `author` is the member that has to read it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Posted {
+    pub author: String,
+    pub message: Message,
+}
+
+/// `author` is the member that has to do it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Given {
+    pub author: String,
+    pub task: Task,
+}
+
+/// Each list oldest first; messages and tasks by their id.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Items {
     pub reports: Vec<Filed>,
     pub needs: Vec<Asked>,
     pub waits: Vec<Waiting>,
+    /// Only the open ones, as with `tasks`: the journal has the others
+    pub messages: BTreeMap<String, Posted>,
+    pub tasks: BTreeMap<String, Given>,
 }
 
 /// What the store did to an item. The times are the store's, so that the items
@@ -76,6 +94,19 @@ pub enum Change {
     WaitCleared { wait: String, at: u64, outcome: String, by: String },
     /// Its supervisor (1) or the operator (2) was told that it is late
     WaitLate { wait: String, level: u8, at: u64, marked: bool },
+    /// Also one that is unread again after its reading was taken back
+    MessagePosted { message: Box<Message> },
+    /// The terminal was told of it; false: that was taken back, or a new process knows nothing of it
+    MessageTold { message: String, told: bool },
+    MessageRead { message: String, at: u64 },
+    MessageAnswered { message: String },
+    /// Its receiver ended, or the store let go of it: nobody will read or answer it
+    MessageDropped { message: String },
+    TaskGiven { task: Box<Task> },
+    TaskStarted { task: String, at: u64 },
+    /// It was not typed
+    TaskRequeued { task: String },
+    TaskEnded { task: String, at: u64, state: String, result: Option<String> },
 }
 
 impl Items {
@@ -91,7 +122,16 @@ impl Items {
         self.waits.iter().find(|w| w.wait.id == id)
     }
 
-    /// Something here is not finished: the track cannot end.
+    pub fn message(&self, id: &str) -> Option<&Message> {
+        self.messages.get(id).map(|m| &m.message)
+    }
+
+    pub fn task(&self, id: &str) -> Option<&Task> {
+        self.tasks.get(id).map(|t| &t.task)
+    }
+
+    /// Something here is not finished: the track cannot end. A message or a
+    /// task keeps none: with every member gone nobody will take it.
     pub fn owes(&self) -> bool {
         self.reports.iter().any(|r| r.report.asks()) || self.needs.iter().any(|n| n.need.open()) || self.waits.iter().any(Waiting::open)
     }
@@ -116,6 +156,15 @@ impl Items {
             }
             Change::WaitCleared { wait, .. } => self.wait(wait).is_some_and(Waiting::open),
             Change::WaitLate { wait, level, .. } => self.wait(wait).is_some_and(|w| w.open() && w.wait.escalated < *level),
+            Change::MessagePosted { message } => message.open() && self.message(&message.id).is_none(),
+            Change::MessageTold { message, told } => self.message(message).is_some_and(|m| m.read == 0 && m.notified != *told),
+            Change::MessageRead { message, at } => self.message(message).is_some_and(|m| m.read != *at),
+            Change::MessageAnswered { message } => self.message(message).is_some_and(|m| !m.answered),
+            Change::MessageDropped { message } => self.message(message).is_some(),
+            Change::TaskGiven { task } => task.open() && self.task(&task.id).is_none(),
+            Change::TaskStarted { task, at } => self.task(task).is_some_and(|t| t.state != "working" || t.started != *at),
+            Change::TaskRequeued { task } => self.task(task).is_some_and(|t| t.state != "queued"),
+            Change::TaskEnded { task, .. } => self.task(task).is_some(),
         }
     }
 
@@ -190,11 +239,39 @@ impl Items {
                     w.wait.raised_attention |= *marked;
                 }
             }
+            Change::MessagePosted { message } => {
+                self.messages.insert(message.id.clone(), Posted { author, message: (**message).clone() });
+            }
+            Change::MessageTold { message, told } => self.on_message(message, |m| m.notified = *told),
+            // As the store has it: what was read needs no notice, and what is unread again needs one
+            Change::MessageRead { message, at } => self.on_message(message, |m| (m.read, m.notified) = (*at, *at != 0)),
+            Change::MessageAnswered { message } => self.on_message(message, |m| m.answered = true),
+            Change::MessageDropped { message } => drop(self.messages.remove(message)),
+            Change::TaskGiven { task } => {
+                self.tasks.insert(task.id.clone(), Given { author, task: (**task).clone() });
+            }
+            Change::TaskStarted { task, at } => self.on_task(task, |t| (t.state, t.started) = ("working".into(), *at)),
+            Change::TaskRequeued { task } => self.on_task(task, |t| (t.state, t.started) = ("queued".into(), 0)),
+            Change::TaskEnded { task, .. } => drop(self.tasks.remove(task)),
         }
     }
 
     fn need_mut(&mut self, author: &str, id: &str) -> Option<&mut Asked> {
         self.needs.iter_mut().find(|n| n.author == author && n.need.id == id)
+    }
+
+    fn on_message(&mut self, id: &str, change: impl FnOnce(&mut Message)) {
+        let Some(m) = self.messages.get_mut(id) else { return };
+        change(&mut m.message);
+        if !m.message.open() {
+            self.messages.remove(id);
+        }
+    }
+
+    fn on_task(&mut self, id: &str, change: impl FnOnce(&mut Task)) {
+        if let Some(t) = self.tasks.get_mut(id) {
+            change(&mut t.task);
+        }
     }
 
     /// The open items of a member go with it: the store tells them to the
@@ -203,6 +280,8 @@ impl Items {
         self.reports.retain(|r| r.author != author || !r.report.asks());
         self.needs.retain(|n| n.author != author || !n.need.open());
         self.waits.retain(|w| w.author != author || !w.open());
+        self.messages.retain(|_, m| m.author != author);
+        self.tasks.retain(|_, t| t.author != author);
     }
 }
 
@@ -362,6 +441,47 @@ mod tests {
         assert_eq!((n.need.open(), n.outdated, run.state.items.needs.len()), (true, None, 1));
     }
 
+    fn post(id: &str, expects_reply: bool) -> Fact {
+        item(Change::MessagePosted { message: Box::new(Message { id: id.into(), expects_reply, ..Message::default() }) })
+    }
+
+    fn give(id: &str) -> Fact {
+        item(Change::TaskGiven { task: Box::new(Task { id: id.into(), state: "queued".into(), ..Task::default() }) })
+    }
+
+    #[tokio::test]
+    async fn a_message_and_a_task_told_twice_change_nothing_and_leave_when_over() {
+        let told = |told| item(Change::MessageTold { message: "q".into(), told });
+        let read = |id: &str, at| item(Change::MessageRead { message: id.into(), at });
+        let started = || item(Change::TaskStarted { task: "t".into(), at: 40 });
+        let mut run = Run::with([post("q", true), post("q", true), told(true), told(true), give("t"), give("t"), started(), started()]).await;
+        assert_eq!(run.kinds(), ["messagePosted", "same", "messageTold", "same", "taskGiven", "same", "taskStarted", "same"]);
+        // A question that was read still waits for its answer; a plain message does not
+        for f in [read("q", 41), told(false), post("m", false), read("m", 42), read("m", 42)] {
+            run.then(f).await;
+        }
+        assert_eq!(run.kinds()[8..], ["messageRead", "same", "messagePosted", "messageRead", "same"]);
+        assert_eq!(run.state.items.messages.keys().collect::<Vec<_>>(), ["q"]);
+        // Its reading is taken back: it needs a notice again
+        run.then(read("q", 0)).await;
+        assert!(run.state.items.message("q").is_some_and(|m| m.read == 0 && !m.notified));
+        let over = || item(Change::TaskEnded { task: "t".into(), at: 50, state: "completed".into(), result: None });
+        for f in [read("q", 43), item(Change::MessageAnswered { message: "q".into() }), over(), over(), started()] {
+            run.then(f).await;
+        }
+        assert_eq!(run.kinds()[14..], ["messageRead", "messageAnswered", "taskEnded", "same", "same"]);
+        assert_eq!(run.state.items, Items::default());
+    }
+
+    /// The store never drops one of these (D20), and nor does its track.
+    #[tokio::test]
+    async fn unread_messages_are_all_kept_and_keep_no_track() {
+        let mut run = Run::with((0..2001).map(|i| post(&format!("m{i}"), false))).await;
+        assert_eq!(run.state.items.messages.len(), 2001);
+        run.then(left(Leaving::Ended)).await;
+        assert!(run.state.ended.is_some(), "with every member gone nobody will read them");
+    }
+
     #[tokio::test]
     async fn an_open_item_keeps_the_track_of_a_session_that_ended() {
         let mut run = Run::with([file("r1", "needs_human", 20), ask("n", 21), wait("w", 22), clear("w"), left(Leaving::Ended), close("r1")]).await;
@@ -374,8 +494,9 @@ mod tests {
 
     #[tokio::test]
     async fn open_items_leave_with_their_member_and_history_stays() {
-        let run = Run::with([file("r0", "status", 19), file("r1", "needs_human", 20), ask("n", 21), wait("w", 22), left(Leaving::Moved { to: "trk-2".into() })]).await;
-        assert_eq!(run.kinds()[4..], ["left", "ended"]);
+        let run = Run::with([file("r0", "status", 19), file("r1", "needs_human", 20), ask("n", 21), wait("w", 22), post("m", false), give("t"), left(Leaving::Moved { to: "trk-2".into() })]).await;
+        assert_eq!(run.kinds()[6..], ["left", "ended"]);
+        assert!(run.state.items.messages.is_empty() && run.state.items.tasks.is_empty());
         assert_eq!((run.state.items.reports.len(), run.state.items.needs.len(), run.state.items.waits.len()), (1, 0, 0));
     }
 

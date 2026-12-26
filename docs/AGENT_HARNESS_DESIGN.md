@@ -144,7 +144,7 @@ One node suffices; the stop rule is taken.
 
 ## 03 · Data
 
-D20 (signed, not built) moves tasks, messages, reports, waits and declared needs from the harness store into the session tracker's journal: see "Session tracker". The table below is the state as built.
+D20 records tasks, messages, reports, waits and declared needs in the session tracker's journal too; the harness store decides (see the changes of 2026-12-26 under "Session tracker").
 
 | Data class | Source of truth | Write acknowledgement | Invariants |
 |---|---|---|---|
@@ -272,7 +272,7 @@ The harness tools stay a separate MCP server instead of sitting behind the gatew
 - **PTY:** `portable-pty`. **Terminal UI:** xterm.js (fit, WebGL, unicode11), lazy-loaded.
 - **Sockets:** Unix sockets in the config dir (`0700`): `runner.sock`, `harness.sock`. Control messages as JSON lines, terminal data as binary frames.
 - **Caller identity:** `LOCAL_PEERPID` on the socket, then walk parent pids up to a runner child. A process that descends from a hosted session is that session; anything else is external.
-- **Harness store:** `harness.sqlite` (`sqlx`). It holds truth, so it stays separate from the derived index that revoking access clears. D20 (signed, not built) adds a second file that holds truth: the tracker's journal `tracker/journal.sqlite`.
+- **Harness store:** `harness.sqlite` (`sqlx`). It holds truth, so it stays separate from the derived index that revoking access clears. D20 adds a second file: the tracker's journal `tracker/journal.sqlite`.
 - **MCP:** keep the hand-written JSON-RPC layer (`session_mcp.rs`) and extend it to 2026-07-28 and Tasks, unless the Rust SDK `rmcp` covers 2026-07-28 (**to check**).
 - **Gateway:** agentgateway, supervised by the service with a generated config. The service mints a short-lived JWT per session (the service is the issuer; the gateway validates it against the service's local key). CEL policies can then limit tools per profile.
 - **Scrollback replay:** raw bytes. At ≤ 5 MB against xterm.js parsing tens of MB/s, replay takes under 0.5 s. A screen snapshot inside the runner (`alacritty_terminal`) is a recorded option. Trigger: a measured reattach slower than 1 s.
@@ -307,7 +307,7 @@ For the same reason, root access for the supervisor (D5) adds no OS power a loca
 
 ## 06 · Derivation
 
-D20 (signed, not built) replaces the task tracker's and the attention processor's bookkeeping for reports, needs, waits, tasks and messages: see "Session tracker". The table below is the state as built.
+D20 records reports, needs, waits, tasks and messages in the session tracker's journal; its watchdog (MCR-726, not built) takes over the attention processor's timers. See "Session tracker".
 
 | Processor | Type | Rule |
 |---|---|---|
@@ -1147,7 +1147,7 @@ E1 to E3 widen nothing a profile may hold. E1 is first so that the editor of E3 
 
 ## Session tracker (D20, MCR-721)
 
-**Status:** design of 2026-12-25, revised the same day after six reviews (MCR-722 comments 20871, 20899, 20909, 20920, 20923 and 20927). Built so far: the engine and the lifecycle (MCR-723), and the reports, waits and needs (MCR-724), see `docs/architecture/tracker.md`. Slices: MCR-722 (prerequisites), MCR-723 to MCR-727.
+**Status:** design of 2026-12-25, revised the same day after six reviews (MCR-722 comments 20871, 20899, 20909, 20920, 20923 and 20927). Built so far: the engine and the lifecycle (MCR-723), the reports, waits and needs (MCR-724), and the messages and tasks (MCR-725), see `docs/architecture/tracker.md` and `docs/architecture/delivery.md`. Slices: MCR-722 (prerequisites), MCR-723 to MCR-727.
 
 **Goal.** The needs list, Reports and messaging give one answer for one situation, and that answer can be traced. Each top-level session has a tracker beside it that records its lifecycle and what it said to the owner, to other sessions and to memory, judges by rules whether the session is stuck, and holds the history of a unit's work in one ordered journal. The session log stays the source of detail.
 
