@@ -46,6 +46,8 @@ describe('the join with the session list', () => {
     expect(liveFacts(hosted[0])).toEqual(['working']);
     expect(liveFacts({ ...hosted[0], harness: { ...hosted[0].harness!, state: 'waiting', draft: true, unsent: { what: 'input', at: 1 } } }))
       .toEqual(['waiting for you', 'held: text was typed there but not sent, a prompt opened or a key was pressed there']);
+    expect(liveFacts({ ...hosted[0], harness: { ...hosted[0].harness!, draft: true, unsent: { what: 'notice', at: 1, unsure: true } } }))
+      .toEqual(['working', 'held: text was being typed there, and nobody knows whether it was sent']);
   });
 
   it('names a session that ended or is gone without a way to open it', () => {

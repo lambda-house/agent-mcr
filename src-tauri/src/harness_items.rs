@@ -1,5 +1,5 @@
 //! What the store tells the session tracker about reports, needs and waits
-//! (D20, MCR-724). The store decides what happens to an item and keeps the
+//! (D20, MCR-724), and about messages and tasks (MCR-725). The store decides what happens to an item and keeps the
 //! ones it shows; the journal keeps all. Every update compares the store's
 //! items with what the tracks have, so a change that did not arrive is told
 //! again, whatever lost it.
@@ -14,6 +14,8 @@ const AGAIN: Duration = Duration::from_secs(30);
 const WITHHELD: &str = "The text is not kept: it looks as if it holds a token or a key.";
 /// For a record the harness made: its text names sessions and folders
 const OWN: &str = "The harness ended or closed this session. Reports has the details.";
+/// For a message of the harness itself, which names them too
+const OWN_MESSAGE: &str = "The harness told this session something that is not kept here: see `overview`.";
 /// The store let go of an item that was open
 const GONE: &str = "gone";
 
@@ -31,6 +33,8 @@ enum Item<'a> {
     /// With the part it is in
     Need(&'a str, &'a cockpit::Need),
     Wait(&'a Wait),
+    Message(&'a Message),
+    Task(&'a Task),
 }
 
 impl Item<'_> {
@@ -39,15 +43,20 @@ impl Item<'_> {
             Item::Report(r) => r.asks(),
             Item::Need(_, n) => n.open(),
             Item::Wait(w) => w.cleared == 0,
+            Item::Message(m) => m.open(),
+            Item::Task(t) => t.open(),
         }
     }
 
-    /// The session, or the Supervisor's part
+    /// The session, or the Supervisor's part. A message or a task is of the
+    /// one that takes it.
     fn by(&self) -> &str {
         match self {
             Item::Report(r) => &r.session,
             Item::Need(part, _) => part,
             Item::Wait(w) => &w.session,
+            Item::Message(m) => &m.to,
+            Item::Task(t) => &t.session,
         }
     }
 
@@ -56,6 +65,8 @@ impl Item<'_> {
             Item::Report(r) => format!("report:{}", r.id),
             Item::Need(_, n) => need_key(author, &n.id),
             Item::Wait(w) => format!("wait:{}", w.id),
+            Item::Message(m) => message_key(&m.id),
+            Item::Task(t) => task_key(&t.id),
         }
     }
 
@@ -64,12 +75,14 @@ impl Item<'_> {
             Item::Report(r) => items.report(&r.id).is_some(),
             Item::Need(_, n) => items.need(author, &n.id).is_some_and(|known| known.need.updated == n.updated),
             Item::Wait(w) => items.wait(&w.id).is_some(),
+            Item::Message(m) => items.message(&m.id).is_some(),
+            Item::Task(t) => items.task(&t.id).is_some(),
         }
     }
 
     /// The item as the journal gets it: never a token, a plan's text or its
-    /// call, nor what the report took from its session: a name can be the
-    /// terminal's title.
+    /// call, nor what the report or the message took from a session: a name
+    /// can be the terminal's title.
     fn told(&self) -> Change {
         match self {
             Item::Report(r) => {
@@ -93,6 +106,22 @@ impl Item<'_> {
                 let mut wait = Box::new((*w).clone());
                 [&mut wait.on, &mut wait.reference, &mut wait.outcome].into_iter().for_each(clean);
                 Change::WaitRegistered { wait }
+            }
+            Item::Message(m) => {
+                let mut message = Box::new(Message { from_name: String::new(), to_name: String::new(), ..(*m).clone() });
+                if m.from.is_empty() && m.slack.is_none() {
+                    message.text = OWN_MESSAGE.into();
+                }
+                clean(&mut message.text);
+                if let Some(about) = message.slack.as_mut().and_then(Value::as_object_mut) {
+                    ["userName", "channelName"].iter().for_each(|name| drop(about.remove(*name)));
+                }
+                Change::MessagePosted { message }
+            }
+            Item::Task(t) => {
+                let mut task = Box::new((*t).clone());
+                clean(&mut task.text);
+                Change::TaskGiven { task }
             }
         }
     }
@@ -120,12 +149,34 @@ impl Item<'_> {
                 });
                 late.into_iter().chain(cleared).collect()
             }
+            Item::Message(m) => {
+                let id = || m.id.clone();
+                let answered = m.answered.then(|| Change::MessageAnswered { message: id() });
+                [Change::MessageRead { message: id(), at: m.read }, Change::MessageTold { message: id(), told: m.notified }].into_iter().chain(answered).collect()
+            }
+            Item::Task(t) => vec![match t.state.as_str() {
+                "queued" => Change::TaskRequeued { task: t.id.clone() },
+                "working" => Change::TaskStarted { task: t.id.clone(), at: t.started },
+                _ => {
+                    let mut result = t.result.clone();
+                    result.iter_mut().for_each(clean);
+                    Change::TaskEnded { task: t.id.clone(), at: t.finished, state: t.state.clone(), result }
+                }
+            }],
         }
     }
 }
 
 fn need_key(author: &str, id: &str) -> String {
     format!("need:{author}/{id}")
+}
+
+fn message_key(id: &str) -> String {
+    format!("message:{id}")
+}
+
+fn task_key(id: &str) -> String {
+    format!("task:{id}")
 }
 
 fn clean(text: &mut String) {
@@ -152,12 +203,20 @@ impl Pass {
 }
 
 impl Store {
-    /// Oldest first: a track keeps the latest of what it is told.
+    /// Oldest first: a track keeps the latest of what it is told. Of the
+    /// messages and tasks only the open ones that a session can still take:
+    /// `gone` tells how the others ended.
     fn items(&self) -> impl Iterator<Item = Item<'_>> {
         let mut waits: Vec<&Wait> = self.waits.values().collect();
         waits.sort_by_key(|w| (w.created, &w.id));
         let needs = self.cockpit.parts.iter().flat_map(|(part, p)| p.needs.iter().map(move |n| Item::Need(part, n)));
-        self.reports.iter().map(Item::Report).chain(needs).chain(waits.into_iter().map(Item::Wait))
+        let messages = self.messages.values().filter(|m| m.open() && self.takes_mail(&m.to)).map(Item::Message);
+        let tasks = self.tasks.values().filter(|t| t.open() && self.takes_mail(&t.session)).map(Item::Task);
+        self.reports.iter().map(Item::Report).chain(needs).chain(waits.into_iter().map(Item::Wait)).chain(messages).chain(tasks)
+    }
+
+    fn takes_mail(&self, session: &str) -> bool {
+        self.sessions.contains_key(session) || self.restarting.contains(session)
     }
 
     /// The member an item is of: whatever session id it runs under, it stays
@@ -212,14 +271,16 @@ impl Store {
                         homes.insert(key.clone(), new.track.clone());
                     }
                 }
-                None if item.open() || !homes.contains_key(&key) => homeless.push((key.clone(), author, item.by().to_owned(), item.told())),
+                None if item.open() || !homes.contains_key(&key) => homeless.push((key.clone(), author, item.by().to_owned(), item.told(), item.since())),
                 None => {}
             }
             present.insert(key);
         }
-        for (key, author, by, told) in homeless {
+        for (key, author, by, told, since) in homeless {
             let track = self.track_for(&by, &author, places);
             pass.tell(&track, &author, told);
+            // The track can have it from before
+            since.into_iter().for_each(|change| pass.tell(&track, &author, change));
             homes.insert(key, track);
         }
         for (part, change) in std::mem::take(&mut self.remarks) {
@@ -235,7 +296,7 @@ impl Store {
             }
         }
         homes.retain(|key, _| present.contains(key));
-        for (track, author, change) in gone(&pass.mirrors, &present, at) {
+        for (track, author, change) in self.gone(&pass.mirrors, &present, at) {
             pass.tell(&track, &author, change);
         }
         pass.mirrors.retain(|track, m| {
@@ -312,11 +373,70 @@ impl Store {
                 }
                 self.homes.entry(need_key(&asked.author, &asked.need.id)).or_insert_with(|| track.clone());
             }
+            self.adopt_mail(&track, &items);
             self.mirrors.insert(track, Mirror { items, whole: true });
         }
         // The mark was the closed report's; an open one puts its own there (`raise_open`)
         for (_, t) in self.sessions.iter_mut().filter(|(id, _)| closed.contains(*id)) {
             t.attention.take_if(|a| a.report.is_some());
+        }
+    }
+
+    /// What the tracks have open and the store has no more.
+    fn gone(&self, mirrors: &BTreeMap<String, Mirror>, present: &BTreeSet<String>, at: u64) -> Vec<(String, String, Change)> {
+        let mut gone = Vec::new();
+        for (track, Mirror { items, .. }) in mirrors {
+            let mut close = |author: &str, change| gone.push((track.clone(), author.to_owned(), change));
+            for r in items.reports.iter().filter(|r| r.report.asks() && !present.contains(&format!("report:{}", r.report.id))) {
+                close(&r.author, Change::ReportClosed { report: r.report.id.clone(), end: End { at, outcome: GONE.into() } });
+            }
+            for n in items.needs.iter().filter(|n| n.need.open() && !present.contains(&need_key(&n.author, &n.need.id))) {
+                close(&n.author, Change::NeedClosed { need: n.need.id.clone(), how: cockpit::Closed { outcome: "obsolete".into(), at, ..Default::default() } });
+            }
+            for w in items.waits.iter().filter(|w| w.open() && !present.contains(&format!("wait:{}", w.wait.id))) {
+                close(&w.author, Change::WaitCleared { wait: w.wait.id.clone(), at, outcome: GONE.into(), by: String::new() });
+            }
+            for (id, m) in items.messages.iter().filter(|(id, _)| !present.contains(&message_key(id))) {
+                match self.messages.get(id).filter(|own| !own.open()) {
+                    Some(own) => Item::Message(own).since().into_iter().for_each(|change| close(&m.author, change)),
+                    None => close(&m.author, Change::MessageDropped { message: id.clone() }),
+                }
+            }
+            for (id, t) in items.tasks.iter().filter(|(id, _)| !present.contains(&task_key(id))) {
+                match self.tasks.get(id).filter(|own| !own.open()) {
+                    Some(own) => Item::Task(own).since().into_iter().for_each(|change| close(&t.author, change)),
+                    None => close(&t.author, Change::TaskEnded { task: id.clone(), at, state: GONE.into(), result: None }),
+                }
+            }
+        }
+        gone
+    }
+
+    /// The messages and tasks of a journal at the start. What the file has is
+    /// as the file says, but for a task that the journal saw go to the
+    /// terminal: nothing is typed again on the word of an older file, and
+    /// nothing at all on the journal's word (D20).
+    fn adopt_mail(&mut self, track: &str, items: &Items) {
+        for (id, posted) in &items.messages {
+            if !self.messages.contains_key(id) {
+                let Some(to) = self.session_of(&posted.author).filter(|id| self.takes_mail(id)).map(str::to_owned) else { continue };
+                let name = |id: &str| self.sessions.get(id).map(label).unwrap_or_default();
+                let back = Message { from_name: name(&posted.message.from), to_name: name(&to), to, ..posted.message.clone() };
+                self.messages.insert(id.clone(), back);
+            }
+            self.homes.entry(message_key(id)).or_insert_with(|| track.to_owned());
+        }
+        for (id, given) in &items.tasks {
+            let failed = |task: Task| Task { state: "failed".into(), finished: now_ms(), result: Some(NOT_KNOWN.into()), told: false, ..task };
+            match self.tasks.get_mut(id) {
+                Some(own) if own.state == "queued" && given.task.state == "working" => *own = failed(own.clone()),
+                Some(_) => {}
+                None => {
+                    let Some(session) = self.session_of(&given.author).filter(|id| self.takes_mail(id)).map(str::to_owned) else { continue };
+                    self.tasks.insert(id.clone(), failed(Task { session, ..given.task.clone() }));
+                }
+            }
+            self.homes.entry(task_key(id)).or_insert_with(|| track.to_owned());
         }
     }
 
@@ -328,24 +448,6 @@ impl Store {
     fn behind(&mut self, track: &str, state: &State) -> bool {
         self.holders(track).iter().any(|m| m.facts > state.facts)
     }
-}
-
-/// What the tracks have open and the store has no more.
-fn gone(mirrors: &BTreeMap<String, Mirror>, present: &BTreeSet<String>, at: u64) -> Vec<(String, String, Change)> {
-    let mut gone = Vec::new();
-    for (track, Mirror { items, .. }) in mirrors {
-        let mut close = |author: &str, change| gone.push((track.clone(), author.to_owned(), change));
-        for r in items.reports.iter().filter(|r| r.report.asks() && !present.contains(&format!("report:{}", r.report.id))) {
-            close(&r.author, Change::ReportClosed { report: r.report.id.clone(), end: End { at, outcome: GONE.into() } });
-        }
-        for n in items.needs.iter().filter(|n| n.need.open() && !present.contains(&need_key(&n.author, &n.need.id))) {
-            close(&n.author, Change::NeedClosed { need: n.need.id.clone(), how: cockpit::Closed { outcome: "obsolete".into(), at, ..Default::default() } });
-        }
-        for w in items.waits.iter().filter(|w| w.open() && !present.contains(&format!("wait:{}", w.wait.id))) {
-            close(&w.author, Change::WaitCleared { wait: w.wait.id.clone(), at, outcome: GONE.into(), by: String::new() });
-        }
-    }
-    gone
 }
 
 /// The tracks the service has yet to compare with what it told them.
@@ -433,6 +535,14 @@ mod tests {
         cockpit::Need { id: id.into(), ask: "question".into(), text: "Which one?".into(), since: updated, updated, ..Default::default() }
     }
 
+    fn message(id: &str, from: &str, to: &str, created: u64) -> Message {
+        Message { id: id.into(), from: from.into(), to: to.into(), text: format!("text of {id}"), created, ..Message::default() }
+    }
+
+    fn task(id: &str, session: &str, created: u64) -> Task {
+        Task { id: id.into(), session: session.into(), text: format!("text of {id}"), state: "queued".into(), created, by: "lead".into(), ..Task::default() }
+    }
+
     fn settle(h: &Harness) {
         let mut looked = Looked::default();
         for _ in 0..3 {
@@ -488,6 +598,8 @@ mod tests {
             found.extend(items.reports.iter().filter(|r| r.report.asks()).map(|r| (r.author.clone(), format!("report:{}", r.report.id))));
             found.extend(items.waits.iter().filter(|w| w.open()).map(|w| (w.author.clone(), format!("wait:{}", w.wait.id))));
             found.extend(items.needs.iter().filter(|n| n.need.open()).map(|n| (n.author.clone(), need_key(&n.author, &n.need.id))));
+            found.extend(items.messages.iter().map(|(id, m)| (m.author.clone(), message_key(id))));
+            found.extend(items.tasks.iter().map(|(id, t)| (t.author.clone(), task_key(id))));
         }
         let all: BTreeSet<_> = found.iter().cloned().collect();
         assert_eq!(all.len(), found.len(), "open in two tracks: {found:?}");
@@ -546,18 +658,24 @@ mod tests {
             s.reports.push(Report { text: format!("use {token}"), name: "a terminal title".into(), cwd: "/secret/place".into(), ..report("r", "a", "needs_human", 11) });
             s.reports.push(Report { text: "Ended by its supervisor \"a lead's title\". Removed worktree /secret/tree".into(), closed: Report::recorded(12), ..report("own", "a", "done", 12) });
             s.waits.insert("w".into(), Wait { on: token.clone(), reference: token.clone(), ..wait("w", "a", 12) });
+            s.messages.insert("m1".into(), Message { text: format!("use {token}"), from_name: "a sender's title".into(), to_name: "a reader's title".into(), ..message("m1", "b", "a", 13) });
+            s.messages.insert("m2".into(), Message { text: "The session \"a third title\" waits".into(), ..message("m2", "", "a", 14) });
+            s.messages.insert("m3".into(), Message { slack: Some(json!({ "ref": "slack-ref", "userName": "a person's name" })), ..message("m3", "", "a", 15) });
+            s.tasks.insert("t".into(), Task { text: token.clone(), ..task("t", "a", 16) });
         });
         h.update(|s| {
+            let t = s.tasks.get_mut("t").unwrap();
+            (t.state, t.result) = ("completed".into(), Some(token.clone()));
             let w = s.waits.get_mut("w").unwrap();
             (w.cleared, w.outcome) = (20, token.clone());
         });
         check(&h);
         let track = home(&h, "report:p").unwrap();
         let journal = h.track_history(&json!({ "track": track })).unwrap().to_string();
-        for text in ["the plan itself", "call-7", "a terminal title", "/secret/place", "a lead's title", "/secret/tree", token.as_str()] {
+        for text in ["the plan itself", "call-7", "a terminal title", "/secret/place", "a lead's title", "/secret/tree", "a sender's title", "a reader's title", "a third title", "a person's name", token.as_str()] {
             assert!(!journal.contains(text), "{text} is in {journal}");
         }
-        assert!(journal.contains(WITHHELD) && journal.contains(OWN) && journal.contains(PLAN_UNSAVED));
+        assert!([WITHHELD, OWN, PLAN_UNSAVED, OWN_MESSAGE, "text of m3", "slack-ref"].iter().all(|kept| journal.contains(kept)));
     }
 
     /// The first start with a file of a build before MCR-724, and the next one.
@@ -625,6 +743,103 @@ mod tests {
         check(&h);
         assert_eq!(open(&h).into_iter().map(|(_, key)| key).collect::<Vec<_>>(), ["need:a/n", "report:r2", "wait:w2"]);
         assert_eq!(lock(&h.store).sessions["a"].attention.as_ref().and_then(|a| a.report.as_deref()), Some("needs_human"));
+    }
+
+    /// How a message and a task went, in the order the store had it
+    fn steps(h: &Harness, track: &str, id: &str) -> Vec<String> {
+        let page = h.track_history(&json!({ "track": track })).unwrap();
+        let of = |e: &Value| {
+            let item = e.pointer("/what/item")?;
+            let (what, about) = (item["change"].as_str()?, item.get("message").or(item.get("task"))?);
+            (about.as_str().or(about["id"].as_str()) == Some(id)).then(|| what.to_owned())
+        };
+        page["events"].as_array().unwrap().iter().filter_map(of).collect()
+    }
+
+    #[test]
+    fn a_message_and_a_task_are_followed_to_their_end_across_a_restart() {
+        let d = tempfile::tempdir().unwrap();
+        let h = harness(d.path());
+        h.update(|s| {
+            s.sessions.insert("lead".into(), row(None, 1));
+            s.sessions.insert("exec".into(), row(Some("lead"), 2));
+            s.messages.insert("m1".into(), Message { expects_reply: true, ..message("m1", "lead", "exec", 10) });
+            s.messages.insert("m2".into(), message("m2", "lead", "exec", 11));
+            s.tasks.insert("t1".into(), task("t1", "exec", 12));
+        });
+        let track = lock(&h.store).track_of("lead").unwrap();
+        // The notice of m1 and m2 is claimed, the task is claimed and not typed
+        h.update(|s| {
+            s.messages.values_mut().for_each(|m| m.notified = true);
+            s.tasks.values_mut().for_each(|t| (t.state, t.started) = ("working".into(), 13));
+        });
+        h.update(|s| s.tasks.values_mut().for_each(|t| (t.state, t.started) = ("queued".into(), 0)));
+        // m1 is read, and the session restarts with m2 unread
+        h.update(|s| s.messages.get_mut("m1").unwrap().read = 14);
+        h.update(|s| {
+            let old = s.sessions.remove("exec").unwrap();
+            s.sessions.insert("exec2".into(), old);
+            s.move_messages("exec", "exec2");
+            s.tasks.values_mut().for_each(|t| t.session = "exec2".into());
+        });
+        check(&h);
+        assert_eq!(open(&h).len(), 3);
+        h.update(|s| {
+            s.messages.get_mut("m1").unwrap().answered = true;
+            s.take_unread("exec2");
+        });
+        // The answer with m2 did not reach the agent
+        h.update(|s| s.untake(&["m2".into()]));
+        h.update(|s| s.tasks.values_mut().for_each(|t| (t.state, t.started) = ("working".into(), 15)));
+        h.update(|s| s.tasks.values_mut().for_each(|t| (t.state, t.finished) = ("completed".into(), 16)));
+        check(&h);
+        assert_eq!(open(&h).into_iter().map(|(_, key)| key).collect::<Vec<_>>(), ["message:m2"]);
+        assert_eq!(steps(&h, &track, "m1"), ["messagePosted", "messageTold", "messageRead", "messageAnswered"]);
+        assert_eq!(steps(&h, &track, "m2"), ["messagePosted", "messageTold", "messageTold", "messageRead", "messagePosted"]);
+        assert_eq!(steps(&h, &track, "t1"), ["taskGiven", "taskStarted", "taskRequeued", "taskStarted", "taskEnded"]);
+        // Its receiver goes: nobody will read it
+        h.update(|s| drop(s.sessions.remove("exec2")));
+        check(&h);
+        assert_eq!(steps(&h, &track, "m2").last().map(String::as_str), Some("messageDropped"));
+        assert_eq!(state(&h, &track).items, Items { ..Items::default() });
+    }
+
+    /// The state file is from before the messages and tasks the journal has.
+    /// What can be typed is never typed on the journal's word.
+    #[test]
+    fn a_message_comes_back_from_the_journal_and_a_task_is_never_typed_from_it() {
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join(STATE_FILE);
+        let older = {
+            let h = harness(d.path());
+            h.update(|s| {
+                s.sessions.insert("lead".into(), row(None, 1));
+                s.sessions.insert("exec".into(), row(Some("lead"), 2));
+                s.tasks.insert("queued".into(), task("queued", "exec", 5));
+                s.tasks.insert("claimed".into(), task("claimed", "exec", 6));
+                s.messages.insert("both".into(), message("both", "lead", "exec", 7));
+            });
+            check(&h);
+            let older = std::fs::read(&file).unwrap();
+            h.update(|s| {
+                let t = s.tasks.get_mut("claimed").unwrap();
+                (t.state, t.started) = ("working".into(), 8);
+                s.tasks.insert("later".into(), task("later", "exec", 9));
+                s.messages.insert("told".into(), Message { notified: true, ..message("told", "lead", "exec", 10) });
+                s.messages.insert("new".into(), message("new", "lead", "exec", 11));
+                s.messages.insert("read".into(), Message { read: 13, ..message("read", "lead", "exec", 12) });
+            });
+            check(&h);
+            older
+        };
+        std::fs::write(&file, older).unwrap();
+        let h = harness(d.path());
+        check(&h);
+        let s = lock(&h.store);
+        let mail: Vec<_> = s.messages.values().map(|m| (m.id.as_str(), m.read, m.notified)).collect();
+        assert_eq!(mail, [("both", 0, false), ("new", 0, false), ("told", 0, true)]);
+        let tasks: Vec<_> = s.tasks.values().map(|t| (t.id.as_str(), t.state.as_str(), t.result.as_deref(), t.told)).collect();
+        assert_eq!(tasks, [("claimed", "failed", Some(NOT_KNOWN), false), ("later", "failed", Some(NOT_KNOWN), false), ("queued", "queued", None, false)]);
     }
 
     /// The start got no answer from a track, and the state file was lost: what
@@ -722,7 +937,7 @@ mod tests {
                 x % n
             };
             for step in 1..=120u64 {
-                let (a, b, what) = (pick(5), pick(5), pick(14));
+                let (a, b, what) = (pick(5), pick(5), pick(20));
                 let (sa, sb) = (format!("s{a}"), format!("s{b}"));
                 h.update(|s| match what {
                     0 | 1 => {
@@ -756,6 +971,23 @@ mod tests {
                     13 => {
                         for n in s.cockpit.parts.get_mut(&sa).into_iter().flat_map(|p| &mut p.needs).filter(|n| n.open()).take(1) {
                             n.closed = Some(cockpit::Closed { outcome: "answered".into(), at: now_ms(), ..Default::default() });
+                        }
+                    }
+                    14 | 15 if s.sessions.contains_key(&sa) => {
+                        let id = format!("m{step}");
+                        s.messages.insert(id.clone(), Message { expects_reply: b == 0, ..message(&id, &sb, &sa, step) });
+                    }
+                    16 => drop(s.take_unread(&sa)),
+                    // A read that is taken back, and an answer, whichever came first
+                    17 => {
+                        let some: Vec<String> = s.messages.values().filter(|m| m.to == sa).map(|m| m.id.clone()).take(2).collect();
+                        s.untake(&some);
+                        s.messages.values_mut().filter(|m| m.to == sb && m.expects_reply).for_each(|m| m.answered = true);
+                    }
+                    18 if s.sessions.contains_key(&sa) => drop(s.tasks.insert(format!("t{step}"), task(&format!("t{step}"), &sa, step))),
+                    19 => {
+                        for t in s.tasks.values_mut().filter(|t| t.session == sa && t.open()).take(1) {
+                            (t.state, t.started) = if t.state == "queued" { ("working".into(), step) } else { (["queued", "completed", "failed"][b as usize % 3].into(), 0) };
                         }
                     }
                     _ => {}
