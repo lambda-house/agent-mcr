@@ -1,0 +1,674 @@
+//! What the store tells the session tracker (D20): the pass at the end of
+//! every update that finds the facts, and what it holds when the service
+//! starts. The tracker itself is `crate::tracker`.
+use super::*;
+use crate::tracker::{Evidence, Fact, Leaving, Numbered, Seen, Sweep, Tracker};
+
+/// How long an ended track is still looked at when the service starts: a fact
+/// of its end can be missing only from the run before
+const SWEPT: u64 = 7 * 86_400_000;
+/// The start of the service waits this long for the tracker, with the socket
+/// bound already: below the 5 s the app gives the service to answer
+pub(super) const START: Duration = Duration::from_secs(2);
+/// For all tracks together. Nobody waits for it past `START`
+const SWEEPING: Duration = Duration::from_secs(60);
+/// The owner's lock is held meanwhile, and a new service waits 2 s for it (`seq::own`)
+pub(super) const DRAIN: Duration = Duration::from_secs(1);
+
+/// What a session's record holds for the tracker. It goes with the
+/// conversation: across a restart, and a resume from History. In the state
+/// file only, not in a session's row (`Harness::sessions`).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub(super) struct Mark {
+    /// The member it is, whatever session id it runs under
+    pub member: String,
+    /// The track that is its own. A session below another has one only when it
+    /// was at the top before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track: Option<String>,
+    /// The last fact this track got
+    #[serde(default)]
+    pub facts: u64,
+}
+
+/// A mark this build cannot read costs the track, never the session.
+pub(super) fn lenient_mark<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Mark>, D::Error> {
+    Ok(serde_json::from_value(Value::deserialize(d)?).ok())
+}
+
+/// A live member as one update left it.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Place {
+    track: String,
+    root: String,
+    seen: Seen,
+}
+
+impl Store {
+    fn on(&self, id: &str, t: &Tracked) -> bool {
+        t.state != ENDED || self.restarting.contains(id)
+    }
+
+    /// The lead's session of each unit run; a live one before an ended one
+    fn leads(&self) -> BTreeMap<&str, &str> {
+        let mut leads: Vec<_> = self.sessions.iter().filter(|(_, t)| t.unit_member.as_deref() == Some("supervisor")).collect();
+        leads.sort_by_key(|(id, t)| (self.on(id, t), t.launched));
+        leads.into_iter().filter_map(|(id, t)| Some((t.unit_run.as_deref()?, id.as_str()))).collect()
+    }
+
+    /// The session `id` is launched to replace, until it has taken over
+    fn predecessor(&self, id: &str, t: &Tracked) -> Option<&Tracked> {
+        let member = &t.track.as_ref()?.member;
+        self.restarting.iter().filter(|old| *old != id).filter_map(|old| self.sessions.get(old)).find(|old| old.track.as_ref().is_some_and(|m| m.member == *member))
+    }
+
+    /// The session above `id`: the lead of its unit run, else its supervisor.
+    /// A replacement gets its supervisor only when it takes over, an update
+    /// after its launch; until then it stands where the session it replaces does.
+    fn above<'a>(&'a self, id: &str, leads: &BTreeMap<&'a str, &'a str>) -> Option<&'a str> {
+        let t = self.sessions.get(id)?;
+        let lead = || leads.get(t.unit_run.as_deref()?).copied().filter(|_| t.unit_member.as_deref() != Some("supervisor"));
+        let supervisor = || t.supervisor.as_deref().or_else(|| self.predecessor(id, t)?.supervisor.as_deref());
+        let up = lead().or_else(supervisor).filter(|up| *up != id)?;
+        self.sessions.get_key_value(up).map(|(id, _)| id.as_str())
+    }
+
+    fn root_of<'a>(&'a self, id: &'a str, leads: &BTreeMap<&'a str, &'a str>) -> &'a str {
+        let mut at = id;
+        // As many steps as there are sessions: a circle ends too
+        for _ in 0..self.sessions.len() {
+            let Some(up) = self.above(at, leads) else { break };
+            at = up;
+        }
+        at
+    }
+
+    /// The live members with the track each belongs to. Every session gets its
+    /// member's name here, and the top of each live one its track.
+    fn places(&mut self) -> BTreeMap<String, Place> {
+        for (id, t) in &mut self.sessions {
+            t.track.get_or_insert_with(|| Mark { member: id.clone(), track: None, facts: 0 });
+        }
+        let leads = self.leads();
+        let mut live: Vec<_> = self.sessions.iter().filter(|(id, t)| self.on(id, t)).collect();
+        // One member can have two sessions while it restarts: the one launched last stands for it
+        live.sort_by_key(|(id, t)| (t.launched, id.as_str()));
+        let live: Vec<(String, String, Option<String>)> =
+            live.iter().map(|(id, _)| (id.to_string(), self.root_of(id, &leads).to_string(), self.above(id, &leads).map(str::to_owned))).collect();
+        let mut places = BTreeMap::new();
+        for (id, root, above) in live {
+            let Some(mark) = self.sessions.get_mut(&root).and_then(|t| t.track.as_mut()) else { continue };
+            let track = mark.track.get_or_insert_with(|| format!("trk-{}", crate::runner::random_id())).clone();
+            let root = mark.member.clone();
+            let member = |id: &str| Some(self.sessions.get(id)?.track.as_ref()?.member.clone());
+            let (Some(t), Some(key)) = (self.sessions.get(&id), member(&id)) else { continue };
+            let seen = Seen {
+                member: key.clone(),
+                session: id.clone(),
+                state: t.state.clone(),
+                profile: t.profile.clone(),
+                under: above.as_deref().and_then(member),
+                seat: t.unit_member.clone(),
+                run: t.unit_run.clone(),
+            };
+            places.insert(key, Place { track, root, seen });
+        }
+        places
+    }
+
+    /// What this update changed for the tracker, numbered. The last step
+    /// before the store is written, so that the numbers go to disk with the
+    /// change. Nothing without a tracker.
+    pub(super) fn facts(&mut self, at: u64) -> Vec<Numbered> {
+        let Some(before) = self.tracks.take() else { return Vec::new() };
+        let after = self.places();
+        let mut found: Vec<(&Place, Fact)> = Vec::new();
+        for (member, now) in &after {
+            let seen = &now.seen;
+            let Some(was) = before.get(member).filter(|was| was.track == now.track) else {
+                found.push((now, Fact::Joined { seen: seen.clone(), from: before.get(member).map(|was| was.track.clone()) }));
+                continue;
+            };
+            let member = member.clone();
+            if was.seen.session != seen.session {
+                found.push((now, Fact::Restarted { member: member.clone(), old: was.seen.session.clone(), new: seen.session.clone() }));
+            }
+            if (&was.seen.profile, &was.seen.under) != (&seen.profile, &seen.under) {
+                found.push((now, Fact::Placed { member: member.clone(), profile: seen.profile.clone(), under: seen.under.clone() }));
+            }
+            if was.seen.state != seen.state {
+                found.push((now, Fact::State { member, to: seen.state.clone(), evidence: self.evidence_of(&seen.session) }));
+            }
+        }
+        // Who left comes last: a track that one member leaves while another joins does not end in between
+        for (member, was) in &before {
+            let leaving = match after.get(member) {
+                None => Leaving::Ended,
+                Some(now) if now.track != was.track => Leaving::Moved { to: now.track.clone() },
+                Some(_) => continue,
+            };
+            found.push((was, Fact::Left { member: member.clone(), leaving }));
+        }
+        let facts = found
+            .into_iter()
+            .filter_map(|(place, fact)| {
+                let Some(number) = self.next_fact(&place.track) else {
+                    eprintln!("harness: no record holds the track {}, a fact of it is lost", place.track);
+                    return None;
+                };
+                Some(Numbered { track: place.track.clone(), root: place.root.clone(), number, at, fact })
+            })
+            .collect();
+        self.tracks = Some(after);
+        facts
+    }
+
+    fn evidence_of(&self, session: &str) -> Option<Evidence> {
+        let numbers = self.sessions.get(session)?.numbers.as_ref()?;
+        Some(Evidence { source: numbers.source.name().into(), epoch: self.numbers.as_ref().and_then(|n| n.epoch.clone()), seq: numbers.entered })
+    }
+
+    /// Every record that holds this track: a restart and a resume leave two
+    fn holders(&mut self, track: &str) -> Vec<&mut Mark> {
+        let marks = self.sessions.values_mut().filter_map(|t| t.track.as_mut()).chain(self.ended.values_mut().filter_map(|e| e.track.as_mut()));
+        marks.filter(|m| m.track.as_deref() == Some(track)).collect()
+    }
+
+    fn next_fact(&mut self, track: &str) -> Option<u64> {
+        let mut holders = self.holders(track);
+        let next = holders.iter().map(|m| m.facts).max()? + 1;
+        holders.iter_mut().for_each(|m| m.facts = next);
+        Some(next)
+    }
+
+    /// The mark a launch takes over: of the session it replaces, or of the one
+    /// that ran the conversation it resumes. Two sessions of one conversation
+    /// at once are two members.
+    pub(super) fn mark_for(&self, replacing: Option<&str>, resume: Option<&str>) -> Option<Mark> {
+        if let Some(old) = replacing {
+            return self.sessions.get(old)?.track.clone();
+        }
+        let conversation = resume?;
+        let ran = |all: &[String]| all.iter().any(|c| c == conversation);
+        let listed = self.sessions.iter().filter(|(id, t)| !self.on(id, t) && ran(&t.conversations())).max_by_key(|(_, t)| t.launched).and_then(|(_, t)| t.track.as_ref());
+        let forgotten = || self.ended.values().filter(|e| ran(&e.conversations)).max_by_key(|e| e.at).and_then(|e| e.track.as_ref());
+        let mark = listed.or_else(forgotten)?;
+        let taken = self.sessions.iter().any(|(id, t)| self.on(id, t) && t.track.as_ref().is_some_and(|m| m.member == mark.member));
+        (!taken).then(|| mark.clone())
+    }
+
+    /// Each track that may be open, with the live members the store has in it.
+    fn sweeps(&mut self, places: &BTreeMap<String, Place>, now: u64) -> Vec<Sweep> {
+        let mut sweeps: BTreeMap<String, Sweep> = BTreeMap::new();
+        let ended = self.ended.values().filter(|e| e.at >= now.saturating_sub(SWEPT)).filter_map(|e| e.track.as_ref());
+        for mark in self.sessions.values().filter_map(|t| t.track.as_ref()).chain(ended) {
+            let Some(track) = &mark.track else { continue };
+            let sweep = sweeps.entry(track.clone()).or_insert_with(|| Sweep { track: track.clone(), root: mark.member.clone(), facts: 0, members: Vec::new(), unread: self.sessions_unread });
+            sweep.facts = sweep.facts.max(mark.facts);
+        }
+        for place in places.values() {
+            if let Some(sweep) = sweeps.get_mut(&place.track) {
+                sweep.members.push(place.seen.clone());
+            }
+        }
+        sweeps.into_values().collect()
+    }
+
+    /// The track a session is in now, or was the top of
+    fn track_of(&self, session: &str) -> Option<String> {
+        let leads = self.leads();
+        let (id, _) = self.sessions.get_key_value(session)?;
+        self.sessions.get(self.root_of(id, &leads))?.track.as_ref()?.track.clone()
+    }
+}
+
+impl Harness {
+    /// Starts the tracker, and waits for it at most `wait`: a slow journal
+    /// must not look like a service that did not start.
+    pub(super) fn start_tracking(self: &Arc<Self>, open: impl FnOnce() -> Tracker + Send + 'static, wait: Duration) {
+        let (started, ready) = std::sync::mpsc::channel::<()>();
+        let harness = self.clone();
+        std::thread::spawn(move || {
+            harness.track(open());
+            drop(started);
+        });
+        let _ = ready.recv_timeout(wait);
+    }
+
+    /// Starts to track. The store may change meanwhile: the pass of the last
+    /// update here finds what is different by then, not each step to it.
+    pub(super) fn track(&self, tracker: Tracker) {
+        let now = now_ms();
+        let (seen, sweeps) = self.update(|s| {
+            let seen = s.places();
+            let sweeps = s.sweeps(&seen, now);
+            (seen, sweeps)
+        });
+        let known = tracker.sweep(sweeps, now, SWEEPING);
+        if self.tracker.set(tracker).is_err() {
+            return;
+        }
+        self.update(|s| {
+            // A journal ahead of the store: an update that never reached the disk
+            for (track, facts) in known {
+                s.holders(&track).into_iter().for_each(|m| m.facts = m.facts.max(facts));
+            }
+            s.tracks = Some(seen);
+        });
+    }
+
+    /// The app's `track_history`: a page of a track's journal, by track or by session.
+    pub(super) fn track_history(&self, req: &Value) -> Result<Value, String> {
+        let tracker = self.tracker.get().ok_or("The session tracker is not running")?;
+        let track = match (req["track"].as_str(), req["session"].as_str()) {
+            (Some(track), _) => track.to_owned(),
+            (None, Some(session)) => lock(&self.store).track_of(session).ok_or("This session has no track")?,
+            _ => return Err("Name a track or a session".into()),
+        };
+        tracker.history(&track, req["after"].as_u64().unwrap_or(0), req["limit"].as_u64().map_or(usize::MAX, |n| n as usize))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tracker::State;
+
+    fn harness(dir: &Path) -> Harness {
+        let h = Harness::open(dir);
+        h.track(Tracker::open(dir));
+        h
+    }
+
+    fn row(state: &str, launched: u64) -> Tracked {
+        Tracked { profile: "claude".into(), state: state.into(), launched, ..Tracked::default() }
+    }
+
+    fn below(up: &str, launched: u64) -> Tracked {
+        Tracked { supervisor: Some(up.into()), ..row("working", launched) }
+    }
+
+    fn track_of(h: &Harness, session: &str) -> String {
+        lock(&h.store).track_of(session).unwrap()
+    }
+
+    fn state(h: &Harness, track: &str) -> State {
+        let state = h.tracker.get().unwrap().state(track);
+        assert_eq!((state.lost, h.tracker.get().unwrap().stats()["failed"].clone()), (0, json!(0)));
+        state
+    }
+
+    fn live(state: &State) -> Vec<&str> {
+        state.members.iter().filter(|(_, m)| m.left.is_none()).map(|(key, _)| key.as_str()).collect()
+    }
+
+    /// The kinds of a track's events, in order.
+    fn kinds(h: &Harness, track: &str) -> Vec<String> {
+        assert!(h.tracker.get().unwrap().drain(Duration::from_secs(30)));
+        let page = h.track_history(&json!({ "track": track })).unwrap();
+        page["events"].as_array().unwrap().iter().map(|e| e["what"]["kind"].as_str().unwrap().to_owned()).collect()
+    }
+
+    #[test]
+    fn a_session_at_the_top_has_a_track_and_those_below_are_its_members() {
+        let d = tempfile::tempdir().unwrap();
+        let h = harness(d.path());
+        h.update(|s| {
+            s.sessions.insert("lead".into(), row("working", 1));
+            s.sessions.insert("exec".into(), below("lead", 2));
+            s.sessions.insert("deep".into(), below("exec", 3));
+            s.sessions.insert("other".into(), row("working", 4));
+        });
+        let track = track_of(&h, "lead");
+        assert!(track.starts_with("trk-"));
+        assert_eq!((track_of(&h, "exec"), track_of(&h, "deep")), (track.clone(), track.clone()));
+        assert_ne!(track_of(&h, "other"), track);
+        let of = state(&h, &track);
+        assert_eq!((live(&of), of.members["deep"].under.as_deref(), of.root.as_str()), (vec!["deep", "exec", "lead"], Some("exec"), "lead"));
+        assert_eq!(state(&h, &track_of(&h, "other")).members.len(), 1);
+    }
+
+    #[test]
+    fn a_unit_run_is_the_track_of_its_lead_whoever_started_its_members() {
+        let d = tempfile::tempdir().unwrap();
+        let h = harness(d.path());
+        let seat = |seat: &str, up: Option<&str>, launched| Tracked { unit_run: Some("run".into()), unit_member: Some(seat.into()), supervisor: up.map(str::to_owned), ..row("working", launched) };
+        h.update(|s| {
+            s.sessions.insert("human".into(), row("idle", 1));
+            s.sessions.insert("lead".into(), seat("supervisor", None, 2));
+            s.sessions.insert("val".into(), seat("validator", None, 3));
+            s.sessions.insert("eng".into(), seat("engineer", Some("human"), 4));
+        });
+        let of = state(&h, &track_of(&h, "lead"));
+        assert_eq!((live(&of), of.members["val"].seat.as_deref()), (vec!["eng", "lead", "val"], Some("validator")));
+    }
+
+    #[test]
+    fn sessions_in_a_circle_do_not_hang_the_service() {
+        let d = tempfile::tempdir().unwrap();
+        let h = harness(d.path());
+        h.update(|s| {
+            s.sessions.insert("a".into(), below("b", 1));
+            s.sessions.insert("b".into(), below("a", 2));
+            s.sessions.insert("c".into(), below("c", 3));
+        });
+        assert_eq!(live(&state(&h, &track_of(&h, "c"))), ["c"]);
+    }
+
+    /// The updates of a restart: the new session is launched while the old one
+    /// is still there, then takes over. The real one is in
+    /// `harness::tests::a_restarted_executor_stays_in_the_track_of_its_lead`.
+    fn restart(h: &Harness, old: &str, new: &str, launched: u64) {
+        h.update(|s| s.restarting.insert(old.into()));
+        h.update(|s| s.set_state_as(old, ENDED, seq::Source::Exit));
+        h.update(|s| {
+            // As the launch leaves it: with no supervisor yet
+            let row = Tracked { track: s.mark_for(Some(old), None), ..row("starting", launched) };
+            s.sessions.insert(new.into(), row);
+        });
+        h.update(|s| {
+            s.restarting.remove(old);
+            let above = s.sessions[old].supervisor.clone();
+            s.sessions.get_mut(new).unwrap().supervisor = above;
+            s.sessions.values_mut().filter(|t| t.supervisor.as_deref() == Some(old)).for_each(|t| t.supervisor = Some(new.into()));
+        });
+        h.update(|s| {
+            s.remember_ended(old, now_ms());
+            s.sessions.remove(old);
+        });
+    }
+
+    #[test]
+    fn a_restart_keeps_the_track_and_its_members() {
+        let d = tempfile::tempdir().unwrap();
+        let h = harness(d.path());
+        h.update(|s| {
+            s.sessions.insert("lead".into(), row("working", 1));
+            s.sessions.insert("exec".into(), below("lead", 2));
+        });
+        let track = track_of(&h, "lead");
+        restart(&h, "lead", "lead2", 3);
+        restart(&h, "exec", "exec2", 4);
+        assert_eq!((track_of(&h, "lead2"), track_of(&h, "exec2")), (track.clone(), track.clone()));
+        let of = state(&h, &track);
+        assert_eq!((live(&of), of.members["lead"].restarts, of.members["lead"].session(), of.members["exec"].restarts), (vec!["exec", "lead"], 1, Some("lead2"), 1));
+        assert!(!kinds(&h, &track).iter().any(|k| k == "left" || k == "ended"), "{:?}", kinds(&h, &track));
+    }
+
+    #[test]
+    fn a_restart_that_fails_is_the_end_of_the_member() {
+        let d = tempfile::tempdir().unwrap();
+        let h = harness(d.path());
+        h.update(|s| s.sessions.insert("lead".into(), row("idle", 1)));
+        h.update(|s| s.restarting.insert("lead".into()));
+        h.update(|s| s.set_state_as("lead", ENDED, seq::Source::Exit));
+        let track = track_of(&h, "lead");
+        assert_eq!(state(&h, &track).ended, None);
+        h.update(|s| s.restarting.remove("lead"));
+        assert!(state(&h, &track).ended.is_some());
+    }
+
+    #[test]
+    fn a_resume_from_history_opens_the_track_again_and_a_second_one_gets_its_own() {
+        let d = tempfile::tempdir().unwrap();
+        let h = harness(d.path());
+        h.update(|s| s.sessions.insert("a".into(), Tracked { agent_session: Some("conv".into()), ..row("idle", 1) }));
+        let track = track_of(&h, "a");
+        h.update(|s| {
+            s.remember_ended("a", now_ms());
+            s.sessions.remove("a");
+        });
+        assert!(state(&h, &track).ended.is_some());
+        let resume = |id: &str, launched| {
+            h.update(|s| {
+                let track = s.mark_for(None, Some("conv"));
+                s.sessions.insert(id.into(), Tracked { agent_session: Some("conv".into()), track, ..row("starting", launched) });
+            })
+        };
+        resume("b", 2);
+        resume("c", 3);
+        assert_eq!(track_of(&h, "b"), track);
+        assert_ne!(track_of(&h, "c"), track);
+        let of = state(&h, &track);
+        assert_eq!((of.ended, of.members["a"].sessions.as_slice()), (None, ["a".to_string(), "b".to_string()].as_slice()));
+        // Ended, and still in the list of sessions when it is resumed
+        h.update(|s| s.set_state_as("b", ENDED, seq::Source::Exit));
+        resume("d", 4);
+        assert_eq!(track_of(&h, "d"), track);
+    }
+
+    #[test]
+    fn an_executor_whose_lead_is_forgotten_goes_on_in_a_track_of_its_own() {
+        let d = tempfile::tempdir().unwrap();
+        let h = harness(d.path());
+        h.update(|s| {
+            s.sessions.insert("lead".into(), row(ENDED, 1));
+            s.sessions.insert("exec".into(), below("lead", 2));
+        });
+        let old = track_of(&h, "exec");
+        h.update(|s| {
+            s.remember_ended("lead", now_ms());
+            s.sessions.remove("lead");
+        });
+        let new = track_of(&h, "exec");
+        assert_ne!(new, old);
+        assert!(state(&h, &old).ended.is_some());
+        assert_eq!(live(&state(&h, &new)), ["exec"]);
+        let page = h.track_history(&json!({ "session": "exec" })).unwrap();
+        assert_eq!((page["events"][1]["what"]["kind"].clone(), page["events"][1]["what"]["from"].clone()), (json!("joined"), json!(old)));
+    }
+
+    /// Many threads change the store: each track has every change once, in
+    /// the store's order, and ends where the store does.
+    #[test]
+    fn changes_from_many_threads_are_recorded_in_the_stores_order() {
+        let d = tempfile::tempdir().unwrap();
+        let h = harness(d.path());
+        h.update(|s| {
+            s.sessions.insert("lead".into(), row("idle", 1));
+            (0..4).for_each(|n| drop(s.sessions.insert(format!("e{n}"), below("lead", 2))));
+        });
+        std::thread::scope(|threads| {
+            for n in 0..4 {
+                let h = &h;
+                threads.spawn(move || {
+                    for turn in 0..50 {
+                        let to = if turn % 2 == 0 { "idle" } else { "working" };
+                        h.update(|s| s.set_state_as(&format!("e{n}"), to, seq::Source::Agent));
+                    }
+                });
+            }
+        });
+        let track = track_of(&h, "lead");
+        let of = state(&h, &track);
+        assert_eq!(of.facts, 5 + 4 * 50);
+        assert!((0..4).all(|n| of.members[&format!("e{n}")].entered["idle"] == 25));
+        let (mut after, mut last) = (0, 0);
+        loop {
+            let page = h.track_history(&json!({ "track": track, "after": after })).unwrap();
+            for e in page["events"].as_array().unwrap() {
+                // The evidence of one counter, so its order is the store's
+                if let Some(seq) = e["what"]["evidence"]["seq"].as_u64() {
+                    assert!(seq > last, "{seq} after {last}");
+                    last = seq;
+                }
+            }
+            let Some(next) = page["next"].as_u64() else { break };
+            after = next;
+        }
+        assert!(last > 0);
+    }
+
+    #[test]
+    fn a_restart_of_the_service_goes_on_in_the_same_track() {
+        let d = tempfile::tempdir().unwrap();
+        let h = harness(d.path());
+        h.update(|s| {
+            s.sessions.insert("lead".into(), row("working", 1));
+            s.sessions.insert("exec".into(), below("lead", 2));
+        });
+        let track = track_of(&h, "lead");
+        let before = kinds(&h, &track);
+        drop(h);
+        // Nothing changed: nothing is recorded
+        let h = harness(d.path());
+        assert_eq!((track_of(&h, "lead"), kinds(&h, &track)), (track.clone(), before.clone()));
+        drop(h);
+        // Changes no tracker saw, as of a build without one
+        let h = Harness::open(d.path());
+        h.update(|s| {
+            s.set_state_as("lead", "idle", seq::Source::Agent);
+            s.remember_ended("exec", now_ms());
+            s.sessions.remove("exec");
+        });
+        drop(h);
+        let h = harness(d.path());
+        assert_eq!(kinds(&h, &track)[before.len()..], ["state", "left"]);
+        h.update(|s| s.set_state_as("lead", "working", seq::Source::Agent));
+        assert_eq!(state(&h, &track).members["lead"].state, "working");
+    }
+
+    /// The service died after the journal had a fact and before the state file had it.
+    #[test]
+    fn a_state_file_behind_the_journal_counts_on_from_the_journal() {
+        let d = tempfile::tempdir().unwrap();
+        let h = harness(d.path());
+        h.update(|s| s.sessions.insert("lead".into(), row("working", 1)));
+        let file = d.path().join(STATE_FILE);
+        let older = std::fs::read(&file).unwrap();
+        for to in ["idle", "working", "idle"] {
+            h.update(|s| s.set_state_as("lead", to, seq::Source::Agent));
+        }
+        let track = track_of(&h, "lead");
+        let facts = state(&h, &track).facts;
+        drop(h);
+        std::fs::write(&file, older).unwrap();
+        let h = harness(d.path());
+        h.update(|s| s.set_state_as("lead", "idle", seq::Source::Agent));
+        let of = state(&h, &track);
+        assert_eq!((of.facts, of.members["lead"].state.as_str()), (facts + 1, "idle"));
+    }
+
+    #[test]
+    fn a_slow_journal_does_not_hold_the_service_up() {
+        let d = tempfile::tempdir().unwrap();
+        let h = Arc::new(Harness::open(d.path()));
+        h.update(|s| s.sessions.insert("lead".into(), row("working", 1)));
+        let (go, held) = std::sync::mpsc::channel::<()>();
+        let dir = d.path().to_path_buf();
+        let slow = move || {
+            held.recv().unwrap();
+            Tracker::open(&dir)
+        };
+        h.start_tracking(slow, Duration::from_millis(1));
+        assert!(h.tracker.get().is_none());
+        h.update(|s| {
+            s.set_state_as("lead", "idle", seq::Source::Agent);
+            s.sessions.insert("exec".into(), below("lead", 2));
+        });
+        go.send(()).unwrap();
+        let until = Instant::now() + Duration::from_secs(30);
+        while lock(&h.store).tracks.is_none() {
+            assert!(Instant::now() < until, "the tracker did not start");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let of = state(&h, &track_of(&h, "lead"));
+        assert_eq!((live(&of), of.members["lead"].state.as_str()), (vec!["exec", "lead"], "idle"));
+    }
+
+    #[test]
+    fn a_journal_that_was_away_shows_the_gap() {
+        let d = tempfile::tempdir().unwrap();
+        let h = harness(d.path());
+        h.update(|s| s.sessions.insert("lead".into(), row("working", 1)));
+        let track = track_of(&h, "lead");
+        assert!(h.tracker.get().unwrap().drain(Duration::from_secs(30)));
+        drop(h);
+        let (journal, away) = (d.path().join("tracker"), d.path().join("away"));
+        // The tracker's thread closes the file after the drop, and Windows moves no folder with an open file
+        let until = Instant::now() + Duration::from_secs(30);
+        while let Err(e) = std::fs::rename(&journal, &away) {
+            assert!(Instant::now() < until, "the journal stayed open: {e}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // A file where the folder should be
+        std::fs::write(&journal, "").unwrap();
+        let h = harness(d.path());
+        h.update(|s| s.set_state_as("lead", "idle", seq::Source::Agent));
+        assert_eq!(h.tracker.get().unwrap().stats()["open"], 0);
+        assert!(h.track_history(&json!({ "track": track })).is_err());
+        drop(h);
+        std::fs::remove_file(&journal).unwrap();
+        std::fs::rename(&away, &journal).unwrap();
+        let h = harness(d.path());
+        assert_eq!(kinds(&h, &track), ["opened", "joined", "gap", "state"]);
+    }
+
+    #[test]
+    fn a_session_the_service_could_not_read_is_not_recorded_as_gone() {
+        let d = tempfile::tempdir().unwrap();
+        let h = harness(d.path());
+        h.update(|s| {
+            s.sessions.insert("lead".into(), row("working", 1));
+            s.sessions.insert("exec".into(), below("lead", 2));
+        });
+        let track = track_of(&h, "lead");
+        assert!(h.tracker.get().unwrap().drain(Duration::from_secs(30)));
+        drop(h);
+        let file = d.path().join(STATE_FILE);
+        let mut value: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        value["sessions"]["exec"] = json!("damaged");
+        std::fs::write(&file, value.to_string()).unwrap();
+        let h = harness(d.path());
+        assert_eq!(kinds(&h, &track).last().unwrap(), "unread");
+        assert_eq!(live(&state(&h, &track)), ["exec", "lead"]);
+    }
+
+    #[test]
+    fn a_mark_goes_through_the_state_file_and_a_bad_one_costs_no_session() {
+        let mark = Mark { member: "m".into(), track: Some("trk-1".into()), facts: 7 };
+        let mut store = Store::default();
+        store.sessions.insert("a".into(), Tracked { track: Some(mark.clone()), ..row("idle", 1) });
+        store.sessions.insert("b".into(), row("idle", 1));
+        store.ended.insert("c".into(), Ended { track: Some(mark.clone()), at: 1, ..Ended::default() });
+        let written = saved(&store).unwrap();
+        let (back, lost) = read_store(&written).unwrap();
+        assert!(lost.is_empty(), "{lost:?}");
+        assert_eq!((&back.sessions["a"].track, &back.sessions["b"].track, &back.ended["c"].track), (&Some(mark.clone()), &None, &Some(mark)));
+        let mut value: Value = serde_json::from_slice(&written).unwrap();
+        value["sessions"]["a"]["track"] = json!({"member": 5});
+        let (back, lost) = read_store(value.to_string().as_bytes()).unwrap();
+        assert!(lost.is_empty() && back.sessions["a"].track.is_none(), "{lost:?}");
+    }
+
+    /// What a journal must never hold, put where a store has it.
+    #[test]
+    fn no_text_of_a_session_reaches_the_journal() {
+        let d = tempfile::tempdir().unwrap();
+        let h = harness(d.path());
+        h.update(|s| {
+            let marked = Attention { kind: "permission".into(), text: "SECRET-ask".into(), unsaved: true, ..Attention::default() };
+            let row = Tracked { name: "SECRET-name".into(), status: "SECRET-status".into(), role: "SECRET-role".into(), cwd: "/SECRET-cwd".into(), attention: Some(marked), ..row("waiting", 1) };
+            s.sessions.insert("lead".into(), row);
+        });
+        h.update(|s| s.set_state_as("lead", "idle", seq::Source::Agent));
+        assert_eq!(state(&h, &track_of(&h, "lead")).facts, 2);
+        drop(h);
+        for file in std::fs::read_dir(d.path().join("tracker")).unwrap().flatten() {
+            let bytes = std::fs::read(file.path()).unwrap();
+            assert!(!bytes.windows(6).any(|w| w == b"SECRET"), "{:?}", file.path());
+        }
+    }
+
+    #[test]
+    fn the_counters_are_in_stats() {
+        let d = tempfile::tempdir().unwrap();
+        let h = harness(d.path());
+        h.update(|s| s.sessions.insert("lead".into(), row("idle", 1)));
+        assert!(h.tracker.get().unwrap().drain(Duration::from_secs(30)));
+        let stats = h.control(&json!({"op": "stats"})).unwrap()["stats"].clone();
+        assert!(crate::harness_perf::fixed_numbers_only(&stats), "{stats}");
+        assert!(stats["tracker"]["appends"].as_u64().unwrap() >= 1);
+        assert!(h.control(&json!({"op": "track_history", "session": "nobody"})).is_err());
+    }
+}

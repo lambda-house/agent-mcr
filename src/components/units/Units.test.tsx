@@ -245,6 +245,21 @@ it('reads the words of the file and the line of an error', () => {
   expect(faultLine('spec.relations: nobody reviews engineer')).toBeNull();
 });
 
+// MCR-745: an update ships new words, and a preset saved before it keeps its own until both steps are taken
+it('keeps a saved preset over the shipped text until it is reset and saved', async () => {
+  const save = vi.fn().mockResolvedValue('second');
+  await act(async () => root.render(<Units shipped={shipped} codec={fixtureCodec([])} onImport={onImport} onExport={onExport}
+    preset={{ yaml: exported, revision: 'first' }} onSave={save}/>));
+  await click('YAML');
+  expect(editor().value).toBe(exported);
+  await click('Reset to shipped');
+  expect(editor().value).toBe(shipped);
+  expect(save).not.toHaveBeenCalled();
+  expect(q('[data-launch-hint]').textContent).toContain('saved revision first, not these unsaved edits');
+  await click('Save preset');
+  expect(save).toHaveBeenCalledWith(shipped, 'first');
+});
+
 it('names the saved revision Live starts, and says that unsaved edits are not started', async () => {
   const save = vi.fn().mockRejectedValueOnce('stale revision').mockResolvedValueOnce('second');
   onImport.mockResolvedValue(shipped);

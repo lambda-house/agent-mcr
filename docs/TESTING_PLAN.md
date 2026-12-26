@@ -156,6 +156,7 @@ Run after other nondisruptive cases. Record active, cold and ended session IDs, 
 | E13 | In an isolated older store inventory legacy grants and unknown parent records. Exercise withdrawal, Past resume, a forgotten parent and a fork (MCR-585). | Confirmation describes affected grants. Withdrawal survives restart and resume. Forks keep independent grants. Future launches ask when required. |
 | E14 | Compare full and compact inventories in at least three alternating fresh hosted Claude pairs using in-memory trial roles (MCR-609). Fix model, effort, version, checkout and task, such as reading VERSION once. | Record first and peak input medians, difference and failures. Check identical task results, required tools, hooks, reports, grants and server readiness. Mixed-agent leads retain defaults. Report standalone measurements separately. |
 | E15 | Open a long session menu including withdrawal at the narrow left edge, then at the wide right edge (MCR-629). | Every action stays visible, anchored to the trigger and keyboard reachable. |
+| E16 | With a lead and an executor running, restart the lead, end the executor, then restart the service. Read `stats` before and after (MCR-723). | Sessions, Reports and needs behave as before. `tracker.open` is 1, `failed` and `dropped` stay 0, `appends` grows, and `tracker/journal.sqlite` is in the config directory. |
 
 ## F · Feature and environment coverage
 
