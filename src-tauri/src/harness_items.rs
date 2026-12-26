@@ -286,15 +286,21 @@ impl Store {
         }
         for (part, change) in std::mem::take(&mut self.remarks) {
             let author = self.author(&part);
-            let Change::NeedOutdated { need, .. } = &change else { continue };
-            if let Some(track) = homes.get(&need_key(&author, need)) {
-                pass.tell(track, &author, change);
+            let track = match &change {
+                Change::NeedOutdated { need, .. } => homes.get(&need_key(&author, need)).cloned(),
+                _ => Some(self.track_for(&part, &author, places)),
+            };
+            if let Some(track) = track {
+                pass.tell(&track, &author, change);
             }
         }
         for (member, from) in moved {
             if let Some(m) = pass.mirrors.get_mut(*from) {
                 m.items.part(member);
             }
+        }
+        for (track, author, change) in self.flag_changes(&pass.mirrors, places, at) {
+            pass.tell(&track, &author, change);
         }
         homes.retain(|key, _| present.contains(key));
         for (track, author, change) in self.gone(&pass.mirrors, &present, at) {
@@ -381,6 +387,23 @@ impl Store {
         for (_, t) in self.sessions.iter_mut().filter(|(id, _)| closed.contains(*id)) {
             t.attention.take_if(|a| a.report.is_some());
         }
+    }
+
+    /// The watchdog's flags as the sessions have them, against the tracks'.
+    fn flag_changes(&self, mirrors: &BTreeMap<String, Mirror>, places: &BTreeMap<String, Place>, at: u64) -> Vec<(String, String, Change)> {
+        let flags = |place: &Place| self.sessions.get(place.session()).map_or(&[][..], |t| &t.flags);
+        let mut changes = Vec::new();
+        for (track, mirror) in mirrors {
+            for f in &mirror.items.flags {
+                let stands = places.get(&f.author).filter(|p| p.track == *track).is_some_and(|p| flags(p).iter().any(|own| (own.rule, own.since) == (f.rule, f.since)));
+                if !stands {
+                    changes.push((track.clone(), f.author.clone(), Change::FlagEnded { rule: f.rule, since: f.since, at }));
+                }
+            }
+        }
+        let raised = places.iter().flat_map(|(member, p)| flags(p).iter().map(move |f| (p.track.clone(), member.clone(), Change::Flagged { rule: f.rule, since: f.since, at: f.at })));
+        changes.extend(raised);
+        changes
     }
 
     /// What the tracks have open and the store has no more.

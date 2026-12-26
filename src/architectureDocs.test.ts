@@ -46,6 +46,7 @@ const LIMITS: Record<string, number> = {
   'tracker.md': 5_632,
   'typing-holds.md': 8_192,
   'units.md': 2_560,
+  'watchdog.md': 2_816,
   'work.md': 8_448,
 };
 

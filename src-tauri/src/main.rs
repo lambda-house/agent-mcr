@@ -1497,6 +1497,7 @@ fn main() {
             harness_commands::harness_codex_hooks,
             harness_commands::harness_program_query,
             harness_commands::harness_turn_wait,
+            harness_commands::harness_silent,
             harness_commands::memory_status,
             harness_commands::memory_connect,
             harness_commands::memory_disconnect,

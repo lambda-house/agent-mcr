@@ -3,6 +3,7 @@
 //! (MCR-725), each opened and closed by events of its own. Pure, as `track.rs` is. The store decides what happens to an item, under its lock
 //! and with all it sees; the track records that, and says nothing twice.
 use super::track::{State, Turn, What};
+use super::watchdog::Rule;
 use crate::cockpit::{Closed, Need, CLOSED_KEPT_MS};
 use crate::harness::{Message, Report, Task, Wait};
 use serde::{Deserialize, Serialize};
@@ -64,6 +65,15 @@ pub struct Given {
     pub task: Task,
 }
 
+/// The watchdog's flag on a member, while it stands.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Raised {
+    pub author: String,
+    pub rule: Rule,
+    /// When what it is about began
+    pub since: u64,
+}
+
 /// Each list oldest first; messages and tasks by their id.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -74,6 +84,7 @@ pub struct Items {
     /// Only the open ones, as with `tasks`: the journal has the others
     pub messages: BTreeMap<String, Posted>,
     pub tasks: BTreeMap<String, Given>,
+    pub flags: Vec<Raised>,
 }
 
 /// What the store did to an item. The times are the store's, so that the items
@@ -107,6 +118,11 @@ pub enum Change {
     /// It was not typed
     TaskRequeued { task: String },
     TaskEnded { task: String, at: u64, state: String, result: Option<String> },
+    /// The watchdog's (MCR-726)
+    Flagged { rule: Rule, since: u64, at: u64 },
+    FlagEnded { rule: Rule, since: u64, at: u64 },
+    /// It told a session, by this message, or the operator
+    Judged { rule: Rule, at: u64, to: Option<String>, message: Option<String> },
 }
 
 impl Items {
@@ -130,8 +146,12 @@ impl Items {
         self.tasks.get(id).map(|t| &t.task)
     }
 
-    /// Something here is not finished: the track cannot end. A message or a
-    /// task keeps none: with every member gone nobody will take it.
+    fn flagged(&self, author: &str, rule: Rule, since: u64) -> bool {
+        self.flags.iter().any(|f| f.author == author && f.rule == rule && f.since == since)
+    }
+
+    /// Something here is not finished: the track cannot end. A message, a task
+    /// or a flag keeps none: with every member gone nobody will take it.
     pub fn owes(&self) -> bool {
         self.reports.iter().any(|r| r.report.asks()) || self.needs.iter().any(|n| n.need.open()) || self.waits.iter().any(Waiting::open)
     }
@@ -165,6 +185,10 @@ impl Items {
             Change::TaskStarted { task, at } => self.task(task).is_some_and(|t| t.state != "working" || t.started != *at),
             Change::TaskRequeued { task } => self.task(task).is_some_and(|t| t.state != "queued"),
             Change::TaskEnded { task, .. } => self.task(task).is_some(),
+            Change::Flagged { rule, since, .. } => !self.flagged(author, *rule, *since),
+            Change::FlagEnded { rule, since, .. } => self.flagged(author, *rule, *since),
+            // The store says it in the write that sends it, so once
+            Change::Judged { .. } => true,
         }
     }
 
@@ -253,6 +277,9 @@ impl Items {
             Change::TaskStarted { task, at } => self.on_task(task, |t| (t.state, t.started) = ("working".into(), *at)),
             Change::TaskRequeued { task } => self.on_task(task, |t| (t.state, t.started) = ("queued".into(), 0)),
             Change::TaskEnded { task, .. } => drop(self.tasks.remove(task)),
+            Change::Flagged { rule, since, .. } => self.flags.push(Raised { author, rule: *rule, since: *since }),
+            Change::FlagEnded { rule, since, .. } => self.flags.retain(|f| !(f.author == author && f.rule == *rule && f.since == *since)),
+            Change::Judged { .. } => {}
         }
     }
 
@@ -282,6 +309,7 @@ impl Items {
         self.waits.retain(|w| w.author != author || !w.open());
         self.messages.retain(|_, m| m.author != author);
         self.tasks.retain(|_, t| t.author != author);
+        self.flags.retain(|f| f.author != author);
     }
 }
 
@@ -471,6 +499,23 @@ mod tests {
         }
         assert_eq!(run.kinds()[14..], ["messageRead", "messageAnswered", "taskEnded", "same", "same"]);
         assert_eq!(run.state.items, Items::default());
+    }
+
+    #[tokio::test]
+    async fn a_flag_is_raised_once_and_ends_once_and_what_was_sent_is_in_the_journal() {
+        let raised = |since| item(Change::Flagged { rule: Rule::Silent, since, at: 50 });
+        let over = |since| item(Change::FlagEnded { rule: Rule::Silent, since, at: 60 });
+        let told = item(Change::Judged { rule: Rule::Silent, at: 50, to: Some("up".into()), message: Some("m1".into()) });
+        let mut run = Run::with([raised(7), told, raised(7)]).await;
+        assert_eq!(run.kinds()[run.kinds().len() - 3..], ["flagged", "judged", "same"]);
+        assert_eq!(run.state.items.flags, [Raised { author: "m1".into(), rule: Rule::Silent, since: 7 }]);
+        // It keeps no track open
+        assert!(!run.state.items.owes());
+        for f in [over(8), over(7), over(7)] {
+            run.then(f).await;
+        }
+        assert_eq!(run.state.items.flags, []);
+        assert_eq!(run.kinds().iter().filter(|k| *k == "flagEnded").count(), 1);
     }
 
     /// The store never drops one of these (D20), and nor does its track.

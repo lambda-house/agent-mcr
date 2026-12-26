@@ -3,7 +3,7 @@
 use super::SERIAL;
 use crate::harness::{Harness, Process, Store, ENDED};
 use crate::runner::{lock, now_ms};
-use serde_json::{json, Value};
+use serde_json::Value;
 
 impl Store {
     fn finished_unit(&self, id: &str) -> Option<(&str, &str, &str)> {
@@ -211,7 +211,7 @@ impl Harness {
                         continue;
                     }
                 }
-                if self.runner(json!({"op":"signal","id":id,"signal":"HUP"})).is_err() {
+                if self.hang_up(&id).is_err() {
                     continue;
                 }
             }
@@ -253,6 +253,7 @@ impl Harness {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use crate::harness::{Message, Tracked, Wait};
 
     fn process(pid: i32, parent: i32, command: &str) -> Process {

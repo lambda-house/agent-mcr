@@ -47,6 +47,12 @@ pub(super) struct Place {
     seen: Seen,
 }
 
+impl Place {
+    pub fn session(&self) -> &str {
+        &self.seen.session
+    }
+}
+
 impl Store {
     fn on(&self, id: &str, t: &Tracked) -> bool {
         t.state != ENDED || self.restarting.contains(id)

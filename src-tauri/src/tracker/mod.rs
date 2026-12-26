@@ -1,10 +1,11 @@
 //! The session tracker (D20, MCR-721): one event-sourced journal per top-level
 //! session, kept by the harness service only. `track.rs` decides and is pure,
-//! `host.rs` runs the engine, and `harness_tracks.rs` finds the facts in the
+//! `watchdog.rs` judges and is pure too, `host.rs` runs the engine, and `harness_tracks.rs` finds the facts in the
 //! store. See `docs/architecture/tracker.md`.
 mod host;
 mod items;
 mod track;
+pub mod watchdog;
 
 pub use host::{Sweep, Tracker};
 pub use items::{Change, End, Items, REPLACED};

@@ -213,6 +213,15 @@ it('says that a shell keeps a handed-off unit member open, and not which (MCR-66
   expect(mark()).toBe('');
 });
 
+it('shows what the watchdog found, and nothing of it once the session ended (MCR-726)', async () => {
+  const stuck = hosted({ flags: ['May be stuck', 'It waits'] });
+  const lines = () => [...host.querySelectorAll('.hs-needs')].map(e => e.textContent);
+  await act(async () => root.render(<HostedRow hosted={stuck} label="build"/>));
+  expect(lines()).toEqual(['May be stuck', 'It waits']);
+  await act(async () => root.render(<HostedRow hosted={{ ...stuck, exit: { code: 0, at: now } as Hosted['exit'] }} label="build"/>));
+  expect(lines()).toEqual([]);
+});
+
 it('shows that an executor can be ended beside its other marks, as no need of the person (MCR-702)', async () => {
   const idle = hosted({ canBeEnded: true, openTasks: 0 });
   idle.harness = { ...idle.harness!, state: 'idle', attention: { kind: 'notification', report: 'done', text: 'Built', since: now } } as Hosted['harness'];

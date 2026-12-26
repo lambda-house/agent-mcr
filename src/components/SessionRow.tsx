@@ -89,6 +89,7 @@ export function HostedRow({ hosted: h, label, tooltip = label, session, detail =
       {detail && <small>{detail}</small>}
       {needsYou(h) && <small className="hs-needs">{h.harness?.attention?.text}</small>}
       {h.harness?.attention?.waitingWork && <small className="hs-needs">{h.harness.attention.waitingWork}</small>}
+      {!h.exit && (h.flags ?? []).map(f => <small key={f} className="hs-needs">{f}</small>)}
       {!h.exit && (h.waits ?? []).map(w => <small key={w.id} className={`hs-wait${w.overdue ? ' overdue' : ''}`}
         title={`Registered by the session ${formatAge(w.since)}: ${w.kind}${w.ref ? ` · ${w.ref}` : ''}\n${w.overdue ? `Expected to be over ${formatAge(w.expectBy)}${w.escalated ? `; ${w.escalated === 'operator' ? 'you were' : 'its supervisor was'} told` : ''}` : `Expected to be over ${formatUntil(w.expectBy)}`}`}>
         <Hourglass size={10}/> waits for {w.on}{w.overdue ? ' · late' : ''}</small>)}

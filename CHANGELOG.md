@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Agent MCR now tells you when a session looks stuck: it has worked for 30 minutes without a sign, it is idle with a task that is not finished, or a message can't reach it. The session's row says which, it counts in the "N need you" list, and its supervisor or whoever gave the task gets one message. An agent that waits for a session is told when that session ends without having been asked to. Nothing is stopped, restarted, answered or typed in the session itself. The 30 minutes can be changed in Settings (MCR-726).
 - Disconnecting from memory, switching it off and connecting again no longer hang while the system's secret store is busy, for example while macOS asks about the Keychain. A disconnect ends the sign-in at once and answers within ten seconds; the tokens are removed when the store answers, and Settings then says if anything stayed behind. Until then a new Connect is refused and says why (MCR-439). A Connect now also stops, with the reason, when the store can't remove the description an earlier sign-in left there (MCR-768).
 
 ## Agent MCR 202612.26.1 (2026-12-26)

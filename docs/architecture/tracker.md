@@ -5,7 +5,7 @@ The session tracker (D20, MCR-721). Code: `tracker/` (`track.rs` the aggregate, 
 ## What it does
 
 - Each session with none above it has a *track*: an event-sourced entity whose journal records the lifecycle of that session and of all below it. Executors and unit members are members of their root's track.
-- It records joins, ends, restarts, states with their source, who is above whom, reports, waits, needs, messages and tasks. Nothing decides by a track yet, and nothing shows one.
+- It records joins, ends, restarts, states with their source, who is above whom, reports, waits, needs, messages, tasks and [flags](watchdog.md). Nothing decides by a track or shows one.
 - **Names.** *Track* in code, ids `trk-…`. *Cockpit tracks* are something else. On screen: *Timeline*.
 - The journal is `tracker/journal.sqlite` in the config directory. The harness service alone opens it: the engine allows one process a file.
 - The app reads it with the op `track_history`.

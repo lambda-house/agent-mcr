@@ -532,6 +532,7 @@ impl Aggregate for Track {
 #[cfg(test)]
 pub(super) mod tests {
     use super::super::items::End;
+    use super::super::watchdog::Rule;
     use super::*;
     use crate::cockpit::{Closed, Need};
     use crate::harness::{Report, Wait};
@@ -741,7 +742,7 @@ pub(super) mod tests {
 
     fn any_change(seed: &mut u64, at: u64) -> Change {
         let number = |seed: &mut u64| random(seed) % 90;
-        match random(seed) % 9 {
+        match random(seed) % 11 {
             0 => {
                 let kind = ["needs_human", "done", "status", "plan"][(random(seed) % 4) as usize];
                 let closed = (random(seed) % 3 == 0).then(|| End { at, outcome: "seen".into() });
@@ -754,6 +755,8 @@ pub(super) mod tests {
             5 => Change::NeedOutdated { need: "n1".into(), asked: at.saturating_sub(random(seed) % 60), at },
             6 => Change::WaitRegistered { wait: Box::new(Wait { id: format!("w{}", number(seed)), created: at, ..Wait::default() }) },
             7 => Change::WaitCleared { wait: format!("w{}", number(seed)), at, outcome: "over".into(), by: String::new() },
+            8 => Change::Flagged { rule: Rule::Held, since: random(seed) % 3, at },
+            9 => Change::FlagEnded { rule: Rule::Held, since: random(seed) % 3, at },
             _ => Change::WaitLate { wait: format!("w{}", number(seed)), level: 1, at, marked: false },
         }
     }
