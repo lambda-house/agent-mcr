@@ -4396,7 +4396,11 @@ impl Store {
     /// The claimed work is not typed, or not known to be: the claim ends.
     fn end_attempt(&mut self, session: &str) {
         let claimed = self.sessions.get_mut(session).is_some_and(|t| {
-            t.attempt = None;
+            // Its Enter took the mark of the other turn, which may have ended
+            // while the service was away: the screen says so (`turn_unended`)
+            if t.attempt.take().is_some_and(|a| a.unsure) && t.claimed == Some(Claimed::Turn) {
+                t.turn_heard = true;
+            }
             t.claimed.is_some()
         });
         if claimed {
@@ -23201,13 +23205,14 @@ mod tests {
         }
     }
 
-    /// D20: another turn runs when the text or its Enter is lost, and with
-    /// `restart` the service stops there too. That turn's end, or its last
-    /// message, never becomes the task's: nobody knows whether it was typed.
+    /// D20: another turn runs when the Enter is lost, or with `restart` when
+    /// the service stops at the text or at the Enter. That turn's end, or its
+    /// last message, never becomes the task's: only a turn of its own does.
     #[test]
     fn a_task_with_no_known_end_never_takes_another_turns_answer() {
-        for (restart, entering, ends) in [(false, true, true), (false, true, false), (true, false, true), (true, true, true), (true, true, false)] {
-            let what = format!("restart {restart}, entering {entering}, ends {ends}");
+        let cases = [(false, true), (true, false), (true, true)].into_iter().flat_map(|at| [(at, true, true), (at, true, false), (at, false, false)]);
+        for ((restart, entering), ends, own) in cases {
+            let what = format!("restart {restart}, entering {entering}, ends {ends}, own turn {own}");
             let (dir, mut h) = typing("lost-behind");
             h.update(|s| s.add_task_for_test("a", "do it"));
             // The state file as the service left it when it stopped there
@@ -23242,9 +23247,18 @@ mod tests {
                 assert!(t.draft && t.unsent.is_some_and(|u| u.unsure) && t.attempt.is_some(), "{what}: the hold stays");
             }
             assert_eq!(the_task(&h).state, "working", "{what}");
+            if own {
+                h.update(|s| apply_hook(s, "a", "UserPromptSubmit", &json!({"session_id": "conv", "prompt": "do it"})));
+                h.update(|s| apply_hook(s, "a", "Stop", &json!({"session_id": "conv", "last_assistant_message": "done"})));
+                assert_eq!((the_task(&h).state.as_str(), the_task(&h).result.as_deref()), ("completed", Some("done")), "{what}");
+                let _ = std::fs::remove_dir_all(&dir);
+                continue;
+            }
             half_a_minute_later(&h);
             assert_eq!((the_task(&h).state.as_str(), the_task(&h).result.as_deref()), ("failed", Some(NOT_KNOWN)), "{what}");
             let t = tracked_a(&h);
+            // No end of the other turn was heard: the screen may still tell of it
+            assert_eq!(turn_unended(&t), !ends, "{what}");
             assert_eq!((t.state.as_str(), t.attempt, t.behind_turn, t.claimed, t.draft), (if ends { "idle" } else { "working" }, None, None, None, true), "{what}");
             let _ = std::fs::remove_dir_all(&dir);
         }
