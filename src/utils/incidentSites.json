@@ -39,6 +39,7 @@
   "settings.plugins.invalid",
   "settings.plugins.unread",
   "settings.preset.failed",
+  "settings.roots.failed",
   "settings.runner.failed",
   "slack.open.failed",
   "slack.scopes.missing",

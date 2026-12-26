@@ -684,7 +684,26 @@ export interface Cockpit {
   /** One up per accepted change: unchanged means nothing was published since */
   version: number; updated: number;
   tracks: CockpitTrack[]; actions: CockpitAction[]; sessions: Record<string, CockpitSession>;
+  /** The one offer to add an auto-mode root (MCR-703): the session that raised it, and no words of anyone's */
+  rootOffer?: RootOffer | null;
 }
+export interface RootOffer { session: string; at: number }
+
+export interface AutoRoot {
+  /** As the file has it: what a removal names */
+  entry: string;
+  /** For the page: what cannot be seen is written out */
+  shown: string;
+  state: 'used' | 'missing' | 'notAFolder' | 'ignored' | 'unresolved'; why: string | null;
+}
+export interface AutoRoots {
+  canAdd: boolean; file: string; roots: AutoRoot[]; allowedMcpServers: string[];
+  /** The file is refused as it is: nothing is listed, and a launch refuses it too */
+  error?: string;
+  outside: { changed?: boolean; first?: boolean; unknown?: string };
+}
+/** `notNoted`: the change was written, but the service could not keep that it came from here */
+export interface AutoRootsAnswer { cancelled?: boolean; added?: string; covered?: string; by?: string; notNoted?: string | null }
 
 /** How long until a moment: "in 20 min", "in 5 h", "in 3 days". */
 export function formatUntil(ms: number, now = Date.now()): string {
@@ -976,6 +995,16 @@ export const harnessApi = {
   },
   /** The operator takes roles.yaml as it is now: the changed-outside notice goes */
   acceptRoles: () => invoke<void>('roles_accept'),
+  /** Settings → Auto mode (MCR-703). `add` names nothing: the picker and the question are the app's own */
+  autoRoots: {
+    list: () => invoke<AutoRoots>('auto_roots_list'),
+    add: () => invoke<AutoRootsAnswer>('auto_roots_add'),
+    remove: (entry: string) => invoke<AutoRootsAnswer>('auto_roots_remove', { entry }),
+    /** The operator takes auto-mode.json as it is now: the changed-outside notice goes */
+    accept: () => invoke<void>('auto_mode_accept'),
+    /** The offer in the list of what needs the operator is not made again */
+    offerSeen: () => invoke<void>('auto_mode_offer_seen'),
+  },
   /** The background processes and the person's decision about them; starts nothing */
   background: () => invoke<Background>('harness_background'),
   /** Asks in a native dialog; resolves to whether they are allowed now */

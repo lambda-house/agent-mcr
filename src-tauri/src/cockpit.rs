@@ -546,6 +546,12 @@ const MARKS: [char; 9] = ['\u{2013}', '\u{2014}', '\u{2018}', '\u{2019}', '\u{20
 /// Letters by `char::is_alphanumeric` that draw nothing (the Hangul fillers).
 const BLANK_LETTERS: [char; 4] = ['\u{115f}', '\u{1160}', '\u{3164}', '\u{ffa0}'];
 
+/// A character that can be seen: the allow-list of `visible_line`, also for a
+/// path the app asks about (`auto_roots`)
+pub(crate) fn seen(c: char) -> bool {
+    (c.is_alphanumeric() && !BLANK_LETTERS.contains(&c)) || c == ' ' || c.is_ascii_punctuation() || MARKS.contains(&c)
+}
+
 /// Text that may leave the panel through a click: one line of characters
 /// that can all be seen. An allow-list, not a list of what is known to be
 /// bad: a letter or digit, the space U+0020, ASCII punctuation, or one of
@@ -561,8 +567,7 @@ fn visible_line(s: &str, max: usize) -> Result<(), String> {
     if s.chars().count() > max {
         return Err(format!("is longer than {max} characters"));
     }
-    let allowed = |c: char| (c.is_alphanumeric() && !BLANK_LETTERS.contains(&c)) || c == ' ' || c.is_ascii_punctuation() || MARKS.contains(&c);
-    if let Some(c) = s.chars().find(|c| !allowed(*c)) {
+    if let Some(c) = s.chars().find(|c| !seen(*c)) {
         return Err(format!("holds a character that is not let through (U+{:04X}): letters, digits, single spaces and common punctuation only", c as u32));
     }
     if s.contains("  ") {

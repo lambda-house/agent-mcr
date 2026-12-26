@@ -1,6 +1,6 @@
 import { incident } from '../utils/incidents';
 import React, { useEffect, useState } from 'react';
-import { Bot, FlaskConical, Info, Link2, Server, SquareTerminal, Terminal, Users } from 'lucide-react';
+import { Bot, FlaskConical, Info, Link2, Server, ShieldCheck, SquareTerminal, Terminal, Users } from 'lucide-react';
 import { Button, SettingRow } from '@lambda-house/ui';
 import { SettingsSection, pluginsTab, type SettingsTab } from '@lambda-house/workbench';
 import { getAppVersion } from '../utils/tauri';
@@ -19,6 +19,7 @@ import InferenceSettingsPage from './InferenceSettings';
 import RolesSettings from './RolesSettings';
 import ReferenceLinksSettings from './ReferenceLinksSettings';
 import AgentsSettings from './AgentsSettings';
+import AutoModeSettings from './AutoModeSettings';
 import FeaturesSettings, { FeatureGate } from './FeaturesSettings';
 import TerminalSettings from './TerminalSettings';
 import { FEATURE } from '../utils/features';
@@ -91,7 +92,9 @@ export function appSettingsTabs(): SettingsTab[] {
     { id: 'about', label: 'About', icon: <Info size={15} />, group: 'Application', order: 90, render: () => <About /> },
     { id: 'agents', label: 'Agents', icon: <Bot size={15} />, group: 'Workspace & Agent', order: 69, render: () => <AgentsSettings /> },
     { id: 'harnesses', label: 'Harnesses', icon: <Terminal size={15} />, group: 'Workspace & Agent', order: 70, render: () => <HarnessSettingsSection /> },
-    { id: 'roles', label: 'Roles', icon: <Users size={15} />, group: 'Workspace & Agent', order: 71, render: () => <FeatureGate id={FEATURE.supervision}><RolesSettings initialRole={useStore.getState().settingsTarget} /></FeatureGate> },
+    { id: 'roles', label: 'Roles', icon: <Users size={15} />, group: 'Workspace & Agent', order: 71, render: () => <FeatureGate id={FEATURE.supervision}><RolesSettings initialRole={useStore.getState().settingsTarget === 'supervisor' ? 'supervisor' : undefined} /></FeatureGate> },
+    // The app's commands for it answer the main window only
+    ...(documentWindowPath ? [] : [{ id: 'auto-mode', label: 'Auto mode', icon: <ShieldCheck size={15} />, group: 'Workspace & Agent', order: 71.5, render: () => <AutoModeSettings /> }]),
     { id: 'inference', label: 'Inference', icon: <Server size={15} />, group: 'Workspace & Agent', order: 72, render: () => <FeatureGate id={FEATURE.localModel}><InferenceSettingsPage /></FeatureGate> },
     { id: 'links', label: 'Links', icon: <Link2 size={15} />, group: 'Workspace & Agent', order: 73, render: () => <FeatureGate id={FEATURE.referenceLinks}><ReferenceLinksSettings /></FeatureGate> },
     // A memory window has no terminals, and the main window would not see a change made there

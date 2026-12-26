@@ -146,7 +146,7 @@ const ANSWERS_KEPT: usize = 16;
 /// The name agents see the harness tools under (`mcp__mcr__…` in Claude Code)
 pub const AGENT_SERVER: &str = "mcr";
 /// What every hosted agent is told at launch, whatever its kind.
-pub const PEER_NOTE: &str = "You run in a terminal hosted by Agent MCR, next to other agent sessions (Claude Code, Codex and others) that the same operator runs on this machine. The `mcr` MCP tools connect you to them and to the operator. When you start: call list_peers to see who works in your folder and in what role, and bulletin_read for the notes left for sessions like yours. While you work: set_status with your role and what you are doing; send_message, ask, reply and read_inbox to reach a peer; report with kind needs_human when you cannot go on without the operator, and with kind done when a piece of work is complete; bulletin_post for a fact that later sessions must know, with an honest expiry. The `guide` tool of the mcr server (in Claude Code also the skills agent-mcr:peers and agent-mcr:reporting) has the working rules; read it before your first message or report. When whoami names an agent profile, the guide also holds your role (in Claude Code the skill agent-mcr:role): read it before you start. A mcr:<id> in a prompt is the operator pointing at a peer session: pass it to these tools as it is. Only the operator may edit auto-mode.json in the Agent MCR config directory.";
+pub const PEER_NOTE: &str = "You run in a terminal hosted by Agent MCR, next to other agent sessions (Claude Code, Codex and others) that the same operator runs on this machine. The `mcr` MCP tools connect you to them and to the operator. When you start: call list_peers to see who works in your folder and in what role, and bulletin_read for the notes left for sessions like yours. While you work: set_status with your role and what you are doing; send_message, ask, reply and read_inbox to reach a peer; report with kind needs_human when you cannot go on without the operator, and with kind done when a piece of work is complete; bulletin_post for a fact that later sessions must know, with an honest expiry. The `guide` tool of the mcr server (in Claude Code also the skills agent-mcr:peers and agent-mcr:reporting) has the working rules; read it before your first message or report. When whoami names an agent profile, the guide also holds your role (in Claude Code the skill agent-mcr:role): read it before you start. A mcr:<id> in a prompt is the operator pointing at a peer session: pass it to these tools as it is. Only the operator changes auto-mode.json in the Agent MCR config directory, by hand or in the app: never edit it, or get another agent or the app to.";
 
 /// Working rules, part one: the peers. With `REPORT_GUIDE` it is the answer of
 /// the `guide` tool, and each part is a Claude Code skill, so every agent kind
@@ -3038,6 +3038,11 @@ struct Store {
     /// What the service left out, or could not read at all, when it last
     /// loaded this file, until the operator has seen it (MCR-99)
     notice: Option<StoreNotice>,
+    /// The one offer to add an auto-mode root this installation makes (MCR-703);
+    /// none until a session the Supervisor starts is without one. An earlier
+    /// build drops the part, and at worst offers again: no `STORE_SCHEMA`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    root_offer: Option<RootOffer>,
     /// The sessions whose launch is under way, or whose early hooks are still
     /// applied: their hooks are kept here and no task is claimed for them.
     /// Opened before the spawn, closed by `Harness::launched` (MCR-465)
@@ -5531,6 +5536,16 @@ const CANNOT_KEEP: &str = "layout 3 cannot be kept aside";
 /// How many left-out entries a notice names; the rest is a count.
 const NOTICE_ENTRIES: usize = 20;
 
+/// The mark of the offer to add an auto-mode root (MCR-703). No path and no
+/// agent's words: the page has the text, and links the session by this id
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+struct RootOffer {
+    session: String,
+    at: u64,
+    /// The operator dismissed it, or added a root
+    seen: bool,
+}
+
 /// What the service found when it could not read its state file whole
 /// (MCR-99). It holds names of parts and ids of entries, never stored text:
 /// the file may hold what a message or a report said.
@@ -5686,6 +5701,11 @@ fn read_store(bytes: &[u8]) -> Result<(Store, Vec<String>), String> {
     // An earlier notice this build cannot read says nothing the new one does not
     if all.get("notice").is_some_and(|n| !n.is_null() && StoreNotice::deserialize(n).is_err()) {
         all.remove("notice");
+    }
+    // One that cannot be read counts as made: it is offered once
+    if all.get("root_offer").is_some_and(|o| !o.is_null() && RootOffer::deserialize(o).is_err()) {
+        all.insert("root_offer".into(), json!(RootOffer { session: String::new(), at: 0, seen: true }));
+        lost.push("root_offer: all of it".into());
     }
     // Asked here, where a profile this build cannot read still differs from
     // none (`lenient_ref`): no bare session is made of it (D6, MCR-518)
@@ -9351,6 +9371,10 @@ impl Harness {
                 roots_unread,
             }),
         };
+        // The first session the Supervisor starts without a root offers the operator to add one (MCR-703),
+        // where the app can: elsewhere there is no add button
+        let by_supervisor = origin == Origin::Agent && replacing.is_none() && above.as_ref().is_none_or(|up| Self::root_of(&sessions).as_ref() == Some(up));
+        let offers_root = by_supervisor && will_ask.contains(&"no_root") && self.launch_os() == "macos";
         let codex_auto_review = launch.codex_uses_auto_review();
         let delegates_auto_review = supervisor || (codex_review_ceiling_allows
             && (launch.claude_uses_auto() || codex_auto_review)
@@ -9491,6 +9515,9 @@ impl Harness {
                 s.resume_work(conversation, &mut row);
             }
             s.sessions.insert(id.clone(), row);
+            if offers_root && s.root_offer.is_none() {
+                s.root_offer = Some(RootOffer { session: id.clone(), at: now, seen: false });
+            }
             if let (Some(text), Some(task_id)) = (task, first_task.clone()) {
                 s.tasks.insert(
                     task_id.clone(),
@@ -13265,6 +13292,9 @@ impl Harness {
                 if req["storeNoticeSeen"] == true && !self.frozen {
                     self.update(|s| s.notice = None);
                 }
+                if req["rootOfferSeen"] == true {
+                    self.update(|s| if let Some(offer) = s.root_offer.as_mut() { offer.seen = true });
+                }
                 // The program's path is asked of the file system before the store is locked (review r10)
                 let program = this_program();
                 let s = lock(&self.store);
@@ -13467,7 +13497,13 @@ impl Harness {
             // and only the read is reached from here
             "cockpit" => match req["session"].as_str().filter(|id| !id.is_empty()) {
                 Some(id) => self.cockpit_tool(Some(id), "cockpit_read", &json!({})),
-                None => self.cockpit_tool(None, "cockpit_read", &json!({})),
+                None => {
+                    let mut out = self.cockpit_tool(None, "cockpit_read", &json!({}))?;
+                    // For the app's list of what needs the operator; no tool of an agent has it (MCR-703)
+                    let offer = lock(&self.store).root_offer.clone().filter(|o| !o.seen);
+                    out["rootOffer"] = json!(offer.map(|o| json!({"session": o.session, "at": o.at})));
+                    Ok(out)
+                }
             },
             // A click in the panel (MCR-97). The app names the action and
             // what was clicked; every text comes from the store
@@ -13592,6 +13628,9 @@ impl Harness {
             // MCR-400: the app saved roles.yaml from its screen; the service reads the file itself
             "roles_saved" => crate::roles::mark_known(&self.dir, self.roles_known.as_ref()).map(|()| json!({})),
             "roles_changed" => Ok(crate::roles::changed(&self.dir, self.roles_known.as_ref())),
+            // The same for auto-mode.json (MCR-703): the service reads it and never writes it
+            "auto_mode_saved" => auto_mode::mark_known(&self.dir, self.roles_known.as_ref()).map(|()| json!({})),
+            "auto_mode_changed" => Ok(auto_mode::changed(&self.dir, self.roles_known.as_ref())),
             "memory_disconnect" => Ok(self.memory.disconnect()),
             // The Work pane (MCR-426): a work-graph project of memory, read only (work.rs)
             "work" => crate::work::read(&self.memory, req).map(|answer| self.bound(answer)),
@@ -15584,6 +15623,15 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
 
+    /// A home folder outside the config folder, for a test with auto-mode
+    /// roots: one inside the config folder is ignored (MCR-703)
+    #[cfg(unix)]
+    fn home_apart() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::Builder::new().prefix("home-").tempdir_in(crate::ipc::test_socket_base()).unwrap();
+        let home = dunce::canonicalize(dir.path()).unwrap();
+        (dir, home)
+    }
+
     /// A folder for a test that listens on a socket in it: `/tmp` on Unix, where
     /// the macOS temp folder would make the path too long for `sun_path`.
     fn socket_test_dir(prefix: &str) -> PathBuf {
@@ -17173,6 +17221,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// MCR-703: a mark that cannot be read counts as made, so the offer never
+    /// comes twice; the rest of the file is kept, and what was lost is told
+    #[test]
+    fn an_offer_mark_that_cannot_be_read_counts_as_made() {
+        for (bad, seen, lost) in [(json!("yes"), true, true), (json!({"session": 1}), true, true), (json!({"session": "a", "at": 5, "seen": false}), false, false)] {
+            let mut state = full_state();
+            state["root_offer"] = bad.clone();
+            let (store, told) = read_store(state.to_string().as_bytes()).unwrap();
+            assert_eq!(store.root_offer.unwrap().seen, seen, "{bad}");
+            assert_eq!(told, if lost { vec!["root_offer: all of it".to_string()] } else { Vec::new() });
+            assert_eq!(store.sessions.len(), 2);
+        }
+        assert!(read_store(full_state().to_string().as_bytes()).unwrap().0.root_offer.is_none());
+    }
+
     #[test]
     fn a_valid_state_file_loads_whole_and_is_not_copied() {
         // As a build before the schema number wrote it
@@ -18182,7 +18245,7 @@ mod tests {
     fn auto_mode_trusts_promoted_claude_sessions_before_spawn() {
         let fixture = tempfile::Builder::new().prefix("mcr152-").tempdir_in(crate::ipc::test_socket_base()).unwrap();
         let dir = dunce::canonicalize(fixture.path()).unwrap();
-        let home = dir.join("home");
+        let (_home_dir, home) = home_apart();
         let work = home.join("work");
         let checkout = work.join("repo");
         let new_worktree = work.join("wt/new");
@@ -18307,7 +18370,7 @@ mod tests {
     fn auto_mode_prepares_trust_before_hangup_and_fresh_create_can_fall_back() {
         let fixture = tempfile::Builder::new().prefix("mcr152-r-").tempdir_in(crate::ipc::test_socket_base()).unwrap();
         let dir = dunce::canonicalize(fixture.path()).unwrap();
-        let home = dir.join("home");
+        let (_home_dir, home) = home_apart();
         let cwd = home.join("work");
         let fresh = cwd.join("fresh");
         std::fs::create_dir_all(&fresh).unwrap();
@@ -18521,7 +18584,7 @@ mod tests {
         use crate::inference::{tests::endpoint, Api, Settings};
         let fixture = tempfile::Builder::new().prefix("mcr408-").tempdir_in(crate::ipc::test_socket_base()).unwrap();
         let dir = dunce::canonicalize(fixture.path()).unwrap();
-        let home = dir.join("home");
+        let (_home_dir, home) = home_apart();
         let repo = home.join("work/repo");
         std::fs::create_dir_all(&repo).unwrap();
         std::fs::write(dir.join("auto-mode.json"), br#"{"roots":["~/work"]}"#).unwrap();
@@ -18635,7 +18698,7 @@ mod tests {
     fn codex_under_a_root_on(os: Option<&'static str>) {
         let fixture = tempfile::Builder::new().prefix("mcr162-").tempdir_in(crate::ipc::test_socket_base()).unwrap();
         let dir = dunce::canonicalize(fixture.path()).unwrap();
-        let home = dir.join("home");
+        let (_home_dir, home) = home_apart();
         let work = home.join("work");
         let worktree = work.join("wt/new");
         let elsewhere = home.join("elsewhere");
@@ -18933,7 +18996,7 @@ mod tests {
     fn a_shell_startup_file_cannot_change_codex_tmpdir() {
         let fixture = tempfile::Builder::new().prefix("mcr243-").tempdir_in(crate::ipc::test_socket_base()).unwrap();
         let dir = dunce::canonicalize(fixture.path()).unwrap();
-        let home = dir.join("home");
+        let (_home_dir, home) = home_apart();
         let work = home.join("work/repo");
         std::fs::create_dir_all(&work).unwrap();
         std::fs::write(dir.join("auto-mode.json"), br#"{"roots":["~/work"]}"#).unwrap();
@@ -18946,10 +19009,10 @@ mod tests {
         // The check's lines, as `codex_sockets::check` builds and runs them
         // Per line: what the stand-in got with startup's files, with locked's, and with startup's without the fix
         let probed: Arc<Mutex<Vec<Vec<String>>>> = Arc::default();
-        let (seen, at) = (probed.clone(), dir.clone());
+        let (seen, at, checked) = (probed.clone(), dir.clone(), work.clone());
         *lock(&h.sockets_check) = Some(Box::new(move |env: &[(String, String)], login: &dyn Fn(Line) -> Vec<String>| {
             let (startup, locked) = (StartupFixture { home: at.join("startup"), other: String::new(), got: at.join("startup-got") }, StartupFixture { home: at.join("locked"), other: String::new(), got: at.join("locked-got") });
-            for line in [crate::codex_sockets::command("/x/agent-mcr", &at.join("home/work/repo"), "n", false).into(), crate::codex_sockets::off_command("/x/agent-mcr", &at.join("home/work/repo"), "n")] {
+            for line in [crate::codex_sockets::command("/x/agent-mcr", &checked, "n", false).into(), crate::codex_sockets::off_command("/x/agent-mcr", &checked, "n")] {
                 let got = [startup.run(&login(line.clone()), env), locked.run(&login(line.clone()), env), startup.run(&login_argv(line.text()), env)];
                 lock(&seen).extend(got);
             }
@@ -19078,7 +19141,7 @@ mod tests {
     fn a_codex_folder_swapped_before_the_spawn_refuses_the_launch() {
         let fixture = tempfile::Builder::new().prefix("mcr243-").tempdir_in(crate::ipc::test_socket_base()).unwrap();
         let dir = dunce::canonicalize(fixture.path()).unwrap();
-        let home = dir.join("home");
+        let (_home_dir, home) = home_apart();
         std::fs::create_dir_all(home.join("work/repo")).unwrap();
         std::fs::write(dir.join("auto-mode.json"), br#"{"roots":["~/work"]}"#).unwrap();
         let outside = dir.join("outside");
@@ -19118,7 +19181,7 @@ mod tests {
     fn a_restart_says_anew_what_is_known_to_ask() {
         let fixture = tempfile::Builder::new().prefix("mcr703-").tempdir_in(crate::ipc::test_socket_base()).unwrap();
         let dir = dunce::canonicalize(fixture.path()).unwrap();
-        let home = dir.join("home");
+        let (_home_dir, home) = home_apart();
         let work = home.join("work");
         std::fs::create_dir_all(&work).unwrap();
         let (_spawned, server) = codex_root_runner(&dir, Arc::default());
@@ -19146,6 +19209,59 @@ mod tests {
         stop_test_runner(&dir, server);
     }
 
+    /// MCR-703, condition 13: one offer for the installation, made by the first
+    /// session the Supervisor starts without a root. It carries an id and a
+    /// time, and only the app's own read has it
+    #[test]
+    #[cfg(unix)]
+    fn a_root_is_offered_once_for_what_the_supervisor_starts() {
+        let fixture = tempfile::Builder::new().prefix("mcr703-").tempdir_in(crate::ipc::test_socket_base()).unwrap();
+        let dir = dunce::canonicalize(fixture.path()).unwrap();
+        let (_home_dir, home) = home_apart();
+        let work = home.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let (_spawned, server) = codex_root_runner(&dir, Arc::default());
+        let mut h = Harness::open(&dir);
+        h.launch_home = Some(home.clone());
+        h.launch_os = Some("linux");
+        *lock(&h.sockets_check) = Some(Box::new(|_: &[(String, String)], _: &dyn Fn(Line) -> Vec<String>| Ok((true, None))));
+        let offer = |h: &Harness| h.control(&json!({"op": "cockpit"})).unwrap()["rootOffer"].clone();
+        let start = |h: &Harness| h.tool("session_create", &json!({"profile": "claude", "cwd": work})).unwrap()["id"].as_str().unwrap().to_string();
+        // Where the app has no add button there is nothing to offer
+        let lead = start(&h);
+        assert_eq!(offer(&h), Value::Null);
+        h.launch_os = Some("macos");
+        // What a lead starts, a restart and a session of the operator's own are not the Supervisor's start
+        let executor = h.agent_tool(&lead, "executor_create", &json!({"profile": "claude"})).unwrap();
+        assert_eq!(executor["willAsk"], json!(["no_root"]));
+        h.tool("session_restart", &json!({"session": executor["id"], "force": true})).unwrap();
+        h.control(&json!({"op": "create", "profile": "claude", "cwd": work})).unwrap();
+        assert_eq!(offer(&h), Value::Null);
+        // Nor is one below a root
+        let config = dir.join("auto-mode.json");
+        std::fs::write(&config, br#"{"roots":["~/work"]}"#).unwrap();
+        start(&h);
+        assert_eq!(offer(&h), Value::Null);
+        std::fs::remove_file(&config).unwrap();
+
+        let first = start(&h);
+        let made = offer(&h);
+        assert_eq!((made["session"].as_str(), made.as_object().unwrap().len()), (Some(first.as_str()), 2), "an id and a time: {made}");
+        start(&h);
+        assert_eq!(offer(&h), made, "once");
+        // No agent reads it: neither its cockpit nor the settings the CLI can ask for
+        for told in [h.agent_tool(&lead, "cockpit_read", &json!({})).unwrap(), h.tool("cockpit_read", &json!({})).unwrap(), h.control(&json!({"op": "cockpit", "session": lead})).unwrap(), h.control(&json!({"op": "settings"})).unwrap()] {
+            assert!(told.get("rootOffer").is_none() && !told.to_string().contains("root_offer"), "{told}");
+        }
+        // Dismissed, it stays so: for the next start, and after the service starts anew
+        h.control(&json!({"op": "settings", "rootOfferSeen": true})).unwrap();
+        start(&h);
+        assert_eq!(offer(&h), Value::Null);
+        assert_eq!(lock(&Harness::open(&dir).store).root_offer.as_ref().map(|o| (o.session.clone(), o.seen)), Some((first, true)));
+        assert!(!config.exists(), "the service never writes the file");
+        stop_test_runner(&dir, server);
+    }
+
     /// MCR-162 review 17269 P3: an auto-mode.json that cannot be read or
     /// parsed never stops a Codex launch and never changes its line: not
     /// where no socket profile applies (read-only, outside a root, and
@@ -19164,7 +19280,7 @@ mod tests {
     fn an_unreadable_auto_mode_config_on(os: Option<&'static str>) {
         let fixture = tempfile::Builder::new().prefix("mcr162-p3-").tempdir_in(crate::ipc::test_socket_base()).unwrap();
         let dir = dunce::canonicalize(fixture.path()).unwrap();
-        let home = dir.join("home");
+        let (_home_dir, home) = home_apart();
         let work = home.join("work");
         let elsewhere = home.join("elsewhere");
         for cwd in [&work.join("validate"), &elsewhere] {
@@ -38609,7 +38725,8 @@ Esc to cancel";
     #[cfg(unix)]
     fn a_codex_fork_keeps_its_sources_review_ceiling() {
         let dir = socket_test_dir("mcr-125-review-");
-        let home = dir.join("home");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (_home_dir, home) = home_apart();
         let repo = home.join("work/repo");
         std::fs::create_dir_all(&repo).unwrap();
         std::fs::write(dir.join("auto-mode.json"), br#"{"roots":["~/work"]}"#).unwrap();
@@ -38674,13 +38791,15 @@ Esc to cancel";
         spawned: Arc<Mutex<Vec<Value>>>,
         dir: PathBuf,
         server: std::thread::JoinHandle<()>,
+        _home_dir: tempfile::TempDir,
     }
 
     #[cfg(unix)]
     impl UnderRoot {
         fn new(prefix: &str) -> UnderRoot {
             let dir = socket_test_dir(prefix);
-            let home = dir.join("home");
+            std::fs::create_dir_all(&dir).unwrap();
+            let (_home_dir, home) = home_apart();
             std::fs::create_dir_all(home.join("work/repo")).unwrap();
             std::fs::write(dir.join("auto-mode.json"), br#"{"roots":["~/work"]}"#).unwrap();
             let mut roles = crate::roles::parse(crate::roles::SEED).unwrap();
@@ -38697,7 +38816,7 @@ Esc to cancel";
             let mut h = Harness::open(&dir);
             h.launch_home = Some(home.clone());
             h.launch_os = Some("linux");
-            UnderRoot { h, home, spawned, dir, server }
+            UnderRoot { h, home, spawned, dir, server, _home_dir }
         }
 
         /// The operator's start of `profile`, with `more` in the request

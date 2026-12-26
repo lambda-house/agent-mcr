@@ -1,6 +1,6 @@
 # Fewer permission prompts, same guarantees
 
-**Status:** accepted; the operator decided its three points on 24 Dec 2026 ([Decisions](#decisions-for-the-owner)). Built so far: the operator is told of a blocked input box behind an open report ([#209](https://github.com/lambda-house/agent-mcr/pull/209), [section 10](#10-a-blocked-input-box-is-always-told)), step A ([MCR-700](https://teob.atlassian.net/browse/MCR-700): the guides and the sender's answer for a blocked input box), step B ([MCR-702](https://teob.atlassian.net/browse/MCR-702): **Can be ended**, the `done` hint, the path warning, the [prompt ledger](#7-a-prompt-ledger), the [mode a session is in now](#2-show-the-mode-a-session-is-in-now) and [one need, one item](#6-one-need-one-item)), the first part of step C ([MCR-703](https://teob.atlassian.net/browse/MCR-703): [`willAsk`](#1-preflight-what-a-launch-will-ask) and the first item of the [Supervisor guide](#8-supervisor-guide-before-starting-a-round)), and Claude Code's folder trust under a root. Step E is stopped ([section 3](#3-validators-below-a-delivering-lead-keep-asking)). The rest is in [the steps](#order-and-acceptance).
+**Status:** accepted; the operator decided its three points on 24 Dec 2026 ([Decisions](#decisions-for-the-owner)). Built so far: the operator is told of a blocked input box behind an open report ([#209](https://github.com/lambda-house/agent-mcr/pull/209), [section 10](#10-a-blocked-input-box-is-always-told)), step A ([MCR-700](https://teob.atlassian.net/browse/MCR-700): the guides and the sender's answer for a blocked input box), step B ([MCR-702](https://teob.atlassian.net/browse/MCR-702): **Can be ended**, the `done` hint, the path warning, the [prompt ledger](#7-a-prompt-ledger), the [mode a session is in now](#2-show-the-mode-a-session-is-in-now) and [one need, one item](#6-one-need-one-item)), step C ([MCR-703](https://teob.atlassian.net/browse/MCR-703): [`willAsk`](#1-preflight-what-a-launch-will-ask), the first item of the [Supervisor guide](#8-supervisor-guide-before-starting-a-round), and adding a root in the app, on macOS), and Claude Code's folder trust under a root. Step E is stopped ([section 3](#3-validators-below-a-delivering-lead-keep-asking)). The rest is in [the steps](#order-and-acceptance).
 
 **In short:** most prompts in a supervised round come from how sessions are launched, not from risky work. In the round measured, most Codex validators ended up without a sandbox, so the prompts did not make it safer. Launch sessions so that routine work doesn't ask, show the mode a session is really in, and send the operator only what is theirs to decide. The same round also showed executors left open after their work, and leads that were blocked without anyone being told; both are covered here.
 
@@ -56,7 +56,7 @@ At the end of the day, 17 of the 20 executors were still open. Fifteen of them h
 
 - D6 stands: the harness, a Supervisor and a peer answer no prompt.
 - No profile gets the Auto rung, `never` or `danger-full-access`. Only a root promotes.
-- No agent changes `auto-mode.json`. Today only the operator edits it; from part 2 of step C the app may write it on their click ([decision 3](#decisions-for-the-owner)).
+- No agent changes `auto-mode.json`, or gets another agent or the app to. The operator edits it, or the app writes it on their click ([decision 3](#decisions-for-the-owner)).
 - Implementers on Codex keep asking the operator.
 - Nothing here puts new command text, paths or plans into a store, report or log.
 - `modeNow` and its badge speak only of the session's own conversation. An unrestricted mode in another one opened in its terminal gets no badge.
@@ -85,15 +85,15 @@ At the end of the day, 17 of the 20 executors were still open. Fifteen of them h
 
 **The start menu** says the same in plain words, before the start. The app reads the operator's own files for it (`start_asks.rs`): it starts no process, writes nothing and doesn't ask the service, so no agent can reach it. It shows `no_root` as known. `operator_reviews` and `sandbox_plain` need Codex's check at a launch, so they are shown as "may", and `trust` not at all. A folder that doesn't answer in 2 seconds, an unreadable file and a start on a new branch show nothing.
 
-**Part 2, not built: add the root on the operator's click.** The first `no_root` launch of a Supervisor raises one attention item: "Sessions in this folder will ask for each command. Add it as a root? Claude Code sessions below it then start in auto mode with their folders trusted, and Codex's own reviewer answers for eligible sessions. On macOS, Codex sessions may also use Unix sockets in one folder, listen on network ports if the firewall is on when they start, and write to the shared build caches." Its button opens a new setting. The operator confirms there in a native dialog and the app writes the file (decision 3). No agent tool can.
+**Part 2, built: add the root on the operator's click.** The first `no_root` launch the Supervisor makes raises one item in "N need you": "Your Supervisor started a session in a folder that no auto-mode root covers, so sessions there ask you for each command", with what a root gives. It names no path, links the session, and comes once per installation. Its button opens **Settings → Auto mode**. There the operator chooses a folder in the native picker and confirms it in a native dialog, and the app writes the file (decision 3). No agent tool can.
 
-The security review of 25 Dec 2026 passed it with conditions: 4 to 20 of [comment 20876](https://teob.atlassian.net/browse/MCR-703?focusedCommentId=20876) bind this part. In short:
+The security review of 25 Dec 2026 passed it with conditions: 4 to 20 of [comment 20876](https://teob.atlassian.net/browse/MCR-703?focusedCommentId=20876). [auto-roots.md](architecture/auto-roots.md) has the rules that must hold. In short:
 
 - Only the app's main window can write, with no service op, MCP tool or CLI flag for it, and one dialog at a time. Enter typed ahead and Escape cancel.
-- The folder comes from a native picker that starts in the home folder with nothing filled in. The dialog shows the whole resolved path and every grant, and the folder is checked again after the click.
+- The picker starts in the home folder with nothing filled in. The dialog shows the whole resolved path and every grant, and the folder is checked again after the click.
 - Folders that would cover too much or that others can write are refused. A file that can't be read is refused, never repaired.
-- The harness words the item itself, once per installation. The setting lists every root and can remove it.
-- The rule that only the operator edits the file changes in the same pull request. A system where the dialog, the folder checks or the write aren't shown to hold gets the list without the button.
+- The setting lists every root, also those a launch doesn't use, and removes them. It is there with the feature off too.
+- **Only macOS has the add button** (and so the offer). Measured there: Return presses **Don't Add**, Escape **Cancel**. On Linux the dialog library sets no default button, so what Enter does isn't shown. On Windows the owner, the rights, the volume and the identity of a folder aren't checked. Both have the list and the removal.
 
 ### 2. Show the mode a session is in now
 
@@ -227,7 +227,7 @@ Decided by the operator on 24 Dec 2026.
 |---|---|---|---|
 | A, built | Guides (5, 6, 8 without its first item, 9) and `blocked: "input_box"` in the sender's answer (10) | [MCR-700](https://teob.atlassian.net/browse/MCR-700) | None needed |
 | B, built | **Can be ended** and the `done` hint (9), the path warning (5), the prompt ledger (7), `modeNow` (2), `replaces` and the grouping (6) | [MCR-702](https://teob.atlassian.net/browse/MCR-702) | None needed |
-| C, part 1 built | Part 1: `willAsk` (1) and the first item of guide 8. Part 2: the root question (1) | [MCR-703](https://teob.atlassian.net/browse/MCR-703) | 3: yes, with the native dialog |
+| C, built | `willAsk` (1), the first item of guide 8, and the root question (1), on macOS | [MCR-703](https://teob.atlassian.net/browse/MCR-703) | 3: yes, with the native dialog |
 | D | Codex trust for a new repository (4) | [MCR-692](https://teob.atlassian.net/browse/MCR-692) | 2: not yet |
 | E, stopped | Validator review (3) | [MCR-704](https://teob.atlassian.net/browse/MCR-704) | 1: stopped after its security review failed. Back only if the ledger shows too many prompts left |
 
@@ -253,5 +253,6 @@ A comparable round under a root passes when:
 - The groups of section 6 in a running app, with a screen reader: tests cover the headings and the lists' names.
 - Whether each agent can report a missing MCP sign-in without starting a turn. `willAsk` therefore has no code for it.
 - `willAsk` and the start menu's lines against live agents: tests cover them with stand-ins for Claude Code and Codex.
+- The native picker and question of Settings → Auto mode in the running app. What the keys press was measured on an alert built the same way, with key events and without showing it.
 - That the open `needs_human` report is what kept the two leads silent that day. Tests in #209 cover the case in the code; it was not tried in a running app.
 - Who switched the 18 sessions. Transcripts show the change of mode, not the hand; the operator at the terminal is assumed.
