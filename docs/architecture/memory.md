@@ -79,7 +79,7 @@ The memory service spends a refresh token at its use, and ends the whole grant w
 
 ureq 2 bounds no name lookup and no whole TLS handshake. So `Link::ask` sends each request on its own thread, and the caller waits until its deadline, whatever stalls.
 
-- A request given up on (an orphan) holds no lock, and its answer goes nowhere. While 8 run (`MOST_ORPHANS`) nothing more is sent, renewals and revocations included.
+- A request given up on (an orphan) holds no lock, and its answer goes nowhere. While 8 run (`MOST_ORPHANS`) only a sign-in's code exchange is sent.
 - Caller and thread settle under `orphans`, so the count can't leak.
 
 **Known limit:** a token exchange is waited for, as what it sent is spent, so a stalled one may have no bound. A renewal holds `refreshing` meanwhile, and `session` too when `RemoteMcp::session` starts one. A sign-in's code exchange holds no lock.
@@ -108,11 +108,11 @@ After a change of build macOS may ask whether Agent MCR may use a Keychain item,
 
 **Accepted limit:** Credential Manager and the Secret Service keep no rule per program. Any program of the person, agents included, can read the items (on Linux while the keyring is unlocked). The dialogs say so (`STORE_NOTE`).
 
-**Known limit:** a session that starts while the store can't be read has no memory tools until `mcr-memory` is reconnected there (`/mcp`) or it is restarted: the bridge pushes nothing, so it announces no new list (MCR-203).
+**Known limit:** while the store can't be read, a starting session gets the tool list this service kept (in memory, per sign-in); calls are refused (MCR-741). Without one, as after a service restart, it has none until `mcr-memory` is reconnected (`/mcp`) or restarted: the bridge announces no new list (MCR-203).
 
 ## Tests
 
-- No test reaches the Keychain or opens a port: `Memory::open` takes an in-memory vault under `cfg(test)`, and `memory::tests::net` stands in for ureq and TCP without a socket (MCR-171). No test calls the `memory_connect` op, which would ask the real service.
+- No test reaches the Keychain or opens a port: `Memory::open` takes an in-memory vault under `cfg(test)`, and `memory::tests::net` stands in for ureq and TCP without a socket (MCR-171).
 
 ## Not built
 

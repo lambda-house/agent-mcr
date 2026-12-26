@@ -406,9 +406,9 @@ it('stays open while a save is on its way, so its answer is said', async () => {
   await act(async () => { field<HTMLElement>('Jira site address').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })); });
   expect(dialog()).not.toBeNull();
   expect(button('Cancel', dialog()!)!.disabled).toBe(true);
-  await act(async () => refuse('Jira site "https://teob.atlassian.net": names no host'));
+  await act(async () => refuse('jira[0].site: names no host'));
   await flush();
-  expect(alerts()).toEqual(['Jira site "https://teob.atlassian.net": names no host']);
+  expect(alerts()).toEqual(['jira[0].site: names no host']);
   // Answered: Escape closes it again
   await act(async () => { field<HTMLElement>('Jira site address').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })); });
   expect(dialog()).toBeNull();
