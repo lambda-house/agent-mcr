@@ -32,7 +32,7 @@ Some features change what the service does: memory, Slack, Codex hooks, program 
 | Claude Code, Codex (notify), Terminal | The built-in agents | 0.1 | |
 | Background consent and upgrades | Asks before the two background items; Stop everything; restarts the service after an upgrade; asks about the runner | 0.2.0, 0.2.1 | |
 | In-app updater | Asks Homebrew once a day; Update now runs `brew upgrade` in a visible terminal | 0.3.1 | Ungated: every later fix arrives through it. Homebrew installs only. |
-| Update history | The changelog in Settings → About; what changed after an update; a newer version's notes before updating | next | Notes come from the tap's local checkout, with no request of the app's own. |
+| Update history | The changelog in Settings → About; what changed after an update; a newer version's notes before updating | 202612.12.1 | Notes come from the tap's local checkout, with no request of the app's own. |
 | Welcome card and install panel | First run: agents found, background question, notifications, features preset, first session | 0.2.1, 0.2.3 | |
 | Past (journal) and session access | Find and continue earlier conversations, behind one grant | 0.2.0 | Qwen Code and OpenCode coverage in 0.3.0. |
 | Changes, Memory | Read-only Git work tree, and the memory notes and agent documents, beside a session | 0.2.0, 0.2.1 | Work-tree picker in 0.3.0. The Memory pane was "Documents" until MCR-462: memory first, by type, also in a work tree. |
@@ -41,7 +41,7 @@ Some features change what the service does: memory, Slack, Codex hooks, program 
 | Unsent-line hold, Shift+Enter | Nothing is typed over your unsent line | 0.2.0, 0.3.0 | |
 | `mcr:` links, Copy as task, tile colours | | 0.2.0, 0.3.0, 0.3.2 | |
 | `mcr` peer tools, Reports, Bulletin | Messages, ask with wait, reports, notes | 0.2.0, 0.2.3 | |
-| Spatial Grid Mode | All agents and terminals as cards on one grid, grouped by project, in place of the full window (MCR-683, MCR-686) | 202612.24.1 | Built in, off by default, with no flag: switched on in Settings → Plugins. The person's own approved copy replaces it only while Runtime plugins is on. Its live check in the installed app is owed (MCR-417). |
+| Spatial Grid Mode | All agents and terminals as cards on one grid, grouped by project, in place of the full window (MCR-683, MCR-686) | 202612.26.1 | Built in, off by default, with no flag: switched on in Settings → Plugins. The person's own approved copy replaces it only while Runtime plugins is on. Its live check in the installed app is owed (MCR-417). |
 | Security fixes | Codex private `TMPDIR` (MCR-243), Git config hooks off around worktrees (MCR-204) | 0.3.0 | |
 
 ## Agents (badge only)
