@@ -12,12 +12,14 @@ use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use teob::runtime::dedup::{self, DedupWindow, Deduplicated};
 use teob::runtime::{CommandId, CommandProvenance, Config, SnapshotPolicy};
-use teob_local::{Builder, Class, ClassHandle, HostError, LocalHost};
+use teob_local::{Builder, Class, ClassHandle, HostError, LocalHost, PurgeError};
 
 const CLASS: &str = "track";
 /// The journal is one file on a local disk: past this it is not coming
 const OPEN: Duration = Duration::from_secs(10);
 const ASK: Duration = Duration::from_secs(5);
+/// What a track may take to finish its turns before it is deleted: less than `ASK`
+const FINISH: Duration = Duration::from_secs(2);
 /// Waits before a failed append is tried again, under the same id
 const AGAIN: [Duration; 2] = [Duration::from_millis(200), Duration::from_secs(1)];
 /// A track nobody asks for this long is let go, and read again when it is next asked
@@ -77,6 +79,7 @@ enum Job {
     Fact(Numbered),
     Sweep(Sweep, u64, mpsc::Sender<(String, State)>),
     Read(String),
+    Delete(String, mpsc::Sender<String>),
 }
 
 #[derive(Default)]
@@ -220,6 +223,28 @@ impl Tracker {
         found
     }
 
+    /// Deletes the whole history of each track, and returns the ones that are
+    /// gone. The caller no longer tells them anything: the next command to a
+    /// deleted track would begin an empty one. Through the same queue as the
+    /// facts, so all that was told before is deleted too. One that is not
+    /// answered in `budget` can be gone all the same: to delete it again is safe.
+    pub fn delete(&self, tracks: Vec<String>, budget: Duration) -> Vec<String> {
+        let until = Instant::now() + budget;
+        let (reply, answers) = mpsc::channel();
+        for track in tracks {
+            self.shared.count.waiting.fetch_add(1, Relaxed);
+            if !self.send(Job::Delete(track, reply.clone())) {
+                self.shared.count.waiting.fetch_sub(1, Relaxed);
+            }
+        }
+        drop(reply);
+        let mut gone = Vec::new();
+        while let Ok(one) = answers.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            gone.push(one);
+        }
+        gone
+    }
+
     /// The tracks that changed since this was asked last, as they are now.
     /// From memory. Two callers can each hold a state of the same track, so
     /// whoever keeps one compares `rev`. One that could not be read is read again.
@@ -358,6 +383,11 @@ impl Shared {
                 }
             }
             Job::Read(track) => drop(self.read(&track)),
+            Job::Delete(track, reply) => {
+                if self.delete(&track) {
+                    drop(reply.send(track));
+                }
+            }
             Job::Sweep(s, at, reply) => {
                 let write = Write {
                     id: Id::sweep(&self.run, &s.track),
@@ -412,6 +442,26 @@ impl Shared {
                 None
             }
         }
+    }
+
+    /// Whether the track is gone: its events, its snapshots and the answers kept for it.
+    fn delete(&self, track: &str) -> bool {
+        let Ok(engine) = self.engine() else { return false };
+        if self.rests(track) {
+            return false;
+        }
+        crate::runner::lock(&self.unread).remove(track);
+        crate::runner::lock(&self.fresh).remove(track);
+        // Past the time of `wait` the engine goes on with it by itself
+        let why = match engine.wait(engine.tracks.purge(track, FINISH)) {
+            Ok(Ok(_)) => return true,
+            Ok(Err(PurgeError::Busy | PurgeError::Closed)) => return false,
+            Ok(Err(e)) => e.to_string(),
+            Err(e) => e,
+        };
+        eprintln!("harness: the session tracker could not delete a track: {why}");
+        self.rest(track);
+        false
     }
 
     /// One command, again under its id when the answer did not come: the engine
@@ -500,6 +550,25 @@ mod tests {
         let sweep = Sweep { track: "t".into(), root: "a".into(), facts: 1, members: vec![], unread: false };
         assert_eq!(tracker.sweep(vec![sweep], 99, Duration::from_secs(30)).iter().map(|(t, s)| (t.as_str(), s.facts)).collect::<Vec<_>>(), [("t", 3)]);
         assert_eq!(tracker.state("t").ended, Some(99));
+    }
+
+    #[test]
+    fn a_deleted_track_leaves_nothing_and_the_others_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let tracker = Tracker::open(dir.path());
+        // Past a snapshot, which goes too
+        tracker.push(std::iter::once(joined("t")).chain((2..=1100).map(|n| state("t", n))).chain([joined("u"), filed(1101)]).collect());
+        let gone = tracker.delete(vec!["t".into(), "never".into()], Duration::from_secs(60));
+        assert_eq!(gone, ["t", "never"]);
+        assert!(tracker.fresh().is_empty(), "nothing of it is told back");
+        drop(tracker);
+        let tracker = Tracker::open(dir.path());
+        assert_eq!(tracker.history("t", 0, 5).unwrap()["head"], 0);
+        assert_eq!((tracker.state("t").facts, tracker.state("u").facts), (0, 1));
+        // To delete it again is safe, and its number 1 is a new one
+        assert_eq!(tracker.delete(vec!["t".into()], Duration::from_secs(60)), ["t"]);
+        tracker.push(vec![joined("t")]);
+        assert_eq!((tracker.state("t").facts, &tracker.stats()["failed"]), (1, &json!(0)));
     }
 
     #[test]

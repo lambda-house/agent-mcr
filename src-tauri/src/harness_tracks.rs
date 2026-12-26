@@ -7,6 +7,14 @@ use crate::tracker::{Evidence, Fact, Leaving, Numbered, Prompt, Seen, Sweep, Tra
 /// How long an ended track is still looked at when the service starts: a fact
 /// of its end can be missing only from the run before
 const SWEPT: u64 = 7 * 86_400_000;
+/// How long a track is kept after its last fact, once nobody is in it (D20)
+const KEPT: u64 = 90 * 86_400_000;
+/// How often the service looks for one that is older
+pub(super) const LOOK: Duration = Duration::from_secs(300);
+/// How many go at one look, and how long it waits for them: facts wait in the
+/// same queue. The next look takes what is left
+const AT_ONCE: usize = 20;
+const DELETING: Duration = Duration::from_secs(60);
 /// The start of the service waits this long for the tracker, with the socket
 /// bound already: below the 5 s the app gives the service to answer
 pub(super) const START: Duration = Duration::from_secs(2);
@@ -168,7 +176,7 @@ impl Store {
         }
         let items = self.item_facts(&after, &moved, at);
         let all = found.into_iter().chain(items.iter().map(|(track, fact)| (track.as_str(), fact.clone()))).chain(left);
-        let facts = all
+        let facts: Vec<Numbered> = all
             .filter_map(|(track, fact)| {
                 let Some((root, number)) = self.next_fact(track) else {
                     eprintln!("harness: no record holds the track {track}, a fact of it is lost");
@@ -177,8 +185,54 @@ impl Store {
                 Some(Numbered { track: track.to_owned(), root, number, at, fact })
             })
             .collect();
+        for f in &facts {
+            if after.values().any(|p| p.track == f.track) {
+                self.ended_tracks.remove(&f.track);
+            } else if self.desk.as_ref().is_none_or(|d| d.track.as_ref() != Some(&f.track)) {
+                self.ended_tracks.insert(f.track.clone(), at);
+            }
+        }
         self.tracks = Some(after);
         facts
+    }
+
+    /// Every track a record names without anybody in it gets a date, when the
+    /// service starts: one that ended before there were dates, or while nothing
+    /// tracked. It counts from now, so that none goes too early.
+    fn date_ended(&mut self, places: &BTreeMap<String, Place>, now: u64) {
+        let live: BTreeSet<&str> = places.values().map(|p| p.track.as_str()).collect();
+        self.ended_tracks.retain(|track, _| !live.contains(track.as_str()));
+        // A clock that ran ahead must not keep one for longer
+        self.ended_tracks.values_mut().for_each(|at| *at = (*at).min(now));
+        let marks = self.sessions.values().filter_map(|t| t.track.as_ref()).chain(self.ended.values().filter_map(|e| e.track.as_ref()));
+        for track in marks.filter_map(|m| m.track.as_ref()).filter(|t| !live.contains(t.as_str())) {
+            self.ended_tracks.entry(track.clone()).or_insert(now);
+        }
+    }
+
+    /// The tracks to delete now. One that holds something open is not ended:
+    /// what closes it is a fact, and dates it anew. None until `facts` runs,
+    /// which takes a track off the list when somebody is in it again.
+    fn old_tracks(&self, now: u64) -> Vec<String> {
+        if self.tracks.is_none() {
+            return Vec::new();
+        }
+        let mut old: Vec<String> = self.ended_tracks.iter().filter(|(_, at)| now.saturating_sub(**at) >= KEPT).map(|(track, _)| track.clone()).collect();
+        if !old.is_empty() {
+            let owing = self.owing();
+            old.retain(|track| !owing.contains(track));
+            old.truncate(AT_ONCE);
+        }
+        old
+    }
+
+    /// No record names the track any more, so nothing is told to it: a session
+    /// that comes back opens a new one. It stays in `ended_tracks` until the
+    /// journal has deleted it.
+    fn let_go(&mut self, track: &str) {
+        self.holders(track).into_iter().for_each(|m| (m.track, m.facts) = (None, 0));
+        self.mirrors.remove(track);
+        self.unlearned.remove(track);
     }
 
     fn evidence_of(&self, session: &str) -> Option<Evidence> {
@@ -263,6 +317,7 @@ impl Harness {
         let now = now_ms();
         let (seen, sweeps) = self.update(|s| {
             let seen = s.places();
+            s.date_ended(&seen, now);
             let sweeps = s.sweeps(&seen, now);
             (seen, sweeps)
         });
@@ -281,6 +336,23 @@ impl Harness {
             s.unlearned = unlearned;
             s.tracks = Some(seen);
         });
+    }
+
+    /// Deletes the tracks that ended `KEPT` ago.
+    pub(super) fn delete_old_tracks(&self, now: u64) {
+        let Some(tracker) = self.tracker.get() else { return };
+        if lock(&self.store).old_tracks(now).is_empty() {
+            return;
+        }
+        let old = self.update(|s| {
+            let old = s.old_tracks(now);
+            old.iter().for_each(|track| s.let_go(track));
+            old
+        });
+        let gone = tracker.delete(old, DELETING);
+        if !gone.is_empty() {
+            self.update(|s| s.ended_tracks.retain(|track, _| !gone.contains(track)));
+        }
     }
 
     /// The app's `track_history`: a page of a track's journal, by track or by session.
@@ -721,6 +793,151 @@ mod tests {
         value["sessions"]["a"]["track"] = json!({"member": 5});
         let (back, lost) = read_store(value.to_string().as_bytes()).unwrap();
         assert!(lost.is_empty() && back.sessions["a"].track.is_none(), "{lost:?}");
+    }
+
+    fn close(h: &Harness, id: &str) {
+        h.update(|s| {
+            s.remember_ended(id, now_ms());
+            s.sessions.remove(id);
+        });
+    }
+
+    /// How many events the journal has of a track.
+    fn length(h: &Harness, track: &str) -> u64 {
+        assert!(h.tracker.get().unwrap().emptied());
+        h.track_history(&json!({ "track": track })).unwrap()["head"].as_u64().unwrap()
+    }
+
+    fn dated(h: &Harness) -> BTreeMap<String, u64> {
+        lock(&h.store).ended_tracks.clone()
+    }
+
+    #[test]
+    fn an_ended_track_is_deleted_after_its_time_and_not_before() {
+        let d = tempfile::tempdir().unwrap();
+        let h = harness(d.path());
+        h.update(|s| {
+            s.sessions.insert("lead".into(), Tracked { agent_session: Some("conv".into()), ..row("working", 1) });
+            s.sessions.insert("exec".into(), below("lead", 2));
+            s.sessions.insert("other".into(), row("idle", 3));
+        });
+        let (track, other) = (track_of(&h, "lead"), track_of(&h, "other"));
+        close(&h, "lead");
+        // The member that still runs is at the top now: it has a track of its own
+        assert_ne!(track_of(&h, "exec"), track);
+        let at = dated(&h)[&track];
+        assert_eq!(dated(&h).len(), 1);
+        h.delete_old_tracks(at + KEPT - 1);
+        assert!(length(&h, &track) > 0 && dated(&h).len() == 1);
+        h.delete_old_tracks(at + KEPT);
+        assert_eq!((length(&h, &track), dated(&h).len()), (0, 0));
+        assert!(length(&h, &other) > 0);
+        // Its conversation can still be resumed: in a new track, counted from 1
+        h.update(|s| {
+            let mark = s.mark_for(None, Some("conv")).unwrap();
+            assert_eq!((mark.member.as_str(), &mark.track, mark.facts), ("lead", &None, 0));
+            s.sessions.insert("again".into(), Tracked { track: Some(mark), ..row("idle", 4) });
+        });
+        let new = track_of(&h, "again");
+        assert_ne!(new, track);
+        assert_eq!((state(&h, &new).facts, length(&h, &track)), (1, 0));
+    }
+
+    #[test]
+    fn a_track_somebody_is_in_again_is_kept() {
+        let d = tempfile::tempdir().unwrap();
+        let h = harness(d.path());
+        h.update(|s| s.sessions.insert("a".into(), Tracked { agent_session: Some("conv".into()), ..row("idle", 1) }));
+        let track = track_of(&h, "a");
+        close(&h, "a");
+        assert!(dated(&h).contains_key(&track));
+        h.update(|s| {
+            let mark = s.mark_for(None, Some("conv"));
+            s.sessions.insert("b".into(), Tracked { track: mark, ..row("idle", 2) });
+        });
+        assert!(dated(&h).is_empty());
+        h.delete_old_tracks(now_ms() + 2 * KEPT);
+        assert!(length(&h, &track) > 0);
+        assert_eq!(track_of(&h, "b"), track);
+    }
+
+    #[test]
+    fn a_track_that_owes_something_is_kept_until_it_is_closed_and_its_time_after_that() {
+        let d = tempfile::tempdir().unwrap();
+        let h = harness(d.path());
+        h.update(|s| {
+            s.sessions.insert("a".into(), row("idle", 1));
+            s.reports.push(Report { id: "r".into(), session: "a".into(), kind: "needs_human".into(), text: "Which?".into(), created: 5, ..Report::default() });
+        });
+        let track = track_of(&h, "a");
+        h.update(|s| s.set_state_as("a", ENDED, seq::Source::Exit));
+        let long_ago = |h: &Harness| h.update(|s| s.ended_tracks.values_mut().for_each(|at| *at = 1));
+        long_ago(&h);
+        let owes = lock(&h.store).owing();
+        assert!(owes.contains(&track), "{owes:?}");
+        h.delete_old_tracks(now_ms());
+        assert!(length(&h, &track) > 0);
+        h.update(|s| s.reports[0].closed = Some(crate::tracker::End { at: 9, outcome: "answered".into() }));
+        assert!(dated(&h)[&track] > 1, "what closes it is its last fact");
+        h.delete_old_tracks(now_ms());
+        assert!(length(&h, &track) > 0);
+        long_ago(&h);
+        h.delete_old_tracks(now_ms());
+        assert_eq!(length(&h, &track), 0);
+        // The closed report is told to no other track
+        h.update(|s| s.sessions.insert("b".into(), row("idle", 2)));
+        assert!(state(&h, &track_of(&h, "b")).items.reports.is_empty());
+        assert_eq!((length(&h, &track), dated(&h).len()), (0, 0));
+    }
+
+    /// Also a track that ended before a build had dates, or while the journal did not open
+    #[test]
+    fn the_start_dates_the_ended_tracks_that_have_no_date() {
+        let d = tempfile::tempdir().unwrap();
+        let h = harness(d.path());
+        h.update(|s| {
+            for id in ["gone", "listed", "live"] {
+                s.sessions.insert(id.into(), row("idle", 1));
+            }
+        });
+        let [gone, listed, live] = ["gone", "listed", "live"].map(|id| track_of(&h, id));
+        close(&h, "gone");
+        h.update(|s| s.set_state_as("listed", ENDED, seq::Source::Exit));
+        h.update(|s| s.ended_tracks = BTreeMap::from([(live.clone(), 1), ("trk-ahead".into(), u64::MAX), ("trk-unnamed".into(), 7)]));
+        drop(h);
+        let before = now_ms();
+        let h = harness(d.path());
+        let dates = dated(&h);
+        assert_eq!(dates.keys().collect::<BTreeSet<_>>(), BTreeSet::from([&gone, &listed, &"trk-ahead".into(), &"trk-unnamed".into()]));
+        assert_eq!(dates["trk-unnamed"], 7);
+        for track in [gone.as_str(), listed.as_str(), "trk-ahead"] {
+            assert!((before..=now_ms()).contains(&dates[track]), "{track}");
+        }
+    }
+
+    #[test]
+    fn a_track_the_journal_did_not_delete_is_deleted_later() {
+        let d = tempfile::tempdir().unwrap();
+        let (journal, away) = (d.path().join("tracker"), d.path().join("away"));
+        let h = harness(d.path());
+        h.update(|s| s.sessions.insert("a".into(), row("idle", 1)));
+        let track = track_of(&h, "a");
+        close(&h, "a");
+        drop(h);
+        std::fs::rename(&journal, &away).unwrap();
+        std::fs::write(&journal, "no folder").unwrap();
+        let h = harness(d.path());
+        let due = now_ms() + KEPT;
+        h.delete_old_tracks(due);
+        assert!(dated(&h).contains_key(&track));
+        assert!(lock(&h.store).holders(&track).is_empty(), "nothing is told to it any more");
+        drop(h);
+        std::fs::remove_file(&journal).unwrap();
+        std::fs::rename(&away, &journal).unwrap();
+        let h = harness(d.path());
+        assert!(length(&h, &track) > 0);
+        h.delete_old_tracks(due);
+        assert_eq!((length(&h, &track), dated(&h).len()), (0, 0));
     }
 
     /// What a journal must never hold, put where a store has it.

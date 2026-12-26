@@ -3308,6 +3308,9 @@ struct Store {
     /// The track that holds each report, need and wait, and each open message
     /// and task (`Store::item_facts`)
     homes: BTreeMap<String, String>,
+    /// The tracks nobody is in any more, each with the time of its last fact:
+    /// they outlive the records above, and are deleted by this date
+    ended_tracks: BTreeMap<String, u64>,
     /// The service's own track: for an item whose session has none
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "tracks::lenient_mark")]
     desk: Option<tracks::Mark>,
@@ -6188,6 +6191,7 @@ fn read_store(bytes: &[u8]) -> Result<(Store, Vec<String>), String> {
     readable_entries::<Message>(all, "messages", &mut lost);
     readable_entries::<Wait>(all, "waits", &mut lost);
     readable_entries::<String>(all, "homes", &mut lost);
+    readable_entries::<u64>(all, "ended_tracks", &mut lost);
     readable_entries::<Note>(all, "notes", &mut lost);
     readable_entries::<Ended>(all, "ended", &mut lost);
     readable_entries::<prompts::Log>(all, "prompts", &mut lost);
@@ -15630,6 +15634,11 @@ pub fn serve(dir: &Path) -> Result<(), String> {
     });
 
     harness.begin(now_ms());
+    let old = harness.clone();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(tracks::LOOK);
+        old.delete_old_tracks(now_ms());
+    });
     let stalls = harness.clone();
     let mut looked = items::Looked::default();
     std::thread::spawn(move || loop {
@@ -41876,6 +41885,10 @@ Esc to cancel";
         assert!(store.sessions.contains_key("s"));
         let (store, _) = read(file(json!([1]), json!({"member": "m-1", "track": "trk-1"})));
         assert!(store.homes.is_empty() && store.desk.is_some() && store.sessions.contains_key("s"));
+        let dates = json!({"sessions": {"s": {"profile": "claude"}}, "ended_tracks": {"trk-1": 5, "trk-2": "soon"}});
+        let (store, lost) = read(dates);
+        assert_eq!((store.ended_tracks, lost), (BTreeMap::from([("trk-1".to_string(), 5)]), vec!["ended_tracks: trk-2".to_string()]));
+        assert!(store.sessions.contains_key("s"));
     }
 
     /// A store with an idle session `s`, a line in its box and a message that
