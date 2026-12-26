@@ -25,8 +25,8 @@ const IDLE: Duration = if cfg!(test) { Duration::from_secs(1) } else { Duration:
 const IDLE_CHECK: Duration = if cfg!(test) { Duration::from_millis(200) } else { Duration::from_secs(5) };
 /// How long a track is left alone after the journal failed it. The engine
 /// keeps a failed write and answers with it, also once the disk is well again,
-/// until it lets the track go; each question would put that off. So this is
-/// longer than `IDLE` and `IDLE_CHECK` together.
+/// until it lets the track go; each question would put that off (CORE-1049).
+/// So this is longer than `IDLE` and `IDLE_CHECK` together.
 const REST: Duration = if cfg!(test) { Duration::from_secs(2) } else { Duration::from_secs(45) };
 /// Facts that wait for the journal at once. Past it they are dropped and
 /// counted, and the track records the gap.
@@ -591,6 +591,36 @@ mod tests {
         assert!(tracker.sweep(vec![Sweep { track: "t".into(), root: "a".into(), facts: 0, members: vec![], unread: false }], 1, Duration::from_secs(30)).is_empty());
         drop(tracker);
         assert_eq!(files(dir), before);
+    }
+
+    /// `cargo test --release -- --ignored --nocapture a_start_with`: what a
+    /// start costs with a week of ended tracks, and a fact on disk.
+    #[test]
+    #[ignore]
+    fn a_start_with_many_tracks_is_measured() {
+        const TRACKS: usize = 520;
+        const LIVE: usize = 20;
+        let dir = tempfile::tempdir().unwrap();
+        let tracker = Tracker::open(dir.path());
+        let mut facts = 0;
+        for i in 0..TRACKS {
+            let (track, last) = (format!("trk-{i:032}"), if i < LIVE { 200 } else { 10 });
+            tracker.push(vec![joined(&track)]);
+            tracker.push((2..last).map(|n| state(&track, n)).collect());
+            tracker.push(vec![if i < LIVE { state(&track, last) } else { numbered(&track, last, Fact::Left { member: "a".into(), leaving: Leaving::Ended }) }]);
+            facts += last;
+        }
+        assert!(tracker.drain(Duration::from_secs(300)));
+        let write = tracker.stats();
+        drop(tracker);
+        let bytes: usize = files(dir.path()).iter().map(|(_, b)| b.len()).sum();
+        let began = Instant::now();
+        let tracker = Tracker::open(dir.path());
+        let opened = began.elapsed();
+        let sweep = |i: usize| Sweep { track: format!("trk-{i:032}"), root: "a".into(), facts: if i < LIVE { 200 } else { 10 }, members: if i < LIVE { vec![seen("a", "idle")] } else { vec![] }, unread: false };
+        let known = tracker.sweep((0..TRACKS).map(sweep).collect(), 9_999, Duration::from_secs(120));
+        eprintln!("{facts} facts, {} bytes each on disk; {write}; open {opened:?}, open and sweep {:?}", bytes as u64 / facts, began.elapsed());
+        assert_eq!((known.len(), &tracker.stats()["failed"]), (TRACKS, &json!(0)));
     }
 
     #[test]
