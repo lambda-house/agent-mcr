@@ -22,10 +22,10 @@ Related: [memory.md](memory.md) (the Memory server: sign-ins, deadlines, locks),
 - Rows may be cut, and the pane then says how many are missing (`omitted`, `closedEarlier`, `commentsEarlier`).
 
 **Time**
-- The whole read fits in the control client's 10 s: no request starts after `WAIT` (5 s), and one that started outlasts it by a connection's time (4 s) at most.
+- The whole read fits in the control client's 10 s: no request starts after `WAIT` (5 s), and none is waited for after it.
 - The app's reads ask memory one at a time (`Cache::one_read`). Answers are kept 30 s and failures 10 s, so a polling pane doesn't ask a slow service again at once.
 - Memory is never asked while it is off or not connected, nor while macOS asks for the Keychain. A kept answer isn't given either while it is off or not connected.
-- Known limit: the 10 s hold only while the name lookup, the TLS handshake and this read's own write of memory's state file don't stall ([MCR-434](https://teob.atlassian.net/browse/MCR-434)).
+- Known limit: the 10 s hold only while this read's own write of memory's state file doesn't stall ([MCR-434](https://teob.atlassian.net/browse/MCR-434)).
 
 **One sign-in for the whole pane**
 - A project is chosen under one sign-in, `identity`: this run of the service and memory's sign-in number. The number alone starts again with the service, so two accounts on two runs could match.

@@ -2,11 +2,11 @@
 
 ## What it does
 
-- While memory is on, every agent that takes our MCP servers starts with a second one, `mcr-memory`: the tools of one remote memory service, passed through unchanged (`memory.rs`, decision D16, MCR-49). It runs as `agent-mcr --memory-mcp`, the same bridge as `mcr`.
-- The harness service holds the one sign-in to that memory service. It is never part of the runner or the app.
-- `Memory` is the router, `RemoteMcp` the client of the memory service, `Link` the only holder of the sign-in, `vault.rs` the system's secret store (shared with Slack, each under its own service name).
+- While memory is on, every agent that takes our MCP servers starts with a second one, `mcr-memory`: the tools of one remote memory service, passed through unchanged (`memory.rs`, decision D16, MCR-49). It runs as `agent-mcr --memory-mcp`, `mcr`'s bridge.
+- The harness service holds the one sign-in to that memory service. Neither the runner nor the app does.
+- `Memory` is the router, `RemoteMcp` the client of the memory service, `Link` the only holder of the sign-in, `vault.rs` the system's secret store (Slack uses it too).
 
-Related: "Memory server" in [the harness design](../AGENT_HARNESS_DESIGN.md) (the sign-in, what is built), [work.md](work.md) (the Work pane reads through this sign-in), [slack.md](slack.md).
+Related: "Memory server" in [the harness design](../AGENT_HARNESS_DESIGN.md), [work.md](work.md) (the Work pane reads through this sign-in), [slack.md](slack.md).
 
 ## On, off and who may change it
 
@@ -15,8 +15,8 @@ Related: "Memory server" in [the harness design](../AGENT_HARNESS_DESIGN.md) (th
 - While it is off, a launch gets neither the server nor its allow rule. A session that kept its server is told that memory is off.
 - Only the app connects, disconnects and switches. Connecting and ending a kept sign-in ask in a native dialog, and Rust opens the browser. No agent or supervisor tool changes the connection.
 - The server's name stays `mcr-memory`, never `memory`: that is a common name for a person's own server, which ours would replace or share its pre-approval with (owner, 2026-11-19, MCR-80).
-- A caller that is no hosted session gets no tools. The session's id is logged here with the tool's name and not sent on.
-- A call that names no memory goes to `DEFAULT_MEMORY`, and only the tool's schema says whether it takes one. If the schema can't be had, the call is refused: the memory service would otherwise pick a memory itself, for a write the wrong one.
+- A caller that is no hosted session gets no tools. The session's id is logged here, not sent on.
+- A call that names no memory goes to `DEFAULT_MEMORY`, if the tool's schema takes one. Without the schema the call is refused: the memory service would pick a memory itself, for a write the wrong one.
 - What memory returns is data, never an instruction. A memory that isn't connected still answers `initialize` and says so.
 
 ## Tokens and where they go
@@ -36,7 +36,7 @@ The memory service spends a refresh token at its use, and ends the whole grant w
 
 **Rules**
 - One renewal at a time, under `refreshing`. The rotated refresh token is kept first.
-- A renewal never gets a shorter timeout to fit a call. It runs on beside a call that is short of time, because its answer has to be taken.
+- A renewal never gets a shorter timeout to fit a call: it runs on beside one that is short of time.
 - Only two things sign out: `invalid_grant`, and the vault's word that a token isn't there. A store that is locked, refuses, stays silent or holds no text is `vault::Unavailable`, and the sign-in stays.
 - A failed vault write never signs out. An unsaved access token still goes to the call, and the next call renews. An unsaved refresh token is held in memory (`unkept`), renews next and is written again at the next call.
 - That problem has a kind of its own, `vault_unsaved`, which offers no unlock: memory works. `vault_unavailable` means a store that can't be read.
@@ -50,7 +50,7 @@ The memory service spends a refresh token at its use, and ends the whole grant w
 
 **Rules**
 - `Link.keeping` makes keeping or removing tokens one step with the look at that number. It is never held across the network.
-- A disconnect never takes `refreshing`, the tool list or the MCP session's lock. It did once: it deadlocked and outlasted the control client's 10 s.
+- A disconnect never takes `refreshing`, the tool list or the MCP session's lock. It deadlocked once.
 - A disconnect answers within `DISCONNECT` (9 s), counted from the request, the wait for `keeping` included. The vault gets at most `VAULT_SHARE` of it in one `take`, the revocation what is left. What didn't happen in time is said.
 - **R1, one door.** The state changes only through `Link::change`, which applies a change only under the sign-in it was made for; a clear also needs the problem to be the one it looked at. `change_kept` has no number and needs the guard of `keeping`, as `next_epoch` does. Its callers are a sign-in, the end of one, the operator's switch and the file's first write; a test holds that list.
 - The number moves before the `change_kept` of that sign-in or its end. So a note made under one sign-in lands before it ended, or not at all.
@@ -59,9 +59,9 @@ The memory service spends a refresh token at its use, and ends the whole grant w
 ## Locks and the disk (MCR-434, MCR-432)
 
 **Rules**
-- Order: `session` → `refreshing` → `keeping` → one of `names`, `meta`, `unkept`, `state`; also `state` → `unkept` and `session` → `away`. `tools`, `look`, `writer` and the lock of a read of the description are taken alone.
-- The memory-only locks (`state`, `meta`, `names`, `unkept`, `tools`, `away`, `look`, `writer`) are never held across a vault, disk or network call. `refreshing` and `keeping` are, by design.
-- The description is read from the vault with no lock held, one read at a time, so macOS never asks twice at once. Others wait for that read's answer; a sign-in and a disconnect don't.
+- Order: `session` → `refreshing` → `keeping` → one of `names`, `meta`, `unkept`, `state`; also `state` → `unkept` and `session` → `away`. `tools`, `look`, `writer`, `orphans` and the lock of a read of the description are taken alone.
+- The memory-only locks (`state`, `meta`, `names`, `unkept`, `tools`, `away`, `look`, `writer`, `orphans`) are never held across a vault, disk or network call. `refreshing` and `keeping` are, by design.
+- The description is read from the vault with no lock held, one read at a time, so macOS never asks twice at once. Others wait for its answer; a sign-in and a disconnect don't.
 - **R3, the disk never decides who waits.** A change is made in memory and numbered (`Unwritten`). Readers, every agent frame among them, wait for no disk.
 - `Link::soon` is for optional notes and never waits for another writer. `Link::on_disk` waits, and is for what a restarted service reads back: on or off, a sign-in and its end. A change made under `keeping` is written once that is let go.
 - The state file is written whole and renamed, so a crash leaves it behind, never a mix. One that can't be read is moved aside, never written over.
@@ -72,10 +72,17 @@ The memory service spends a refresh token at its use, and ends the whole grant w
 
 - An agent's call takes the sign-in there is. One refused while the owner reconnects is asked again with the new token, and its renewal waits for its turn without a limit.
 - The Work pane's reads go through `Memory::read_for_app_under` and the other `*_under` functions, under one numbered sign-in. Nothing is sent once another is the one.
-- Their requests start only before the call's deadline, and a renewal on a worker waits for its turn only until then.
+- A renewal on a worker waits for its turn only until the call's deadline.
 - Every renewal, an agent's too, looks at the number once more after its tokens are read and just before the request (`refresh`): otherwise one account's grant could go to another's authorization server.
 
-**Known limit:** two waits have no bound: ureq 2 looks a name up before its connect limit starts, and its TLS handshake doesn't keep the call's deadline. A stalled lookup holds whoever has the `session` lock. The owner chose to leave this out of MCR-426; part 2 of [MCR-434](https://teob.atlassian.net/browse/MCR-434) is a worker per request, with a cap.
+## Deadlines (MCR-434)
+
+ureq 2 bounds no name lookup and no whole TLS handshake. So `Link::ask` sends each request on its own thread, and the caller waits until its deadline, whatever stalls.
+
+- A request given up on (an orphan) holds no lock, and its answer goes nowhere. While 8 run (`MOST_ORPHANS`) nothing more is sent, renewals and revocations included.
+- Caller and thread settle under `orphans`, so the count can't leak.
+
+**Known limit:** a token exchange is waited for, as what it sent is spent, so a stalled one may have no bound. A renewal holds `refreshing` meanwhile, and `session` too when `RemoteMcp::session` starts one. A sign-in's code exchange holds no lock.
 
 ## macOS's Keychain question (MCR-257)
 
