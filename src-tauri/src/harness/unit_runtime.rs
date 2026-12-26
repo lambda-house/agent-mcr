@@ -766,8 +766,8 @@ impl Book {
     }
 
     /// The validators `run` started, oldest first: `running`, `judged` (its verdict is recorded) or
-    /// `lost` (it ended without one). One that is judged and still `live` holds the next review
-    /// back until it ends. A launch nobody confirmed is said as that, not as lost
+    /// `lost` (it ended without one). Only a `running` one holds the next review back: one that is
+    /// judged may stay open (MCR-742). A launch nobody confirmed is said as that, not as lost
     fn validators(&self, run: &str, live: &[Value]) -> Vec<Value> {
         self.records
             .iter()
@@ -1284,10 +1284,11 @@ impl Book {
                         // none is lost, and counted apart, so it spends no round.
                         let mut lost = 0;
                         for v in records().filter(|e| e.member == "validator") {
-                            if active(v) {
+                            let judged = self.judged(id, &v.session);
+                            // Its verdict is in and it can leave no other, so it may stay open (owner, MCR-742)
+                            if active(v) && !judged {
                                 return Err("The previous validator is still running. It ends after it reports done.".into());
                             }
-                            let judged = self.judged(id, &v.session);
                             if v.head == asked && judged {
                                 return Err("That head already has a verdict. Review a new commit.".into());
                             }
@@ -2232,13 +2233,12 @@ mod tests {
             let (run, session, head) = (r.run_id.clone().unwrap(), v["unitSession"].as_str().unwrap(), r.head.clone().unwrap());
             let found = json!({"verdict":"request-changes","findings":[{"severity":"P2","title":"Broken","where":"a.rs:1"}]});
             assert_eq!(book.verdict(&run, session, &head, &found).unwrap()["round"], n);
+            // It stays open, and holds neither its own head nor the next one back (MCR-742)
+            live.push(json!({"id":session}));
             assert!(book.reserve(&r, &p, &live).unwrap_err().contains("already has a verdict"));
-            r.head = Some("a".repeat(40));
-            assert!(book
-                .reserve(&r, &p, &[lead.clone(), json!({"id":v["unitSession"]})])
-                .is_err());
         }
-        // Four recorded verdicts are the four rounds
+        // Four recorded verdicts are the four rounds, though all four validators are still open
+        r.head = Some("a".repeat(40));
         assert!(book.reserve(&r, &p, &live).unwrap_err().contains("Four review rounds"));
         r.action = Action::Start;
         r.issue = Some("MCR-501".into());
@@ -2328,10 +2328,10 @@ mod tests {
         let judge = ask(&mut book, &mut r, Action::Validate, &b, None, &live).unwrap();
         assert!(ask(&mut book, &mut r, Action::ReplaceValidator, &b, Some(&first), &live).unwrap_err().contains("same head"));
         book.verdict(&run, &judge, &b, &reject).unwrap();
-        let mut running = live.clone();
-        running.push(json!({"id":judge}));
-        assert!(ask(&mut book, &mut r, Action::ReplaceValidator, &a, Some(&first), &running).unwrap_err().contains("still running"));
-        let again = ask(&mut book, &mut r, Action::ReplaceValidator, &a, Some(&first), &live).unwrap();
+        // The one it replaces must have ended; a later one that left its verdict may still be open (MCR-742)
+        let with = |id: &str| [live.clone(), vec![json!({"id":id})]].concat();
+        assert!(ask(&mut book, &mut r, Action::ReplaceValidator, &a, Some(&first), &with(&first)).unwrap_err().contains("still running"));
+        let again = ask(&mut book, &mut r, Action::ReplaceValidator, &a, Some(&first), &with(&judge)).unwrap();
         assert_eq!(book.records.last().unwrap().replaces.as_ref(), Some(&first));
         // Of two lost at one head the later one is replaced
         assert_eq!(book.lost_at(&run, &a), Some(again.clone()));
@@ -3111,12 +3111,14 @@ mod tests {
         let judged = unit(&first, found).unwrap();
         let round = judged["rounds"][0]["head"].as_str().unwrap().to_owned();
         assert_eq!(judged["ready"][0]["head"], round);
-        h.runner(json!({"op":"signal","id":first,"signal":"HUP"})).unwrap();
-        // The folder as it was has its verdict: the next review waits for the next ready
+        // The folder as it was has its verdict: the next review waits for the next ready, not for that validator's end
         assert!(unit(&lead, json!({"action":"review"})).unwrap_err().contains("an engineer's ready"));
         unit(&engineer, json!({"action":"ready"})).unwrap();
         let second = unit(&lead, json!({"action":"review"})).unwrap()["validator"].as_str().unwrap().to_owned();
         assert!(typed(3).contains("1 earlier rounds left verdicts"));
+        // Still open, it has no say in the round that began (MCR-742)
+        assert!(unit(&first, json!({"action":"verdict","verdict":"approve"})).unwrap_err().contains("The next review gets a new validator"));
+        h.runner(json!({"op":"signal","id":first,"signal":"HUP"})).unwrap();
         // A validator lost before its verdict is replaced for the same review, by the lead or by the operator
         h.runner(json!({"op":"signal","id":second,"signal":"HUP"})).unwrap();
         let third = unit(&lead, json!({"action":"review"})).unwrap()["validator"].as_str().unwrap().to_owned();
@@ -3448,14 +3450,26 @@ mod tests {
         let allowed = unit(lead, check.clone()).unwrap();
         assert_eq!((&allowed["allowed"], &allowed["merge"]), (&json!(true), &json!("gh pr merge --merge -- 7")));
         assert_eq!(allowed["head"], commit);
-        // The pull request moves to a head no validator saw: that allowance is over,
-        // though the review of the new head could not start
+        // The pull request moves to a head no validator judged: that allowance is over
         let next = |message: &str| {
             crate::worktrees::tests::git(&repo, &["commit", "--allow-empty", "-qm", message]);
             crate::worktrees::tests::git(&repo, &["rev-parse", "HEAD"])
         };
         let newer = next("newer");
         unit(engineer, json!({"action":"ready","head":newer})).unwrap();
+        // The first validator is still open. It left its verdict, so it holds the next review back no more (MCR-742)
+        let second = unit(lead, json!({"action":"review","head":newer,"pr":7})).unwrap();
+        let second = second["validator"].as_str().unwrap();
+        assert_eq!(validators(), json!([row(&lost, &commit, "lost", false), row(validator, &commit, "judged", true), row(second, &newer, "running", true)]));
+        // One verdict each: the open one can judge neither the new head nor its own again, whatever it names
+        for late in [json!({"action":"verdict","verdict":"approve"}), json!({"action":"verdict","verdict":"reject","head":newer,"runId":run})] {
+            assert!(unit(validator, late).unwrap_err().contains("Your verdict is recorded"));
+        }
+        assert_eq!(unit(lead, json!({"action":"status"})).unwrap()["rounds"].as_array().unwrap().len(), 1);
+        // The new one has no verdict yet, and that does hold the next review back
+        let third = next("third");
+        unit(engineer, json!({"action":"ready","head":third})).unwrap();
+        assert!(unit(lead, json!({"action":"review","head":third,"pr":7})).unwrap_err().contains("previous validator"));
         assert!(unit(lead, json!({"action":"review","head":newer,"pr":7})).unwrap_err().contains("previous validator"));
         let stale = unit(lead, check.clone()).unwrap();
         assert_eq!(stale["allowed"], false);
@@ -3466,16 +3480,11 @@ mod tests {
         assert_eq!(back["validator"], Value::Null);
         assert!(unit(lead, json!({"action":"merged","commit":"e".repeat(40)})).unwrap_err().contains("No check"));
         assert_eq!(unit(lead, check.clone()).unwrap()["allowed"], true);
-        // The newer head gets its validator once the first one ended, and is rejected.
-        // That ends the allowance, and the earlier head cannot come back.
-        // Until then status says what holds the review back: judged, and still live
-        assert_eq!(validators(), json!([row(&lost, &commit, "lost", false), row(validator, &commit, "judged", true)]));
+        // The newer head is rejected. That ends the allowance, and the earlier head cannot come back
         h.runner(json!({"op":"signal","id":validator,"signal":"HUP"})).unwrap();
         assert_eq!(validators()[1], row(validator, &commit, "judged", false));
         looked_at(validator);
         assert!(!inbox(lead).contains("without a verdict"), "it left its verdict");
-        let second = unit(lead, json!({"action":"review","head":newer,"pr":7})).unwrap();
-        let second = second["validator"].as_str().unwrap();
         assert_eq!(unit(second, json!({"action":"verdict","verdict":"reject"})).unwrap()["round"], 2);
         // A merge of the earlier head may have been made before that verdict: it is recorded once
         // the lead names the head, which no check allowed for the newer one (MCR-668)
@@ -3489,10 +3498,7 @@ mod tests {
         journal.save(&before).unwrap();
         assert!(unit(lead, json!({"action":"review","head":commit,"pr":7})).unwrap_err().contains("new commit"));
         assert_eq!(unit(lead, check).unwrap()["allowed"], false);
-        // A third head, approved, is the one that merges
-        let third = next("third");
-        unit(engineer, json!({"action":"ready","head":third})).unwrap();
-        h.runner(json!({"op":"signal","id":second,"signal":"HUP"})).unwrap();
+        // A third head, approved, is the one that merges. Its review starts beside the second validator
         let last = unit(lead, json!({"action":"review","head":third,"pr":7})).unwrap();
         let last = last["validator"].as_str().unwrap();
         assert_eq!(unit(last, json!({"action":"verdict","verdict":"approve"})).unwrap()["round"], 3);
@@ -3787,6 +3793,85 @@ mod tests {
             let handoff = format!("Final handoff of {id}");
             assert!(lock(&h.store).reports.iter().any(|r| r.session == *id && r.text == handoff));
         }
+        super::super::tests::stop_test_runner(&dir, server);
+    }
+
+    // MCR-742: validators that left their verdicts stay open beside the later rounds, each with its checkout. The run
+    // still ends as before: each closes on its own handoff, and the lead waits for the last of them
+    #[cfg(unix)]
+    #[test]
+    fn a_run_with_open_judged_validators_ends_with_its_lead_last() {
+        use crate::runner::lock;
+        use std::sync::Arc;
+        let base = crate::ipc::test_socket_dir("unitjudged");
+        std::fs::create_dir_all(&base).unwrap();
+        let temp = tempfile::tempdir_in(base).unwrap();
+        let dir = dunce::canonicalize(temp.path()).unwrap();
+        let repo = dir.join("track/repo");
+        let commit = crate::worktrees::tests::init(&repo);
+        runner::set_consent(&dir, true).unwrap();
+        std::fs::write(dir.join("features.json"), r#"{"preset":"alpha"}"#).unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let (_spawned, server) = super::super::tests::recording_runner(&dir, events.clone(), std::time::Duration::ZERO, false);
+        let mut h = Harness::open(&dir);
+        h.launch_home = Some(dir.join("home"));
+        let mut req = request(&repo);
+        (req["local"], req["project"]) = (json!(true), json!(""));
+        let call = |req: &Value| h.control(&json!({"op":"unit_runtime","request":req}));
+        req["digest"] = call(&req).unwrap()["digest"].clone();
+        (req["action"], req["issue"]) = (json!("start"), json!("Correct addition"));
+        let lead = call(&req).unwrap()["started"]["session"].as_str().unwrap().to_owned();
+        let unit = |who: &str, args: Value| h.agent_tool(who, "unit", &args).unwrap();
+        let engineer = unit(&lead, json!({"action":"engineer"}))["started"].as_str().unwrap().to_owned();
+        let review = |head: &str, verdict: &str| {
+            unit(&engineer, json!({"action":"ready","head":head}));
+            let validator = unit(&lead, json!({"action":"review","head":head}))["validator"].as_str().unwrap().to_owned();
+            unit(&validator, json!({"action":"verdict","verdict":verdict}));
+            validator
+        };
+        let first = review(&commit, "reject");
+        crate::worktrees::tests::git(&repo, &["commit", "--allow-empty", "-qm", "fixed"]);
+        let second = review(&crate::worktrees::tests::git(&repo, &["rev-parse", "HEAD"]), "approve");
+        let checkout = |id: &str| lock(&h.store).sessions[id].worktree.clone().unwrap().path;
+        let checkouts = [checkout(&first), checkout(&second)];
+        assert!(checkouts[0] != checkouts[1] && checkouts.iter().all(|path| path.exists()));
+
+        for (id, pid) in [(&lead, 101), (&engineer, 102), (&first, 103), (&second, 104)] {
+            h.runner(json!({"op":"test-set","id":id,"set":{"pid":pid}})).unwrap();
+        }
+        let finish = |id: &str| {
+            h.agent_tool(id, "set_status", &json!({"role":"member"})).unwrap();
+            h.agent_tool(id, "read_inbox", &json!({})).unwrap();
+            h.agent_tool(id, "report", &json!({"kind":"done","text":"Final handoff"})).unwrap();
+            h.hook(id, "Stop", &json!({"last_assistant_message":"handoff"}));
+        };
+        for id in [&first, &second, &engineer, &lead] {
+            finish(id);
+        }
+        // A tool ran after the first validator's reporting turn: it is at work again, and that handoff is over (MCR-649)
+        h.hook(&first, "PostToolUse", &json!({"tool_name":"Bash"}));
+        h.hook(&first, "Stop", &json!({"last_assistant_message":"more"}));
+        let looked = std::cell::Cell::new(0);
+        let quiet = || {
+            looked.set(looked.get() + 1);
+            [101, 102, 103, 104].map(|pid| super::super::Process { pid, command: "claude".into(), ..Default::default() }).to_vec()
+        };
+        let tick = || h.close_units_with(runner::now_ms() + 6000, quiet);
+        let signalled = || lock(&events).iter().filter_map(|e: &String| e.strip_prefix("signal ").map(str::to_owned)).collect::<Vec<_>>();
+        until(tick, || signalled().len() >= 2);
+        // Neither has a reason to close now, and every tick is over when it returns: a launch of another test only defers it
+        for _ in 0..3 {
+            drop(lock(&SERIAL));
+            tick();
+        }
+        let closed = signalled();
+        assert!(closed.len() == 2 && closed.contains(&engineer) && closed.contains(&second), "{closed:?}");
+        assert!(checkouts[0].exists() && !checkouts[1].exists());
+        // Its next final report closes it, and then the lead
+        finish(&first);
+        until(tick, || signalled().len() >= 4);
+        assert_eq!(signalled()[2..], [first, lead]);
+        assert!(!checkouts[0].exists());
         super::super::tests::stop_test_runner(&dir, server);
     }
 
