@@ -596,7 +596,9 @@ fn fold(pin: Value, texts: &mut Texts) -> Value {
         let shared = Shared { definition: keep(definition), skills: keep(skills), roles: roles.into_iter().map(|(name, text)| (name, keep(text))).collect() };
         small.insert("texts".into(), json!(shared));
         let small = Value::Object(small);
-        (whole(&small, &own)?.to_string() == pin.to_string()).then_some((small, own))
+        // By its bytes: two values can be equal and be written differently
+        let written = |value: &Value| value.to_string();
+        (written(&whole(&small, &own)?) == written(&pin)).then_some((small, own))
     };
     match folded() {
         Some((small, own)) => {
