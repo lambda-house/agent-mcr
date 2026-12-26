@@ -94,17 +94,20 @@ spec:
         verify the result and share the status, commit and evidence location.
         If blocked, tell the supervisor what is missing.
     implement:
-      description: Build, test and push one assigned branch
+      description: Build, test and commit on one assigned branch
       text: |
-        Build and test the exact commit you will push.
-        When both pass, push the assigned branch and open or update its pull request.
-        Tell the supervisor which commit is ready for review.
+        Build and test the exact commit you will hand in.
+        When both pass, record it with the unit tool and tell the supervisor
+        which commit is ready for review.
+        Never push, and never open or update a pull request: the supervisor
+        does both.
         Hand in the pull request text for the supervisor to use, in three parts:
         what to look at, what was verified and what was not verified.
         Hand in one line per acceptance criterion, under its number: where it
         is met (file or behaviour), the test or command that shows it, and the
         result. List a criterion with no evidence as not verified.
-        After a finding, fix it, then build, test and push again without asking.
+        After a finding, fix it, then build, test, commit and record again
+        without asking.
         Tell the supervisor which commit fixes which finding.
     verify:
       description: Review each head, then test the deployed build
