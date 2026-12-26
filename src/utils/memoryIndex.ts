@@ -32,7 +32,9 @@ const LISTABLE = /^(?!\.)([^/]+\/(?!\.)){0,2}[^/]+\.(md|markdown)$/;
  * what the reader shows as one, and leads where a click on it leads, so code
  * is none and `[[name]]` is one; but an agent reads the line itself, so a name
  * with a raw `#` or `?`, which a click cuts there, counts whole when a listed
- * file has it, or when what is before the mark names no file by itself; and
+ * file has it, or when what is before the mark names no file by itself (known
+ * limit: that is told by an extension, so `Makefile#x.md` is reported as a note
+ * that is gone, since nothing sets it apart from `c#-rules.md`); and
  * `~/` is the home folder, where a click finds nothing. A link out of the
  * memory folder, or to a file the scan would not list, is neither right nor
  * wrong here. The index of a folder below (`archive/MEMORY.md`) is there for a

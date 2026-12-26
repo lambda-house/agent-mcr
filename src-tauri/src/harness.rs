@@ -5621,6 +5621,16 @@ fn without_secret_ref(text: &str) -> Option<String> {
     crate::secret_shape::looks_secret(reference).then(|| format!("{before}, ref=\"\". Look at the session: {after}"))
 }
 
+/// The text that told a session how its wait was resolved (`resolve_wait`),
+/// its note emptied, when that looks like a credential (MCR-743); `None` for
+/// any other text. The note is the last thing in it, so the cut takes all from
+/// the first mark: one in the `on` or in a name takes more with it, never less.
+fn without_secret_note(text: &str) -> Option<String> {
+    let (before, rest) = text.strip_prefix("Your wait ")?.split_once(") was resolved by ")?;
+    let (by, note) = rest.split_once(": ")?;
+    wait_secret(note).then(|| format!("Your wait {before}) was resolved by {by}: no note"))
+}
+
 /// The store a state file holds, and what of it was left out. Every part is
 /// read on its own, so that one entry this build cannot read costs that
 /// entry and not the relations, messages and reports of every session. `Err`
@@ -5703,8 +5713,12 @@ fn read_store(bytes: &[u8]) -> Result<(Store, Vec<String>), String> {
     for wait in store.waits.values_mut().filter(|w| crate::secret_shape::looks_secret(&w.reference)) {
         wait.reference.clear();
     }
+    // How a wait ended the same way, and what the session was told of it (MCR-743)
+    for wait in store.waits.values_mut().filter(|w| wait_secret(&w.outcome)) {
+        wait.outcome.clear();
+    }
     for message in store.messages.values_mut().filter(|m| m.from.is_empty()) {
-        if let Some(text) = without_secret_ref(&message.text) {
+        if let Some(text) = without_secret_ref(&message.text).or_else(|| without_secret_note(&message.text)) {
             message.text = text;
         }
     }
@@ -16946,6 +16960,81 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// MCR-743: so do the settings' own checks, of a value whose type fits
+    #[test]
+    fn a_setting_its_own_check_refuses_is_told_by_its_field_and_not_its_value() {
+        // Lower case: it has the form of an endpoint's, a plugin's and an agent's id
+        let secret = ["sk", "-", "abcdefghijklmnopqrstuv"].concat();
+        let secret = secret.as_str();
+        let dir = state_dir(None);
+        let abs = dir.display().to_string();
+        let h = Harness::open(&dir);
+        let endpoint = |field: &str, value: Value| {
+            let mut e = json!({"id": secret, "name": "Local", "baseUrl": "http://127.0.0.1:1/v1", "api": "openai-chat", "models": ["m"]});
+            e[field] = value;
+            json!({"endpoints": [e]})
+        };
+        let defaults = |agent: &str, id: &str| json!({"endpoints": [endpoint("name", json!("Local"))["endpoints"][0]], "defaults": {agent: id}});
+        let site = |site: &str, projects: Value| json!({"jira": [{"site": "https://a.example", "projects": ["AB"]}, {"site": site, "projects": projects}]});
+        let repo = |folder: &str, url: &str| json!({"repos": [{"folder": folder, "kind": "github", "url": url}]});
+        let link = |field: &str, value: &str| {
+            let mut l = json!({"id": secret, "sourceDir": abs, "buildCommand": "x", "buildCwd": abs});
+            l[field] = json!(value);
+            json!([l])
+        };
+        let below = format!("{abs}/{secret}");
+        let page = format!("https://a.example/{secret}");
+        for (op, bad, place) in [
+            ("inference", endpoint("id", json!(format!("{secret}_"))), "endpoints[0].id: "),
+            ("inference", endpoint("name", json!(format!("{{{secret}}}"))), "endpoints[0].name: "),
+            ("inference", endpoint("baseUrl", json!(format!("http://{secret}@a.example"))), "endpoints[0].baseUrl: "),
+            ("inference", endpoint("keyed", json!(true)), "endpoints[0].keyed: "),
+            ("inference", endpoint("models", json!([])), "endpoints[0].models: "),
+            ("inference", endpoint("models", json!(["m", format!("-{secret}")])), "endpoints[0].models[1]: "),
+            ("inference", endpoint("models", json!([secret, secret])), "endpoints[0].models[1]: "),
+            ("inference", endpoint("defaultModel", json!(secret)), "endpoints[0].defaultModel: "),
+            ("inference", json!({"endpoints": [endpoint("name", json!("A"))["endpoints"][0], endpoint("name", json!("B"))["endpoints"][0]]}), "endpoints[1].id: "),
+            ("inference", defaults("codex", &format!("{secret}w")), "defaults.codex: "),
+            ("inference", defaults("codex", secret), "defaults.codex: "),
+            ("inference", defaults(secret, secret), "defaults.(name not shown): "),
+            ("reference_links", site(&page, json!(["CD"])), "jira[1].site: "),
+            ("reference_links", site(&format!("https://A.example/{}", &secret[3..]), json!(["CD"])), "jira[1].site: "),
+            ("reference_links", site("https://b.example", json!([])), "jira[1].projects: "),
+            ("reference_links", site("https://b.example", json!(["CD", secret])), "jira[1].projects[1]: "),
+            ("reference_links", site("https://b.example", json!(["CD", "AB"])), "jira[1].projects[1]: "),
+            ("reference_links", repo(secret, "https://a.example/o/r"), "repos[0].folder: "),
+            ("reference_links", repo(&abs, &page), "repos[0].url: "),
+            ("reference_links", repo(&abs, &format!("https://a.example/{}", &secret[3..])), "repos[0].url: "),
+            ("reference_links", json!({"repos": [repo(&below, "https://a.example/o/r")["repos"][0], repo(&below, "https://a.example/o/r")["repos"][0]]}), "repos[1].folder: "),
+            ("plugin_links", link("id", &format!("{secret}.")), "links[0].id: "),
+            ("plugin_links", link("sourceDir", secret), "links[0].sourceDir: "),
+            ("plugin_links", link("buildCwd", secret), "links[0].buildCwd: "),
+            ("plugin_links", link("buildCommand", &format!("x\n{secret}")), "links[0].buildCommand: "),
+            ("plugin_links", json!([link("id", secret)[0], link("id", secret)[0]]), "links[1].id: "),
+        ] {
+            let (part, file) = match op {
+                "inference" => ("settings", crate::inference::FILE),
+                "reference_links" => ("settings", crate::reference_links::FILE),
+                _ => ("links", crate::plugin_links::FILE),
+            };
+            let holds = |e: &str| e.contains(&secret[3..]);
+            let e = h.control(&json!({"op": op, part: bad})).unwrap_err();
+            assert!(e.starts_with(place) && !holds(&e), "{e}");
+            let written = if part == "links" { json!({"links": bad}) } else { bad };
+            std::fs::write(dir.join(file), serde_json::to_vec_pretty(&written).unwrap()).unwrap();
+            // The links of plugins are read when the service opens
+            let opened = (part == "links").then(|| Harness::open(&dir));
+            let e = opened.as_ref().unwrap_or(&h).control(&json!({"op": op})).unwrap()["error"].as_str().unwrap().to_string();
+            assert!(e.contains(&format!("({place}")) && !holds(&e), "{e}");
+            std::fs::remove_file(dir.join(file)).unwrap();
+        }
+        // The older file of one server: its fields stand in no list
+        std::fs::write(dir.join(crate::inference::LEGACY_FILE), serde_json::to_vec(&json!({"name": "Old", "baseUrl": secret, "models": ["m"]})).unwrap()).unwrap();
+        let e = h.control(&json!({"op": "inference"})).unwrap()["error"].as_str().unwrap().to_string();
+        assert!(e.contains("(baseUrl: ") && !e.contains(secret), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn plugin_links_ops_are_app_only_and_survive_unreadable_or_invalid_files() {
         let dir = state_dir(None);
@@ -22316,6 +22405,45 @@ mod tests {
         let id = register();
         harness.tool("wait_resolve", &json!({"wait": id, "note": "restarted the run"})).unwrap();
         assert_eq!(lock(&harness.store).waits[&id].outcome, "restarted the run");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-743: how a wait ended, as an earlier build kept it without a look, goes on
+    /// load, in the wait and in what `resolve_wait` told the session. Other text stays
+    #[test]
+    fn a_stored_outcome_that_holds_a_credential_goes_on_load() {
+        // Put together at run time so that no scanner takes this file for a leak
+        let secret = ["gh", "p_", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"].concat();
+        let dir = std::env::temp_dir().join(format!("mcr-harness-{}", runner::random_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let harness = Harness::open(&dir);
+        harness.update(|s| {
+            s.sessions.insert("up".into(), Tracked { name: "Lead: \"x\"".into(), ..Tracked::default() });
+            s.sessions.insert("ex".into(), Tracked { name: "Worker".into(), supervisor: Some("up".into()), ..Tracked::default() });
+        });
+        let mark = "in words";
+        for on in ["CI", "CI (main) was resolved by hand: twice"] {
+            for hosted in [true, false] {
+                let id = harness.agent_tool("ex", "wait_register", &json!({"kind": "pipeline", "on": on, "expect_hours": 1})).unwrap()["id"].as_str().unwrap().to_string();
+                let args = json!({"wait": id, "note": mark});
+                if hosted { harness.agent_tool("up", "wait_resolve", &args) } else { harness.tool("wait_resolve", &args) }.unwrap();
+            }
+        }
+        // What an agent wrote is its own text, whatever it looks like
+        harness.update(|s| s.post(Message { from: "up".into(), to: "ex".into(), text: format!("Your wait w (CI) was resolved by me: {mark}"), ..Message::default() }));
+        let file = std::fs::read_to_string(dir.join(STATE_FILE)).unwrap();
+        let (fine, _) = read_store(file.as_bytes()).unwrap();
+        assert_eq!((fine.waits.len(), fine.messages.len()), (4, 5));
+        assert!(fine.waits.values().all(|w| w.outcome == mark) && fine.messages.values().all(|m| m.text.ends_with(mark)));
+        for said in [format!("passed with {secret}"), format!("Bearer\\n{}", &secret[4..])] {
+            let (store, lost) = read_store(file.replace(mark, &said).as_bytes()).unwrap();
+            assert!(lost.is_empty(), "{lost:?}");
+            assert!(store.waits.values().all(|w| w.outcome.is_empty() && w.cleared > 0 && w.on.starts_with("CI")));
+            for m in store.messages.values() {
+                assert_eq!(m.text.contains(&secret[4..]), !m.from.is_empty(), "{}", m.text);
+                assert!(!m.from.is_empty() || m.text.starts_with("Your wait w") && m.text.ends_with(": no note"), "{}", m.text);
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
