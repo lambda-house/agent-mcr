@@ -13625,6 +13625,15 @@ impl Harness {
                 // that of the harness's own unsent text (MCR-339, MCR-375)
                 let stays = |t: &Tracked| t.draft && t.attention.as_ref().is_some_and(|a| a.kind == "permission" && (t.unsent.is_some() || t.typed <= a.since));
                 let may_clear = |t: &Tracked| !stays(t) && (enter || t.draft_generation == owner);
+                // An Enter at a prompt is the prompt's: it answers no report and tells no
+                // publisher that the operator typed there. Only one that sends a line begun
+                // after the prompt had its answer (its tool runs, the mark stands on) does
+                let sends = |t: &Tracked| {
+                    enter && match t.attention.as_ref().filter(|a| a.kind == "permission") {
+                        Some(a) => t.draft && !stays(t) && (!a.asks() || t.answer_taken == Some(a.since)),
+                        None => true,
+                    }
+                };
                 if draft {
                     lock(&self.draft_words).insert(id.to_string(), now_ms());
                 }
@@ -13640,13 +13649,15 @@ impl Harness {
                         t.state != ENDED
                             && ((t.draft != draft && (draft || may_clear(t)))
                                 || (enter && draft && !stays(t))
-                                || (enter && (t.unit_handoff.is_some() || t.injected != 0 || store.open_report(id).is_some() || t.attention.as_ref().is_some_and(|a| a.kind != "permission")))
-                                || (enter && (now.saturating_sub(t.operator_sent) >= SENT_STEP_MS || store.cockpit.points_at(id))))
+                                || (sends(t) && (t.unit_handoff.is_some() || t.injected != 0 || store.open_report(id).is_some() || t.attention.as_ref().is_some_and(|a| a.kind != "permission")))
+                                || (sends(t) && (now.saturating_sub(t.operator_sent) >= SENT_STEP_MS || store.cockpit.points_at(id))))
                     })
                 };
                 if changes {
                     self.update(|s| {
                         if let Some(t) = s.sessions.get_mut(id) {
+                            // Asked before the line's hold ends below
+                            let sent = sends(t);
                             if t.draft != draft || (enter && draft && !stays(t)) {
                                 // Told before the mark of the question it answered, it sent nothing (`keep_behind_prompt`)
                                 let at_work = t.state != "idle" || !awaits_sign(t, "task");
@@ -13674,12 +13685,12 @@ impl Harness {
                                 }
                                 t.entered = entered;
                             }
-                            if enter {
+                            if sent {
                                 t.unit_handoff = None;
                                 t.operator_sent = now;
                                 t.injected = 0;
-                                // The owner's Enter answers a report kept behind a prompt too
-                                // (MCR-132); the prompt's own mark stays until the agent moves on
+                                // A line sent while an answered prompt's tool runs answers the
+                                // report behind it too; the prompt's own mark stays until the agent moves on
                                 t.closing = Some(ANSWERED);
                                 if t.attention.as_ref().is_some_and(|a| a.kind != "permission") {
                                     t.attention = None;
@@ -20818,8 +20829,9 @@ mod tests {
 
     /// MCR-132: an open needs_human report with its need stays open, with its
     /// mark, through what the session does next: a status report, the hooks of
-    /// its turn, a task typed in, a permission prompt. The owner's Enter there
-    /// answers it, also while a prompt stands in front of it.
+    /// its turn, a task typed in, a permission prompt and the owner's Enter at
+    /// it. A line the owner sends there answers it, also behind an answered
+    /// prompt whose tool still runs.
     #[test]
     fn a_status_report_leaves_an_open_need_and_its_mark_as_they_are() {
         let dir = socket_test_dir("mcr-132-");
@@ -20895,13 +20907,29 @@ mod tests {
         assert_eq!(shown(&h), listed);
         h.hook("lead", "PostToolUse", &json!({}));
         h.look("lead", "", Some(now_ms()));
-        assert_eq!((open(&h), shown(&h)), (standing, listed));
-        // The owner's Enter in the session answers it, also while a prompt
-        // stands in front of it: the prompt stays marked, and once it is gone
-        // the report's mark does not come back
-        h.hook("lead", "Notification", &json!({"notification_type": "permission_prompt", "message": "Claude needs your permission to use Bash"}));
+        assert_eq!((open(&h), shown(&h)), (standing.clone(), listed.clone()));
+        // The owner's Enter at a prompt is the prompt's, also a second one in
+        // the same dialog: the report stays open, and its need is not told to be behind
+        let key = |op: &str, draft: bool, one: bool| h.control(&json!({"op": op, "id": "lead", "draft": draft, "one": one})).unwrap();
+        let ask = || h.hook("lead", "Notification", &json!({"notification_type": "permission_prompt", "message": "Claude needs your permission to use Bash"}));
+        ask();
+        let sent = lock(&h.store).sessions["lead"].operator_sent;
+        key("operator_input", false, false);
+        key("operator_input", false, false);
         assert_eq!(open(&h).1, Some(rid.clone()));
-        h.control(&json!({"op": "operator_input", "id": "lead", "draft": false})).unwrap();
+        assert_eq!(lock(&h.store).sessions["lead"].operator_sent, sent);
+        assert_eq!(shown(&h), listed);
+        h.hook("lead", "PostToolUse", &json!({}));
+        h.look("lead", "", Some(now_ms()));
+        assert_eq!((open(&h), shown(&h)), (standing, listed));
+        // The prompt has its answer and its tool runs: a line sent now answers
+        // the report. The prompt stays marked, and once it is gone the
+        // report's mark does not come back
+        ask();
+        key("operator_input", false, false);
+        key("operator_draft", true, true);
+        assert_eq!(open(&h).1, Some(rid.clone()));
+        key("operator_input", false, false);
         {
             let s = lock(&h.store);
             assert_eq!(s.sessions["lead"].attention.as_ref().unwrap().kind, "permission");

@@ -24,7 +24,7 @@
 
 ### Reports and notes
 
-- Hooks must not clear a report's mark (`drop_prompt` clears prompts only): the `PostToolUse` of the report call itself would take it off at once. It goes when the operator types or presses Enter there, or, for `done`, selects the row.
+- Hooks must not clear a report's mark (`drop_prompt` clears prompts only): the `PostToolUse` of the report call would clear it at once. It goes when the operator types or presses Enter (not at a prompt), or, for `done`, selects the row.
 - A `needs_human` mark doesn't refuse the supervisor's input; only `permission` does.
 - Note and message text is never typed into a terminal or added to a prompt: a session reads it with a tool, as data. The notice that `nudge` types is fixed text.
 
