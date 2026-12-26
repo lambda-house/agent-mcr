@@ -95,7 +95,7 @@ Every agent is on (MCR-406): an installed one is offered, and Settings → Agent
   - Built: `ask` with wait (MCR-291) and the not-taken mark (MCR-292).
   - Storage only: MCR-293.
   - Not built: requeue (MCR-304), `peer_wait` (MCR-294), push events (MCR-295), and MCR-296 to MCR-299.
-- Session tracker (epic MCR-721): the service records each top-level session's lifecycle (MCR-723) its reports, waits and needs (MCR-724), and its messages and tasks (MCR-725). Nothing shows the record yet, so it has no flag; its pane gets one (MCR-727).
+- Session tracker (epic MCR-721): the service records each top-level session's lifecycle (MCR-723), its reports, waits and needs (MCR-724), and its messages and tasks (MCR-725). Nothing shows the record yet, so it has no flag; its pane gets one (MCR-727).
 - Roles R2 (each agent's models) and R3 (skills), and flows: designed, not built.
 - Agent contract E1–E9 (envelope, settings, permission ladder, inference endpoints, Hermes, Gemini CLI, Copilot CLI): in progress (MCR-405).
 

@@ -98,6 +98,10 @@ const MAX_TASKS: usize = 500;
 const MAX_TEXT: usize = 200_000;
 const MAX_WAIT: u64 = 600;
 const MAX_MESSAGES: usize = 2000;
+
+/// How long a message just read is kept as an unread one: the answer that
+/// carried it may not arrive, and then it is unread again (`Store::untake`)
+const JUST_READ_MS: u64 = 60_000;
 /// How many questions that can still be answered `trim` keeps ahead of every
 /// other message (MCR-302). With more of them in a full store it goes by age
 /// alone, as before: two sessions that only ask each other then lose their own
@@ -4994,14 +4998,15 @@ impl Store {
         self.notes.retain(|_, n| n.expires > now);
         // The oldest read message goes first, then the oldest unread one whose
         // receiver is gone. One that a session still has to read never goes:
-        // its sender was told that it is stored (D20). A
+        // its sender was told that it is stored (D20). Nor one just read, that
+        // `untake` may give back. A
         // question that can still be answered goes after both (MCR-302),
         // while there are at most `OPEN_QUESTIONS_KEPT` of them: past that
         // number, counted once, they go by age as any message, so that a
         // store full of them does not remove every other message as it comes
         if self.messages.len() > MAX_MESSAGES {
             let kept = self.messages.values().filter(|m| self.open_question(m)).count() <= OPEN_QUESTIONS_KEPT;
-            let owed = |m: &Message| m.read == 0 && (self.restarting.contains(&m.to) || self.sessions.get(&m.to).is_some_and(|t| t.state != ENDED));
+            let owed = |m: &Message| (m.read == 0 || now.saturating_sub(m.read) < JUST_READ_MS) && (self.restarting.contains(&m.to) || self.sessions.get(&m.to).is_some_and(|t| t.state != ENDED));
             while self.messages.len() > MAX_MESSAGES {
                 let Some(oldest) = self.messages.values().filter(|m| !owed(m)).min_by_key(|m| (kept && self.open_question(m), m.read == 0, m.created)).map(|m| m.id.clone()) else { break };
                 self.messages.remove(&oldest);
@@ -5721,6 +5726,15 @@ fn turn_took(tracked: &mut Tracked) {
     }
 }
 
+/// The session's own agent ran a tool while the end of a typing is not known:
+/// it is at work, perhaps on that text. No proof that it took it (an old turn
+/// can still send this), but `UNSURE_MS` counts from here.
+fn still_at_work(tracked: &mut Tracked) {
+    if let Some(a) = tracked.attempt.as_mut().filter(|a| a.unsure) {
+        a.at = now_ms();
+    }
+}
+
 /// Whether the turn that ends now is not the open task's: the task is not
 /// typed yet, or went in behind that turn (D20). A turn that ran since a
 /// typing without a known end is the one that text started: the session was
@@ -5980,7 +5994,7 @@ impl StoreNotice {
     fn line(&self, file: &Path) -> String {
         let what = if self.kind == "unread" { format!("nothing of {} could be read ({}); the service started with an empty store", file.display(), self.why) } else { format!("{} was read without: {}", file.display(), self.lost.join("; ")) };
         let kept = if self.frozen {
-            format!("{} is left as it is and the service writes no state in this run: make the file readable and its folder writable, then restart the service", file.display())
+            format!("{} is left as it is and the service writes no state in this run, and types no tasks and no notices: make the file readable and its folder writable, then restart the service", file.display())
         } else {
             format!("The file as it was found is kept at {}. To use it again, stop the background processes, put it back as {} (repaired, or with a build that reads it), and start them again: what was stored since is then replaced", self.kept, file.display())
         };
@@ -6927,6 +6941,7 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
                 false
             }
             "PostToolUse" => {
+                still_at_work(tracked);
                 if !asked_since {
                     drop_prompt(tracked, came);
                 }
@@ -7194,6 +7209,9 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
         if !adapter(&tracked.profile).child_dialogs_outlive_turn() {
             tracked.child_asks.clear();
         }
+    }
+    if foreign.is_none() && !subagent && event == "PostToolUse" {
+        still_at_work(tracked);
     }
     // A prompt seen in the terminal after this hook was kept is not answered
     // by it (MCR-465, MCR-521, D6). Nor does a kept start answer one that
@@ -10006,7 +10024,7 @@ impl Harness {
     fn deliver_awaiting(&self, session: &str, text: &str, what: Option<&str>, standing: Option<&Attention>) -> Result<(), Stopped> {
         // The claim is not in the file: a start would not know of what is
         // typed now, and type it again (D20)
-        if lock(&self.store).write_failed {
+        if self.unrecorded() {
             return Err(UNRECORDED.into());
         }
         let clean: String = text.chars().filter(|c| *c != '\x1b').collect();
@@ -10739,6 +10757,11 @@ impl Harness {
                 return self.unseen_box(session);
             }
         }
+        // A program that is no agent is asked for its whole screen before the
+        // text (`submit_as`): when it can't be read nothing is claimed either
+        if takes && lock(&self.store).sessions.get(session).is_some_and(|t| !adapter(&t.profile).is_agent()) {
+            self.snapshot(session).ok()?;
+        }
         if takes && !self.can_record() {
             return None;
         }
@@ -10800,15 +10823,26 @@ impl Harness {
         None
     }
 
+    /// Whether the state file does not hold the store: its last write failed,
+    /// or this run writes none (`frozen`, MCR-99).
+    fn unrecorded(&self) -> bool {
+        self.frozen || lock(&self.store).write_failed
+    }
+
     /// Whether what is claimed now would be in the state file before it is
     /// typed (D20). A write that failed is tried again first; while it
-    /// fails, tasks and notices wait, and the operator is told once.
+    /// fails, tasks and notices wait, and the operator is told once. In a
+    /// run that writes none they wait for the next start, as the notice of
+    /// that run says (`StoreNotice::line`).
     fn can_record(&self) -> bool {
-        if !lock(&self.store).write_failed {
+        if !self.unrecorded() {
             return true;
         }
+        if self.frozen {
+            return false;
+        }
         self.update(|_| ());
-        if !lock(&self.store).write_failed {
+        if !self.unrecorded() {
             return true;
         }
         if !self.unrecorded_told.swap(true, Ordering::Relaxed) {
@@ -10980,7 +11014,7 @@ impl Harness {
             return self.unseen_box(session);
         }
         // Before the claim, as for a task (`pump`)
-        let ready = lock(&self.store).sessions.get(session).is_some_and(|t| notice_ready(untracked, unsure, at_prompt, &t.state));
+        let ready = lock(&self.store).sessions.get(session).is_some_and(|t| !task_may_start(t) && notice_ready(untracked, unsure, at_prompt, &t.state));
         if !ready {
             return None;
         }
@@ -10993,7 +11027,7 @@ impl Harness {
         }
         let from = self.update(|s| {
             let t = s.sessions.get(session)?;
-            if s.early.contains_key(session) || !notice_ready(untracked, unsure, at_prompt, &t.state) || held(t, now_ms()) || t.foreign.is_some() || (conversation_unknown(t) && !at_prompt) {
+            if s.early.contains_key(session) || task_may_start(t) || !notice_ready(untracked, unsure, at_prompt, &t.state) || held(t, now_ms()) || t.foreign.is_some() || (conversation_unknown(t) && !at_prompt) {
                 return None;
             }
             // Not an open prompt: the session is idle, or its screen shows the
@@ -14981,6 +15015,12 @@ fn answers_program_query(s: &Store, id: &str, now: u64) -> bool {
 /// a draft: typing into the line after all is what this is here to prevent.
 fn held(tracked: &Tracked, now: u64) -> bool {
     tracked.draft || now.saturating_sub(tracked.typed) < DRAFT_QUIET_MS
+}
+
+/// Whether a task typed behind a turn that has ended may still start its own
+/// (`behind_turn`): a notice typed now would start one that passes for it.
+fn task_may_start(t: &Tracked) -> bool {
+    t.behind_turn.is_some_and(|ended| ended != 0)
 }
 
 /// Whether an inbox notice may be typed now. A session with state tracking
@@ -22638,7 +22678,7 @@ mod tests {
             let asked = h.wait_for(Duration::from_secs(10), |s| s.messages.values().find(|m| m.text == "full?").map(|m| m.id.clone())).unwrap();
             h.update(|s| {
                 let created = s.messages[&asked].created;
-                s.messages.get_mut(&asked).unwrap().read = now_ms();
+                s.messages.get_mut(&asked).unwrap().read = 1;
                 for i in 0..MAX_MESSAGES as u64 - 1 {
                     let id = format!("fill{i}");
                     s.messages.insert(id.clone(), Message { id, from: "c".into(), to: "d".into(), text: "fill".into(), created: created + 1 + i, ..Message::default() });
@@ -22678,7 +22718,7 @@ mod tests {
                 s.move_messages("b", "b2");
                 assert_eq!((s.messages[&asked].to.as_str(), s.asked[&asked].peer.as_str()), ("b2", "b2"));
                 let created = s.messages[&asked].created;
-                s.messages.get_mut(&asked).unwrap().read = now_ms();
+                s.messages.get_mut(&asked).unwrap().read = 1;
                 fill_messages(s, MAX_MESSAGES - 2, created);
                 s.post(Message { from: "c".into(), to: "a".into(), text: "not asked".into(), in_reply_to: Some(asked.clone()), ..Message::default() });
                 s.messages.get_mut(&asked).unwrap().answered = true;
@@ -22703,7 +22743,7 @@ mod tests {
         let asked = h.agent_tool("a", "ask", &json!({"to": "b", "question": "late?"})).unwrap()["message"].as_str().unwrap().to_string();
         h.update(|s| {
             let created = s.messages[&asked].created;
-            s.messages.get_mut(&asked).unwrap().read = now_ms();
+            s.messages.get_mut(&asked).unwrap().read = 1;
             fill_messages(s, MAX_MESSAGES - 2, created);
             s.post(Message { from: "c".into(), to: "a".into(), text: "forged".into(), in_reply_to: Some(asked.clone()), ..Message::default() });
         });
@@ -22729,7 +22769,7 @@ mod tests {
         let asked = h.agent_tool("a", "ask", &json!({"to": "b", "question": "after restart?"})).unwrap()["message"].as_str().unwrap().to_string();
         h.update(|s| {
             let created = s.messages[&asked].created;
-            s.messages.get_mut(&asked).unwrap().read = now_ms();
+            s.messages.get_mut(&asked).unwrap().read = 1;
             fill_messages(s, MAX_MESSAGES - 2, created);
             s.post(Message { from: "c".into(), to: "a".into(), text: "forged".into(), in_reply_to: Some(asked.clone()), ..Message::default() });
         });
@@ -22871,6 +22911,62 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// D20 with MCR-99: a run that leaves the state file alone types no task
+    /// and no notice. The file still says that they are owed, so the next
+    /// start would type them again.
+    #[test]
+    #[cfg(unix)]
+    fn a_run_that_writes_no_state_file_types_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        for owed in ["task", "notice"] {
+            let (dir, h) = typing("frozen");
+            h.update(|s| match owed {
+                "task" => s.add_task_for_test("a", "do it"),
+                _ => _ = s.post(Message { from: "b".into(), to: "a".into(), text: "hello".into(), ..Message::default() }),
+            });
+            // An entry this build can't read, and no way to keep the file aside
+            let file = dir.join(STATE_FILE);
+            let mut state: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            state["sessions"]["odd"] = json!(7);
+            std::fs::write(&file, state.to_string()).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+            let h = restarted(&dir, h);
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(h.frozen);
+            h.update(|s| s.sessions.get_mut("a").unwrap().state = "idle".into());
+            h.pump("a");
+            h.nudge("a");
+            assert_eq!(h.deliver("a", "more").unwrap_err(), UNRECORDED);
+            assert_eq!((typed_so_far(&h).len(), tracked_a(&h).attempt, tracked_a(&h).state.as_str()), (0, None, "idle"), "{owed}");
+            let store = lock(&h.store);
+            assert!(store.tasks.values().all(|t| t.state == "queued") && store.messages.values().all(|m| !m.notified));
+            assert_eq!(store.tasks.len() + store.messages.len(), 1);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// D20: a tool the agent runs says that it is at work, not that it took
+    /// the text: the half minute counts again, the hold stays, and the turn's
+    /// end ends the task.
+    #[test]
+    fn a_tool_that_runs_puts_off_the_judgement_of_an_unknown_typing() {
+        let (dir, h) = typing("tool");
+        h.update(|s| s.add_task_for_test("a", "do it"));
+        *lock(&h.lost_write) = Some(("\r".into(), WriteError::Unknown("Timed out waiting for the runner".into())));
+        h.pump("a");
+        h.update(|s| s.sessions.get_mut("a").unwrap().attempt.as_mut().unwrap().at -= UNSURE_MS);
+        // A subagent's tool may be of an earlier turn
+        h.update(|s| apply_hook(s, "a", "PostToolUse", &json!({"session_id": "conv", "agent_id": "sub", "tool_name": "Read"})));
+        assert_eq!(lock(&h.store).unsure_over(now_ms()), ["a"]);
+        h.update(|s| apply_hook(s, "a", "PostToolUse", &json!({"session_id": "conv", "tool_name": "Read"})));
+        h.judge_attempts();
+        assert_eq!(the_task(&h).state, "working");
+        assert!(tracked_a(&h).draft && tracked_a(&h).attempt.is_some_and(|a| a.unsure));
+        h.update(|s| apply_hook(s, "a", "Stop", &json!({"session_id": "conv", "last_assistant_message": "done"})));
+        assert_eq!((the_task(&h).state.as_str(), the_task(&h).result.as_deref()), ("completed", Some("done")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// D20: a write whose end is not known, of the text or of its Enter: the
     /// session is held, nothing is typed again, and either a turn of its own
     /// says that the text was sent, or the task fails after half a minute.
@@ -22991,6 +23087,10 @@ mod tests {
             assert_eq!((typed_so_far(&h).len(), tracked_a(&h).behind_turn), (2, Some(0)));
             h.update(|s| apply_hook(s, "a", "Stop", &json!({"session_id": "conv", "last_assistant_message": "yours"})));
             assert_eq!(the_task(&h).state, "working");
+            // A notice now would start a turn that passes for the task's
+            h.update(|s| s.post(Message { from: "b".into(), to: "a".into(), text: "hello".into(), ..Message::default() }));
+            h.nudge("a");
+            assert_eq!(typed_so_far(&h).len(), 2);
             if own_turn {
                 h.update(|s| apply_hook(s, "a", "UserPromptSubmit", &json!({"session_id": "conv", "prompt": "do it"})));
                 half_a_minute_later(&h);
@@ -23002,6 +23102,8 @@ mod tests {
                 assert_eq!(the_task(&h).result.as_deref(), Some("yours"));
             }
             assert_eq!((the_task(&h).state.as_str(), tracked_a(&h).behind_turn), ("completed", None));
+            h.nudge("a");
+            assert_eq!(typed_so_far(&h).len(), 4);
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
@@ -23029,7 +23131,12 @@ mod tests {
         assert_eq!(lock(&h.store).unread("a"), MAX_MESSAGES + 1);
         let out = h.agent_tool("a", "read_inbox", &json!({"all": true})).unwrap();
         assert_eq!(out["messages"].as_array().unwrap().len(), MAX_MESSAGES + 1);
-        h.update(|_| ());
+        // The answer that carried them did not arrive: every one is there to give back
+        let ids: Vec<String> = lock(&h.store).messages.keys().cloned().collect();
+        h.update(|s| assert_eq!(s.untake(&ids), MAX_MESSAGES + 1));
+        assert_eq!(lock(&h.store).unread("a"), MAX_MESSAGES + 1);
+        // Read a while ago, the oldest goes
+        h.update(|s| s.messages.values_mut().for_each(|m| m.read = 1));
         assert_eq!(lock(&h.store).messages.len(), MAX_MESSAGES);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -23116,6 +23223,8 @@ mod tests {
             s.sessions.insert("b".into(), Tracked { profile: "claude".into(), state: "idle".into(), ..Tracked::default() });
             let asked = s.post(Message { from: "a".into(), to: "b".into(), text: "ready?".into(), expects_reply: true, ..Message::default() });
             assert_eq!(s.take_unread("b").len(), 1);
+            // Longer ago than `JUST_READ_MS`
+            s.messages.get_mut(&asked.id).unwrap().read = 1;
             fill_messages(&mut s, MAX_MESSAGES - 1, asked.created);
             assert_eq!(s.messages.len(), MAX_MESSAGES);
             change(&mut s, &asked.id);
@@ -38129,9 +38238,12 @@ Esc to cancel";
         *lock(&fake.list) = vec![runner_row("sh")];
         let all = b"$ \x1b[?2004h".to_vec();
         lock(&fake.replies).insert("sh".into(), Reply::Short(all.clone(), b"$ ".to_vec()));
+        let before = lock(&h.store).version;
         h.pump("sh");
         assert!(typed_so_far(&h).is_empty(), "{:?}", typed_so_far(&h));
         assert!(lock(&h.store).tasks.values().all(|t| t.state == "queued"));
+        // Not claimed and given back at every tick
+        assert_eq!(lock(&h.store).version, before);
         // A whole snapshot: typed, bracketed as the shell asked
         lock(&fake.replies).insert("sh".into(), Reply::Whole(all));
         h.pump("sh");
