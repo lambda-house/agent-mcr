@@ -287,7 +287,9 @@ impl Fail {
             Fail::Behind => "the sign-in is renewed",
             _ => return self.text(),
         };
-        format!("{} If this session has no memory tools now, it does not get them by itself: once {once}, the operator reconnects mcr-memory there (/mcp in Claude Code) or restarts the session.", self.text())
+        let text = self.text();
+        let stop = if text.ends_with('.') { "" } else { "." };
+        format!("{text}{stop} If this session has no memory tools now, it does not get them by itself: once {once}, the operator reconnects mcr-memory there (/mcp in Claude Code) or restarts the session.")
     }
     fn kind(&self) -> &'static str {
         match self {
@@ -4816,11 +4818,11 @@ pub(crate) mod tests {
 
     /// Signed in, the list kept, and a renewal of another call sent that the
     /// authorization server does not answer until told to (`go`). The memory
-    /// has short times and no MCP session yet: with one, a list waits `QUICK`
+    /// has `AMPLE` time and no MCP session yet: with one, a list waits `QUICK`
     fn listed_behind_a_stalled_renewal(waits_itself: Duration) -> (Arc<Rig>, std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<bool>) {
         let mut rig = Rig::signed_in();
         let tools = rig.ask("tools/list", json!({}))["result"].clone();
-        rig.memory = Memory::tuned(&rig.dir, Box::new(rig.vault.clone()), |remote| RemoteMcp { quick: Duration::from_secs(1), waits_itself, ..remote });
+        rig.memory = Memory::tuned(&rig.dir, Box::new(rig.vault.clone()), |remote| RemoteMcp { quick: AMPLE, waits_itself, ..remote });
         *lock(&rig.memory.link.question_after) = None;
         rig.memory.tools_fresh.store(0, Ordering::Relaxed);
         *lock(&rig.memory.tools) = Some((rig.memory.link.epoch(), Instant::now(), tools));
@@ -4862,7 +4864,7 @@ pub(crate) mod tests {
         let hello = rig.ask("initialize", json!({}));
         for told in [&listed["error"]["message"], &hello["result"]["instructions"]] {
             let told = told.as_str().unwrap();
-            assert!(told.contains(RAN_OUT), "{told}");
+            assert!(told.contains(&format!("{RAN_OUT}. If this session")), "{told}");
             assert!(told.ends_with("once the sign-in is renewed, the operator reconnects mcr-memory there (/mcp in Claude Code) or restarts the session."), "{told}");
         }
         assert!(!rig.call("clock", json!({})).to_string().contains("reconnects"));
