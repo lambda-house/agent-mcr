@@ -35,7 +35,9 @@ fn the_shipped_unit_is_the_agreed_pilot() {
     assert_eq!(roles, [("supervisor", "lead", 1), ("engineer", "implementer", 3), ("validator", "validator-claude", 1), ("evaluator", "evaluator-claude", 1)]);
     assert_eq!((unit.delivery.max_rounds, unit.delivery.review_session), (4, ReviewSession::FreshPerHead));
     let who = |action| unit.members.iter().filter(|(_, m)| m.requests.contains(&action)).map(|(id, _)| id.as_str()).collect::<Vec<_>>();
-    assert_eq!((who(Action::PushBranch), who(Action::MergePr)), (vec!["engineer"], vec!["supervisor"]));
+    assert_eq!(who(Action::MergePr), ["supervisor"]);
+    // MCR-760: the engineer hands in, and only the lead delivers
+    assert_eq!(unit.members["engineer"].requests, [Action::EditWorktree, Action::Build, Action::Test, Action::ReadCi]);
 }
 
 #[test]
