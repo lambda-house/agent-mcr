@@ -3961,6 +3961,9 @@ impl Store {
                     text: mark.text.split_once(": ").map_or(mark.text.as_str(), |(_, words)| words).to_owned(),
                     created: mark.since,
                     supervisor: t.supervisor.clone(),
+                    first: mark.first,
+                    repeats: mark.repeats,
+                    answer_from: mark.answer_from.clone(),
                     ..Report::default()
                 }),
                 _ => {}
