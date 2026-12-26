@@ -1114,6 +1114,11 @@ fn check_need(path: &str, n: &Need, key: &str, part: &Part, who: &Who, facts: &F
             _ => format!("do not go with ask {ask}: it has no choices"),
         });
     }
+    // A stored id that looks like a credential stays usable (`ident`), but a choice's line
+    // starts with it (`need_line`), so the id is named here and not a label (MCR-752)
+    if !n.options.is_empty() && !n.exact && looks_secret(&n.id) {
+        return refuse(&format!("{path}.id"), format!("{SECRET}. A choice would place it in an input box: ask under another id"));
+    }
     if word != "none" && !matches!(ask, "go" | "decision") {
         return refuse(&format!("{path}.word"), "goes with ask go or decision: an owner word is a choice the operator makes");
     }
@@ -3481,7 +3486,10 @@ mod tests {
             assert!(e.contains("(name not shown)") && e.contains("used twice") && !e.contains(&secret), "{e}");
             // As a decision it stays refused: a click would place the id in an input box
             let e = c.declare(&SUP, &facts(), &need(json!({ "id": secret })), "Which one?", NOW + 2).unwrap_err();
-            assert!(e.contains("need.options[0].label ") && e.contains("(name not shown)") && !e.contains(&secret), "{e}");
+            assert!(e.starts_with("Refused: need.id ") && e.contains("input box") && !e.contains(&secret), "{e}");
+            // The line of an exact go is its label alone, so the id is placed nowhere
+            let go = json!({ "id": secret, "ask": "go", "exact": true, "options": [{ "id": "go", "label": "Go on", "risk": "reversible" }] });
+            c.declare(&SUP, &facts(), &go, "Go on?", NOW + 3).unwrap();
         }
     }
 

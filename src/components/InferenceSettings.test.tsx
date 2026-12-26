@@ -91,10 +91,10 @@ it('shows what the service refused, and removes an endpoint with its defaults', 
   vi.mocked(harnessApi.inference).mockResolvedValue(read({ endpoints: [ollama], defaults: { opencode: 'local' } }));
   await act(async () => root.render(<InferenceSettingsPage/>)); await flush();
   expect(shown('Default endpoint for OpenCode')).toBe('Ollama (local)');
-  vi.mocked(harnessApi.saveInference).mockRejectedValue('local: Base URL: no user name or password: the server is used without a key');
+  vi.mocked(harnessApi.saveInference).mockRejectedValue('endpoints[0].baseUrl: no user name or password: the server is used without a key');
   await type(field('Endpoint base URL'), 'http://u:p@host/v1');
   await act(async () => button('Save')!.click()); await flush();
-  expect(host.querySelector('[role="alert"]')?.textContent).toContain('no user name or password');
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain('endpoints[0].baseUrl: no user name or password');
   vi.mocked(harnessApi.saveInference).mockImplementation(async s => read(s));
   await act(async () => button('Remove')!.click());
   await act(async () => button('Save')!.click()); await flush();

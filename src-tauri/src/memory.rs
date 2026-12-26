@@ -421,7 +421,13 @@ enum Http {
     /// Told by this side, not by the other: the call's time ran out, or the
     /// request was not started (`Link::ask`)
     Ours(Fail),
+    /// Sent, and no answer came: the other side may still have done what was asked
+    Unanswered(&'static str),
 }
+
+/// Told with a tool call that was sent and got no answer (MCR-759): this side
+/// does not know which tools write
+const MAY_HAVE_WRITTEN: &str = "If the call writes, it may still have taken effect: check before you repeat it";
 
 impl From<ureq::Error> for Http {
     fn from(e: ureq::Error) -> Self {
@@ -440,7 +446,10 @@ impl Http {
             Http::Status(code) if code >= 500 => Fail::Unreachable(format!("{what} answered HTTP {code}")),
             Http::Status(code) => Fail::Refused(format!("HTTP {code} from {what}")),
             Http::Transport(e) => Fail::Unreachable(format!("{what}: {e}")),
+            // `Unreachable` begins with the memory service, so the silent side is named
+            Http::Ours(Fail::Unreachable(e)) => Fail::Unreachable(format!("{what}: {e}")),
             Http::Ours(fail) => fail,
+            Http::Unanswered(e) => Fail::Unreachable(format!("{what}: {e}")),
         }
     }
 }
@@ -1214,7 +1223,8 @@ impl Link {
     /// `go` is sent or dropped, after `came` heard it come. The points: "write"
     /// (a change before it writes the state file), "disk" (the writer, before
     /// the file is written), "tools" (`tool_list` before the list's lock),
-    /// "away" (`info` once a session's start ended), "disconnected" (a
+    /// "locked" (`kept_tools` before the list's lock), "away" (`info` once a
+    /// session's start ended), "disconnected" (a
     /// disconnect once `keeping` is let go), "kept" (a renewal once `keeping`
     /// is let go), "late" (`ask` once its time ran out, before it gives up)
     #[cfg(test)]
@@ -1347,16 +1357,18 @@ impl Link {
     /// so the deadline covers the name lookup and the TLS handshake too, which
     /// `ureq` does not bound. It gets the agent and the time left, and holds
     /// no lock. A request given up on runs on as an orphan: its answer goes
-    /// nowhere, and it counts until its thread ends. With `MOST_ORPHANS` of
-    /// them nothing more is sent. Callers that still wait are not counted, so
-    /// there may be more orphans than that when several give up at once.
+    /// nowhere, and it counts until its thread ends. What it asked for may still
+    /// be done, so its caller gets `Http::Unanswered`. With `MOST_ORPHANS` of
+    /// them nothing more is sent, but for a sign-in's code exchange. Callers
+    /// that still wait are not counted, so there may be more orphans than that
+    /// when several give up at once.
     ///
     /// Not for a token exchange: a refresh token or a code that was sent is
     /// spent, so its answer is waited for (`refresh`, `post_form`)
     fn ask<T: Send + 'static>(&self, until: Instant, send: impl FnOnce(&Agent, Duration) -> Result<T, Http> + Send + 'static) -> Result<T, Http> {
-        let late = || Err(Http::Ours(self.late("it did not answer in time")));
+        const LATE: &str = "it did not answer in time";
         if Instant::now() >= until {
-            return late();
+            return Err(Http::Ours(self.late(LATE)));
         }
         self.room().map_err(Http::Ours)?;
         let (answer, answered) = mpsc::channel();
@@ -1391,12 +1403,18 @@ impl Link {
                 }
             });
         }
+        let late = || {
+            Err(match self.late(LATE) {
+                Fail::Unreachable(_) => Http::Unanswered(LATE),
+                question => Http::Ours(question),
+            })
+        };
         match result {
             // Its own timeout, which `ureq` keeps for the parts it can bound, says the same
             Ok(Err(Http::Transport(_))) if Instant::now() >= until => late(),
             Ok(result) => result,
             Err(mpsc::RecvTimeoutError::Timeout) => late(),
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err(Http::Ours(Fail::Unreachable("its request ended without an answer".into()))),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(Http::Unanswered("its request ended without an answer")),
         }
     }
 
@@ -1404,7 +1422,7 @@ impl Link {
     fn room(&self) -> Result<(), Fail> {
         let orphans = *lock(&self.orphans);
         if orphans >= MOST_ORPHANS {
-            return Err(self.late(&format!("{orphans} earlier requests have not ended")));
+            return Err(self.late(&format!("it was not asked, as {orphans} earlier requests have not ended")));
         }
         Ok(())
     }
@@ -1678,7 +1696,7 @@ impl Link {
         }
         // Not begun while too many requests run on; once sent it is waited for to its
         // end, on this thread and under `refreshing`: the refresh token is spent (`ask`)
-        self.room()?;
+        self.room().map_err(|fail| Http::Ours(fail).fail("the authorization server"))?;
         let form = [("grant_type", "refresh_token"), ("refresh_token", refresh.as_str()), ("client_id", client.as_str()), ("resource", resource)];
         let sent = self.agent.post(&meta.token_endpoint).timeout(QUICK).set("Accept", "application/json").send_form(&form);
         let answer = match sent {
@@ -1938,16 +1956,21 @@ impl RemoteMcp {
                 let (token, to) = self.token(Some(&token), until)?;
                 match self.post(&to, &token, session, message, *until) {
                     Err(Http::Status(401)) => Err(Fail::Refused("the memory service does not accept the renewed sign-in".into())),
-                    other => other.map_err(Self::fail),
+                    other => other.map_err(|e| Self::fail(e, message)),
                 }
             }
-            other => other.map_err(Self::fail),
+            other => other.map_err(|e| Self::fail(e, message)),
         }
     }
 
-    fn fail(e: Http) -> Fail {
+    /// What the caller of `message` is told
+    fn fail(e: Http, message: &Value) -> Fail {
         match e {
             Http::Status(402) => Fail::NoModelKey,
+            // `Unreachable` names the memory service itself
+            Http::Ours(fail) => fail,
+            Http::Unanswered(e) if message["method"] == "tools/call" => Fail::Unreachable(format!("{e}. {MAY_HAVE_WRITTEN}")),
+            Http::Unanswered(e) => Fail::Unreachable(e.into()),
             e => e.fail("the memory service"),
         }
     }
@@ -2065,10 +2088,10 @@ impl RemoteMcp {
                 self.in_time(*until)?;
                 match self.post(&to, &token, session, message, *until) {
                     Err(Http::Status(401)) => Err(Fail::Refused("the memory service does not accept the renewed sign-in".into())),
-                    other => other.map_err(Self::fail),
+                    other => other.map_err(|e| Self::fail(e, message)),
                 }
             }
-            other => other.map_err(Self::fail),
+            other => other.map_err(|e| Self::fail(e, message)),
         }
     }
 
@@ -2195,6 +2218,8 @@ pub struct Memory {
     backend: Box<dyn Backend>,
     /// The connected memory's tools, with the sign-in (`Link.epoch`) they were listed under
     tools: Mutex<Option<(u64, Instant, Value)>>,
+    /// How long the tool list is given without asking the service again, ms (`TOOLS_FRESH`)
+    tools_fresh: AtomicU64,
     /// Whether the default memory is among what this sign-in reaches (MCR-196)
     look: Mutex<Look>,
     /// How long after one look the next asks the service again, ms (`LOOK_EVERY`)
@@ -2267,7 +2292,7 @@ impl Memory {
     fn with(dir: &Path, vault: Box<dyn Vault>, backend: Option<Box<dyn Backend>>) -> Arc<Self> {
         let link = Link::open(dir, vault);
         let backend = backend.unwrap_or_else(|| Box::new(RemoteMcp::new(link.clone())));
-        Arc::new(Self { link, backend, tools: Mutex::new(None), look: Mutex::new(Look::default()), look_every: AtomicU64::new(LOOK_EVERY.as_millis() as u64), flow: AtomicU64::new(0), work: Default::default(), #[cfg(test)] before_clear: Mutex::new(None) })
+        Arc::new(Self { link, backend, tools: Mutex::new(None), tools_fresh: AtomicU64::new(TOOLS_FRESH.as_millis() as u64), look: Mutex::new(Look::default()), look_every: AtomicU64::new(LOOK_EVERY.as_millis() as u64), flow: AtomicU64::new(0), work: Default::default(), #[cfg(test)] before_clear: Mutex::new(None) })
     }
 
     /// A memory whose `RemoteMcp` a test sets its own times on
@@ -2275,7 +2300,7 @@ impl Memory {
     fn tuned(dir: &Path, vault: Box<dyn Vault>, tune: impl FnOnce(RemoteMcp) -> RemoteMcp) -> Arc<Self> {
         let link = Link::open(dir, vault);
         let backend: Box<dyn Backend> = Box::new(tune(RemoteMcp::new(link.clone())));
-        Arc::new(Self { link, backend, tools: Mutex::new(None), look: Mutex::new(Look::default()), look_every: AtomicU64::new(LOOK_EVERY.as_millis() as u64), flow: AtomicU64::new(0), work: Default::default(), #[cfg(test)] before_clear: Mutex::new(None) })
+        Arc::new(Self { link, backend, tools: Mutex::new(None), tools_fresh: AtomicU64::new(TOOLS_FRESH.as_millis() as u64), look: Mutex::new(Look::default()), look_every: AtomicU64::new(LOOK_EVERY.as_millis() as u64), flow: AtomicU64::new(0), work: Default::default(), #[cfg(test)] before_clear: Mutex::new(None) })
     }
 
     /// For the app: where the connection stands. No token, no tool result.
@@ -2786,7 +2811,7 @@ impl Memory {
             let held = lock(&self.tools);
             let epoch = self.link.epoch();
             if let Some((_, at, tools)) = held.as_ref().filter(|(listed, _, _)| *listed == epoch) {
-                if at.elapsed() < TOOLS_FRESH {
+                if at.elapsed() < Duration::from_millis(self.tools_fresh.load(Ordering::Relaxed)) {
                     return Ok(tools.clone());
                 }
             }
@@ -2799,6 +2824,21 @@ impl Memory {
             *held = Some((epoch, Instant::now(), tools.clone()));
         }
         Ok(tools)
+    }
+
+    /// The list this service kept, for a session that asks while the vault
+    /// can't be read (MCR-741): without one it has no memory tools until it is
+    /// reconnected. Only for the sign-in the frame came under (`of`), and only
+    /// while that one stands: its end moves the number first. However old, as
+    /// a call made with it is still refused until the vault can be read
+    fn kept_tools(&self, of: u64, fail: &Fail) -> Option<Value> {
+        if !matches!(fail, Fail::Vault(_) | Fail::KeychainQuestion) {
+            return None;
+        }
+        self.link.gate("locked");
+        let held = lock(&self.tools);
+        let (listed, _, tools) = held.as_ref()?;
+        (*listed == of && self.link.epoch() == of).then(|| tools.clone())
     }
 
     /// The backend's answer, with what it says about the connection kept for
@@ -2887,7 +2927,10 @@ impl Memory {
                 Ok(_) => match self.noted(of, self.tool_list()) {
                     Ok(tools) => done(tools),
                     Err(Fail::Rpc(e)) => Some(json!({"jsonrpc": "2.0", "id": id, "error": e})),
-                    Err(fail) => error(-32000, &fail.at_start()),
+                    Err(fail) => match self.kept_tools(of, &fail) {
+                        Some(tools) => done(tools),
+                        None => error(-32000, &fail.at_start()),
+                    },
                 },
             },
             "tools/call" => {
@@ -3005,6 +3048,8 @@ pub(crate) mod tests {
         deaf: bool,
         /// The tool list cannot be had
         list_fails: bool,
+        /// The name of the last tool in the list, in place of `clock`
+        last_tool: Option<&'static str>,
         /// How long the token endpoint takes to answer
         token_slow: Duration,
         /// How long the revocation endpoint takes to answer
@@ -3172,7 +3217,7 @@ pub(crate) mod tests {
                     "tools/list" if message["params"]["cursor"].is_null() => json!({"nextCursor": "2", "tools": [
                         {"name": "memory_list", "description": "Facts", "inputSchema": {"type": "object", "properties": {"memory": {"type": "string"}, "limit": {"type": "integer"}}}},
                     ]}),
-                    "tools/list" => json!({"tools": [{"name": "clock", "description": "The time", "inputSchema": {"type": "object"}}]}),
+                    "tools/list" => json!({"tools": [{"name": w.last_tool.unwrap_or("clock"), "description": "The time", "inputSchema": {"type": "object"}}]}),
                     "tools/call" if w.answers.contains_key(message["params"]["name"].as_str().unwrap_or("")) => w.answers[message["params"]["name"].as_str().unwrap_or("")].clone(),
                     "tools/call" => match message["params"]["name"].as_str().unwrap_or("") {
                         "memory_classes" => match &w.classes {
@@ -4525,8 +4570,9 @@ pub(crate) mod tests {
         assert!(rig.memory.status()["problem"].is_null());
     }
 
-    /// MCR-203: a session that starts while the vault is locked gets no tools,
-    /// and none by itself later. Its agent and `/mcp` are told what to do
+    /// MCR-203: a session that starts while the vault is locked, before this
+    /// service had a list to keep (MCR-741), gets no tools, and none by itself
+    /// later. Its agent and `/mcp` are told what to do
     #[test]
     fn a_session_started_while_the_vault_is_locked_is_told_to_reconnect() {
         let rig = Rig::signed_in();
@@ -4547,6 +4593,120 @@ pub(crate) mod tests {
         // What a reconnect gets once the vault is open
         assert!(!late.ask("initialize", json!({}))["result"]["instructions"].as_str().unwrap().contains("reconnects"));
         assert!(!late.ask("tools/list", json!({}))["result"]["tools"].as_array().unwrap().is_empty());
+    }
+
+    const LOCKED: Unavailable = Unavailable("the vault is locked");
+
+    /// The names of the tools an answer to `tools/list` holds; none when it holds no list
+    fn names(answer: &Value) -> Option<Vec<String>> {
+        Some(answer["result"]["tools"].as_array()?.iter().map(|t| t["name"].as_str().unwrap().to_string()).collect())
+    }
+
+    /// Signed in, the list kept, and asked for again each time, as a minute later
+    fn listed_a_while_ago() -> Arc<Rig> {
+        let rig = Arc::new(Rig::signed_in());
+        rig.memory.tools_fresh.store(0, Ordering::Relaxed);
+        assert_eq!(names(&rig.ask("tools/list", json!({}))).unwrap(), ["memory_list", "clock"]);
+        rig
+    }
+
+    /// MCR-741: a session that starts while the vault is locked gets the list
+    /// the service kept, and the status still says what is wrong. Its calls
+    /// are refused and none is sent. Who may not see the tools gets none, and
+    /// the list had after the unlock takes the kept one's place
+    #[test]
+    fn a_session_started_while_the_vault_is_locked_gets_the_kept_tools() {
+        let rig = listed_a_while_ago();
+        rig.vault.refuse(Some(LOCKED));
+        let sent = lock(&rig.world).seen.len();
+        rig.ask("initialize", json!({}));
+        assert_eq!(names(&rig.ask("tools/list", json!({}))).expect("no kept list"), ["memory_list", "clock"]);
+        assert_eq!(rig.memory.status()["problem"]["kind"], "vault_unavailable");
+        for tool in ["clock", "memory_list"] {
+            let told = rig.call(tool, json!({}));
+            assert_eq!((&told["result"]["isError"], told["result"]["content"][0]["text"].as_str().unwrap()), (&json!(true), Fail::Vault(LOCKED).text().as_str()));
+        }
+        assert_eq!(lock(&rig.world).seen.len(), sent, "something was sent while the vault was locked");
+        let stranger = rig.memory.handle(&Err("not a session".into()), &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})).unwrap();
+        assert_eq!(names(&stranger).unwrap(), [""; 0]);
+
+        rig.vault.refuse(None);
+        lock(&rig.world).last_tool = Some("watch");
+        assert_eq!(names(&rig.ask("tools/list", json!({}))).unwrap(), ["memory_list", "watch"]);
+        assert!(rig.memory.status()["problem"].is_null());
+        rig.vault.refuse(Some(LOCKED));
+        assert_eq!(names(&rig.ask("tools/list", json!({}))).unwrap(), ["memory_list", "watch"]);
+    }
+
+    /// MCR-741: only a vault that can't be read brings the kept list. A
+    /// service that does not answer is told as before
+    #[test]
+    fn the_kept_tools_are_not_given_for_a_service_that_is_away() {
+        let rig = listed_a_while_ago();
+        lock(&rig.world).list_fails = true;
+        let told = rig.ask("tools/list", json!({}));
+        assert!(told["error"]["message"].as_str().unwrap().starts_with("The memory service could not be reached"), "{told}");
+    }
+
+    /// MCR-741: a sign-in that ended gives no kept list while the vault is
+    /// locked, neither to a frame under way, whose read failed before the end,
+    /// nor to a later one, nor under the next sign-in
+    #[test]
+    fn no_kept_tools_of_a_sign_in_that_ended_while_the_vault_is_locked() {
+        for refused in [false, true] {
+            let rig = listed_a_while_ago();
+            rig.vault.refuse(Some(LOCKED));
+            let (came, go) = rig.memory.link.hold("locked");
+            let frame = {
+                let rig = rig.clone();
+                std::thread::spawn(move || rig.ask("tools/list", json!({})))
+            };
+            came.recv_timeout(HEARD).expect("the frame never came");
+            if refused {
+                // The server refuses the renewal, as for a grant that is gone
+                rig.vault.refuse(None);
+                lock(&rig.world).token_error = Some((400, "invalid_grant"));
+                rig.memory.link.set(|s| s.access_expires = 1);
+                rig.call("clock", json!({}));
+                lock(&rig.world).token_error = None;
+                rig.vault.refuse(Some(LOCKED));
+            } else {
+                rig.memory.disconnect();
+            }
+            assert_eq!(rig.state(), if refused { "signed_out" } else { "disconnected" });
+            let _ = go.send(());
+            let told = frame.join().unwrap();
+            assert!(names(&told).is_none() && told["error"].is_object(), "{told}");
+            assert_eq!(names(&rig.ask("tools/list", json!({}))).unwrap(), [""; 0]);
+
+            rig.vault.refuse(None);
+            rig.sign_in();
+            rig.vault.refuse(Some(LOCKED));
+            let told = rig.ask("tools/list", json!({}));
+            assert!(names(&told).is_none() && told["error"]["message"].as_str().unwrap().contains("reconnects mcr-memory"), "{told}");
+        }
+    }
+
+    /// MCR-741: a list asked for under an earlier sign-in, which comes after
+    /// the next one's, does not take its place
+    #[test]
+    fn a_late_tool_list_of_an_earlier_sign_in_replaces_no_kept_one() {
+        let rig = listed_a_while_ago();
+        let (came, go) = rig.stall("/mcp");
+        let late = {
+            let rig = rig.clone();
+            std::thread::spawn(move || rig.ask("tools/list", json!({})))
+        };
+        came.recv_timeout(HEARD).expect("the request never came");
+        rig.memory.disconnect();
+        rig.sign_in();
+        lock(&rig.world).last_tool = Some("watch");
+        assert_eq!(names(&rig.ask("tools/list", json!({}))).unwrap(), ["memory_list", "watch"]);
+        lock(&rig.world).last_tool = None;
+        let _ = go.send(());
+        late.join().unwrap();
+        rig.vault.refuse(Some(LOCKED));
+        assert_eq!(names(&rig.ask("tools/list", json!({}))).expect("no kept list"), ["memory_list", "watch"]);
     }
 
     /// MCR-257: a vault read that waits for macOS's question. The renewal
@@ -5601,19 +5761,24 @@ pub(crate) mod tests {
     // ---- a request ends for its caller at its deadline (MCR-434) ----
 
     const LATE: &str = "The memory service could not be reached: it did not answer in time";
+    /// For a call that must run out of time, and for nothing that must succeed
     const SHORT: Duration = Duration::from_millis(300);
+    /// For a rig whose calls run out of time and, once nothing stalls, must succeed on a busy machine
+    const AMPLE: Duration = Duration::from_secs(2);
 
     /// A name lookup or a TLS handshake that stalls holds only its request's
     /// own thread: the starter of the session is told at its deadline, and
     /// `session` is the next caller's while the stall lasts
     #[test]
     fn a_stalled_request_ends_at_its_calls_deadline_and_the_session_is_free() {
-        let rig = Rig::with_times(SHORT, SHORT);
+        let rig = Rig::with_times(AMPLE, AMPLE);
         let (came, go) = rig.stall("/mcp");
         let starts = rig.clock();
         came.recv_timeout(HEARD).unwrap();
         let told = starts.recv_timeout(HEARD).expect("the starter of a session waits for a stalled request");
         assert!(told.contains(LATE), "{told}");
+        // No tool was called yet, so nothing can have been written
+        assert!(!told.contains(MAY_HAVE_WRITTEN), "{told}");
         assert_eq!(rig.memory.status()["problem"]["kind"], "unreachable");
         // The next caller starts the session, the first request still held
         let next = rig.clock().recv_timeout(HEARD).expect("the session is not free");
@@ -5624,7 +5789,7 @@ pub(crate) mod tests {
         let calls = rig.clock();
         came.recv_timeout(HEARD).unwrap();
         let told = calls.recv_timeout(HEARD).expect("a tool call waits for a stalled request");
-        assert!(told.contains(LATE), "{told}");
+        assert!(told.contains(&format!("{LATE}. {MAY_HAVE_WRITTEN}")), "{told}");
         rig.orphans(2);
         drop((go, go_call));
         rig.orphans(0);
@@ -5641,9 +5806,26 @@ pub(crate) mod tests {
         std::thread::spawn(move || told.send(discover(&link, &address, Instant::now() + SHORT).map(|_| ())));
         came.recv_timeout(HEARD).unwrap();
         let found = hears.recv_timeout(HEARD).expect("a connect waits for a stalled request");
-        assert_eq!(found, Err(Fail::Unreachable("it did not answer in time".into())));
+        assert_eq!(found, Err(Fail::Unreachable("the memory service's description: it did not answer in time".into())));
         rig.orphans(1);
         assert!(lock(&rig.world).seen.is_empty(), "{:?}", lock(&rig.world).seen);
+        drop(go);
+        rig.orphans(0);
+    }
+
+    /// MCR-759: the error names the authorization server when that is the
+    /// silent one, and says nothing of a write, as no tool was called
+    #[test]
+    fn a_silent_authorization_server_is_named() {
+        let rig = Rig::new();
+        let address = format!("{}/mcp", lock(&rig.world).base);
+        let (came, go) = rig.stall("/.well-known/oauth-authorization-server");
+        let (told, hears) = std::sync::mpsc::channel();
+        let link = rig.memory.link.clone();
+        std::thread::spawn(move || told.send(discover(&link, &address, Instant::now() + AMPLE).map(|_| ())));
+        came.recv_timeout(HEARD).unwrap();
+        let found = hears.recv_timeout(HEARD).expect("a connect waits for a stalled request");
+        assert_eq!(found, Err(Fail::Unreachable("the authorization server's description: it did not answer in time".into())));
         drop(go);
         rig.orphans(0);
     }
@@ -5678,7 +5860,7 @@ pub(crate) mod tests {
     #[test]
     fn a_late_answer_changes_nothing() {
         for refused in [false, true] {
-            let rig = Rig::with_times(SHORT, SHORT);
+            let rig = Rig::with_times(AMPLE, AMPLE);
             let (came, go) = rig.stall("/mcp");
             let starts = rig.clock();
             came.recv_timeout(HEARD).unwrap();
@@ -5703,25 +5885,32 @@ pub(crate) mod tests {
     /// included; one that ends makes room
     #[test]
     fn requests_left_running_are_capped() {
-        let rig = Rig::with_times(QUICK, SHORT);
+        let rig = Rig::with_times(QUICK, AMPLE);
         assert!(!rig.clock().recv_timeout(HEARD).unwrap().contains("could not be reached"));
+        // All at once: their time runs out together
+        let stalled: Vec<_> = (0..MOST_ORPHANS)
+            .map(|_| {
+                let (came, go) = rig.stall("/mcp");
+                let call = rig.clock();
+                came.recv_timeout(HEARD).unwrap();
+                (call, go)
+            })
+            .collect();
         let mut held = Vec::new();
-        for _ in 0..MOST_ORPHANS {
-            let (came, go) = rig.stall("/mcp");
-            let call = rig.clock();
-            came.recv_timeout(HEARD).unwrap();
+        for (call, go) in stalled {
             assert!(call.recv_timeout(HEARD).expect("the call waits for a stalled request").contains(LATE));
             held.push(go);
         }
         rig.orphans(MOST_ORPHANS);
         let seen = lock(&rig.world).seen.len();
-        let full = "The memory service could not be reached: 8 earlier requests have not ended";
+        let full = "it was not asked, as 8 earlier requests have not ended";
         let ninth = rig.clock().recv_timeout(HEARD).unwrap();
-        assert!(ninth.contains(full), "{ninth}");
+        assert!(ninth.contains(&format!("The memory service could not be reached: {full}")), "{ninth}");
+        assert!(!ninth.contains(MAY_HAVE_WRITTEN), "nothing was sent: {ninth}");
         // The refresh token is not spent on a call that could not be sent
         rig.memory.link.set(|s| s.access_expires = 1);
         let renews = rig.clock().recv_timeout(HEARD).unwrap();
-        assert!(renews.contains(full), "{renews}");
+        assert!(renews.contains(&format!("could not be reached: the authorization server: {full}")), "{renews}");
         assert_eq!(lock(&rig.world).seen.len(), seen);
         rig.orphans(MOST_ORPHANS);
 
@@ -5746,13 +5935,22 @@ pub(crate) mod tests {
         let told = rig.clock().recv_timeout(HEARD).unwrap();
         assert!(told.contains("could not be reached: its request could not be started"), "{told}");
         rig.orphans(0);
+        // The same with a session: the tool call itself was sent, or was not
+        assert!(!rig.clock().recv_timeout(HEARD).unwrap().contains("could not be reached"));
+        lock(&rig.world).send_panics = true;
+        let told = rig.clock().recv_timeout(HEARD).unwrap();
+        assert!(told.contains(&format!("its request ended without an answer. {MAY_HAVE_WRITTEN}")), "{told}");
+        rig.memory.link.trip("request");
+        let told = rig.clock().recv_timeout(HEARD).unwrap();
+        assert!(told.contains("its request could not be started") && !told.contains(MAY_HAVE_WRITTEN), "{told}");
+        rig.orphans(0);
 
         let (came, go) = rig.stall("/mcp");
         let link = rig.memory.link.clone();
         let (to, (told, hears)) = (format!("{}/mcp", lock(&rig.world).base), std::sync::mpsc::channel());
         std::thread::spawn(move || told.send(get_json(&link, &to, Instant::now() + SHORT).map_err(|e| e.fail("it"))));
         came.recv_timeout(HEARD).unwrap();
-        assert_eq!(hears.recv_timeout(HEARD).unwrap(), Err(Fail::Unreachable("it did not answer in time".into())));
+        assert_eq!(hears.recv_timeout(HEARD).unwrap(), Err(Fail::Unreachable("it: it did not answer in time".into())));
         rig.orphans(1);
         lock(&rig.world).send_panics = true;
         drop(go);
@@ -5773,7 +5971,7 @@ pub(crate) mod tests {
             let asks = {
                 let link = link.clone();
                 std::thread::spawn(move || {
-                    link.ask(Instant::now() + Duration::from_millis(20), move |_, _| {
+                    link.ask(Instant::now() + AMPLE, move |_, _| {
                         let _ = wait.recv_timeout(HEARD);
                         assert!(!panics, "a test's panic in a request");
                         Ok(1)
@@ -5791,7 +5989,7 @@ pub(crate) mod tests {
             give_up.send(()).unwrap();
             match asks.join().unwrap() {
                 Ok(1) => assert!(!panics),
-                Err(Http::Ours(fail)) => assert_eq!((panics, fail), (true, Fail::Unreachable("its request ended without an answer".into()))),
+                Err(Http::Unanswered(why)) => assert_eq!((panics, why), (true, "its request ended without an answer")),
                 _ => panic!("another answer"),
             }
             assert_eq!(*lock(&link.orphans), 0);
@@ -5828,7 +6026,7 @@ pub(crate) mod tests {
     /// session and status are its own
     #[test]
     fn a_stall_under_one_sign_in_does_nothing_to_the_next() {
-        let rig = Rig::with_times(Duration::from_secs(2), CALL);
+        let rig = Rig::with_times(AMPLE, CALL);
         let (came, go) = rig.stall("/mcp");
         let old = rig.clock();
         came.recv_timeout(HEARD).unwrap();
@@ -5872,21 +6070,65 @@ pub(crate) mod tests {
         rig.orphans(0);
     }
 
-    /// Read from the source: the client's `ureq` agent is used by `ask`, and
-    /// beside it only by the two token exchanges, which are waited for
+    /// Read from the source: the client's `ureq` agent is built once and used
+    /// by `ask`, and beside it only by the two token exchanges, which are
+    /// waited for
     #[test]
     fn every_request_but_a_token_exchange_goes_through_ask() {
         // A Windows checkout has CRLF line ends
         let source = include_str!("memory.rs").replace("\r\n", "\n");
         let code = &source[..source.find("#[cfg(test)]\npub(crate) mod tests").unwrap()];
-        let (mut within, mut uses) = ("", Vec::new());
+        assert_eq!(agent_uses(code), ["open: agent()", "ask: .agent", "refresh: .agent", "connect: .agent"]);
+        assert_eq!(squeezed(code).matches("post_form(&link.agent,").count(), 1);
+    }
+
+    /// MCR-759: a use written over several lines, or by another name, is found too
+    #[test]
+    fn the_agent_check_finds_a_use_however_it_is_written() {
+        let code = "fn agent() -> Agent {\n}\nfn a(&self) {\n    // self.agent.get(url)\n    self\n        .agent\n        .post(url)\n}\nfn b() {\n    let my = link . agent;\n    return agent ()\n        .get(url);\n}\nfn c() {\n    self.agents.len();\n    other_agent();\n}\n";
+        assert_eq!(agent_uses(code), ["a: .agent", "b: .agent", "b: agent()"]);
+    }
+
+    /// Where code uses the field `.agent` or builds one with `agent()`, as
+    /// `<function>: <use>`, in the source's order
+    fn agent_uses(code: &str) -> Vec<String> {
+        let mut bodies = vec![("", String::new())];
         for line in code.lines().map(str::trim_start).filter(|line| !line.starts_with("//")) {
-            within = fn_named(line).unwrap_or(within);
-            if line.contains("self.agent") || line.contains("link.agent") {
-                uses.push((within, line.contains("post_form(&link.agent")));
+            if let Some(name) = fn_named(line) {
+                bodies.push((name, String::new()));
+            }
+            let body = &mut bodies.last_mut().unwrap().1;
+            body.push_str(line);
+            body.push('\n');
+        }
+        let word = |c: char| c.is_alphanumeric() || c == '_';
+        let mut uses = Vec::new();
+        for (within, body) in &bodies {
+            let body = squeezed(body);
+            for (at, _) in body.match_indices("agent") {
+                let (before, after) = (&body[..at], &body[at + "agent".len()..]);
+                // `.agent-mcr.` stands in the Keychain service's name
+                if before.ends_with('.') && !after.starts_with(word) && !after.starts_with('-') {
+                    uses.push(format!("{within}: .agent"));
+                } else if after.starts_with("()") && !before.ends_with(word) && !before.ends_with("fn ") {
+                    uses.push(format!("{within}: agent()"));
+                }
             }
         }
-        assert_eq!(uses, [("ask", false), ("refresh", false), ("connect", true)]);
+        uses
+    }
+
+    /// Code without its white space, but for one space between two words
+    fn squeezed(code: &str) -> String {
+        let word = |c: char| c.is_alphanumeric() || c == '_';
+        let mut out = String::new();
+        for part in code.split_whitespace() {
+            if out.ends_with(word) && part.starts_with(word) {
+                out.push(' ');
+            }
+            out.push_str(part);
+        }
+        out
     }
 
     /// The function a line of source begins, whatever stands before its `fn`

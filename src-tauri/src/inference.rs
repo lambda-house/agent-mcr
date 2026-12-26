@@ -174,7 +174,10 @@ impl Endpoint {
         Ok(())
     }
 
-    /// `model` when the endpoint serves it, else its default, else its first
+    /// `model` when the endpoint serves it, else its default, else its first.
+    /// The error does not list the models the endpoint has (decided in
+    /// MCR-752): they are the operator's own text, an agent that starts an
+    /// executor is given the error, and Settings → Inference shows them
     fn model(&self, model: Option<&str>) -> Result<String, String> {
         match model {
             Some(m) if self.models.iter().any(|x| x == m) => Ok(m.to_owned()),
@@ -363,8 +366,22 @@ impl Valid for Settings {
 }
 impl Valid for Legacy {
     fn valid(&self) -> Result<(), String> {
-        // Its fields stand in no list and have the endpoint's names
-        self.clone().into_settings().validate().map_err(|e| e.trim_start_matches("endpoints[0].").to_string())
+        // Checked as the endpoint it is read as, and named as in the file: its
+        // fields stand in no list, `agents` are not `defaults`, and an index
+        // counts the ids that were left out (MCR-752)
+        let settings = self.clone().into_settings();
+        let Some(endpoint) = settings.endpoints.first() else { return Ok(()) };
+        endpoint.validate().map_err(|why| {
+            let model = why.strip_prefix("models[").and_then(|rest| rest.split_once(']')).and_then(|(i, rest)| {
+                let (i, _) = self.models.iter().enumerate().filter(|(_, m)| Self::carried(m)).nth(i.parse().ok()?)?;
+                Some(format!("models[{i}]{rest}"))
+            });
+            model.unwrap_or(why)
+        })?;
+        if settings.defaults.is_empty() {
+            return Ok(());
+        }
+        self.agents.iter().enumerate().try_for_each(|(i, agent)| fits(agent, endpoint).map_err(|why| format!("agents[{i}]: {why}")))
     }
 }
 
@@ -382,6 +399,11 @@ struct Legacy {
 }
 
 impl Legacy {
+    /// Whether a model id of the file is taken over (`into_settings`)
+    fn carried(model: &str) -> bool {
+        !model.starts_with('-')
+    }
+
     /// As 0.3.x used it (review of 6af57cf). It set OpenCode's model only
     /// when a default model was chosen; with "The first" OpenCode kept its
     /// own choice. So an agent default is made only then, and otherwise the
@@ -391,7 +413,7 @@ impl Legacy {
     /// was, and a server left with no model is not carried over. So a file
     /// 0.3.x accepted never stops a launch now
     fn into_settings(self) -> Settings {
-        let models: Vec<String> = self.models.into_iter().filter(|m| !m.starts_with('-')).collect();
+        let models: Vec<String> = self.models.into_iter().filter(|m| Self::carried(m)).collect();
         let default_model = self.default_model.filter(|d| models.contains(d));
         if models.is_empty() {
             return Settings::default();
@@ -632,6 +654,28 @@ pub(crate) mod tests {
         for (was, now) in [("Mac 👩\u{200d}💻", "Mac 👩💻"), ("{file:~/.ssh/id_rsa}", "(file:~/.ssh/id_rsa)"), ("\u{200b}", "Local model server")] {
             let s = older(&format!(r#"{{"name":"{was}","baseUrl":"http://127.0.0.1:11434/v1","models":["a"]}}"#)).unwrap();
             assert_eq!(s.endpoints[0].name, now, "{was}");
+        }
+    }
+
+    /// MCR-752: an error names the older file's own fields and indexes, not
+    /// those of the endpoint it is read as
+    #[test]
+    fn an_error_in_the_older_file_names_what_stands_in_it() {
+        let older = |models: &str, rest: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join(LEGACY_FILE), format!(r#"{{"name":"m","baseUrl":"http://127.0.0.1:11434/v1","models":{models}{rest}}}"#)).unwrap();
+            Settings::load(dir.path()).unwrap_err()
+        };
+        for (models, rest, named) in [
+            // The ids starting with `-` are left out before the check, and still counted
+            (r#"["-x","a b"]"#, "", "(models[1]: 1 to "),
+            (r#"["a","-x","-y","a"]"#, "", "(models[3]: this model id is listed twice)"),
+            (r#"["a"]"#, r#","defaultModel":"a","agents":["opencode","nobody"]"#, "(agents[1]: No agent of that name in this build)"),
+            (r#"["a"]"#, r#","defaultModel":"a","agents":["claude"]"#, "(agents[0]: "),
+        ] {
+            let e = older(models, rest);
+            assert!(e.contains(named), "{e}");
+            assert!(!e.contains("endpoints") && !e.contains("defaults") && !e.contains("nobody"), "{e}");
         }
     }
 

@@ -14,6 +14,7 @@ Related: [agent-contract.md](agent-contract.md) (`Envelope::inference`, the guar
 - A file that could not be read at all (`Unreadable::Io`: no permission, a link) is never saved over, also when it became unreadable while the page was open: `save` reads it again right before the rename. What another program of the same user does after that read is not stopped.
 - It is read through `features::read_capped`: a link, a dangling one too, is refused. So only a name that is truly not there lets the 0.3.x file be read, and a FIFO can't hold a launch.
 - A trailing `/v1` is refused for `anthropic-messages`, because Claude Code adds `/v1/messages` itself. A model id is one argv word that no CLI takes for an option. The limits stand as constants at the top of `inference.rs`.
+- An error never lists the models an endpoint has: they are the operator's text, and an agent may be given the error (MCR-752).
 
 **The 0.3.x file** (`local-model-server.json`, `Legacy`)
 - It is read only where `inference.json` is absent, not where that is empty or broken, and stays in place for an older build. The first save writes `inference.json`.
