@@ -521,7 +521,7 @@ mod tests {
         assert!((0..4).all(|n| of.members[&format!("e{n}")].entered["idle"] == 10));
         let (mut after, mut last) = (0, 0);
         loop {
-            let page = h.track_history(&json!({ "track": track, "after": after })).unwrap();
+            let page = h.track_history(&json!({ "track": track, "after": after, "limit": 30 })).unwrap();
             for e in page["events"].as_array().unwrap() {
                 // The evidence of one counter, so its order is the store's
                 if let Some(seq) = e["what"]["evidence"]["seq"].as_u64() {

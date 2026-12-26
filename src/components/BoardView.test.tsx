@@ -182,6 +182,8 @@ describe('board helpers', () => {
     expect([...openReports(board.reports, [prompt])]).toEqual(['r3']);
     expect(openReports(board.reports, []).size).toBe(0);
     expect(openReports(board.reports.map(r => ({ ...r, closed: { at: 9, outcome: 'seen' } })), [session]).size).toBe(0);
+    const record = { ...board.reports.find(r => r.id === 'r3')!, id: 'r9', kind: 'done' as const, closed: { at: 9, outcome: 'recorded' } };
+    expect([...openReports([...board.reports, record], [session])]).toEqual(['r3']);
   });
   it('says how long until a moment', () => {
     expect([30_000, 20 * 60_000, 5 * 3_600_000, 72 * 3_600_000].map(ms => formatUntil(ms, 0))).toEqual(['in 1 min', 'in 20 min', 'in 5 h', 'in 3 days']);

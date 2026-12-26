@@ -2672,9 +2672,10 @@ impl Report {
 
     /// One of a build before MCR-724, which says so in its words only
     fn old_record(&self) -> bool {
-        let own = ["Closed by the operator. Its", "Ended by the Supervisor", "Ended by its supervisor \"", "Its worktree was checked by "];
-        let unit = self.text.starts_with("Unit ") && self.text.contains(" requested closure of its ");
-        self.kind == "done" && (unit || own.iter().any(|start| self.text.starts_with(start)))
+        let own = [CLOSED_BY_OPERATOR, "Ended by the Supervisor. ", "Ended by its supervisor \"", "Its worktree was checked by the Supervisor after it had ended. ", "Its worktree was checked by its supervisor \""];
+        let unit = self.text.starts_with("Unit ") && self.text.contains(" requested closure of its ") && self.text.contains(" after final handoff. ");
+        let ended = self.text.contains("Its conversation is kept.") && own.iter().any(|start| self.text.starts_with(start));
+        self.kind == "done" && (unit || ended)
     }
 
     /// Its mark on the session, set at `now`.
@@ -40759,6 +40760,17 @@ Esc to cancel";
         s.settle_old();
         assert_eq!(s.reports.iter().map(Report::is_record).collect::<Vec<_>>(), [false, true, true, true]);
         assert_eq!(s.open_report("a").unwrap().id, "r0");
+        // An agent's own words are its own, however they begin
+        let says = |text: &str| Report { kind: "done".into(), text: text.into(), ..Report::default() }.old_record();
+        for (text, record) in [
+            ("Ended by the Supervisor. Its conversation is kept. ", true),
+            ("Its worktree was checked by the Supervisor after it had ended. Its conversation is kept. ", true),
+            ("Its worktree was checked by its supervisor \"lead\" (mcr:1), which had started it as its executor. Its conversation is kept.", true),
+            ("Ended by the Supervisor, so I stopped the build", false),
+            ("Unit tests pass; the lead requested closure of its issue", false),
+        ] {
+            assert_eq!(says(text), record, "{text}");
+        }
     }
 
     /// One the journal gave back for a session that no longer exists

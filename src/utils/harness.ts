@@ -733,12 +733,13 @@ export function formatUntil(ms: number, now = Date.now()): string {
 /**
  * Reports the person has not acted on: of each session the newest question or
  * done report, unless the service says it is closed. The session's mark can be
- * about something else meanwhile and decides nothing (MCR-724).
+ * about something else meanwhile and decides nothing (MCR-724). A record the
+ * service made of a session's end stands in front of no question.
  */
 export function openReports(reports: Report[], hosted: Hosted[]): Set<string> {
   const open = new Set<string>();
   for (const h of hosted) {
-    const last = reports.filter(r => r.session === h.id && ['needs_human', 'done'].includes(r.kind)).pop();
+    const last = reports.filter(r => r.session === h.id && ['needs_human', 'done'].includes(r.kind) && r.closed?.outcome !== 'recorded').pop();
     if (last && !last.closed) open.add(last.id);
   }
   return open;
