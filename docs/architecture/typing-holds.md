@@ -1,20 +1,20 @@
 # Typing holds
 
-When the harness types nothing into a session, because the operator has a line there or a question waits, and which key is the answer to a question. A mistake here types a task over a person's line (MCR-85) or into a dialog (D6). In doubt it holds.
+When the harness types nothing into a session, and which key answers a question. A mistake here types a task over a person's line (MCR-85) or into a dialog (D6). In doubt it holds.
 
 Related: [harness-service.md](harness-service.md) (what sets and ends a mark), [cockpit.md](cockpit.md) (a click's text), [qwen.md](qwen.md).
 
 ## The operator's unsent line: `held` and drafts
 
 **Rules**
-- Nothing is typed into a session while the operator has an unsent line there (MCR-85: a notice was sent with the Supervisor's half-written prompt). Anything new that types into an input box goes through `pump` or asks `held`. `terminal_write` skips both, as the operator approves each call, and is refused while there is a draft (`write_refusal`) or a fresh key (next rule).
+- Nothing is typed into a session while the operator has an unsent line there (MCR-85). Anything new that types into an input box goes through `pump` or asks `held`. `terminal_write` skips both, as the operator approves each call, and is refused while there is a draft (`write_refusal`) or a fresh key (next rule).
 - The app's word trails the key, so a write also asks the runner (`keys_so_far`, MCR-170): none goes in within `DRAFT_QUIET_MS` of a key or after a new one (`ifViewInputs`), save `session_interrupt` and `answer_program_query`. A failed read refuses. With an older runner the word decides.
 - A hold has no time limit, and none may be added. So it must never be silent: `held_info` in the tools, `heldNote` on the row, and one word to the operator and the supervisor after `HELD_TELL_MS` (`tell_held`).
 - The harness's own text can stand unsent too (`Tracked.unsent`, MCR-339: what and when, never the text). It sets `draft` as well, so an earlier build holds the session too, without a higher `STORE_SCHEMA`. No app owns that hold: no key count ends it, nor `answered`, nor an Enter told while a permission mark stands.
 - A hold ends on Enter, when the app counts back to zero, on proof of an empty box (`check_drafts`, or a cockpit click through `stale_hold`, [cockpit.md](cockpit.md)), on Clear hold and with the session. Clear hold writes no byte, and is refused for a hold newer than the one shown.
 
 **Across app relaunches (MCR-148)**
-- An app process is known by a generation from the host's monotonic clock, and the service rejects words of an older one. The generation stays in memory: the clock holds only within one boot, so saving it would need a boot identity too. After a service restart the operator ends an inherited hold with Enter or Clear hold.
+- An app process is known by a generation from the host's monotonic clock, and the service rejects words of an older one. The generation stays in memory: the clock holds only within one boot. After a service restart the operator ends an inherited hold with Enter or Clear hold.
 
 **Keys**
 - Shift+Enter in an agent's chat types LF, and none of its events reach xterm. It counts as typing, so the line stays held.
@@ -45,15 +45,16 @@ Related: [harness-service.md](harness-service.md) (what sets and ends a mark), [
 - An Enter or a Ctrl+C that answered a dialog, but is told after the mark went, ends the hold (an `unsent` one too), although the text may still stand there. So does a Ctrl+C told before its mark: only an Enter is remembered.
 - An Enter in an idle session isn't remembered either, since it most likely sent the line: one that a background subagent's dialog took ends the hold of a line that still stands.
 - A line typed between two dialogs of subagents that share one mark loses its hold at the Enter for the second.
+- A `needs_human` report under a prompt stays open when a line begun before the prompt is sent while the approved tool runs. An Enter in a dialog of several steps or in its text field can close it.
 - A line's first key is taken for the answer after an answer by Esc, mouse or Ctrl+C, after a service restart under an answered mark (`answer_taken` is in memory), and on hooked Codex between the hook and the dialog's painting. A line of one counted character is then not held, and a task can be typed over it (MCR-542).
 
 ## Proof of Codex's empty box (MCR-355)
 
-Codex draws a placeholder or a suggestion in its empty box, so on a plain screen it looks like a typed line, and the app miscounts keys Codex takes without leaving one (the wheel, Tab to queue, `?` then Escape).
+Codex draws a suggestion in its empty box, so on a plain screen it looks like a typed line, and the app miscounts keys Codex takes without leaving one (the wheel, Tab to queue, `?` then Escape).
 
 **Rules**
 - Only a marked screen can prove it (`screen_text_marked`; what counts as an empty box stands at `codex_box_text` and `empty_input_box`), and only when the box was redrawn after the last input (`marked_box_screen`, `redrawn_box`): a stalled Codex still shows the old box.
-- The last input is the runner's mark (`inputMark`), counted in output bytes. Rejected: the app's last word about a key. It comes at most once a second, and a service restart forgets it.
+- The last input is the runner's mark (`inputMark`), counted in output bytes. Rejected: the app's last word about a key. It comes at most once a second.
 - A write on the strength of a proof carries its mark (`ifInputMark`), and the runner refuses it (`INPUT_MOVED`) when input came since. Then, and when such a write fails otherwise, the hold comes back: the line may be in the box. `proof_marks` does this for the next write after `check_drafts` ended a hold.
 - Anything missing (a mark, a count, a size, an earlier runner, a mark older than the scrollback) proves nothing, and the hold stays.
 

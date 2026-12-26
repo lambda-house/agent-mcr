@@ -20914,15 +20914,37 @@ mod tests {
         let key = |op: &str, draft: bool, one: bool| h.control(&json!({"op": op, "id": "lead", "draft": draft, "one": one})).unwrap();
         let ask = || h.hook("lead", "Notification", &json!({"notification_type": "permission_prompt", "message": "Claude needs your permission to use Bash"}));
         ask();
-        let sent = lock(&h.store).sessions["lead"].operator_sent;
+        h.update(|s| {
+            let t = s.sessions.get_mut("lead").unwrap();
+            (t.unit_handoff, t.injected) = (Some("r0".into()), 7);
+        });
+        let kept = |h: &Harness| {
+            let s = lock(&h.store);
+            let t = &s.sessions["lead"];
+            (t.operator_sent, t.unit_handoff.clone(), t.injected)
+        };
+        let before = kept(&h);
+        assert_eq!((before.1.as_deref(), before.2), (Some("r0"), 7));
         key("operator_input", false, false);
         key("operator_input", false, false);
         assert_eq!(open(&h).1, Some(rid.clone()));
-        assert_eq!(lock(&h.store).sessions["lead"].operator_sent, sent);
+        assert_eq!(kept(&h), before);
         assert_eq!(shown(&h), listed);
         h.hook("lead", "PostToolUse", &json!({}));
         h.look("lead", "", Some(now_ms()));
+        assert_eq!((open(&h), shown(&h)), (standing.clone(), listed.clone()));
+        // A line begun before the prompt: no Enter while the mark stands is
+        // known to send it, so the report stays open, also when it was sent
+        key("operator_draft", true, false);
+        ask();
+        key("operator_input", false, false);
+        key("operator_input", false, false);
+        assert!(lock(&h.store).sessions["lead"].draft);
+        assert_eq!((open(&h).1, kept(&h)), (Some(rid.clone()), before));
+        h.hook("lead", "PostToolUse", &json!({}));
+        h.look("lead", "", Some(now_ms()));
         assert_eq!((open(&h), shown(&h)), (standing, listed));
+        h.update(|s| clear_draft(s.sessions.get_mut("lead").unwrap(), now_ms()));
         // The prompt has its answer and its tool runs: a line sent now answers
         // the report. The prompt stays marked, and once it is gone the
         // report's mark does not come back
