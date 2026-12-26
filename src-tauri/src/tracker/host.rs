@@ -1,7 +1,7 @@
 //! The engine beside the harness (D20): `teob-local` on a runtime of its own,
 //! its journal in the service's folder, and one thread that sends the store's
 //! facts in the order the store made them.
-use super::track::{self, Ack, Command, Event, Fact, Seen, State, Track};
+use super::track::{self, Ack, Command, Event, Seen, State, Track};
 use super::Numbered;
 use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{json, Value};
@@ -403,7 +403,7 @@ impl Shared {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Change, Leaving};
+    use super::super::{Change, Fact, Leaving};
     use super::*;
 
     fn seen(member: &str, state: &str) -> Seen {

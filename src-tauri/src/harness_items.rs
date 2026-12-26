@@ -517,7 +517,7 @@ mod tests {
             let h = harness(d.path());
             check(&h);
             // The latest of the closed ones are kept; the journal has them all
-            assert_eq!(state(&h, &home(&h, "report:open").unwrap()).items.reports.len(), crate::tracker::KEPT + 1);
+            assert_eq!(state(&h, &home(&h, "report:open").unwrap()).items.reports.len(), 60 + 1);
             assert_ne!(home(&h, "report:d1"), home(&h, "report:d0"), "a session nobody knows any more has no track");
             events(&h)
         };

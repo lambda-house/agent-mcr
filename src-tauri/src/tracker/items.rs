@@ -247,7 +247,7 @@ impl Turn {
 
 #[cfg(test)]
 mod tests {
-    use super::super::track::tests::{fact, opened, seen};
+    use super::super::track::tests::{fact, opened};
     use super::super::track::{Command, Event, Fact, Leaving, Prompt, Track};
     use super::*;
     use teob::runtime::{Aggregate, Effect};
