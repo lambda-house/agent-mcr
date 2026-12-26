@@ -3749,7 +3749,7 @@ impl Store {
         if !self.sessions.get(id).is_some_and(|t| t.state != ENDED) {
             return false;
         }
-        self.lost(id);
+        self.lost(id, "ended, and nobody asked for it");
         let Some(t) = self.sessions.get_mut(id) else { return false };
         let open = self.reports.iter().rev().find(|r| r.session == id && r.asks() && t.closing.is_none());
         t.attention = t.attention.take().filter(|a| a.report.is_some()).or_else(|| open.map(|r| r.mark(r.created)));
@@ -3998,7 +3998,7 @@ impl Store {
                 t.waiting_work = Some(mark.into());
             }
             if !told {
-                crate::tracker::watchdog::may_act(&mut t.acts, now);
+                crate::tracker::watchdog::may_act(&mut t.acts, &self.clock, now);
                 found.push((id, label(t), listener(t), mark));
             }
         }
@@ -5785,9 +5785,16 @@ fn arm(tracked: &mut Tracked, what: &str, now: u64) -> bool {
 fn took(tracked: &mut Tracked, turn_start: bool) {
     let takes = |what: &str| turn_start || what != "task";
     tracked.awaits.retain(|a| !takes(&a.what));
+    end_untaken(tracked, turn_start);
     if tracked.attention.as_ref().is_some_and(|a| untaken_mark(a) && a.untaken.as_deref().is_some_and(takes)) {
         tracked.attention = None;
     }
+}
+
+/// What the watchdog said of a notice, and with `task` of a task, that was not
+/// taken is over: a sign took it, or the operator typed there.
+fn end_untaken(tracked: &mut Tracked, task: bool) {
+    tracked.flags.retain(|f| f.rule != Rule::Untaken || (f.task.is_some() && !task));
 }
 
 /// A turn of the session's own started (D20): it is what the text started
@@ -7963,7 +7970,11 @@ impl crate::upgrade::RunnerRestart for Harness {
         // As if it had ended now: its queue fails, its askers are
         // told, its until-end notes go, and its waits close, although
         // `end` already ran while it was restarting
-        self.update(|s| s.restarting.remove(id));
+        self.update(|s| {
+            if s.restarting.remove(id) && s.sessions.get(id).is_some_and(|t| t.state == ENDED) {
+                s.lost(id, "was to be restarted, which failed: it has ended");
+            }
+        });
         self.runner_event(&json!({"id": id, "event": "exited"}));
         self.update(|s| s.close_waits(id));
     }
@@ -11480,16 +11491,25 @@ impl Harness {
         if lock(&self.store).held_waits(now).is_empty() {
             return;
         }
-        for (id, who, supervisor, mark) in self.update(|s| s.overdue_holds(now)) {
-            let (line, note) = match mark {
-                UNSURE_MARK => ("text that may not have been sent", UNSURE_NOTE),
-                UNSENT_MARK => ("text that was not sent", UNSENT_NOTE),
-                _ => ("your unsent line", HELD_NOTE),
-            };
-            notify_user(&format!("Agent MCR: {who} is held by {line}"), mark, Some(&id));
+        let words = |mark: &str| match mark {
+            UNSURE_MARK => ("text that may not have been sent", UNSURE_NOTE),
+            UNSENT_MARK => ("text that was not sent", UNSENT_NOTE),
+            _ => ("your unsent line", HELD_NOTE),
+        };
+        // The mark and the message in one write: it is not told a second time
+        let found = self.update(|s| {
+            let found = s.overdue_holds(now);
+            for (id, who, supervisor, mark) in &found {
+                if let Some(supervisor) = supervisor {
+                    let text = format!("Your executor {who:?} (mcr:{id}) is idle but takes no message or task: {}. The operator was told.", words(mark).1);
+                    s.tell_judged(id, Rule::Held, supervisor, text);
+                }
+            }
+            found
+        });
+        for (id, who, supervisor, mark) in found {
+            notify_user(&format!("Agent MCR: {who} is held by {}", words(mark).0), mark, Some(&id));
             if let Some(supervisor) = supervisor {
-                let text = format!("Your executor {who:?} (mcr:{id}) is idle but takes no message or task: {note}. The operator was told.");
-                self.update(|s| s.tell_judged(&id, Rule::Held, &supervisor, text));
                 self.nudge(&supervisor);
             }
         }
@@ -14170,7 +14190,7 @@ impl Harness {
                         t.state != ENDED
                             && ((t.draft != draft && (draft || may_clear(t)))
                                 || (enter && draft && !stays(t))
-                                || (sends(t) && (t.unit_handoff.is_some() || t.injected != 0 || store.open_report(id).is_some() || t.attention.as_ref().is_some_and(|a| a.kind != "permission")))
+                                || (sends(t) && (t.unit_handoff.is_some() || t.injected != 0 || store.open_report(id).is_some() || t.attention.as_ref().is_some_and(|a| a.kind != "permission") || t.flags.iter().any(|f| f.rule == Rule::Untaken)))
                                 || (sends(t) && (now.saturating_sub(t.operator_sent) >= SENT_STEP_MS || store.cockpit.points_at(id))))
                     })
                 };
@@ -14213,6 +14233,7 @@ impl Harness {
                                 // A line sent while an answered prompt's tool runs answers the
                                 // report behind it too; the prompt's own mark stays until the agent moves on
                                 t.closing = Some(ANSWERED);
+                                end_untaken(t, true);
                                 if t.attention.as_ref().is_some_and(|a| a.kind != "permission") {
                                     t.attention = None;
                                 }

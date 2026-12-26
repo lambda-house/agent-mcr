@@ -90,7 +90,12 @@ impl Clock {
         if now < last {
             self.back = now;
             self.began = self.began.min(now);
-            self.stood.retain(|(end, _)| *end <= now);
+            // What is left of each lies before the new time
+            self.stood.retain_mut(|(end, long)| {
+                let ahead = end.saturating_sub(now);
+                (*end, *long) = (*end - ahead, long.saturating_sub(ahead));
+                *long > 0
+            });
         }
         let away = now.saturating_sub(last);
         let stood = self.began != 0 && away > STOOD_MS;
@@ -101,8 +106,15 @@ impl Clock {
         stood
     }
 
+    /// A recorded time as this clock counts it. Of two times, ask for each
+    /// before the later is taken: one from before the clock was set back
+    /// would hide the other.
+    pub fn real(&self, at: u64, now: u64) -> u64 {
+        if at > now + STOOD_MS { self.back } else { at }
+    }
+
     pub fn spent(&self, since: u64, now: u64) -> u64 {
-        let since = if since > now + STOOD_MS { self.back } else { since }.max(self.began);
+        let since = self.real(since, now).max(self.began);
         let stood: u64 = self.stood.iter().filter(|(end, _)| *end > since).map(|(end, long)| (*long).min(end - since)).sum();
         now.saturating_sub(since).saturating_sub(stood)
     }
@@ -131,8 +143,6 @@ pub struct Member {
     /// The operator has to answer it: a prompt, a question, a report
     pub asks: bool,
     pub entered: Vec<Entered>,
-    /// A mark says that something was not taken
-    pub untaken: bool,
     /// An attempt whose end is not known, for as long as is waited for a sign:
     /// the task, or none for a notice
     pub uncertain: Option<(u64, Option<String>)>,
@@ -154,19 +164,23 @@ pub struct Spans {
 }
 
 /// Whether what `flag` says is still so.
-fn stands(m: &Member, flag: &Flag) -> bool {
+fn stands(m: &Member, flag: &Flag, clock: &Clock, now: u64) -> bool {
+    let [heard, since, at] = [m.heard, m.since, flag.at].map(|t| clock.real(t, now));
     match flag.rule {
-        Rule::Untaken => m.untaken || m.entered.iter().any(|e| e.since == flag.since),
+        // The sign that takes it ends it (`end_untaken`): the mark is no witness,
+        // for another can take its place, and a notice and a task share it
+        Rule::Untaken => true,
         // A task that failed is not read anywhere: a sign of the session ends it, or its next work
-        Rule::Uncertain if flag.task.is_some() => m.heard <= flag.at && !(m.working && m.since > flag.at),
+        Rule::Uncertain if flag.task.is_some() => heard <= at && !(m.working && since > at),
         Rule::Uncertain => m.unread,
         Rule::Held => m.undelivered.is_some(),
-        Rule::Silent => m.working && m.since == flag.since && m.heard <= flag.at,
+        Rule::Silent => m.working && m.since == flag.since && heard <= at,
         Rule::IdleOwing => owes(m) == Some(flag.since),
         Rule::WaitLate | Rule::LostMember | Rule::Outdated => false,
     }
 }
 
+/// Since when it owes, as recorded: the flag is known by it.
 fn owes(m: &Member) -> Option<u64> {
     let (_, since) = m.task.as_ref().filter(|_| m.idle && !m.waits && !m.asks)?;
     Some(m.since.max(*since))
@@ -175,7 +189,7 @@ fn owes(m: &Member) -> Option<u64> {
 /// The flags of a session after this pass. The ones that stay keep their
 /// place, so equal lists are nothing to write down.
 pub fn judge(m: &Member, flags: &[Flag], spans: Spans, clock: &Clock, now: u64) -> Vec<Flag> {
-    let mut all: Vec<Flag> = flags.iter().filter(|f| stands(m, f)).cloned().collect();
+    let mut all: Vec<Flag> = flags.iter().filter(|f| stands(m, f, clock, now)).cloned().collect();
     let mut raise = |rule: Rule, since: u64, task: Option<String>, owed: bool| {
         // A notice and a task can both lie there, and not the same session is told of them
         if !all.iter().any(|f| f.rule == rule && (rule != Rule::Untaken || f.since == since)) {
@@ -183,6 +197,7 @@ pub fn judge(m: &Member, flags: &[Flag], spans: Spans, clock: &Clock, now: u64) 
         }
     };
     let over = |since: u64, span: u64| clock.spent(since, now) >= span;
+    let later = |a: u64, b: u64| clock.real(a, now).max(clock.real(b, now));
     for e in m.entered.iter().filter(|e| !e.told && over(e.since, spans.untaken)) {
         raise(Rule::Untaken, e.since, e.task.clone(), true);
     }
@@ -196,10 +211,10 @@ pub fn judge(m: &Member, flags: &[Flag], spans: Spans, clock: &Clock, now: u64) 
         raise(Rule::Held, since, None, false);
     }
     // Also after a report that asks: it went on working, and can hang
-    if m.working && m.hooks && over(m.since.max(m.heard), spans.silent) {
+    if m.working && m.hooks && over(later(m.since, m.heard), spans.silent) {
         raise(Rule::Silent, m.since, None, true);
     }
-    if let Some(since) = owes(m).filter(|since| over(*since, OWING_MS)) {
+    if let Some(since) = owes(m).filter(|_| over(later(m.since, m.task.as_ref().map_or(0, |(_, at)| *at)), OWING_MS)) {
         raise(Rule::IdleOwing, since, m.task.as_ref().map(|(id, _)| id.clone()), true);
     }
     all
@@ -224,8 +239,8 @@ pub fn late(w: &Wait, now: u64) -> Option<u8> {
 
 /// Another message or banner because of this member: `acts` holds the times
 /// of the last hour's. False: it has to wait.
-pub fn may_act(acts: &mut Vec<u64>, now: u64) -> bool {
-    acts.retain(|at| now.saturating_sub(*at) < HOUR_MS);
+pub fn may_act(acts: &mut Vec<u64>, clock: &Clock, now: u64) -> bool {
+    acts.retain(|at| now.saturating_sub(clock.real(*at, now)) < HOUR_MS);
     let may = acts.len() < ACTS_PER_HOUR;
     if may {
         acts.push(now);
@@ -263,7 +278,7 @@ mod tests {
         let idle = Member { idle: true, since: T, ..Member::default() };
         for task in [None, Some("t1")] {
             let m = Member { entered: entered(task), ..idle.clone() };
-            case(&m, 300_000, (Rule::Untaken, true), std::slice::from_ref(&idle));
+            case(&m, 300_000, (Rule::Untaken, true), &[]);
         }
         // Two deliveries are two flags, each with its own message, and one line for the operator
         let both = Member { entered: vec![Entered { since: T, ..Entered::default() }, Entered { since: T + 5, task: Some("t1".into()), told: false }], ..idle.clone() };
@@ -272,9 +287,8 @@ mod tests {
         assert_eq!(said(&flags), [(T, Rule::Untaken.says())]);
         // The later one also when the first one's flag stands already
         assert_eq!(judge(&both, &flags[..1], SPANS, &Clock::default(), T + 400_000), flags);
-        // The mark took the entry's place, and the flag stands with it
-        let marked = Member { untaken: true, ..idle.clone() };
-        assert_eq!(judge(&marked, &flags, SPANS, &Clock::default(), T + 400_001), flags);
+        // A mark took the entry's place, and the flag stands until something takes what was entered
+        assert_eq!(judge(&idle, &flags, SPANS, &Clock::default(), T + 400_001), flags);
         // Told behind another mark by an earlier build: no news
         let told = Member { entered: vec![Entered { since: T, told: true, ..Entered::default() }], ..idle };
         assert_eq!(rules(&told, T + 400_000), []);
@@ -384,13 +398,64 @@ mod tests {
         assert_eq!(Clock::begin(now).spent(T, now + OWING_MS), OWING_MS);
     }
 
+    /// A clock at T that was set back by `by`, and its new time.
+    fn set_back(by: u64) -> (Clock, u64) {
+        let mut clock = Clock::begin(T - 9 * HOUR_MS);
+        clock.last = T;
+        assert!(!clock.pass(T - by));
+        (clock, T - by)
+    }
+
+    #[test]
+    fn after_the_clock_is_set_back_each_sign_still_counts() {
+        let (clock, back) = set_back(3 * HOUR_MS);
+        let silent = |heard: u64, flags: &[Flag], now: u64| judge(&Member { working: true, hooks: true, since: T - 5_000, heard, ..Member::default() }, flags, SPANS, &clock, now);
+        // At work since before, and heard a moment ago
+        let now = back + HOUR_MS;
+        assert_eq!(silent(now - 1_000, &[], now), []);
+        assert_eq!(silent(back + 1_000, &[], now).len(), 1);
+        // A flag from before ends with the next sign, and not without one
+        let flag = Flag { rule: Rule::Silent, since: T - 5_000, at: T, task: None, owed: false };
+        assert_eq!(silent(T - 2_000, std::slice::from_ref(&flag), back + 9_000), std::slice::from_ref(&flag));
+        assert_eq!(silent(back + 3_000, &[flag], back + 9_000), []);
+        // Idle since after it, with a task from before it
+        let owes = Member { idle: true, since: now, task: Some(("t1".into(), T - 5_000)), ..Member::default() };
+        assert_eq!([OWING_MS - 1, OWING_MS].map(|after| judge(&owes, &[], SPANS, &clock, now + after).len()), [0, 1]);
+    }
+
+    #[test]
+    fn a_small_step_back_after_a_sleep_leaves_the_sleep_out() {
+        let mut clock = Clock::begin(T);
+        assert!(clock.pass(T + 8 * HOUR_MS));
+        let now = T + 8 * HOUR_MS - 2_000;
+        assert!(!clock.pass(now));
+        assert_eq!(clock.spent(T, now + 3_000), 3_000);
+        assert_eq!(clock.spent(now, now + 3_000), 3_000);
+        // Set back to before it: nothing is left of it
+        clock.pass(T - 1_000);
+        assert_eq!(clock.spent(T - 1_000, T + 4_000), 5_000);
+        // Two that end ahead of the new time are not counted twice
+        let mut clock = Clock::begin(T);
+        for at in [10, 12, 20] {
+            clock.pass(T + at * 60_000);
+        }
+        clock.pass(T + 15 * 60_000);
+        assert_eq!(clock.spent(T, T + 16 * 60_000), 60_000);
+    }
+
     #[test]
     fn four_acts_an_hour_and_the_next_waits() {
         let mut acts = Vec::new();
-        assert!((0..4).all(|n| may_act(&mut acts, T + n)));
-        assert!(!may_act(&mut acts, T + 10));
-        assert!(!may_act(&mut acts, T + HOUR_MS - 1));
-        assert!(may_act(&mut acts, T + HOUR_MS));
-        assert!(!may_act(&mut acts, T + HOUR_MS));
+        let clock = Clock::default();
+        assert!((0..4).all(|n| may_act(&mut acts, &clock, T + n)));
+        assert!(!may_act(&mut acts, &clock, T + 10));
+        assert!(!may_act(&mut acts, &clock, T + HOUR_MS - 1));
+        assert!(may_act(&mut acts, &clock, T + HOUR_MS));
+        assert!(!may_act(&mut acts, &clock, T + HOUR_MS));
+        // The clock is set back: they count for an hour from there, not until their own time comes again
+        let (clock, back) = set_back(3 * HOUR_MS);
+        let mut acts = vec![T; 4];
+        assert!(!may_act(&mut acts, &clock, back + HOUR_MS - 1));
+        assert!(may_act(&mut acts, &clock, back + HOUR_MS));
     }
 }

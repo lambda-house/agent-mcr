@@ -14,6 +14,7 @@ The rules that say when a session looks stuck (D20, MCR-726). Code: `tracker/wat
 - `watchdog.rs` is pure: the time comes in. A rule has no other state than the flags it raised.
 - One pass has one time (`now`): what comes due during it waits for the next, or its mark would be made before its flag.
 - A flag and its message are one write of the state file, so the message goes once. The file is written only when something changes: ask first (`flags_now`, `can_act`), then `update`.
+- Only the session's own sign that it took a text, or the operator's line there, ends *untaken* (`end_untaken`), never a change of its mark: other marks replace that one, and a notice and a task share it (MCR-770).
 - A message holds fixed words and ids, never words of an agent. Only the two older ones hold more: *held* the session's label, *wait-late* the label and the wait's text, quoted.
 - A session causes at most four messages or banners an hour (`may_act`); the next one waits. A message whose flag ended meanwhile is dropped.
 - Time in which nobody could act counts for nobody: the time before the service started, and any time its loop stood still for more than 60 s (`Clock`). The expected time of a wait does not move.
