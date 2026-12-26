@@ -3123,6 +3123,9 @@ struct Store {
     /// What the session tracker was told of last (D20); none without a tracker
     #[serde(skip)]
     tracks: Option<BTreeMap<String, tracks::Place>>,
+    /// The tracks whose items the start did not learn (`Store::adopt`)
+    #[serde(skip)]
+    unlearned: BTreeSet<String>,
     /// The track that holds each report, need and wait (`Store::item_facts`)
     homes: BTreeMap<String, String>,
     /// The service's own track: for an item whose session has none
@@ -3634,6 +3637,10 @@ impl Store {
         for id in &gone {
             self.remember_ended(id, now);
         }
+        // No row shows a report of a session that is not listed, and nobody could close it
+        for r in self.reports.iter_mut().filter(|r| r.asks() && gone.contains(&r.session)) {
+            r.closed = Some(crate::tracker::End { at: now, outcome: "its session is gone".into() });
+        }
         self.sessions.retain(|k, _| !gone.contains(k));
         // What a forgotten session published for the cockpit goes with it;
         // a part without a record goes as before
@@ -3933,6 +3940,8 @@ impl Store {
             return;
         }
         let mut open = BTreeSet::new();
+        // The mark is what is left of a report that build trimmed
+        let mut trimmed = Vec::new();
         for (id, t) in &self.sessions {
             let Some(mark) = &t.attention else { continue };
             let found = match (&t.pending_report, &mark.report) {
@@ -3940,10 +3949,29 @@ impl Store {
                 (_, Some(kind)) => self.reports.iter().rev().find(|r| r.session == *id && r.kind == *kind),
                 _ => None,
             };
-            open.extend(found.map(|r| r.id.clone()));
+            match (found, &mark.report) {
+                (Some(r), _) => drop(open.insert(r.id.clone())),
+                (None, Some(kind)) => trimmed.push(Report {
+                    id: format!("r{}", &runner::random_id()[..10]),
+                    session: id.clone(),
+                    name: label(t),
+                    cwd: t.cwd.clone(),
+                    kind: kind.clone(),
+                    // A mark puts "Needs you: " or "Done: " before the words
+                    text: mark.text.split_once(": ").map_or(mark.text.as_str(), |(_, words)| words).to_owned(),
+                    created: mark.since,
+                    supervisor: t.supervisor.clone(),
+                    ..Report::default()
+                }),
+                _ => {}
+            }
         }
         for r in self.reports.iter_mut().filter(|r| r.asks() && !open.contains(&r.id)) {
             r.closed = Some(crate::tracker::End { at: r.created, outcome: "before MCR-724".into() });
+        }
+        for r in trimmed.into_iter().filter(Report::asks) {
+            let place = self.reports.partition_point(|own| own.created <= r.created);
+            self.reports.insert(place, r);
         }
         self.sessions.values_mut().for_each(|t| t.pending_report = None);
     }
@@ -4489,7 +4517,8 @@ impl Store {
     /// Keeps the list within its bounds without losing what the operator still
     /// has to read: a session's status history is `STATUS_HISTORY` long, and
     /// when the whole list is over `MAX_REPORTS`, status reports that a later
-    /// one replaced go first, oldest first, before any other report.
+    /// one replaced go first, oldest first, before any other report. A report
+    /// that a session still has open never goes.
     fn trim_reports(&mut self, session: &str) {
         let mine = self.reports.iter().filter(|r| r.kind == "status" && r.session == session).count();
         let mut extra = mine.saturating_sub(STATUS_HISTORY);
@@ -4507,8 +4536,14 @@ impl Store {
                 !drop
             });
         }
-        let extra = self.reports.len().saturating_sub(MAX_REPORTS);
-        self.reports.drain(..extra);
+        // An open one is the only copy of what its session still asks
+        let mut extra = self.reports.len().saturating_sub(MAX_REPORTS);
+        let sessions = &self.sessions;
+        self.reports.retain(|r| {
+            let drop = extra > 0 && !(r.asks() && sessions.contains_key(&r.session));
+            extra -= drop as usize;
+            !drop
+        });
     }
 
     /// A restarted session keeps its reports, and those of its executors keep
@@ -40615,6 +40650,42 @@ Esc to cancel";
         s.sessions.get_mut("s").unwrap().attention = None;
         assert!(s.overdue_holds(now + 5).is_empty() && text(&s).is_none());
         assert_eq!(s.waits_over(), ["s"]);
+    }
+
+    /// The review of MCR-724, 1 and 3: what a session still asks is never
+    /// trimmed, and it goes with the session, which has no row any more
+    #[test]
+    fn an_open_question_stays_until_its_session_is_gone() {
+        let mut s = store_with("a", "idle");
+        s.sessions.insert("b".into(), Tracked { state: "idle".into(), ..Tracked::default() });
+        s.report("a", "needs_human", "which database?").unwrap();
+        // Open too, of a session nobody lists: it must not hold its place for ever
+        s.reports.insert(0, Report { id: "lost".into(), session: "nobody".into(), kind: "done".into(), created: 1, ..Report::default() });
+        for i in 0..MAX_REPORTS + 5 {
+            s.reports.iter_mut().for_each(|r| r.created = 1);
+            s.report("b", "done", &format!("part {i}")).unwrap();
+        }
+        assert_eq!(s.reports.len(), MAX_REPORTS);
+        assert!(s.reports.iter().all(|r| r.id != "lost"));
+        assert_eq!(s.looks(None).iter().find(|l| l.id == "a").unwrap().report.as_ref().map(|r| r.text.as_str()), Some("which database?"));
+        s.keep_listed(&BTreeSet::from(["b"]));
+        assert!(s.reports.iter().all(|r| r.session != "a" || !r.asks()));
+        assert!(s.open_report("b").is_some());
+    }
+
+    /// An earlier build trimmed a report that was open: its mark is what is left of it
+    #[test]
+    fn a_mark_of_an_old_file_whose_report_is_gone_is_an_open_report_again() {
+        let mut s = store_with("a", "idle");
+        s.sessions.get_mut("a").unwrap().attention = Some(report_mark("needs_human", "Which key?", 7));
+        s.reports.push(Report { id: "later".into(), session: "b".into(), kind: "done".into(), created: 9, ..Report::default() });
+        s.report_ends = false;
+        s.settle_old();
+        let look = s.looks(None).remove(0).report.unwrap();
+        assert_eq!((look.text.as_str(), look.since), ("Which key?", 7));
+        assert_eq!(s.reports.iter().map(|r| r.created).collect::<Vec<_>>(), [7, 9]);
+        s.settle_old();
+        assert_eq!(s.reports.len(), 2);
     }
 
     /// MCR-694: an open report shows on its session again, whatever took its

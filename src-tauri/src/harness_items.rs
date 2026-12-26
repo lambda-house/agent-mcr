@@ -65,16 +65,17 @@ impl Item<'_> {
         }
     }
 
-    /// The item as the journal gets it: never a token, a plan's text or its call.
+    /// The item as the journal gets it: never a token, a plan's text or its
+    /// call, nor what the report took from its session: a name can be the
+    /// terminal's title.
     fn told(&self) -> Change {
         match self {
             Item::Report(r) => {
-                let mut report = Box::new(Report { tool_use: None, ..(*r).clone() });
+                let mut report = Box::new(Report { tool_use: None, name: String::new(), cwd: String::new(), supervisor: None, executors: Vec::new(), ..(*r).clone() });
                 if r.kind == "plan" && !plan_line(&r.text) {
                     report.text = PLAN_UNSAVED.into();
                 }
                 clean(&mut report.text);
-                clean(&mut report.name);
                 Change::ReportFiled { report }
             }
             Item::Need(_, n) => {
@@ -249,10 +250,17 @@ impl Store {
     /// starts. The state file and the journal are not written in one step, and
     /// the file can have been unreadable: what is closed in either is closed,
     /// and what is open in the journal and not in the file comes back.
-    pub(super) fn adopt(&mut self, known: Vec<(String, State)>) {
+    pub(super) fn adopt(&mut self, known: Vec<(String, Items)>) {
         let mut closed = BTreeSet::new();
-        for (track, state) in known {
-            for filed in &state.items.reports {
+        // Closed in the track its member went to, it can still be open in the one before
+        let mut over = BTreeSet::new();
+        for (_, items) in &known {
+            over.extend(items.reports.iter().filter(|r| r.report.closed.is_some()).map(|r| (r.report.id.clone(), 0)));
+            over.extend(items.waits.iter().filter(|w| !w.open()).map(|w| (w.wait.id.clone(), 0)));
+            over.extend(items.needs.iter().filter(|n| !n.need.open()).map(|n| (need_key(&n.author, &n.need.id), n.need.updated)));
+        }
+        for (track, items) in known {
+            for filed in &items.reports {
                 let r = &filed.report;
                 match self.reports.iter_mut().find(|own| own.id == r.id) {
                     Some(own) if own.asks() && r.closed.is_some() => {
@@ -260,23 +268,27 @@ impl Store {
                         closed.insert(own.session.clone());
                     }
                     Some(_) => {}
-                    None if r.asks() => {
+                    None if r.asks() && !over.contains(&(r.id.clone(), 0)) => {
                         let session = self.session_of(&filed.author).unwrap_or(&r.session).to_owned();
                         let place = self.reports.partition_point(|own| own.created <= r.created);
-                        self.reports.insert(place, Report { session, ..r.clone() });
+                        let mut back = Report { session, ..r.clone() };
+                        if let Some(t) = self.sessions.get(&back.session) {
+                            (back.name, back.cwd, back.supervisor) = (label(t), t.cwd.clone(), t.supervisor.clone());
+                        }
+                        self.reports.insert(place, back);
                     }
                     None => continue,
                 }
                 self.homes.entry(format!("report:{}", r.id)).or_insert_with(|| track.clone());
             }
-            for waiting in &state.items.waits {
+            for waiting in &items.waits {
                 let w = &waiting.wait;
                 match self.waits.get_mut(&w.id) {
                     Some(own) if own.cleared == 0 && w.cleared != 0 => {
                         (own.cleared, own.outcome, own.resolved_by) = (w.cleared, w.outcome.clone(), w.resolved_by.clone());
                     }
                     Some(_) => {}
-                    None if waiting.open() => {
+                    None if waiting.open() && !over.contains(&(w.id.clone(), 0)) => {
                         let session = self.session_of(&waiting.author).unwrap_or(&w.session).to_owned();
                         self.waits.insert(w.id.clone(), Wait { session, ..w.clone() });
                     }
@@ -284,18 +296,18 @@ impl Store {
                 }
                 self.homes.entry(format!("wait:{}", w.id)).or_insert_with(|| track.clone());
             }
-            for asked in &state.items.needs {
+            for asked in &items.needs {
                 let part = if asked.author == cockpit::ROOT { cockpit::ROOT.to_owned() } else { self.session_of(&asked.author).unwrap_or(&asked.author).to_owned() };
                 let own = self.cockpit.parts.get_mut(&part).and_then(|p| p.needs.iter_mut().find(|n| n.id == asked.need.id));
                 match own {
                     Some(own) if own.updated == asked.need.updated && own.open() => own.closed = asked.need.closed.clone(),
                     Some(_) => {}
-                    None if asked.need.open() => self.cockpit.parts.entry(part).or_default().needs.push(asked.need.clone()),
+                    None if asked.need.open() && !over.contains(&(need_key(&asked.author, &asked.need.id), asked.need.updated)) => self.cockpit.parts.entry(part).or_default().needs.push(asked.need.clone()),
                     None => continue,
                 }
                 self.homes.entry(need_key(&asked.author, &asked.need.id)).or_insert_with(|| track.clone());
             }
-            self.mirrors.insert(track, Mirror { items: state.items, whole: true });
+            self.mirrors.insert(track, Mirror { items, whole: true });
         }
         // The mark was the closed report's; an open one puts its own there (`raise_open`)
         for (_, t) in self.sessions.iter_mut().filter(|(id, _)| closed.contains(*id)) {
@@ -362,7 +374,9 @@ impl Harness {
                 if behind && !again {
                     return true;
                 }
-                if store.differs(track, state) {
+                if !store.differs(track, state) {
+                    store.unlearned.remove(track);
+                } else {
                     if behind {
                         looked.again = Some(Instant::now());
                     }
@@ -377,7 +391,12 @@ impl Harness {
             self.update(|s| ahead.iter().for_each(|(track, facts)| s.holders(track).into_iter().for_each(|m| m.facts = m.facts.max(*facts))));
         }
         if !lacking.is_empty() {
-            self.update(|s| s.mirrors.extend(lacking.into_iter().map(|(track, items)| (track, Mirror { items, whole: true }))));
+            self.update(|s| {
+                // What the start would have done, had the track answered then
+                let (late, told): (Vec<_>, Vec<_>) = lacking.into_iter().partition(|(track, _)| s.unlearned.remove(track));
+                s.adopt(late);
+                s.mirrors.extend(told.into_iter().map(|(track, items)| (track, Mirror { items, whole: true })));
+            });
         }
     }
 }
@@ -519,7 +538,7 @@ mod tests {
         h.update(|s| {
             s.sessions.insert("a".into(), row(None, 1));
             s.reports.push(Report { text: "the plan itself".into(), tool_use: Some("call-7".into()), ..report("p", "a", "plan", 10) });
-            s.reports.push(Report { text: format!("use {token}"), ..report("r", "a", "needs_human", 11) });
+            s.reports.push(Report { text: format!("use {token}"), name: "a terminal title".into(), cwd: "/secret/place".into(), ..report("r", "a", "needs_human", 11) });
             s.waits.insert("w".into(), Wait { on: token.clone(), reference: token.clone(), ..wait("w", "a", 12) });
         });
         h.update(|s| {
@@ -529,7 +548,7 @@ mod tests {
         check(&h);
         let track = home(&h, "report:p").unwrap();
         let journal = h.track_history(&json!({ "track": track })).unwrap().to_string();
-        for text in ["the plan itself", "call-7", token.as_str()] {
+        for text in ["the plan itself", "call-7", "a terminal title", "/secret/place", token.as_str()] {
             assert!(!journal.contains(text), "{text} is in {journal}");
         }
         assert!(journal.contains(WITHHELD) && journal.contains(PLAN_UNSAVED));
@@ -600,6 +619,59 @@ mod tests {
         check(&h);
         assert_eq!(open(&h).into_iter().map(|(_, key)| key).collect::<Vec<_>>(), ["need:a/n", "report:r2", "wait:w2"]);
         assert_eq!(lock(&h.store).sessions["a"].attention.as_ref().and_then(|a| a.report.as_deref()), Some("needs_human"));
+    }
+
+    /// The start got no answer from a track, and the state file was lost: what
+    /// is open in the journal comes back when the track is read, not closed.
+    #[test]
+    fn a_track_the_start_did_not_learn_repairs_the_store_later() {
+        let d = tempfile::tempdir().unwrap();
+        let h = harness(d.path());
+        h.update(|s| {
+            s.sessions.insert("a".into(), Tracked { cwd: "/w".into(), ..row(None, 1) });
+            s.reports.push(report("r1", "a", "needs_human", 10));
+            s.waits.insert("w1".into(), wait("w1", "a", 11));
+        });
+        check(&h);
+        let track = lock(&h.store).track_of("a").unwrap();
+        {
+            let mut s = lock(&h.store);
+            s.reports.clear();
+            s.waits.clear();
+            s.homes.clear();
+            s.mirrors.clear();
+            s.unlearned.insert(track.clone());
+        }
+        // What the sweep that answers late brings
+        let mut looked = Looked { states: BTreeMap::from([(track.clone(), state(&h, &track))]), again: None };
+        h.check_items(&mut looked);
+        check(&h);
+        assert_eq!(open(&h).into_iter().map(|(_, key)| key).collect::<Vec<_>>(), ["report:r1", "wait:w1"]);
+        let s = lock(&h.store);
+        assert_eq!((s.reports[0].cwd.as_str(), s.unlearned.len()), ("/w", 0));
+    }
+
+    /// A member went to another track, and the service ended between the two writes.
+    #[test]
+    fn an_item_closed_in_one_of_two_tracks_does_not_come_back() {
+        let items = |closed: bool| {
+            let mut items = Items::default();
+            let mut asked = need("n", 3);
+            items.apply("a", &Change::ReportFiled { report: Box::new(report("r", "a", "needs_human", 1)) }, 1);
+            items.apply("a", &Change::WaitRegistered { wait: Box::new(wait("w", "a", 2)) }, 2);
+            if closed {
+                items.apply("a", &Change::ReportClosed { report: "r".into(), end: End { at: 5, outcome: ANSWERED.into() } }, 5);
+                items.apply("a", &Change::WaitCleared { wait: "w".into(), at: 5, outcome: "green".into(), by: "a".into() }, 5);
+                asked.closed = Some(cockpit::Closed { outcome: "done".into(), at: 5, ..Default::default() });
+            }
+            items.apply("a", &Change::NeedAsked { need: Box::new(asked) }, 5);
+            items
+        };
+        for (first, count) in [(true, 0), (false, 3)] {
+            let mut s = Store::default();
+            s.adopt(vec![("one".into(), items(false)), ("two".into(), items(first))]);
+            assert_eq!(s.items().filter(Item::open).count(), count);
+        }
     }
 
     #[test]

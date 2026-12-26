@@ -178,6 +178,14 @@ describe('a row', () => {
     expect(calls.seen).toEqual([[{ id: 'g1', since: 7 }]]);
   });
 
+  it('of an ended session whose mark went before the row did takes no click, and the list still works', async () => {
+    await show(served(goneReport), [{ ...gone, harness: { ...gone.harness!, attention: null } }]);
+    const button = [...box().querySelectorAll('button')].find(b => b.textContent === 'Mark as seen') as HTMLButtonElement;
+    await settled(button);
+    expect(calls.seen).toEqual([]);
+    expect(button.disabled).toBe(false);
+  });
+
   it('of a question an ended session left holds its report too, and "Mark as seen" takes the report alone', async () => {
     const title = 'the key is gone, and nobody can deploy';
     await show(served(counts(need('q1', 'g1', { title, sessionEnded: true, updated: 5 }), { endedReport: 'g1' })), [gone]);

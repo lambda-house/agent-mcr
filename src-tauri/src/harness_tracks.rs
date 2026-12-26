@@ -260,7 +260,9 @@ impl Harness {
             let sweeps = s.sweeps(&seen, now);
             (seen, sweeps)
         });
+        let mut unlearned: BTreeSet<String> = sweeps.iter().map(|s| s.track.clone()).collect();
         let known = tracker.sweep(sweeps, now, SWEEPING);
+        unlearned.retain(|track| known.iter().all(|(answered, _)| answered != track));
         if self.tracker.set(tracker).is_err() {
             return;
         }
@@ -269,7 +271,8 @@ impl Harness {
             for (track, state) in &known {
                 s.holders(track).into_iter().for_each(|m| m.facts = m.facts.max(state.facts));
             }
-            s.adopt(known);
+            s.adopt(known.into_iter().map(|(track, state)| (track, state.items)).collect());
+            s.unlearned = unlearned;
             s.tracks = Some(seen);
         });
     }
