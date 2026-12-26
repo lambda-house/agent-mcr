@@ -1223,7 +1223,13 @@ Reports, messages, tasks, waits and the needs that sessions declare become track
 > - **A move needs no outbox.** When a member changes its track, the comparison finds its open items missing in the new track, and the old one drops them when the member leaves.
 > - **Rule 5 changes for them.** A failed append is not an error to the caller, because the state file has the item. The fact is told again when the track's state was read back, and while the journal takes nothing the needs list has one row that says so.
 >
-> Messages and tasks (MCR-725) are not covered by this: what may be typed must be recorded before it is typed, so there the track decides.
+> **Extended to messages and tasks on 2026-12-26, approved by the owner that day (MCR-725).** The four points above hold for them too, so nothing is imported at all and the schema number stays. What must be recorded before it is typed is recorded in the state file:
+>
+> - **The attempt** (what is typed, and when) is saved in the session's record by the write that makes the claim. While that write fails, nothing is typed and the claim is taken back. The five ends below stay as they are.
+> - **At a start of the service** a claim with no recorded end is uncertain, always. The file cannot say that nothing was typed, so no claim is taken back there.
+> - **`notified` stays** the mark that a notice is owed no more, with the changes listed under "Whether a notice is owed".
+> - **The limits and the repeated id** are checked under the store's lock, as before.
+> - **A power cut** can lose the last writes of the file, which is not synced to the disk. It also ends every session, in the runner too, so nothing is left that could be typed to twice.
 
 - **Import.** At a start that reads a state file below the new schema number, the service copies the file aside and begins an import, which has the id of the service's run. Open means: a report that `open_report` still names, a message that is unread or a question that can still be answered, a task that is queued or working or whose assigner was not told of its end yet, a wait that is not cleared, a need that is not closed. Closed history is not imported: it stays in the copy.
   - **The file is the truth until its number is written.** Each open item goes to its track under the import's id, and the track holds it as *pending*: a pending item is not delivered, not shown, not judged by a rule and answers no tool. When every item was acknowledged the service writes the file with the new number and the import's id, and then tells every track that this import is complete. A track then makes live what this import brought and drops whatever another import left pending, also when this import brought it nothing: an item that was finished in between is in no later import and must not come back. A start that reads the new number tells the tracks so again, with the import's id from the file, so a service that ended between the two loses nothing.
