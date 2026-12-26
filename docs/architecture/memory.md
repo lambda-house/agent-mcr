@@ -26,8 +26,9 @@ Related: "Memory server" in [the harness design](../AGENT_HARNESS_DESIGN.md), [w
 - Where a token is sent is read from the vault too (`Meta.resource`, `Link::meta`), never from the state file: any process of the person can write that file. The address in it only fills the Connect field, for the person to confirm.
 - Token, registration and revocation addresses must be the issuer's own, https only, and redirects aren't followed. `Meta::sound` checks this again when the description is read back. The browser's answer must carry the sent `state` and the issuer's `iss`.
 - A sign-in is kept under names an earlier build doesn't know (`NAMES_2`): an earlier build sends any token it finds to its built-in address. The vault says which are in use, never the state file.
-- An entered address is printable ASCII only (`address_ok`), so the dialog shows exactly the address used.
-- The organisation, the person and the client's name are display only, cleaned on arrival and when the file is read. The name is the person's label, no proof.
+- A sign-in removes an older description first and writes its own last: no service end leaves one beside another service's token (MCR-768).
+- An entered address is printable ASCII only (`address_ok`), so the dialog shows the address used.
+- The organisation, the person and the client's name are display only, cleaned on arrival and when the file is read. The name is a label, no proof.
 - Only a well-formed list without the default memory says it is missing (`reaches`). Another answer says nothing.
 
 ## Keeping the sign-in
@@ -89,7 +90,7 @@ ureq 2 bounds no name lookup and no whole TLS handshake. So `Link::ask` sends ea
 After a change of build macOS may ask whether Agent MCR may use a Keychain item, and the read waits. Assumed cause, not verified: an ad-hoc signed build's new code hash.
 
 **Rules**
-- A vault call open for 2 s (`QUESTION_AFTER`, macOS only) counts as the question: a local read takes milliseconds. A call whose time runs out then gets `Fail::KeychainQuestion`, which is neither `unreachable` nor `vault_unavailable`: there is nothing to reconnect or unlock.
+- A vault call open for 2 s (`QUESTION_AFTER`, macOS only) counts as the question: a read takes milliseconds. A call whose time runs out then gets `Fail::KeychainQuestion`, which is neither `unreachable` nor `vault_unavailable`: there is nothing to reconnect or unlock.
 - A call with over 10 s left counts only each question's first 2 s and gets its wait back (`lookup`): a late answer is no outage.
 - `Memory::status` never waits on the vault while macOS asks. It shows what `Link::held` has; `Link::warm` looks the rest up on a thread of its own, and never while another vault call is open.
 - The app's short calls (`looked`, the Work pane) note only an answer and the question: too short to judge a service.

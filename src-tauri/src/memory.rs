@@ -3122,16 +3122,22 @@ impl Memory {
                         link.revoke(&meta, &client, refresh, Instant::now() + FOR_THE_APP);
                         return Err(if called_off() { CALLED_OFF.to_string() } else { vault_busy() });
                     };
-                    // What a failed removal left under the plain names, which nothing below writes
-                    // over. A failure stops nothing: no sign-in uses them once this one is kept
-                    let _ = turn.clear(ACCOUNTS.map(|account| names_of(0, account)), VAULT_SHARE);
                     // No lock is held over the writes. Until the number moves below, "connecting"
                     // refuses every call, and what is read of them counts for the number before
                     let still = || if called_off() { Err(CALLED_OFF.to_string()) } else { Ok(()) };
+                    // The description says where a token is sent. What a failed removal left may be
+                    // another service's: its description leaves before anything is written, and this
+                    // one's is written last. So wherever the service ends, no description is beside
+                    // another sign-in's token (MCR-768)
                     let written = still()
+                        .and_then(|()| turn.clear([names_of(NAMES_2, "meta")], VAULT_SHARE).map_err(kept_text))
+                        .and_then(|()| {
+                            // The plain names, which nothing below writes over. A failure stops
+                            // nothing: no sign-in uses them once this one is kept
+                            let _ = turn.clear(ACCOUNTS.map(|account| names_of(0, account)), VAULT_SHARE);
+                            still()
+                        })
                         .and_then(|()| turn.set("client", &client).map_err(kept_text))
-                        .and_then(|()| still())
-                        .and_then(|()| turn.set("meta", &serde_json::to_string(&meta).map_err(|e| e.to_string())?).map_err(kept_text))
                         .and_then(|()| still())
                         .and_then(|()| {
                             let renewed = turn.keep(&answer, || !called_off());
@@ -3139,6 +3145,8 @@ impl Memory {
                                 return Err(kept_text(why));
                             }
                             renewed.access.as_ref().map_err(|e| e.to_string())?.1.map_err(kept_text)?;
+                            still()?;
+                            turn.set("meta", &serde_json::to_string(&meta).map_err(|e| e.to_string())?).map_err(kept_text)?;
                             Ok(renewed)
                         });
                     // Whether it still stands is looked at and acted on in one step with a
@@ -6512,6 +6520,75 @@ pub(crate) mod tests {
             each_its_own(&rig, &other, how);
             assert!(rig.vault.0.lock().unwrap().is_empty());
         }
+    }
+
+    /// MCR-768: the service ends at any step of a sign-in, with another
+    /// service's sign-in still in the vault under either set of names. The
+    /// next service's Connect, called off, revokes what it finds: no token
+    /// goes to a service it is not of
+    #[test]
+    fn a_service_that_ends_between_two_steps_of_a_sign_in_pairs_no_two_sign_ins() {
+        for (names, delete, account) in [
+            (NAMES_2, false, "refresh.2"), (NAMES_2, false, "access.2"), (NAMES_2, false, "client.2"), (NAMES_2, false, "meta.2"), (NAMES_2, true, "meta.2"),
+            (0, false, "refresh.2"), (0, false, "access.2"), (0, false, "client.2"), (0, false, "meta.2"), (0, true, "meta"), (0, true, "client"), (0, true, "refresh"), (0, true, "access"),
+            (NAMES_2, false, "all written"),
+        ] {
+            let when = format!("before {account} (delete: {delete}), over the set {names}");
+            let rig = Arc::new(Rig::new());
+            let other = left_by_another(&rig, names);
+            let url = rig.memory.connect(None, None).unwrap()["url"].as_str().unwrap().to_string();
+            let (began, go) = if delete { rig.vault.hold_delete(account) } else if account == "all written" { rig.memory.link.hold("write") } else { rig.vault.hold_set(account) };
+            let browser = aside(&rig, move |rig| rig.browse(&url, |_| {}));
+            began.recv_timeout(HEARD).unwrap_or_else(|_| panic!("the sign-in never came: {when}"));
+            // The service is started again; what the one before had in hand never lands
+            let again = restarted(&rig);
+            let status = again.memory.status();
+            assert_eq!((status["state"].as_str(), &status["problem"]), (Some("disconnected"), &Value::Null), "{when}");
+            assert_eq!(again.memory.link.bearer(None), Err(Fail::NotConnected), "{when}");
+            let refresh = {
+                let kept = rig.vault.0.lock().unwrap();
+                kept.contains_key("refresh.2") || kept.contains_key("refresh") && kept.contains_key("meta")
+            };
+            again.memory.connect(None, None).unwrap();
+            again.memory.disconnect();
+            removal_ended(&again);
+            each_its_own(&rig, &other, &when);
+            assert!(rig.vault.0.lock().unwrap().is_empty(), "{when}");
+            // A refresh token that was left is revoked, or said not to be. Not said: one under
+            // the plain names whose description is gone already (`Owed::grant` looks for that)
+            let revoked = lock(&rig.world).revoked.len() + lock(&other).revoked.len();
+            let told = again.memory.status()["problem"]["kind"] == "not_revoked";
+            assert_eq!((revoked == 1) || told, refresh, "{when}: {revoked} revoked, {}", again.memory.status());
+            drop(go);
+            browser.recv_timeout(HEARD).unwrap();
+        }
+    }
+
+    /// MCR-768: a sign-in that cannot remove an earlier one's description
+    /// writes nothing beside it and stops with the reason; its grant is
+    /// revoked. The next one, once the store removes it, is kept
+    #[test]
+    fn a_sign_in_that_cannot_remove_an_earlier_description_stops() {
+        let rig = Rig::new();
+        let other = left_by_another(&rig, NAMES_2);
+        for account in ACCOUNTS {
+            rig.vault.refuse_delete(&names_of(NAMES_2, account), Some(LOCKED));
+        }
+        let left = rig.vault.0.lock().unwrap().clone();
+        let url = rig.memory.connect(None, None).unwrap()["url"].as_str().unwrap().to_string();
+        assert!(!rig.browse(&url, |_| {}).contains("Memory is connected"));
+        rig.settle();
+        removal_ended(&rig);
+        let problem = rig.memory.status()["problem"].clone();
+        assert_eq!((problem["kind"].as_str(), problem["text"].as_str()), (Some("sign_in"), Some(kept_text(LOCKED).as_str())));
+        assert_eq!(lock(&rig.world).revoked, ["refresh-secret-1"]);
+        each_its_own(&rig, &other, "stopped");
+        assert!(*rig.vault.0.lock().unwrap() == left, "the sign-in wrote beside the earlier one's description");
+        for account in ACCOUNTS {
+            rig.vault.refuse_delete(&names_of(NAMES_2, account), None);
+        }
+        rig.sign_in();
+        assert_eq!(rig.call("clock", json!({}))["result"]["isError"], false);
     }
 
     /// The service ends while a sign-in writes, or before the file holds its
