@@ -9,7 +9,7 @@ import { useReferenceRules } from '../utils/referenceLinks';
 import { isTauri } from '../utils/tauri';
 import { formatAge } from '../utils/agent';
 import { sharedPoll } from '../utils/sharedPoll';
-import { FEATURE, useFeature } from '../utils/features';
+import { FEATURE, featureOn, useFeature, useFeatures } from '../utils/features';
 import { WORK_GROUPS, boundText, jiraKey, jiraLabel, jiraUrl, keepChoice, keptChoice, projectNameOk, waitsFor, workGroups, type WorkAway, type WorkBound, type WorkItem, type WorkLine, type WorkProject } from '../utils/work';
 import { FeatureGate } from './FeaturesSettings';
 import { ReferenceLink } from './RowReferences';
@@ -92,6 +92,9 @@ export async function refreshWork(): Promise<void> {
     // Unbound with a project is only the default before its first look (`keptChoice`): no one's choice
     const under = chosenUnder ?? await lookUp(project, mine);
     if (!under || !project) return;
+    // A flag went off during the look-up, also with the pane closed: memory is not read
+    const { status } = useFeatures.getState();
+    if (!featureOn(status, FEATURE.memory) || !featureOn(status, FEATURE.work)) return;
     const answer = await harnessApi.work(project, under);
     if (mine !== asked) return;
     if (answer.state === 'changed' || (answer.state === 'ok' && answer.signIn !== under)) { dropProject(); return; }

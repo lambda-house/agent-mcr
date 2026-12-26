@@ -395,6 +395,27 @@ describe('Work pane', () => {
     expect(harnessApi.work).toHaveBeenCalledWith('main', 'run-a:1');
   });
 
+  it.each([['memory', false, true], ['its own flag', true, false]])('does not read memory after it was closed during the look-up and %s went off', async (_, memory, work) => {
+    let lookedUp!: () => void;
+    vi.mocked(harnessApi.workSignIn).mockImplementationOnce(() => new Promise(resolve => { lookedUp = () => resolve({ state: 'ok', memory: 'mcr-agents', signIn: 'run-a:1' }); }));
+    await setFlags(true, true);
+    await act(async () => root.render(<WorkPanel/>)); await flush();
+    await act(async () => root.render(null));
+    await setFlags(memory, work);
+    await act(async () => lookedUp()); await flush();
+    expect(harnessApi.work).not.toHaveBeenCalled();
+  });
+
+  it('takes no answer of a read that was on its way when its flag went off', async () => {
+    let answered!: () => void;
+    vi.mocked(harnessApi.work).mockImplementationOnce(() => new Promise(resolve => { answered = () => resolve({ state: 'changed', memory: 'mcr-agents', project: 'main' }); }));
+    await setFlags(true, true);
+    await act(async () => root.render(<WorkPanel/>)); await flush();
+    await setFlags(true, false);
+    await act(async () => answered()); await flush();
+    expect(useWork.getState()).toMatchObject({ project: 'main', dropped: false });
+  });
+
   // Review round 8 P2, the exact sequence
   it('binds a project chosen while no rows show to the sign-in it knows, so a poll after another sign-in never reads it unbound', async () => {
     // The service as it decides: A's sign-in until B connects; a read under another, or none, is `changed`
