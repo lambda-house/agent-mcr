@@ -1484,15 +1484,16 @@ pub async fn harness_cockpit(session: Option<String>) -> Result<Value, String> {
 }
 
 /// The Timeline of a session's track (MCR-727): its newest events with the
-/// track in numbers, or the events ahead of `before`. From the tracker's
-/// journal, not from a transcript.
+/// track in numbers, or the events of `track` ahead of `before`. From the
+/// tracker's journal, not from a transcript.
 #[tauri::command]
-pub async fn harness_timeline(id: String, before: Option<u64>) -> Result<Value, String> {
+pub async fn harness_timeline(id: String, track: Option<String>, before: Option<u64>) -> Result<Value, String> {
     valid_id(&id)?;
     blocking(move || {
-        let mut page = service(json!({"op": "track_history", "session": id, "before": before, "limit": 100}))?;
+        // By the track once it is known: the session can go on in another one
+        let mut page = service(json!({"op": "track_history", "session": id, "track": track, "before": before, "limit": 100}))?;
         if before.is_none() {
-            page["stats"] = service(json!({"op": "track_stats", "session": id}))?;
+            page["stats"] = service(json!({"op": "track_stats", "track": page["track"]}))?;
         }
         Ok(page)
     })

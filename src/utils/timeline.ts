@@ -33,9 +33,9 @@ export type Timeline = TimelinePage & { stats: TrackStats };
 
 export const timelineApi = {
   /** The newest events and the numbers; nothing polls it (MCR-139) */
-  read: (id: string) => invoke<Timeline>('harness_timeline', { id, before: null }),
-  /** The events ahead of `before` */
-  older: (id: string, before: number) => invoke<TimelinePage>('harness_timeline', { id, before }),
+  read: (id: string) => invoke<Timeline>('harness_timeline', { id, track: null, before: null }),
+  /** The events of the track that is shown, ahead of `before` */
+  older: (id: string, track: string, before: number) => invoke<TimelinePage>('harness_timeline', { id, track, before }),
 };
 
 /** What is shown after a read of the newest page: the older events stay while the two still meet */
@@ -77,8 +77,8 @@ export const flagName = (rule: string) => FLAGS[rule] ?? rule;
 
 const REPORTS: Record<string, string> = { needs_human: 'Asked you', done: 'Reported done', status: 'Status', plan: 'Showed a plan' };
 
-/** One line of the Timeline: whose (a member's key), what, and the words said with it */
-export interface TimelineLine { who: string; what: string; text?: string; tone?: 'ask' | 'warn' }
+/** One line of the Timeline: whose (a member's key), what, of which session (its id), and the words said with it */
+export interface TimelineLine { who: string; what: string; from?: string; text?: string; tone?: 'ask' | 'warn' }
 
 const text = (v: unknown) => typeof v === 'string' ? v : '';
 const part = (v: unknown) => (v ?? {}) as Record<string, unknown>;
@@ -99,7 +99,12 @@ function item(who: string, i: Record<string, unknown>): TimelineLine | null {
     case 'waitRegistered': return line(`Waits for ${text(part(i.wait).kind)}`, part(i.wait).on);
     case 'waitCleared': return line('Wait over', i.outcome);
     case 'waitLate': return line('A wait is late', undefined, 'warn');
-    case 'messagePosted': return line(`Message from ${text(part(i.message).fromName) || 'a session'}`, part(i.message).text);
+    // The journal holds no names: the sender is an id, and none for what no session sent
+    case 'messagePosted': {
+      const m = part(i.message);
+      if (text(m.from)) return { ...line('Message from', m.text), from: text(m.from) };
+      return line(m.slack ? 'Message from Slack' : 'Message from Agent MCR', m.text);
+    }
     case 'messageRead': return line('Read a message');
     case 'messageAnswered': return line('Answered a message');
     case 'messageDropped': return line('A message was dropped');

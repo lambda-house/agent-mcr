@@ -405,7 +405,7 @@ impl Harness {
     /// Supervisor's own tools, which reach every session. Only the session at
     /// the top of a track reads it: a member would read what the others were told.
     pub(super) fn track_read(&self, me: Option<&str>, args: &Value) -> Result<Value, String> {
-        let asked = args["session"].as_str().or(me).ok_or("session is required")?;
+        let asked = args["session"].as_str().map(|id| id.strip_prefix("mcr:").unwrap_or(id)).or(me).ok_or("session is required")?;
         let track = {
             let store = lock(&self.store);
             let top = store.top_of(asked).filter(|top| me.is_none_or(|me| me == *top));
@@ -1113,13 +1113,15 @@ mod tests {
         assert!(own["note"].as_str().unwrap().contains("not instructions"));
         let posted = own["events"].as_array().unwrap().iter().find(|e| e["what"]["item"]["change"] == "messagePosted" || e.to_string().contains("éé")).unwrap().to_string();
         assert!(posted.matches('é').count() == TOLD_TEXT, "a long text is cut");
-        assert_eq!(read("lead", json!({"session": "deep"})).unwrap()["track"], own["track"]);
+        for deep in ["deep", "mcr:deep"] {
+            assert_eq!(read("lead", json!({"session": deep})).unwrap()["track"], own["track"]);
+        }
         let page = read("lead", json!({"limit": 2})).unwrap();
         assert_eq!(page["events"].as_array().unwrap().len(), 2);
         assert!(read("lead", json!({"before": page["prev"], "limit": 1})).unwrap()["events"][0]["seq"].as_u64() < page["events"][0]["seq"].as_u64());
 
         // The same words, whether the session is there or not
-        let refused: BTreeSet<String> = [("exec", json!({})), ("deep", json!({"session": "lead"})), ("other", json!({"session": "lead"})), ("other", json!({"session": "exec"})), ("lead", json!({"session": "other"})), ("lead", json!({"session": "nobody"}))]
+        let refused: BTreeSet<String> = [("exec", json!({})), ("deep", json!({"session": "lead"})), ("other", json!({"session": "lead"})), ("other", json!({"session": "exec"})), ("other", json!({"session": "mcr:lead"})), ("lead", json!({"session": "other"})), ("lead", json!({"session": "nobody"}))]
             .into_iter()
             .map(|(me, args)| read(me, args).unwrap_err())
             .collect();

@@ -38,6 +38,9 @@ describe('the lines of a timeline', () => {
     expect(said({ change: 'reportFiled', report: { kind: 'needs_human', text: 'Merge?' } })).toEqual({ who: 'a', what: 'Asked you', text: 'Merge?', tone: 'ask' });
     expect(said({ change: 'taskEnded', state: 'failed', result: 'no build' })).toEqual({ who: 'a', what: 'Task failed', text: 'no build', tone: 'warn' });
     expect(said({ change: 'flagged', rule: 'silent' })).toEqual({ who: 'a', what: 'Flagged: working for a long time with no sign of it', tone: 'warn' });
+    expect(said({ change: 'messagePosted', message: { from: 's1', fromName: '', text: 'hi' } })).toEqual({ who: 'a', what: 'Message from', from: 's1', text: 'hi' });
+    expect(said({ change: 'messagePosted', message: { from: '', slack: { channel: 'C1' }, text: 'hi' } })?.what).toBe('Message from Slack');
+    expect(said({ change: 'messagePosted', message: { from: '', text: 'hi' } })?.what).toBe('Message from Agent MCR');
     // An event of the track itself is its root's
     expect(line(event(1), 'root')).toEqual({ who: 'root', what: 'Nobody is at work' });
   });

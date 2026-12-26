@@ -45,13 +45,20 @@ describe('Timeline pane', () => {
     await show();
     expect(timelineApi.read).toHaveBeenCalledWith('h1');
     const figures = Object.fromEntries([...host.querySelectorAll('dl > div')].map(d => [d.querySelector('dt')!.textContent, d.querySelector('dd')!.textContent]));
-    expect(figures).toMatchObject({ Turns: '12', 'Waited for you': '5 min', Tasks: '3, 1 not completed', 'Watchdog flags': '2' });
+    expect(figures).toMatchObject({ Turns: '12', 'Waited for you, all sessions': '5 min', Tasks: '3, 1 not completed', 'Watchdog flags': '2' });
     expect([...host.querySelectorAll('.hs-timeline-members li')].map(l => l.textContent)).toEqual(['Lead working 1 min', 'codex abcdef none yet · left']);
     const events = [...host.querySelectorAll('.hs-timeline-events li')];
     expect(events.map(l => l.querySelector('div')!.textContent)).toEqual(['Lead Asked you<img src=x onerror=alert(1)> **Merge?**', 'codex abcdef Joined, starting']);
     expect(events[0].className).toBe('is-ask');
     expect(host.querySelector('img')).toBeNull();
     expect(host.textContent).not.toContain('Counted since');
+  });
+
+  it('names the session a message came from, also by an id it had before a restart', async () => {
+    const from = (seq: number, id: string) => ({ seq, at: seq, what: { kind: 'item', author: 'm1', item: { change: 'messagePosted', message: { from: id, text: '' } } } });
+    vi.mocked(timelineApi.read).mockResolvedValue({ ...timeline({ members: timeline().stats.members.map(m => m.member === 'm1' ? { ...m, sessions: ['h0', 'h1'] } : m) }), events: [from(1, 'h0'), from(2, 'abcdef123456'), from(3, 'elsewhere')] });
+    await show();
+    expect([...host.querySelectorAll('.hs-timeline-events li div')].map(l => l.textContent)).toEqual(['Lead Message from session elsewh', 'Lead Message from codex abcdef', 'Lead Message from Lead']);
   });
 
   it('says from when an earlier version\'s track is counted, and that events were lost', async () => {
@@ -66,7 +73,7 @@ describe('Timeline pane', () => {
     vi.mocked(timelineApi.older).mockResolvedValue({ track: 'trk-1', head: 9, prev: null, events: [{ seq: 1, at: 1, what: { kind: 'opened', root: 'm1' } }] });
     await show();
     await click('Show earlier events');
-    expect(timelineApi.older).toHaveBeenCalledWith('h1', 8);
+    expect(timelineApi.older).toHaveBeenCalledWith('h1', 'trk-1', 8);
     expect([...host.querySelectorAll('.hs-timeline-events li div')].map(l => l.textContent).pop()).toBe('Lead Timeline begins');
     expect(button('Show earlier events')).toBeUndefined();
     // They stay over a refresh

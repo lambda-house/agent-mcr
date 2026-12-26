@@ -73,17 +73,26 @@ fn whose(what: &What) -> Option<&str> {
 }
 
 /// Something of a member that is here waits for the operator. Not a question
-/// the operator may have answered by typing, nor a result to look at.
+/// the operator may have answered by typing, whose report stays open with it,
+/// nor a result to look at.
 fn asks(member: Option<&Member>, items: &Items, key: &str) -> bool {
-    let question = || items.reports.iter().any(|r| r.author == key && r.report.kind == "needs_human" && r.report.asks());
-    let need = || items.needs.iter().any(|n| n.author == key && n.need.open() && n.outdated.is_none());
+    let needs = || items.needs.iter().filter(|n| n.author == key && n.need.open());
+    let typed = |report: &str| needs().any(|n| n.outdated.is_some() && n.need.cause.iter().any(|c| c.strip_prefix("report:") == Some(report)));
+    let question = || items.reports.iter().any(|r| r.author == key && r.report.kind == "needs_human" && r.report.asks() && !typed(&r.report.id));
+    let need = || needs().any(|n| n.outdated.is_none());
     member.is_some_and(|m| m.left.is_none() && (m.prompt.is_some() || question() || need()))
 }
 
 /// Counts an event that `state` has applied.
 pub(super) fn count(state: &mut State, event: &Event) {
     let at = event.at;
-    state.counted.get_or_insert(at);
+    if state.counted.is_none() {
+        state.counted = Some(at);
+        // What an earlier build recorded and still waits, waits from here on
+        for key in state.members.keys().filter(|key| asks(state.members.get(*key), &state.items, key)) {
+            state.tallies.entry(key.clone()).or_default().asking_since = Some(at);
+        }
+    }
     let Some(key) = whose(&event.what) else { return };
     let asks = asks(state.members.get(key), &state.items, key);
     let tally = state.tallies.entry(key.to_owned()).or_default();
@@ -240,6 +249,17 @@ mod tests {
         };
         assert_eq!(asked(item(30, 3, "m1", Change::NeedOutdated { need: "n".into(), asked: 1, at: 30 })), 10);
         assert_eq!(asked(item(40, 3, "m1", Change::NeedClosed { need: "n".into(), how: Closed::default() })), 20);
+        // The report it was asked with stays open, and says no more than the need
+        let with_report = |more: Vec<Event>| {
+            let need = Need { id: "n".into(), updated: 1, cause: vec!["report:r".into()], ..Need::default() };
+            let mut events = opened();
+            events.extend([item(20, 2, "m1", report("r", "needs_human", 20)), item(20, 3, "m1", Change::NeedAsked { need: Box::new(need) })]);
+            events.extend(more);
+            summary(&fold(events), 100)["counts"]["asking"].clone()
+        };
+        let typed = || item(30, 4, "m1", Change::NeedOutdated { need: "n".into(), asked: 1, at: 30 });
+        assert_eq!((with_report(vec![]), with_report(vec![typed()])), (json!(80), json!(10)));
+        assert_eq!(with_report(vec![typed(), item(60, 5, "m1", report("r2", "needs_human", 60))]), 10 + 40, "another question of it");
         assert_eq!(asked(event(50, 3, What::Left { member: "m1".into(), leaving: Leaving::Ended })), 30);
         assert_eq!(asked(event(50, 3, What::Same { member: "m1".into() })), 80);
     }
@@ -247,12 +267,15 @@ mod tests {
     /// A build before this one wrote its snapshots without numbers.
     #[test]
     fn a_state_without_numbers_says_since_when_it_counts() {
-        let mut old = serde_json::to_value(fold(fixture())).unwrap();
+        let mut events = fixture();
+        events.push(item(300, 17, "m2", report("r2", "needs_human", 300)));
+        let mut old = serde_json::to_value(fold(events)).unwrap();
         old.as_object_mut().unwrap().retain(|key, _| key != "tallies" && key != "counted");
         let mut state: State = serde_json::from_value(old).unwrap();
-        Track.evolve(&mut state, &self::state(400, 17, "working", "idle")).unwrap();
+        Track.evolve(&mut state, &self::state(400, 18, "working", "idle")).unwrap();
         let out = summary(&state, 400);
         assert_eq!((&out["countedFrom"], &out["counts"]["turns"]), (&json!(400), &json!(0)));
         assert_eq!(out["members"][0]["time"]["waiting"], 30, "the time was counted before");
+        assert_eq!(summary(&state, 450)["members"][1]["counts"]["asking"], 50, "a question of another member that stood already");
     }
 }

@@ -336,9 +336,14 @@ impl Tracker {
     }
 
     /// The track in numbers. Not through `read`: only the feeder fills `fresh`.
+    /// Nor is a track that rests asked, or it would never come back.
     pub fn numbers(&self, track: &str, now: u64) -> Result<Value, String> {
         let engine = self.shared.engine()?;
-        let answer = engine.wait(engine.tracks.ask(track, Command::Read, ASK))?.map_err(|_| "The journal could not be read")?;
+        if self.shared.rests(track) {
+            return Err("The journal failed this track a moment ago. Try again in a minute".into());
+        }
+        let answer = engine.wait(engine.tracks.ask(track, Command::Read, ASK)).and_then(|answer| answer.map_err(|_| "The journal could not be read".into()));
+        let answer = answer.inspect_err(|_| self.shared.rest(track))?;
         let state = answer.reply.and_then(|ack| ack.state).ok_or("The journal gave no answer")?;
         if state.rev == 0 {
             return Err("There is no such track".into());
@@ -660,6 +665,7 @@ mod tests {
         assert!(tracker.emptied());
         assert_eq!(tracker.stats()["failed"], 1);
         assert!(tracker.down());
+        assert!(tracker.numbers("t", 9).unwrap_err().contains("a moment ago"));
         let sweep = Sweep { track: "u".into(), root: "a".into(), facts: 5, members: vec![], unread: true };
         assert!(tracker.sweep(vec![sweep], 9, Duration::from_secs(30)).is_empty());
         // Nor can the track be read back meanwhile: it is asked for until it can
@@ -672,10 +678,13 @@ mod tests {
         let mut back = BTreeMap::new();
         while back.len() < 2 {
             assert!(Instant::now() < until, "a track did not come back");
+            // Neither does who asks for its numbers all the time keep it away
+            let _ = tracker.numbers("t", 9);
             back.extend(tracker.fresh());
             std::thread::sleep(Duration::from_millis(50));
         }
         assert_eq!((back["t"].facts, back["u"].facts), (1, 1));
+        assert!(tracker.numbers("t", 9).is_ok());
         tracker.push(vec![filed(2), filed(2), state("t", 3)]);
         let state = tracker.state("t");
         assert_eq!((state.facts, state.lost, state.items.reports.len()), (3, 0, 1));

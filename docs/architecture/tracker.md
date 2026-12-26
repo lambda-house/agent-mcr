@@ -8,7 +8,7 @@ The session tracker (D20, MCR-721). Code: `tracker/` (`track.rs` the aggregate, 
 - It records joins, ends, restarts, states with their source, who is above whom, reports, waits, needs, messages, tasks and [flags](watchdog.md). Nothing decides by a track.
 - **Names.** *Track* in code, ids `trk-…`. *Cockpit tracks* are something else. On screen: *Timeline*.
 - The journal is `tracker/journal.sqlite` in the config directory. Only the harness service opens it: one process a file.
-- The Timeline pane (flag `track`) reads it, and `track_read`: only for the session at its top and the hosted Supervisor.
+- The Timeline pane (flag `track`) reads it, and `track_read`: for the session at its top and who has the supervisor tools.
 - The numbers (`tally.rs`) are counted in the state. A track of an earlier build says from when.
 
 ## Rules
