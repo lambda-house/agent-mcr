@@ -1216,7 +1216,7 @@ impl Link {
     /// the file is written), "tools" (`tool_list` before the list's lock),
     /// "away" (`info` once a session's start ended), "disconnected" (a
     /// disconnect once `keeping` is let go), "kept" (a renewal once `keeping`
-    /// is let go)
+    /// is let go), "late" (`ask` once its time ran out, before it gives up)
     #[cfg(test)]
     pub(crate) fn hold(&self, at: &'static str) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
         let (came, heard) = std::sync::mpsc::channel();
@@ -1378,6 +1378,7 @@ impl Link {
         }
         let mut result = answered.recv_timeout(left(until));
         if matches!(result, Err(mpsc::RecvTimeoutError::Timeout)) {
+            self.gate("late");
             // Settled under the count's lock, as the thread's end is (`Running`): it answered
             // or ended before this, or it is an orphan and takes itself off the count
             let mut orphans = lock(&self.orphans);
@@ -5759,22 +5760,42 @@ pub(crate) mod tests {
         assert!(!rig.clock().recv_timeout(HEARD).unwrap().contains("could not be reached"));
     }
 
-    /// An answer and a caller that gives up meet in any order: the count comes back to nothing
+    /// A request that ends between its caller's deadline and the caller's
+    /// giving up is no orphan: its answer is taken, a panic is told, and
+    /// neither is counted
     #[test]
-    fn an_answer_at_the_deadline_leaves_no_count() {
-        let rig = Rig::new();
-        let link = &rig.memory.link;
-        for _ in 0..200 {
-            let until = Instant::now() + Duration::from_millis(2);
-            let answer = link.ask(until, move |_, _| {
-                while Instant::now() < until {
-                    std::hint::spin_loop();
-                }
-                Ok(1)
-            });
-            assert!(matches!(answer, Ok(1) | Err(Http::Ours(Fail::Unreachable(_)))));
+    fn a_request_that_ends_as_its_caller_gives_up_is_not_counted() {
+        for panics in [false, true] {
+            let rig = Rig::new();
+            let link = rig.memory.link.clone();
+            let (late, give_up) = link.hold("late");
+            let (go, wait) = std::sync::mpsc::channel::<()>();
+            let asks = {
+                let link = link.clone();
+                std::thread::spawn(move || {
+                    link.ask(Instant::now() + Duration::from_millis(20), move |_, _| {
+                        let _ = wait.recv_timeout(HEARD);
+                        assert!(!panics, "a test's panic in a request");
+                        Ok(1)
+                    })
+                })
+            };
+            late.recv_timeout(HEARD).unwrap();
+            go.send(()).unwrap();
+            // Its thread lets go of the count as the last thing it does
+            let until = Instant::now() + HEARD;
+            while Arc::strong_count(&link.orphans) > 1 {
+                assert!(Instant::now() < until, "the request's thread did not end");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            give_up.send(()).unwrap();
+            match asks.join().unwrap() {
+                Ok(1) => assert!(!panics),
+                Err(Http::Ours(fail)) => assert_eq!((panics, fail), (true, Fail::Unreachable("its request ended without an answer".into()))),
+                _ => panic!("another answer"),
+            }
+            assert_eq!(*lock(&link.orphans), 0);
         }
-        rig.orphans(0);
     }
 
     /// A refresh token that was sent is spent: its call gives up in time, the
@@ -5784,6 +5805,8 @@ pub(crate) mod tests {
         let rig = Rig::with_times(QUICK, CALL);
         rig.memory.link.set(|s| s.access_expires = 1);
         let (came, go) = rig.stall("/oauth/token");
+        let (ended, end) = std::sync::mpsc::channel();
+        *lock(&rig.memory.link.ended) = Some(ended);
         let (told, hears) = std::sync::mpsc::channel();
         let memory = rig.memory.clone();
         std::thread::spawn(move || told.send(memory.handle(&Ok("s1".into()), &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})).unwrap().to_string()));
@@ -5791,10 +5814,9 @@ pub(crate) mod tests {
         let hello = hears.recv_timeout(HEARD).expect("a session's start waits for a stalled renewal");
         assert!(hello.contains("could not be reached"), "{hello}");
         assert_eq!(rig.vault.get("refresh.2").unwrap().as_deref(), Some("refresh-secret-1"));
-        // It is no orphan: its thread waits for it
+        // It is no orphan, and its renewal waits on: the call's whole time again proves it
+        assert!(end.recv_timeout(AT_START).is_err(), "the renewal gave up on its exchange");
         rig.orphans(0);
-        let (ended, end) = std::sync::mpsc::channel();
-        *lock(&rig.memory.link.ended) = Some(ended);
         go.send(()).unwrap();
         assert!(end.recv_timeout(HEARD).unwrap());
         assert_eq!(rig.vault.get("refresh.2").unwrap().as_deref(), Some("refresh-secret-2"));
