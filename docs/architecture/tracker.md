@@ -35,7 +35,7 @@ The session tracker (D20, MCR-721). Code: `tracker/` (`track.rs` the aggregate, 
 - A plan's text, any text that looks like a token, names, and the text of the harness's own messages are taken out before a fact exists.
 
 **The start**
-- Each track gets what the store holds (`Sweep`), and each difference is an event marked `swept`. The service waits 2 s for this, then serves. The count goes on from the larger of the store's and the journal's: the state file is not synced to the disk, and the journal is.
+- Each track gets what the store holds (`Sweep`), and each difference is an event marked `swept`. The service waits 2 s for this, then serves. The count goes on from the larger of the store's and the journal's: only the journal is synced to the disk.
 - When sessions of the state file could not be read (MCR-99) the track records `unread` and takes no absent member for ended.
 
 **Members**
@@ -43,8 +43,8 @@ The session tracker (D20, MCR-721). Code: `tracker/` (`track.rs` the aggregate, 
 - A session is a member of the lead of its unit run, else of the session its supervisor chain ends at. When its lead is removed it goes on in a track of its own, and both journals name the move.
 
 **The end of a track**
-- Deleted 90 days after its last fact (`delete_old_tracks`). `Store::ended_tracks` dates it, as its records go earlier; the start dates one without a date from now. One with an open item is kept.
-- First no record names it, so nothing more is told to it; then the journal deletes it, tried at each look until it has. A resume after that gets a new track.
+- Deleted 90 days after its last fact (`delete_old_tracks`). `Store::ended_tracks` dates it, as its records go earlier; the start dates the rest from now. A date never goes back. One with an open item is kept while a record names it.
+- First the state file no longer names it, so nothing more is told to it; then the journal deletes it, at each look until done. A later resume gets a new track.
 
 **What the journal never holds:** an unsent line, plan text, terminal output, a token, a session's name, folder or status text.
 
@@ -59,5 +59,6 @@ The session tracker (D20, MCR-721). Code: `tracker/` (`track.rs` the aggregate, 
 - An input that never arrives (a lost hook, a dialog only the screen shows) is not in the journal either.
 - On macOS an append outlives the service, not certainly a power cut.
 - An earlier build drops the marks when it writes the state file. A session that ran through it starts a new track; the old one stays.
-- A track is swept only while a session names it, or one that ended in the last seven days.
-- Never deleted: the service's own track, and one that no record and no date names (the engine lists no tracks). Freed pages of the file keep old text until they are used again.
+- A track is swept only while a session names it, or one ended in the last seven days.
+- Never deleted: the service's own track, and one no record or date names. Freed pages keep old text until used again.
+- A clock months off can delete early or late.

@@ -13,7 +13,7 @@ const KEPT: u64 = 90 * 86_400_000;
 pub(super) const LOOK: Duration = Duration::from_secs(300);
 /// How many go at one look, and how long it waits for them: facts wait in the
 /// same queue. The next look takes what is left
-const AT_ONCE: usize = 20;
+const AT_ONCE: usize = 10;
 const DELETING: Duration = Duration::from_secs(60);
 /// The start of the service waits this long for the tracker, with the socket
 /// bound already: below the 5 s the app gives the service to answer
@@ -180,6 +180,7 @@ impl Store {
             .filter_map(|(track, fact)| {
                 let Some((root, number)) = self.next_fact(track) else {
                     eprintln!("harness: no record holds the track {track}, a fact of it is lost");
+                    self.date(track, at);
                     return None;
                 };
                 Some(Numbered { track: track.to_owned(), root, number, at, fact })
@@ -189,11 +190,18 @@ impl Store {
             if after.values().any(|p| p.track == f.track) {
                 self.ended_tracks.remove(&f.track);
             } else if self.desk.as_ref().is_none_or(|d| d.track.as_ref() != Some(&f.track)) {
-                self.ended_tracks.insert(f.track.clone(), at);
+                self.date(&f.track, at);
             }
         }
         self.tracks = Some(after);
         facts
+    }
+
+    /// A date only goes up: a clock that is behind for a while must not make a
+    /// track old. One that a fast clock dated stays for longer.
+    fn date(&mut self, track: &str, at: u64) {
+        let date = self.ended_tracks.entry(track.to_owned()).or_insert(at);
+        *date = (*date).max(at);
     }
 
     /// Every track a record names without anybody in it gets a date, when the
@@ -202,8 +210,6 @@ impl Store {
     fn date_ended(&mut self, places: &BTreeMap<String, Place>, now: u64) {
         let live: BTreeSet<&str> = places.values().map(|p| p.track.as_str()).collect();
         self.ended_tracks.retain(|track, _| !live.contains(track.as_str()));
-        // A clock that ran ahead must not keep one for longer
-        self.ended_tracks.values_mut().for_each(|at| *at = (*at).min(now));
         let marks = self.sessions.values().filter_map(|t| t.track.as_ref()).chain(self.ended.values().filter_map(|e| e.track.as_ref()));
         for track in marks.filter_map(|m| m.track.as_ref()).filter(|t| !live.contains(t.as_str())) {
             self.ended_tracks.entry(track.clone()).or_insert(now);
@@ -349,6 +355,11 @@ impl Harness {
             old.iter().for_each(|track| s.let_go(track));
             old
         });
+        // A state file that still names them would go on with their old counts
+        // after a restart. They stay on the list, for the next look
+        if self.unrecorded() {
+            return;
+        }
         let gone = tracker.delete(old, DELETING);
         if !gone.is_empty() {
             self.update(|s| s.ended_tracks.retain(|track, _| !gone.contains(track)));
@@ -910,9 +921,52 @@ mod tests {
         let dates = dated(&h);
         assert_eq!(dates.keys().collect::<BTreeSet<_>>(), BTreeSet::from([&gone, &listed, &"trk-ahead".into(), &"trk-unnamed".into()]));
         assert_eq!(dates["trk-unnamed"], 7);
-        for track in [gone.as_str(), listed.as_str(), "trk-ahead"] {
+        for track in [&gone, &listed] {
             assert!((before..=now_ms()).contains(&dates[track]), "{track}");
         }
+        assert_eq!(dates["trk-ahead"], u64::MAX);
+    }
+
+    #[test]
+    fn a_clock_that_was_behind_deletes_nothing_early() {
+        let d = tempfile::tempdir().unwrap();
+        let h = harness(d.path());
+        h.update(|s| {
+            s.sessions.insert("a".into(), row("idle", 1));
+            s.sessions.insert("b".into(), row("idle", 1));
+        });
+        let (a, b) = (track_of(&h, "a"), track_of(&h, "b"));
+        close(&h, "a");
+        close(&h, "b");
+        let before = dated(&h);
+        // A start, and a last fact, while the clock is 100 days behind
+        let behind = now_ms() - KEPT - 10 * 86_400_000;
+        h.update(|s| {
+            let places = s.places();
+            s.date_ended(&places, behind);
+            s.date(&b, behind);
+        });
+        assert_eq!(dated(&h), before);
+        h.delete_old_tracks(now_ms());
+        assert!(length(&h, &a) > 0 && length(&h, &b) > 0);
+    }
+
+    #[test]
+    fn a_track_the_state_file_still_names_is_not_deleted() {
+        let d = tempfile::tempdir().unwrap();
+        let h = harness(d.path());
+        h.update(|s| s.sessions.insert("a".into(), row("idle", 1)));
+        let track = track_of(&h, "a");
+        close(&h, "a");
+        let due = now_ms() + KEPT;
+        // The state file cannot be written
+        let tmp = d.path().join("harness-state.json.tmp");
+        std::fs::create_dir_all(tmp.join("in")).unwrap();
+        h.delete_old_tracks(due);
+        assert!(h.unrecorded() && length(&h, &track) > 0 && dated(&h).contains_key(&track));
+        std::fs::remove_dir_all(&tmp).unwrap();
+        h.delete_old_tracks(due);
+        assert_eq!((h.unrecorded(), length(&h, &track), dated(&h).len()), (false, 0, 0));
     }
 
     #[test]
