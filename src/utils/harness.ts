@@ -288,6 +288,8 @@ export interface Hosted {
   waits?: SessionWait[];
   /** From the service: an idle executor whose supervisor read its last hand-in a while ago (MCR-702). A hint: never a need, and it hides no other mark */
   canBeEnded?: boolean;
+  /** From the service: what its watchdog found and is still so, in fixed words (MCR-726) */
+  flags?: string[];
   /** From the service: a handed-off unit member that would close by itself, but for a shell below it (MCR-660). Never which command */
   keptByShell?: boolean;
   /** From the service: the permission prompts it waited at (MCR-702); absent without any, and from an older service */
@@ -451,6 +453,8 @@ export interface HarnessStatus {
   programQuery?: boolean;
   /** Seconds a typed notice or task waits for the session's own sign that it took it (MCR-292); absent or null from an older service */
   turnWaitSeconds?: number | null;
+  /** Seconds a session may work with no sign of it before the watchdog says so (MCR-726); absent or null from an older service */
+  silentSeconds?: number | null;
   /** What the service could not read of its state file at its last start, until the person has seen it */
   storeNotice?: StoreNotice | null;
 }
@@ -1077,6 +1081,8 @@ export const harnessApi = {
   programQuery: (on: boolean) => invoke<boolean>('harness_program_query', { on }),
   /** How long a typed notice or task waits to be taken before the operator is told (MCR-292); 0 for the default. Resolves to the time in force */
   turnWait: (seconds: number) => invoke<number>('harness_turn_wait', { seconds }),
+  /** How long a session may work with no sign of it before the watchdog says so (MCR-726); 0 for the default. Resolves to the time in force */
+  silent: (seconds: number) => invoke<number>('harness_silent', { seconds }),
   supervisor: (cols: number, rows: number) => invoke<Hosted>('harness_supervisor', { cols, rows }),
   /** End the agent and continue its conversation in a new process; the session id changes */
   /** `movedAgent`: it started fresh on another agent (a bare Supervisor of an earlier build into its role); absent from an older service */

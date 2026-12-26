@@ -1979,7 +1979,7 @@ impl Harness {
                     } else {
                         format!("Feature Delivery run {run}: validator {id} ended without a verdict. It spends no review round. Request the review again to start another, or escalate if the run allows no more. The unit tool, action status, lists the run's validators.")
                     };
-                    s.post(super::Message { to: lead.into(), text, ..Default::default() });
+                    s.tell_judged(&id, crate::tracker::watchdog::Rule::LostMember, lead, text);
                 }
                 true
             });
