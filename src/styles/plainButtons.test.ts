@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { readdirSync, readFileSync } from 'node:fs';
+import { Window } from 'happy-dom';
 import { expect, it } from 'vitest';
 
 /**
@@ -11,12 +12,13 @@ import { expect, it } from 'vitest';
 const root = process.cwd();
 const JOURNAL = 'packages/journal/journal.css';
 
-type Rule = { selector: string; sets: Set<string> };
+type Rule = { selector: string; sets: Set<string>; body: [prop: string, value: string][] };
 /** The rules of a sheet, those inside an at-rule included; a declaration by its short name (`border-top` is `border`) */
 function rules(css: string): Rule[] {
   return [...css.replace(/\/\*[\s\S]*?\*\//g, '').matchAll(/([^{}]+)\{([^{}]*)\}/g)].flatMap(([, head, body]) => {
-    const sets = new Set(body.split(';').map(d => d.split(':')[0].trim()).filter(Boolean).map(p => p === 'border-radius' ? p : p.split('-')[0]));
-    return split(head.trim()).map(selector => ({ selector, sets }));
+    const pairs = body.split(';').filter(d => d.trim()).map((d): [string, string] => [d.split(':')[0].trim(), d.slice(d.indexOf(':') + 1).trim()]);
+    const sets = new Set(pairs.map(([p]) => p === 'border-radius' ? p : p.split('-')[0]));
+    return split(head.trim()).map(selector => ({ selector, sets, body: pairs }));
   });
 }
 /** Split at the commas outside brackets */
@@ -95,15 +97,53 @@ it('gives every plain button a rule that beats the Journal\'s, so none gets its 
   // The list names no rule that is gone or was mended
   expect(Object.keys(ALLOWED).filter(s => !loses.includes(s))).toEqual([]);
   // It sees the buttons it is about
-  for (const s of ['.hs-stats-toggle', '.hs-work-toggle', '.hs-row-ref', '.ck-ref', '.hs-tile-colours button']) expect(buttons.map(b => b.selector)).toContain(`.session-cockpit ${s}`);
-  for (const s of ['.hs-changes-files button', '.hs-docs-fold', '.hs-changes-refresh']) expect(buttons.map(b => b.selector)).toContain(`.hs-stats ${s}`);
+  for (const s of ['.hs-work-toggle', '.hs-row-ref', '.ck-ref', '.hs-tile-colours button']) expect(buttons.map(b => b.selector)).toContain(`.session-cockpit ${s}`);
+  for (const s of ['.hs-stats-toggle', '.hs-row-ref', '.hs-changes-files button', '.hs-docs-fold', '.hs-changes-refresh']) expect(buttons.map(b => b.selector)).toContain(`.hs-stats ${s}`);
 });
 
-it('styles the buttons of Changes and Memory by the panes\' own root, as Spatial Grid draws them outside .session-cockpit', () => {
-  const own = rules(readFileSync(`${root}/src/styles/harness.css`, 'utf8')).map(r => r.selector).filter(s => /\.hs-(changes-files|docs-list|docs-fold|changes-refresh)\b/.test(s));
+it('styles the buttons of Changes, Memory and Profile by the panes\' own root, as Spatial Grid draws them outside .session-cockpit', () => {
+  const own = rules(readFileSync(`${root}/src/styles/harness.css`, 'utf8')).map(r => r.selector).filter(s => /\.hs-(changes-files|docs-list|docs-fold|changes-refresh|stats-toggle)\b/.test(s));
   expect(own.filter(s => s.includes('.session-cockpit'))).toEqual([]);
-  for (const s of ['.hs-stats .hs-changes-files button', '.hs-stats .hs-docs-list button', '.hs-stats .hs-docs-fold', '.hs-stats .hs-changes-refresh']) expect(own).toContain(s);
+  for (const s of ['.hs-stats .hs-changes-files button', '.hs-stats .hs-docs-list button', '.hs-stats .hs-docs-fold', '.hs-stats .hs-changes-refresh', '.hs-stats .hs-stats-toggle', '.hs-stats .hs-stats-toggle:hover']) expect(own).toContain(s);
   // The columns of Memory's rows weigh as much as the general row's, so they must come after them, wide and narrow
   expect(weigh('.hs-stats .hs-docs-list button')).toEqual(weigh('.hs-stats .hs-changes-files button'));
   expect(own.filter(s => /^\.hs-stats \.hs-(changes-files|docs-list) button$/.test(s))).toEqual(['.hs-stats .hs-changes-files button', '.hs-stats .hs-docs-list button', '.hs-stats .hs-docs-list button']);
+});
+
+it('styles the links of the Profile pane by its own root as below .session-cockpit, where the Live rows have them too', () => {
+  const links = rules(readFileSync(`${root}/src/styles/harness.css`, 'utf8')).filter(r => /^\.(session-cockpit|hs-stats) \.hs-row-ref$/.test(r.selector));
+  expect(links.map(r => r.selector)).toEqual(['.session-cockpit .hs-row-ref', '.hs-stats .hs-row-ref']);
+  expect(links[1].body).toEqual(links[0].body);
+});
+
+/** The value an element gets from harness.css and the Journal for the first of `props` that wins: the heaviest rule that
+    matches it, the later one of two that weigh the same. The built sheet has the Journal after harness.css */
+const sheets = [...rules(readFileSync(`${root}/src/styles/harness.css`, 'utf8')), ...journal];
+function cascaded(el: { matches(selector: string): boolean }, props: string[], hover = false): string | undefined {
+  return sheets.filter(r => !r.selector.includes('::') && (hover || !r.selector.includes(':hover')) && r.body.some(([p]) => props.includes(p)))
+    .filter(r => /^[.:a-z[*]/i.test(r.selector) && el.matches(r.selector.replace(/:hover/g, '')))
+    .sort((a, b) => compare(weigh(a.selector), weigh(b.selector))).pop()?.body.filter(([p]) => props.includes(p)).pop()?.[1];
+}
+/** A pane as the default view draws it */
+function drawn(html: string) {
+  const { document } = new Window();
+  document.body.innerHTML = `<section class="session-cockpit">${html}</section>`;
+  return (selector: string) => document.querySelector(selector)!;
+}
+
+it('keeps a gap above the second memory folder of the Memory pane', () => {
+  const find = drawn('<aside class="hs-stats hs-changes hs-documents"><div class="hs-docs-group hs-docs-memory"><section class="hs-docs-store"></section><section class="hs-docs-store" id="second"></section></div></aside>');
+  const padding = ['padding', 'padding-top'];
+  expect(cascaded(find('.hs-docs-store'), padding)).toBe('0 0 4px');
+  expect(cascaded(find('#second'), padding)).toBe('6px');
+});
+
+it('lights up the refresh button of Changes on hover only while it can be used', () => {
+  const find = drawn('<aside class="hs-stats hs-changes"><button class="hs-changes-refresh" id="on"></button><button class="hs-changes-refresh" id="off" disabled></button></aside>'
+    + '<aside class="hs-stats hs-changes hs-documents"><button class="hs-changes-refresh" id="memory" disabled></button></aside>');
+  const border = (id: string, hover: boolean) => cascaded(find(id), ['border', 'border-color'], hover)?.split(' ').pop();
+  expect([border('#on', false), border('#on', true)]).toEqual(['var(--line)', 'var(--accent)']);
+  expect([border('#off', false), border('#off', true)]).toEqual(['var(--line)', 'var(--line)']);
+  // Memory's has no border in any state
+  expect([border('#memory', false), border('#memory', true)]).toEqual(['transparent', 'transparent']);
 });
