@@ -573,7 +573,7 @@ Slice 1: one remote memory, the same for every session.
 | `memory.rs` in the harness service: sign-in, token holder, MCP client over streamable HTTP, router | Built, tested against a fake authorization and MCP server on loopback |
 | `agent-mcr --memory-mcp`: a session's stdio to the service (`{"op":"memory"}`), through the same bridge as `mcr` | Built |
 | Registration as `mcr-memory` for Claude (`claude-mcp.json`, `mcp__mcr-memory` allowed) and Codex (`-c mcp_servers.mcr-memory.*`, on Windows too) | Built. Codex 0.170 lists a server passed with the hyphenated key (`codex mcp list`), checked 2026-11-19 |
-| Connect and Disconnect in Settings, User memories, after a native dialog | Built |
+| Connect and Disconnect in Settings → Memories, after a native dialog | Built |
 | The sign-in in the Linux desktop's Secret Service, and Unlock keyring in the app (D17, proposed; MCR-177) | Built, tested with an in-memory vault and a fake keyring. Live on 2026-11-26: the vault's code, run by hand from the tests, reached gnome-keyring and was told "locked". On 2026-11-27 the service's own client (review c17406) passed `live_keyring` against an unlocked gnome-keyring: keep, read, replace and remove, no prompt. The unlock waits for the owner at the desktop (`live_unlock`, by hand) |
 | Onboarding (MCR-196): a client name per person, the organisation and the person of the sign-in, the missing default memory, the connect card in the Live list | Built, tested against the fake memory service and in Vitest. Not run against the memory service of MEM-735 (not deployed: MEM-740) |
 | A live run with the operator's sign-in | Not done: it needs a build that runs as the service |
