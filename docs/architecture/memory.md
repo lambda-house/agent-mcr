@@ -90,9 +90,9 @@ After a change of build macOS may ask whether Agent MCR may use a Keychain item,
 
 **Rules**
 - A vault call open for 2 s (`QUESTION_AFTER`, macOS only) counts as the question: a local read takes milliseconds. A call whose time runs out then gets `Fail::KeychainQuestion`, which is neither `unreachable` nor `vault_unavailable`: there is nothing to reconnect or unlock.
-- A long call doesn't count that time and gets its wait back (`lookup`), so a late answer isn't taken for an outage.
+- A call with over 10 s left counts only each question's first 2 s and gets its wait back (`lookup`): a late answer is no outage.
 - `Memory::status` never waits on the vault while macOS asks. It shows what `Link::held` has; `Link::warm` looks the rest up on a thread of its own, and never while another vault call is open.
-- The app's short calls (`looked`, the Work pane) note only an answer and the question: so short a wait doesn't judge a slow service.
+- The app's short calls (`looked`, the Work pane) note only an answer and the question: so short a wait can't judge a service.
 
 **Accepted limit:** macOS may ask once for each item a new build reads, and memory keeps several, Slack its own. Releases are signed from 0.2.3 on, so this is the upgrade from an earlier preview, and any ad-hoc signed build. How many dialogs an update shows isn't verified.
 
