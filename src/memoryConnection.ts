@@ -33,13 +33,16 @@ let lookedFor: number | null = null;
 
 /** Back to nothing known, for tests. */
 export function resetMemoryConnection() {
-  version = 0; changing = false; lookedFor = null; users = 0;
+  version = 0; changing = false; lookedFor = null; users = 0; lookers = 0;
   useMemoryConnection.setState({ status: null, error: '', busy: false });
 }
 
+/** What a read brought. The views use the whole state, so one that says the same must leave the state itself as it is (MCR-207). */
+const hold = (read: Partial<MemoryConnectionState>) => useMemoryConnection.setState(held => keepSame(held, { ...held, ...read }));
+
 function show(status: MemoryStatus | null | undefined) {
   if (!status) return;
-  useMemoryConnection.setState(held => ({ status: keepSame(held.status, status), error: '' }));
+  hold({ status, error: '' });
   // Connected: the card was answered. It comes back after a sign-out
   if (status.state === 'connected' && useStore.getState().liveList.memoryCardDismissed) {
     useStore.getState().setLiveList(prefs => ({ ...prefs, memoryCardDismissed: false }));
@@ -49,16 +52,17 @@ function show(status: MemoryStatus | null | undefined) {
 /**
  * Read the status. `check`: the service first looks whether the sign-in
  * reaches the default memory (it asks the memory service at most once a
- * minute). The first read that shows a connection looks once by itself.
+ * minute). The first read that shows a connection looks once by itself, while
+ * a view shows what it finds.
  */
 export async function refreshMemory(check = false): Promise<void> {
   const asked = ++version;
   let status: MemoryStatus;
   try { status = await memoryApi.status(check); }
-  catch (e) { if (asked === version && !changing) useMemoryConnection.setState({ error: incident('memory.connect.failed', err(e)) }); return; }
+  catch (e) { if (asked === version && !changing) hold({ error: incident('memory.connect.failed', err(e)) }); return; }
   if (asked !== version || changing) return;
   show(status);
-  if (status.state === 'connected' && !check && lookedFor !== status.since) {
+  if (status.state === 'connected' && !check && lookers > 0 && lookedFor !== status.since) {
     lookedFor = status.since;
     await refreshMemory(true);
   } else if (status.state === 'connected' && check) {
@@ -96,18 +100,25 @@ const usePoll = sharedPoll(() => refreshMemory(), MEMORY_POLL_MS);
 
 // The focus listener, one for all the views that use the status
 let users = 0;
-const onFocus = () => { void refreshMemory(useMemoryConnection.getState().status?.state === 'connected'); };
+/** The views on screen that show what a look finds. Without one the memory service is not asked (MCR-223): the Live list's card is mounted all the time and shows none of it */
+let lookers = 0;
+const onFocus = () => { void refreshMemory(lookers > 0 && useMemoryConnection.getState().status?.state === 'connected'); };
 
 /**
  * The memory status for a view that shows it. `look`: this view is where the
- * person reads about the default memory (Settings): opening it looks again.
+ * person reads about the default memory (Settings): opening it looks again,
+ * and so does a focus while it is open.
  */
 export function useMemoryStatus({ look = false }: { look?: boolean } = {}): MemoryConnectionState {
   const feed = useMemoryConnection();
   useEffect(() => {
+    if (look) lookers++;
     void refreshMemory(look && useMemoryConnection.getState().status?.state === 'connected');
     if (++users === 1) window.addEventListener('focus', onFocus);
-    return () => { if (--users === 0) window.removeEventListener('focus', onFocus); };
+    return () => {
+      if (look) lookers--;
+      if (--users === 0) window.removeEventListener('focus', onFocus);
+    };
   }, [look]);
   usePoll(feed.status?.state === 'connecting');
   return feed;
