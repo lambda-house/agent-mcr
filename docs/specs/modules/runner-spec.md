@@ -1,0 +1,60 @@
+# runner — модульный спек (T1, сборка 1/6)
+
+Дата: 2026-12-25. Репозиторий: `/home/sfss/agent-mcr-upstream` (read-only). Grounding: код и `docs/architecture/` — в состоянии, сверенном capability-map (HEAD `311675e9`; код не менялся до `9d2c2ab6`). Спеки-основы (`capability-map.md`, `contracts.md`, `invariants.md`) и спеки T0 — новые файлы дерева спеков, прочитаны в текущем HEAD `9d2c2ab6`. Сборка/тесты не запускались — анализ статический.
+База: `docs/specs/capability-map.md` (#8, §2 T1, зам. C), `docs/specs/contracts.md` (K2, K8), `docs/specs/invariants.md` (INV-01…INV-04, INV-08, INV-23, INV-24, INV-25, INV-27, INV-34), спек T0 `docs/specs/modules/socket-identity-spec.md`.
+
+## Что делает модуль
+
+Фоновый PTY-юнит (`agent-mcr --runner`): владеет терминалами агентов — scrollback (4 МБ на сессию), кодами выхода и статусом программ (OSC 7501/133/9;4) — на `runner.sock` в конфиг-папке. Живёт вне дерева процессов приложения: агенты переживают приложение. Не держит policy, MCP и SQLite. Плюс (как код) consent-механизм фоновых юнитов (`consent`/`set_consent`/`may_manage`/`ensure_unit`): поведение этого механизма специфицирует `consent-install` (принятое решение, зам. M и K11); спек раннера фиксирует расположение кода и факты гейта, не дублируя поведение consent.
+
+## Файлы и символы
+
+- `src-tauri/src/runner.rs`:
+  - константы протокола и лимиты: `PROTOCOL` (`pub const PROTOCOL: u32 = 1;`), `SCROLLBACK` (`4 * 1024 * 1024`), `VIEW_LOOK` (250 мс), `EXIT_DRAIN` (3 с), `CONTROL_WAIT` (10 с), `LAUNCH_LABEL`, `RUNNER_TOO_OLD`, `NOT_ALLOWED`, `INPUT_MOVED`;
+  - `Runner` (`spawn`, `serve`, `handle`, `trusts`), `Session`, `Info`, `Exit`, `SpawnRequest`;
+  - `Client` (`connect`, `connect_with_timeout`, `call`, `open_stream`, `open_stream_reply`), `replay_from`, `snapshot`, `ensure`;
+  - фоновые юниты: `Unit`, `RUNNER`, `launch_agent_plist`, `plist_path`, `installed`, `unit_status`, `stop_unit`, `unit_is_ours`, `ensure_unit`, `ensure_unit_by`, `protocol_fits`; consent: `consent`, `set_consent`, `clear_consent`;
+  - утилиты: `pty_env`, `random_id`, `raise_open_files`, `note_open_files`, `lock`;
+  - `Scanner`/`DsrScanner` (фрейминг OSC/BEL/заголовков в потоке вывода), `WinJob` (Windows job object: `assign_job`, `terminate`);
+  - `mod tests`.
+- `src-tauri/src/program.rs` (чистый модуль внутри scope раннера): `QUERY_REPLY`, `MAX_SEQUENCE` (4096), `MAX_RECORDS` (64), `Record`, `Prompt`, `Progress`, `Program`, `Said`; `Program::take`/`exited`/`reset`, `read`, `parse`; `mod tests`.
+
+## Контракт
+
+Прямой контракт: **K2** («Протокол runner ↔ harness», contracts.md). Стороны: `runner` ↔ `harness-service`. Текут **данные протокола** — JSON-строки по `runner.sock`: control-операции `hello`, `spawn`, `list`, `resize`, `write`, `signal`, `forget` (одна строка запроса → одна строка ответа), стримы `attach` (сырые байты: scrollback, затем live-вывод; `from`/`since` — офсеты), `watch` (по одному JSON-событию на строку), `snapshot` ( announce длины — байты экрана или ошибка); **управление** (policy, tasks, hooks, launch-решения) раннеру не принадлежит — «Policy is the service's». Текст K2 не дублирую.
+Второй контракт: **K8** (идентичность сокета ↔ все локальные сокеты) — раннер одна из сторон: отвечает только тому же OS-пользователю, всё кроме `hello` — только этой программе вне живых сессий (`Runner::trusts`: `peer.is_this_program()` + `ancestor_among(&children) == Ancestry::Outside`). Механизм идентичности — спек T0 `socket-identity`.
+Потребители consent-кода: `consent-install` (K11 — стороны `runner::consent`/`may_manage`). Текст K8/K11 не дублирую.
+
+## Инварианты
+
+Несёт по K2: **INV-01** (агенты переживают выход и обновление приложения; раннер отделён от вида и управления), **INV-02** (раннер не держит policy, MCP и SQLite), **INV-03** (протокол меняется только аддитивно; приложение говорит N−1), **INV-08** (ввод под hold — `INPUT_MOVED`, `ifViewInputs`/`ifInputMark`), **INV-23** (launch gate по `ladder` — в hello-пути; механизм в `launch_gate.rs`, модуль `agent-contract`). По K8: **INV-04**, **INV-27**, **INV-34**. Код consent-гейта несёт **INV-24**/**INV-25**, но их поведение — лан `consent-install` (K11). Только ссылки, текст не дублирую.
+
+## Поведение (доки + код)
+
+- `src-tauri/src/runner.rs`, шапка модуля: «The runner (`agent-mcr --runner`): owns agent terminals so they outlive the app (docs/AGENT_HARNESS_DESIGN.md, D1 and "Runtime units"). It holds PTYs, scrollback and exit codes, and nothing else: no policy, no MCP, no SQLite.» и «A runner crash ends every hosted agent, so keep it small and change its protocol rarely (and only compatibly: the app and service speak N−1).»
+- `src-tauri/src/runner.rs`, шапка: «Protocol, over a Unix socket in the config dir (directory 0700, socket 0600).» и «Only the same OS user is answered (0700 directory, and the peer's user from the kernel). Anything but `hello` is for this very program, and not from inside a live session (`Runner::trusts`). That is no wall between programs of the same user: one that sets out to pass the check can (`peer.rs`).»
+- `docs/architecture/runner.md`, «What it does»: «`agent-mcr --runner` (`runner.rs`) owns the agents' terminals, 4 MB of scrollback per session and the exit codes, on `runner.sock` in the config folder. It runs outside the app's process tree, so agents outlive the app.» и «It holds no policy, MCP or SQLite, because its crash or restart ends every hosted session: keep it small and change it rarely. Policy is the service's» (очистка от ссылки — как в K2).
+- `docs/architecture/runner.md`, «The protocol»: «Change `PROTOCOL` only additively: the app speaks N−1, and a new runner goes live only when the owner restarts it, which ends every session. So each newer field can be absent (`from`, `replay`, `inputMark`, `viewInputs`); don't ask for a restart because of one.» и «Every JSON line made from a `Value` goes out through `ipc::write_line` (MCR-337). Never `writeln!(stream, "{value}")`: `Display` writes each piece with its own system call, which was nearly all of the live runner's busy time.»
+- `docs/architecture/runner.md`, «The unit and its gate»: «`may_manage` is the one gate to query, install, start, replace or remove a background unit. It is false in every test and for any folder but the app's own config folder.» и «On Windows and Linux the unit is a detached process, not a service.»
+- `src-tauri/src/runner.rs`, `may_manage` (приватная fn): «Whether this process may query launchd or install, start, replace or remove background units for the socket's folder. Only the app's own config folder qualifies, and never a test: a harness opened in a temporary folder once replaced the person's running runner with a test binary, which ended every hosted session.»; `set_consent`: «Record the person's decision. Only ever called after a native dialog, or by their own stop: nothing an agent or the page says sets it.»
+- `docs/architecture/runner.md`, «Ends and open files (MCR-151)»: «An ended session gives back its terminal at the exit, not at `forget`, even while a job it left behind holds the terminal open (`Drained`, at most `EXIT_DRAIN`).» и «On Windows the writer is dropped before the master: before Windows 11 24H2, `ClosePseudoConsole` can wait for good while the synchronous writer is open.»
+- `docs/architecture/runner.md`, «A screen that could not be read (MCR-362)»: «A `snapshot` announces its length, and `runner::snapshot` returns exactly that many bytes or an error.»; код — doc `snapshot`: «fewer, more, or no length is an error and never a screen (MCR-362)».
+- `src-tauri/src/program.rs`, шапка: «What a program says of itself in its own output (MCR-115): OSC 7501 program status (spec rev 0.4, …), OSC 133 prompt marks and OSC 9;4 progress. The runner's `Scanner` frames the sequences and hands their bodies here; this module is pure.» и «Everything here is untrusted: any output can print these sequences, an agent that shows a file among it. A report is a hint for the operator and nothing else. It never answers a prompt, never counts as the owner's word and never changes a session's state, which comes from the agents' hooks. It lives in the runner's memory only, never in a store, message or log.»
+- `docs/architecture/runner.md`, «Program status (`program.rs`, OSC 7501)»: «Nothing may take them for the agent's or the owner's word: they set no state, attention, draft or `operator_sent`, and type nothing.» и про feature-query: «A feature query gets the fixed `QUERY_REPLY` only while the operator turned that on (off by default, a native dialog)… and never while a line is `held` (`answers_program_query`).»
+- `docs/architecture/runner.md`, «Socket callers (`peer.rs`)»: «The runner answers anything but `hello` only to this program outside every live session (`Runner::trusts`): typing into a terminal answers its prompts, and `spawn` runs a command outside every sandbox.»
+- `src-tauri/src/runner.rs`, `Scanner`: «Finds terminal notifications in the output stream: BEL, and OSC 0/2 (title), OSC 9 and OSC 777 (desktop notifications). Agent-independent signals for the attention queue. Also what a program says of itself (OSC 7501, 133 and 9;4, read by `program`), and a full reset.»
+- Потребители идентичности (код): `runner.rs::Runner::trusts`, `runner.rs::handle` (`peer::Peer::open`, `peer.same_user()`), `peer::accept_time`/`current_exe` в юнит-пути.
+
+## Метки
+
+- D-статус: **signed** (D1 — разделение процессов, Signed 2026-11-13 — через capability-map §3 #8; D7 — лестница — через K2).
+- Реализация: **built**.
+
+## Флаги и пробелы
+
+1. **Зам. C карты подтверждена кодом**: «no policy» означает «нет policy-решений», а не изоляцию импортов. `runner.rs` вызывает `crate::banner::only_reports(bytes)` (путь `type_in`), `crate::upgrade::version()`/`crate::upgrade::build()` (поле `version`/`build` ответа `hello`), `crate::launch_gate::HELLO_WAIT` (`ensure_unit`/`ensure_unit_by`); встречно `banner.rs` использует `runner::random_id` (по зам. C). Легальные утилитарные связи перечислены здесь намеренно — чтобы будущий PR не «чинил» это как нарушение (рекомендация карты C).
+2. **Расхождение K2 ↔ код (имена операций)**: K2 перечисляет протокольные операции «(`hello`, `list`, `attach`, `type`, `look`, `snapshot`, `replay`)»; в dispatch `runner.rs` control-операции — `hello`, `spawn`, `list`, `resize`, `write`, `signal`, `forget`, стримы — `attach`, `watch`, `snapshot`. Операций `type`/`look`/`replay` в `runner.rs` нет: ввод — это `write`; `look` — сторона harness (`LOOK_AGAIN_MS` в `harness.rs`, чтения через snapshot/attach раннера); `replay` — поле ответа `attach` (и newer-поля строки `list`). Расхождение не сглажено — спека фиксирует dispatch кода как есть; вопрос к owner/future-PR (правка K2 или доопределение).
+3. **Consent-механизм в файле раннера, поведение — чужое**: `consent`/`set_consent`/`clear_consent`/`may_manage`/`ensure_unit`/`RUNNER` живут в `runner.rs`, но поведение consent-гейта специфицирует `consent-install` (принятое решение: зам. M в capability-map §4; K11 называет стороны `runner::consent`/`may_manage`). `may_manage` — приватная функция (не pub-символ), хотя `runner.md` описывает её как «the one gate». Спек раннера не дублирует consent-поведение (INV-24/INV-25 — через K11).
+4. **`FRAME_MIN` (1024 байта) — не константа раннера**: правило фрейминга «A frame is never shorter than `FRAME_MIN` (1,024 bytes; `frame`, and `unframe` in `utils/harness.ts`)» (`runner.md`) реализовано на стороне web view; шапка `runner.rs` протокол описывает без него. Упоминаю как часть протокола (K2 цитирует это правило), не приписывая константу раннеру.
+5. **Windows**: `WinJob` (job object для присоединения к чужому pid — `assign_job`/`terminate`), порядок drop writer/master (MCR-151); юнит — detached-процесс, не служба.
+6. **Выделенного модульного дока у `program.rs` нет отдельно** — он покрыт разделом «Program status» в `runner.md` и шапкой кода; doc-gap не объявляю (аналогия с зам. P карты для Pi — док-косвенно есть).
