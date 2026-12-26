@@ -288,7 +288,7 @@ export function liveFacts(h: Hosted): string[] {
     STATE_LABEL[state],
     h.openTasks ? `${h.openTasks} open task${h.openTasks > 1 ? 's' : ''}` : '',
     h.unread ? `${h.unread} unread` : '',
-    h.harness?.unsent ? 'held: text was typed there but not sent, a prompt opened or a key was pressed there' : h.harness?.draft && (h.unread || h.openTasks) ? 'held: you have an unsent line there' : '',
+    h.harness?.unsent?.unsure ? 'held: text was being typed there, and nobody knows whether it was sent' : h.harness?.unsent ? 'held: text was typed there but not sent, a prompt opened or a key was pressed there' : h.harness?.draft && (h.unread || h.openTasks) ? 'held: you have an unsent line there' : '',
     ...(h.waits ?? []).map(w => `waits for ${w.on}${w.overdue ? ' (late)' : ''}`),
   ].filter(Boolean);
 }

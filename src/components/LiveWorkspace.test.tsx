@@ -510,6 +510,7 @@ describe('Live workspace', () => {
     const alert = host.querySelector('.hs-store-notice')!;
     expect(alert.textContent).toContain('started with an empty store');
     expect(alert.textContent).toContain('saves nothing');
+    expect(alert.textContent).toContain('types no tasks');
     expect(alert.querySelector('button')).toBeNull();
   });
 
