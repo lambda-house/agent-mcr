@@ -144,7 +144,7 @@ One node suffices; the stop rule is taken.
 
 ## 03 · Data
 
-D20 (signed, not built) moves tasks, messages, reports, waits and declared needs from the harness store into the session tracker's journal: see "Session tracker". The table below is the state as built.
+D20 records tasks, messages, reports, waits and declared needs in the session tracker's journal too; the harness store decides (see the changes of 2026-12-26 under "Session tracker").
 
 | Data class | Source of truth | Write acknowledgement | Invariants |
 |---|---|---|---|
@@ -272,7 +272,7 @@ The harness tools stay a separate MCP server instead of sitting behind the gatew
 - **PTY:** `portable-pty`. **Terminal UI:** xterm.js (fit, WebGL, unicode11), lazy-loaded.
 - **Sockets:** Unix sockets in the config dir (`0700`): `runner.sock`, `harness.sock`. Control messages as JSON lines, terminal data as binary frames.
 - **Caller identity:** `LOCAL_PEERPID` on the socket, then walk parent pids up to a runner child. A process that descends from a hosted session is that session; anything else is external.
-- **Harness store:** `harness.sqlite` (`sqlx`). It holds truth, so it stays separate from the derived index that revoking access clears. D20 (signed, not built) adds a second file that holds truth: the tracker's journal `tracker/journal.sqlite`.
+- **Harness store:** `harness.sqlite` (`sqlx`). It holds truth, so it stays separate from the derived index that revoking access clears. D20 adds a second file: the tracker's journal `tracker/journal.sqlite`.
 - **MCP:** keep the hand-written JSON-RPC layer (`session_mcp.rs`) and extend it to 2026-07-28 and Tasks, unless the Rust SDK `rmcp` covers 2026-07-28 (**to check**).
 - **Gateway:** agentgateway, supervised by the service with a generated config. The service mints a short-lived JWT per session (the service is the issuer; the gateway validates it against the service's local key). CEL policies can then limit tools per profile.
 - **Scrollback replay:** raw bytes. At ≤ 5 MB against xterm.js parsing tens of MB/s, replay takes under 0.5 s. A screen snapshot inside the runner (`alacritty_terminal`) is a recorded option. Trigger: a measured reattach slower than 1 s.
@@ -307,7 +307,7 @@ For the same reason, root access for the supervisor (D5) adds no OS power a loca
 
 ## 06 · Derivation
 
-D20 (signed, not built) replaces the task tracker's and the attention processor's bookkeeping for reports, needs, waits, tasks and messages: see "Session tracker". The table below is the state as built.
+D20 records reports, needs, waits, tasks and messages in the session tracker's journal; its watchdog (MCR-726, not built) takes over the attention processor's timers. See "Session tracker".
 
 | Processor | Type | Rule |
 |---|---|---|
@@ -1147,7 +1147,7 @@ E1 to E3 widen nothing a profile may hold. E1 is first so that the editor of E3 
 
 ## Session tracker (D20, MCR-721)
 
-**Status:** design of 2026-12-25, revised the same day after six reviews (MCR-722 comments 20871, 20899, 20909, 20920, 20923 and 20927). Built so far: the engine and the lifecycle (MCR-723), and the reports, waits and needs (MCR-724), see `docs/architecture/tracker.md`. Slices: MCR-722 (prerequisites), MCR-723 to MCR-727.
+**Status:** design of 2026-12-25, revised the same day after six reviews (MCR-722 comments 20871, 20899, 20909, 20920, 20923 and 20927). Built so far: the engine and the lifecycle (MCR-723), the reports, waits and needs (MCR-724), and the messages and tasks (MCR-725), see `docs/architecture/tracker.md` and `docs/architecture/delivery.md`. Slices: MCR-722 (prerequisites), MCR-723 to MCR-727.
 
 **Goal.** The needs list, Reports and messaging give one answer for one situation, and that answer can be traced. Each top-level session has a tracker beside it that records its lifecycle and what it said to the owner, to other sessions and to memory, judges by rules whether the session is stuck, and holds the history of a unit's work in one ordered journal. The session log stays the source of detail.
 
@@ -1223,7 +1223,13 @@ Reports, messages, tasks, waits and the needs that sessions declare become track
 > - **A move needs no outbox.** When a member changes its track, the comparison finds its open items missing in the new track, and the old one drops them when the member leaves.
 > - **Rule 5 changes for them.** A failed append is not an error to the caller, because the state file has the item. The fact is told again when the track's state was read back, and while the journal takes nothing the needs list has one row that says so.
 >
-> Messages and tasks (MCR-725) are not covered by this: what may be typed must be recorded before it is typed, so there the track decides.
+> **Extended to messages and tasks on 2026-12-26, approved by the owner that day (MCR-725).** The four points above hold for them too, so nothing is imported at all and the schema number stays. What must be recorded before it is typed is recorded in the state file:
+>
+> - **The attempt** (what is typed, and when) is saved in the session's record by the write that makes the claim. While that write fails, nothing is typed and the claim is taken back. The five ends below stay as they are.
+> - **At a start of the service** a claim with no recorded end is uncertain, always. The file cannot say that nothing was typed, so no claim is taken back there.
+> - **`notified` stays** the mark that a notice is owed no more, with the changes listed under "Whether a notice is owed".
+> - **The limits and the repeated id** are checked under the store's lock, as before.
+> - **A power cut** can lose the last writes of the file, which is not synced to the disk. It also ends every session, in the runner too, so nothing is left that could be typed to twice.
 
 - **Import.** At a start that reads a state file below the new schema number, the service copies the file aside and begins an import, which has the id of the service's run. Open means: a report that `open_report` still names, a message that is unread or a question that can still be answered, a task that is queued or working or whose assigner was not told of its end yet, a wait that is not cleared, a need that is not closed. Closed history is not imported: it stays in the copy.
   - **The file is the truth until its number is written.** Each open item goes to its track under the import's id, and the track holds it as *pending*: a pending item is not delivered, not shown, not judged by a rule and answers no tool. When every item was acknowledged the service writes the file with the new number and the import's id, and then tells every track that this import is complete. A track then makes live what this import brought and drops whatever another import left pending, also when this import brought it nothing: an item that was finished in between is in no later import and must not come back. A start that reads the new number tells the tracks so again, with the import's id from the file, so a service that ended between the two loses nothing.

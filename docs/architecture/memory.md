@@ -2,8 +2,8 @@
 
 ## What it does
 
-- While memory is on, every agent that takes our MCP servers starts with a second one, `mcr-memory`: the tools of one remote memory service, passed through unchanged (`memory.rs`, decision D16, MCR-49). It runs as `agent-mcr --memory-mcp`, `mcr`'s bridge.
-- The harness service holds the one sign-in to it, not the runner or the app.
+- While memory is on, every agent that takes our MCP servers starts with a second one, `mcr-memory`: one remote memory service's tools, passed through unchanged (`memory.rs`, decision D16, MCR-49). It runs as `agent-mcr --memory-mcp`, `mcr`'s bridge.
+- The harness service holds the one sign-in, not the runner or the app.
 - `Memory` is the router, `RemoteMcp` the client of the memory service, `Link` the only holder of the sign-in, `vault.rs` the system's secret store (Slack uses it too).
 
 Related: "Memory server" in [the harness design](../AGENT_HARNESS_DESIGN.md), [work.md](work.md) (the Work pane reads through this sign-in), [slack.md](slack.md).
@@ -22,27 +22,27 @@ Related: "Memory server" in [the harness design](../AGENT_HARNESS_DESIGN.md), [w
 ## Tokens and where they go
 
 **Rules**
-- The client id, the authorization server's addresses and both tokens live in the vault only: never in `memory-state.json`, a status, a tool result, a log line, or a session's configuration or environment.
-- Where a token is sent is read from the vault too (`Meta.resource`, `Link::meta`), never from the state file: any process of the person can write that file. The address in it fills the Connect field, and is what the next Connect asks the person about.
+- The client id, the authorization server's addresses and both tokens live in the vault only, never in `memory-state.json`, a status, a tool result, a log line, or a session's configuration or environment.
+- Where a token is sent is read from the vault too (`Meta.resource`, `Link::meta`), never from the state file: any process of the person can write that file. The address in it only fills the Connect field, for the person to confirm.
 - Token, registration and revocation addresses must be the issuer's own, https only, and redirects aren't followed. `Meta::sound` checks this again when the description is read back. The browser's answer must carry the sent `state` and the issuer's `iss`.
 - A sign-in is kept under names an earlier build doesn't know (`NAMES_2`): an earlier build sends any token it finds to its built-in address. Which names are in use is the vault's to say, never the state file's.
-- An entered address is printable ASCII only (`address_ok`), so the native dialog shows exactly the address used.
-- The organisation, the person and the client's name are display only, cleaned when they come in and when the file is read. The name is the person's label, no proof.
-- Only a well-formed list without the default memory says that it is missing (`reaches`). Another answer says nothing.
+- An entered address is printable ASCII only (`address_ok`), so the dialog shows exactly the address used.
+- The organisation, the person and the client's name are display only, cleaned on arrival and when the file is read. The name is the person's label, no proof.
+- Only a well-formed list without the default memory says it is missing (`reaches`). Another answer says nothing.
 
 ## Keeping the sign-in
 
-The memory service spends a refresh token at its use, and ends the whole grant when a spent one comes back. Most rules follow from that.
+The memory service spends a refresh token at its use, and ends the whole grant when a spent one comes back.
 
 **Rules**
 - One renewal at a time, under `refreshing`. The rotated refresh token is kept first.
 - A renewal never gets a shorter timeout to fit a call: once sent, it runs on after a call gave up.
 - Only two things sign out: `invalid_grant`, and the vault's word that a token isn't there. A store that is locked, refuses, stays silent or holds no text is `vault::Unavailable`, and the sign-in stays.
 - A failed vault write never signs out. An unsaved access token still goes to the call, and the next call renews. An unsaved refresh token is held in memory (`unkept`), renews next and is written again at the next call.
-- That problem has a kind of its own, `vault_unsaved`, which offers no unlock: memory works. `vault_unavailable` means a store that can't be read.
+- That problem is `vault_unsaved`, which offers no unlock: memory works. `vault_unavailable` means a store that can't be read.
 - A kept description that can't be used is `Fail::Unusable`: no token is sent, nothing is removed, and Settings asks to connect again.
 
-**Known limit:** while a rotated token is held in memory only, a restart of the service ends the sign-in.
+**Known limit:** while a rotated token is held in memory only, a service restart ends the sign-in.
 
 ## Sign-ins change while calls are under way
 
@@ -76,7 +76,7 @@ The memory service spends a refresh token at its use, and ends the whole grant w
 
 ## Deadlines (MCR-434)
 
-ureq 2 bounds no name lookup and no whole TLS handshake. So `Link::ask` sends each request on its own thread, and the caller waits until its deadline.
+ureq 2 bounds no name lookup and no whole TLS handshake. So `Link::ask` sends each request on its own thread; the caller waits until its deadline.
 
 - A request given up on (an orphan) holds no lock, and its answer goes nowhere. While 8 run (`MOST_ORPHANS`) only a sign-in's code exchange is sent.
 - Caller and thread settle under `orphans`, so the count can't leak.
@@ -86,33 +86,33 @@ ureq 2 bounds no name lookup and no whole TLS handshake. So `Link::ask` sends ea
 
 ## macOS's Keychain question (MCR-257)
 
-After a change of build macOS may ask whether Agent MCR may use a Keychain item, and the read waits. That an ad-hoc signed build's changed code hash causes it is assumed.
+After a change of build macOS may ask whether Agent MCR may use a Keychain item, and the read waits. The assumed cause, not verified: an ad-hoc signed build's new code hash.
 
 **Rules**
 - A vault call open for 2 s (`QUESTION_AFTER`, macOS only) counts as the question: a local read takes milliseconds. A call whose time runs out then gets `Fail::KeychainQuestion`, which is neither `unreachable` nor `vault_unavailable`: there is nothing to reconnect or unlock.
-- A long call doesn't count that time and gets its wait back (`lookup`), so a late answer isn't taken for an outage.
+- A call with over 10 s left counts only each question's first 2 s and gets its wait back (`lookup`): a late answer is no outage.
 - `Memory::status` never waits on the vault while macOS asks. It shows what `Link::held` has; `Link::warm` looks the rest up on a thread of its own, and never while another vault call is open.
-- The app's short calls (`looked`, the Work pane) note only an answer and the question: too short to judge a slow service.
+- The app's short calls (`looked`, the Work pane) note only an answer and the question: so short a wait can't judge a service.
 
-**Accepted limit:** macOS may ask once for each item a new build reads, and memory keeps several, Slack its own. Releases are signed from 0.2.3 on, so this is the upgrade from an earlier preview, or an ad-hoc signed build. How many dialogs an update shows isn't verified.
+**Accepted limit:** macOS may ask once for each item a new build reads, and memory keeps several, Slack its own. Releases are signed from 0.2.3 on, so this is the upgrade from an earlier preview, or an ad-hoc signed build. How many dialogs isn't verified.
 
 ## Linux and Windows secret stores (`vault.rs`, MCR-177, D17 proposed)
 
 **Rules**
-- The service never unlocks a keyring and never shows a prompt, because both ask the person. A reply that asks for a prompt is dismissed and the call is `Unavailable`. Only the app unlocks (`vault::unlock`), on the person's action and its own connection, and never reads a secret.
+- The service never unlocks a keyring or shows a prompt: both ask the person. A reply that asks for a prompt is dismissed and the call is `Unavailable`. Only the app unlocks (`vault::unlock`), on the person's action and its own connection, and never reads a secret.
 - A connect stops when the keyring stays locked. A disconnect goes on and says what stayed behind.
 - Of a keyring's error only the D-Bus error name is logged, never the message: the keyring writes it, and it may hold the credential that `CreateItem` carried.
 - A keyring can hold an answer back, so one thread answers each vault call by its deadline, and the job behind it begins no D-Bus call after that. A `CreateItem` already sent can still land late.
 
-**Decision:** our own small client (`keyring::Provider`) over `zbus`, not the `secret-service` crate. That crate shows the keyring's prompt whenever a reply asks, and waits without a limit. It stays for `unlock_default` only.
+**Decision:** our own small client (`keyring::Provider`) over `zbus`, not the `secret-service` crate: that shows the keyring's prompt when a reply asks for one, and waits without limit. It stays for `unlock_default` only.
 
-**Accepted limit:** Credential Manager and the Secret Service keep no rule per program. Any program of the person, agents included, can read them (on Linux while unlocked). The dialogs say so (`STORE_NOTE`).
+**Accepted limit:** Credential Manager and the Secret Service keep no rule per program. Any program of the person, agents too, can read them (on Linux while unlocked); the dialogs say so (`STORE_NOTE`).
 
-**Known limit:** while the store can't be read, a starting session gets the tool list this service kept (in memory, per sign-in); calls are refused (MCR-741). Without one, as after a service restart, it has none until `mcr-memory` is reconnected (`/mcp`) or restarted: the bridge announces no new list (MCR-203).
+**Known limit:** while the store can't be read, or another call's renewal stalls (MCR-767), a starting session gets the tool list this service kept (in memory, per sign-in); calls fail (MCR-741). Not when its own renewal stalls or the service is away. Without one, as after a service restart, it has no tools until `mcr-memory` is reconnected (`/mcp`) or restarted: the bridge announces no new list (MCR-203).
 
 ## Tests
 
-- No test reaches the Keychain or opens a port: `Memory::open` takes an in-memory vault, and `memory::tests::net` stands in for ureq and TCP (MCR-171).
+- No test reaches the Keychain or opens a port: `Memory::open` takes an in-memory vault, `memory::tests::net` stands in for ureq and TCP (MCR-171).
 
 ## Not built
 

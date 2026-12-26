@@ -24,7 +24,7 @@
 
 ### Reports and notes
 
-- Hooks must not clear a report's mark (`drop_prompt` clears prompts only): the `PostToolUse` of the report call would clear it at once. It goes when the operator types or presses Enter (not at a prompt), or, for `done`, selects the row.
+- Hooks must not clear a report's mark (`drop_prompt` clears prompts only): the `PostToolUse` of the report call would clear it at once. It goes when the operator types or presses Enter (at a prompt: [typing-holds.md](typing-holds.md)), or, for `done`, selects the row.
 - A `needs_human` mark doesn't refuse the supervisor's input; only `permission` does.
 - Note and message text is never typed into a terminal or added to a prompt: a session reads it with a tool, as data. The notice that `nudge` types is fixed text.
 
@@ -47,10 +47,9 @@
 **Rules**
 - `await_reply` makes its first check and starts its wait under one store lock, so no answer falls between them. Only the asked peer or the harness ends the wait (`Store::reply_to`).
 - A returned answer is marked read and notified, so no later notice wakes the asker for it.
-- `trim` removes open questions last, but only while there are at most `OPEN_QUESTIONS_KEPT`. Without that bound, sessions that only ask would fill the store (one pair in about 13.9 hours, at `MAX_PAIR`), and then each new message would go in the `trim` of its own update while `send` answered "Stored". Past the bound they go by age, and `reply` to a removed question fails. The store never holds more than `MAX_MESSAGES`.
+- `trim` removes open questions last, but only while there are at most `OPEN_QUESTIONS_KEPT`. Without that bound, sessions that only ask would fill the store (one pair in about 13.9 hours, at `MAX_PAIR`), and then each new message would go in the `trim` of its own update while `send` answered "Stored". Past the bound they go by age, and `reply` to a removed question fails. Unread messages to a session that runs stay ([why](delivery.md)).
 - An answer the agent never got must not cost it the message: `untake` makes it unread again when it can't be written, or when the bridge sends `UNANSWERED`. The service can't take a client's `notifications/cancelled` at its word: it reads that line only after its answer, and clients also cancel calls that were answered long ago. Only `bridge` sees both directions in order.
 - The bridge must send no `UNANSWERED` at the end of its input: a client may close its side and still read the answers.
-- `read_inbox` is no wait: what it marks read stays read.
 
 **Known limits**
 - A cancellation that reaches the bridge just after the answer left marks nothing. Neither does a client that drops an answer silently, or an agent that closed its input during the wait. A bridge from before MCR-300 sends no `UNANSWERED`. In these cases the message stays read: `listen` with `reply_to`, or `read_inbox` with `all`, shows it again.
