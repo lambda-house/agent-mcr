@@ -85,8 +85,9 @@ const QUICK: Duration = Duration::from_secs(15);
 /// What the app waits for is answered inside the control client's ten
 /// seconds: starting a sign-in (discovery and registration).
 const FOR_THE_APP: Duration = Duration::from_secs(7);
-/// A disconnect, all of it, inside the control client's ten seconds: the vault
-/// gets at most `VAULT_SHARE` of it, the revocation what is left.
+/// How long a disconnect waits for its removal, inside the control client's ten
+/// seconds. The removal goes on without it (MCR-439): the vault gets `VAULT_SHARE`
+/// however little of this is left, the revocation what is left, down to `REVOKE_LEAST`.
 const DISCONNECT: Duration = Duration::from_millis(if cfg!(test) { 900 } else { 9000 });
 const VAULT_SHARE: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 3000 });
 /// How long the end of a sign-in that is no disconnect (a grant refused, a
@@ -1176,7 +1177,7 @@ fn told(revoked: Result<bool, Option<Unavailable>>, removed: Result<(), Unavaila
         (revoked, Err(why)) => (
             "not_removed",
             format!(
-                "Memory is disconnected, but the secret store could not remove its tokens ({}). Nothing uses them any more, and the next Connect replaces them.{}",
+                "Memory is disconnected, but the secret store could not remove its tokens ({}). Nothing uses them any more, and a Connect that succeeds replaces them.{}",
                 why.0,
                 if revoked == Ok(true) { "" } else { " The memory service did not confirm that the sign-in is revoked: revoke it in the memory console." }
             ),
@@ -1190,7 +1191,7 @@ const ANSWER_MACOS: &str = if cfg!(target_os = "macos") { " If macOS asks about 
 
 /// A disconnect's note until its removal ended (`Removal::tell`)
 fn not_answered() -> Problem {
-    let text = format!("Memory is disconnected, and nothing uses its tokens any more. The secret store has not answered yet, so they may still be stored; Agent MCR removes them once it answers.{ANSWER_MACOS} If the Agent MCR service restarts first, they stay stored until the next Connect replaces them.");
+    let text = format!("Memory is disconnected, and nothing uses its tokens any more. The secret store has not answered yet, so they may still be stored; Agent MCR removes them once it answers.{ANSWER_MACOS} If the Agent MCR service restarts first, they stay stored until a Connect that succeeds replaces them, and the sign-in may still be valid at the memory service: revoke it in the memory console.");
     Problem { kind: "not_removed".into(), text, at: now_ms() }
 }
 
@@ -2028,7 +2029,7 @@ impl Link {
                 return Fail::NotConnected;
             }
             let problem = Problem { kind: "signed_out".into(), text: Fail::SignedOut.text(), at: now_ms() };
-            // What cannot be removed is no longer used, and the next sign-in replaces it
+            // What cannot be removed is no longer used, and a sign-in that succeeds replaces it
             self.end_sign_in(&mut kept, None, Owed::quiet(), |s| {
                 s.state = "signed_out".into();
                 s.problem = Some(problem);
@@ -5010,6 +5011,7 @@ pub(crate) mod tests {
         assert_eq!(told["result"]["content"][0]["text"], Fail::SignedOut.text());
         assert_eq!(rig.state(), "signed_out");
         assert_eq!(rig.memory.status()["problem"]["kind"], "signed_out");
+        removal_ended(&rig);
         assert!(rig.vault.0.lock().unwrap().is_empty());
         // Later calls say the same without asking the authorization server again
         assert_eq!(rig.call("clock", json!({}))["result"]["content"][0]["text"], Fail::SignedOut.text());
@@ -5043,6 +5045,7 @@ pub(crate) mod tests {
         lock(&rig.world).token_error = Some((400, "invalid_grant"));
         assert_eq!(rig.call("clock", json!({}))["result"]["content"][0]["text"], Fail::SignedOut.text());
         assert_eq!(rig.state(), "signed_out");
+        removal_ended(&rig);
         assert!(rig.vault.0.lock().unwrap().is_empty());
     }
 
@@ -5050,7 +5053,9 @@ pub(crate) mod tests {
     fn a_revocation_that_is_sent_elsewhere_is_no_revocation() {
         let rig = Rig::signed_in();
         lock(&rig.world).revoke_redirects = true;
-        let status = rig.memory.disconnect();
+        rig.memory.disconnect();
+        removal_ended(&rig);
+        let status = rig.memory.status();
         assert_eq!((status["state"].as_str(), status["problem"]["kind"].as_str()), (Some("disconnected"), Some("not_revoked")));
         assert!(rig.vault.0.lock().unwrap().is_empty());
     }
@@ -6107,6 +6112,7 @@ pub(crate) mod tests {
         rig.vault.refuse_set("refresh.2", Some(Unavailable("the vault is locked")));
         rig.call("clock", json!({}));
         assert_eq!(rig.memory.disconnect()["state"], "disconnected");
+        removal_ended(&rig);
         assert_eq!(lock(&rig.world).revoked, ["refresh-secret-2"]);
         assert!(lock(&rig.memory.link.unkept).is_none());
     }
@@ -6126,7 +6132,9 @@ pub(crate) mod tests {
         assert_eq!(rig.vault.get("refresh.2").unwrap().as_deref(), Some("refresh-secret-1"));
         assert_eq!(lock(&rig.world).count("POST /oauth/token"), 1);
         // A disconnect cannot revoke the grant without it, and says so
-        let status = again.disconnect();
+        again.disconnect();
+        removal_of(&again);
+        let status = again.status();
         assert_eq!((status["state"].as_str(), status["problem"]["kind"].as_str()), (Some("disconnected"), Some("not_revoked")));
         assert!(status["problem"]["text"].as_str().unwrap().contains("could not be read or used"), "{status}");
         assert!(lock(&rig.world).revoked.is_empty());
@@ -6142,6 +6150,7 @@ pub(crate) mod tests {
         lock(&rig.memory.link.meta).held = None;
         assert_eq!(rig.call("clock", json!({}))["result"]["content"][0]["text"], Fail::SignedOut.text());
         assert_eq!(rig.state(), "signed_out");
+        removal_ended(&rig);
         assert!(rig.vault.0.lock().unwrap().is_empty());
     }
 
@@ -6152,6 +6161,7 @@ pub(crate) mod tests {
         rig.vault.delete("refresh.2").unwrap();
         assert_eq!(rig.call("clock", json!({}))["result"]["content"][0]["text"], Fail::SignedOut.text());
         assert_eq!(rig.state(), "signed_out");
+        removal_ended(&rig);
         assert!(rig.vault.0.lock().unwrap().is_empty());
         // Nothing was sent to renew with
         assert_eq!(lock(&rig.world).count("POST /oauth/token"), 1);
@@ -6162,6 +6172,7 @@ pub(crate) mod tests {
         let rig = Rig::signed_in();
         rig.ask("tools/list", json!({}));
         assert_eq!(rig.memory.disconnect()["state"], "disconnected");
+        removal_ended(&rig);
         assert_eq!(lock(&rig.world).revoked, ["refresh-secret-1"]);
         assert!(rig.vault.0.lock().unwrap().is_empty());
         assert!(rig.memory.status()["problem"].is_null());
@@ -6170,7 +6181,9 @@ pub(crate) mod tests {
         // When the other side cannot be told, the tokens still leave this computer, and the person is told
         let rig = Rig::signed_in();
         lock(&rig.world).revoke_fails = true;
-        let status = rig.memory.disconnect();
+        rig.memory.disconnect();
+        removal_ended(&rig);
+        let status = rig.memory.status();
         assert_eq!((status["state"].as_str(), status["problem"]["kind"].as_str()), (Some("disconnected"), Some("not_revoked")));
         assert!(rig.vault.0.lock().unwrap().is_empty());
     }
@@ -6182,28 +6195,36 @@ pub(crate) mod tests {
         let rig = Arc::new(Rig::signed_in());
         rig.vault.slow(Some(Duration::from_millis(200)));
         lock(&rig.memory.link.waited).clear();
-        // Held before it waits, for as long as the vault takes over its first read
+        // Held before it waits, until the vault's first read is over: the second began, or, when
+        // the first alone used the share up, the removal said that the vault was late
         let (came, go) = rig.memory.link.hold("disconnected");
         let reads = rig.vault.7.load(Ordering::SeqCst);
         let asked = Instant::now();
         let told = aside(&rig, |rig| rig.memory.disconnect());
         came.recv_timeout(HEARD).unwrap();
         let held = Instant::now();
-        while rig.vault.7.load(Ordering::SeqCst) < reads + 2 {
+        let late = || rig.memory.link.snapshot().problem.is_some_and(|p| p.text != not_answered().text);
+        while rig.vault.7.load(Ordering::SeqCst) < reads + 2 && !late() {
             assert!(held.elapsed() < HEARD, "the vault was not asked");
             std::thread::sleep(Duration::from_millis(5));
         }
         let held = held.elapsed();
         go.send(()).unwrap();
         let status = told.recv_timeout(HEARD).unwrap();
+        let answered = asked.elapsed();
         // The time it waits for its removal is what is left of its own, counted from the request.
         // Told by the time it was given, not by the clock (a loaded runner), as for a revocation below
         let given = lock(&rig.memory.link.waited).clone();
         assert_eq!(given.len(), 1, "{given:?}");
-        assert!(given[0] + held <= DISCONNECT, "given {given:?} after {held:?}");
+        // (at least a millisecond, `left`, also when the vault was asked later than that)
+        assert!(given[0] <= DISCONNECT.saturating_sub(held).max(Duration::from_millis(1)), "given {given:?} after {held:?}");
         // Only against a hang: what is left is tried once more, so the time may be used to its end
-        assert!(asked.elapsed() < DISCONNECT + Duration::from_secs(2), "{:?}", asked.elapsed());
+        assert!(answered < DISCONNECT + Duration::from_secs(2), "{answered:?}");
         assert_eq!((status["state"].as_str(), status["problem"]["kind"].as_str()), (Some("disconnected"), Some("not_removed")));
+        // What the removal itself says, once it gave up on the vault
+        removal_ended(&rig);
+        let status = rig.memory.status();
+        assert_eq!(status["problem"]["kind"], "not_removed");
         let text = status["problem"]["text"].as_str().unwrap();
         assert!(text.contains("(the secret store did not answer in time)") && text.contains("revoke it in the memory console"), "{text}");
         // The refresh token was not read in time, so nothing was revoked
@@ -6214,17 +6235,48 @@ pub(crate) mod tests {
         // A slow revocation gets what is left of the time, not seven seconds of its own. Told by
         // the time it was given, not by the clock: a loaded runner is slow after the deadline too
         // (MCR-246 round 2, run 46397763582)
-        let rig = Rig::signed_in();
-        lock(&rig.world).revoke_slow = Duration::from_secs(3);
+        let rig = Arc::new(Rig::signed_in());
+        lock(&rig.world).revoke_slow = FOR_THE_APP + Duration::from_secs(1);
         let asked = Instant::now();
-        let status = rig.memory.disconnect();
+        let told = aside(&rig, |rig| rig.memory.disconnect());
+        while lock(&rig.world).revoke_given.is_empty() {
+            assert!(asked.elapsed() < HEARD, "the memory service was not asked");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // Only one that began with less than `REVOKE_LEAST` left has a time of its own: nobody waits for it
+        let late = asked.elapsed() + REVOKE_LEAST > DISCONNECT;
+        assert_eq!(told.recv_timeout(HEARD).unwrap()["state"], "disconnected");
+        let answered = asked.elapsed();
+        removal_ended(&rig);
         let given = lock(&rig.world).revoke_given.clone();
         assert_eq!(given.len(), 1, "{given:?}");
-        assert!(given[0] <= DISCONNECT, "{given:?}");
-        assert_eq!(status["problem"]["kind"], "not_revoked");
+        assert!(given[0] <= if late { FOR_THE_APP } else { DISCONNECT }, "{given:?}, late: {late}");
+        assert_eq!(rig.memory.status()["problem"]["kind"], "not_revoked");
         assert!(rig.vault.0.lock().unwrap().is_empty());
         // Only against a hang
-        assert!(asked.elapsed() < DISCONNECT + Duration::from_secs(2), "{:?}", asked.elapsed());
+        assert!(answered < DISCONNECT + Duration::from_secs(2), "{answered:?}");
+    }
+
+    /// MCR-772: a disconnect that waited for its removal to end answers with what
+    /// became of it, not with the note from before. The removal is held until the
+    /// disconnect waits, so a status read before that is always the earlier one
+    #[test]
+    fn a_disconnect_answers_with_what_its_ended_removal_found() {
+        let rig = Arc::new(Rig::signed_in());
+        lock(&rig.world).revoke_fails = true;
+        lock(&rig.memory.link.waited).clear();
+        let (came, go) = rig.memory.link.hold("remove");
+        let told = aside(&rig, |rig| rig.memory.disconnect_within(HEARD, VAULT_SHARE));
+        came.recv_timeout(HEARD).expect("the removal never began");
+        let asked = Instant::now();
+        while lock(&rig.memory.link.waited).is_empty() {
+            assert!(asked.elapsed() < HEARD, "the disconnect does not wait for its removal");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        go.send(()).unwrap();
+        let status = told.recv_timeout(HEARD).unwrap();
+        assert_eq!((status["state"].as_str(), status["problem"]["kind"].as_str()), (Some("disconnected"), Some("not_revoked")), "{status}");
+        assert!(rig.vault.0.lock().unwrap().is_empty());
     }
 
     /// MCR-439: a write to the vault that macOS holds has the turn. The
@@ -6269,9 +6321,15 @@ pub(crate) mod tests {
         hears
     }
 
-    /// Until the last removal that was asked for ended
+    /// Until the last removal that was asked for ended. The end of a sign-in
+    /// answers without it (MCR-439), so what it did is looked at after this,
+    /// in a fresh status (MCR-772)
     fn removal_ended(rig: &Rig) {
-        let link = &rig.memory.link;
+        removal_of(&rig.memory);
+    }
+
+    fn removal_of(memory: &Memory) {
+        let link = &memory.link;
         let ticket = link.keeping.take().0.asked;
         link.removed(ticket, Instant::now() + HEARD);
         assert!(link.keeping.take().0.done >= ticket, "the removal did not end");
@@ -6382,6 +6440,8 @@ pub(crate) mod tests {
     fn a_sign_in_called_off_while_it_writes_leaves_the_next_ones_tokens_alone() {
         let rig = Arc::new(Rig::signed_in());
         rig.memory.disconnect();
+        // Its revocation comes first
+        removal_ended(&rig);
         let url = rig.memory.connect(None, None).unwrap()["url"].as_str().unwrap().to_string();
         // The next Connect has found the vault free, and registers
         let (registers, register) = rig.stall("/oauth/register");
@@ -6593,7 +6653,7 @@ pub(crate) mod tests {
 
     /// The service ends while a sign-in writes, or before the file holds its
     /// "connected": the next start uses none of what is in the vault, and the
-    /// next Connect replaces it
+    /// next Connect that succeeds replaces it
     #[test]
     fn a_service_that_ends_in_the_middle_of_a_sign_in_uses_none_of_its_tokens() {
         for written in [false, true] {
@@ -6641,7 +6701,7 @@ pub(crate) mod tests {
         let (kind, text, empty) = after(|rig| lock(&rig.world).revoke_fails = true);
         assert!(kind == "not_revoked" && text.contains("did not confirm") && empty, "{kind}: {text}");
         let (kind, text, empty) = after(|rig| rig.vault.refuse(Some(Unavailable("the vault is locked"))));
-        assert!(kind == "not_removed" && text.contains("(the vault is locked)") && text.contains("the next Connect replaces them") && !empty, "{kind}: {text}");
+        assert!(kind == "not_removed" && text.contains("(the vault is locked)") && text.contains("a Connect that succeeds replaces them") && !empty, "{kind}: {text}");
     }
 
     /// A late removal says nothing under a sign-in that came meanwhile
@@ -6768,17 +6828,32 @@ pub(crate) mod tests {
         assert!(vault_busy().contains("Connect again"));
     }
 
+    /// MCR-772, the texts alone; no service restarts here. The first is what stays when one does
+    /// before the removal ran: nothing removes the tokens or revokes the grant then, so it names
+    /// both, and where to revoke
+    #[test]
+    fn the_note_of_an_unfinished_removal_names_the_tokens_and_the_grant() {
+        let text = not_answered().text;
+        assert!(text.ends_with(" If the Agent MCR service restarts first, they stay stored until a Connect that succeeds replaces them, and the sign-in may still be valid at the memory service: revoke it in the memory console."), "{text}");
+        let text = told(Ok(true), Err(Unavailable("the vault is locked"))).unwrap().text;
+        assert_eq!(text, "Memory is disconnected, but the secret store could not remove its tokens (the vault is locked). Nothing uses them any more, and a Connect that succeeds replaces them.");
+        // All of it done: nothing is left to say
+        assert_eq!(told(Ok(true), Ok(())), None);
+    }
+
     #[test]
     fn a_disconnect_that_cannot_reach_the_vault_says_what_is_left() {
         let rig = Rig::signed_in();
         rig.vault.refuse(Some(Unavailable("the vault is locked")));
-        let status = rig.memory.disconnect();
+        rig.memory.disconnect();
+        removal_ended(&rig);
+        let status = rig.memory.status();
         assert_eq!((status["state"].as_str(), status["problem"]["kind"].as_str()), (Some("disconnected"), Some("not_removed")));
         let text = status["problem"]["text"].as_str().unwrap();
         assert!(text.contains("(the vault is locked)") && text.contains("revoke it in the memory console"), "{text}");
         // The refresh token could not be read, so nothing was revoked
         assert!(lock(&rig.world).revoked.is_empty());
-        // What stayed in the vault is not used, and the next sign-in replaces it
+        // What stayed in the vault is not used, and a sign-in that succeeds replaces it
         rig.vault.refuse(None);
         assert!(!rig.vault.0.lock().unwrap().is_empty());
         assert_eq!(rig.memory.link.bearer(None), Err(Fail::NotConnected));
@@ -7152,7 +7227,9 @@ pub(crate) mod tests {
         let first = aside(&rig, |rig| rig.memory.disconnect());
         came.recv_timeout(HEARD).expect("the removal never came to the revocation");
         rig.sign_in();
-        assert!(rig.memory.disconnect()["problem"].is_null());
+        rig.memory.disconnect();
+        removal_ended(&rig);
+        assert!(rig.memory.status()["problem"].is_null(), "{}", rig.memory.status());
         // The first disconnect's revocation is not confirmed
         lock(&rig.world).revoke_fails = true;
         let asked = lock(&rig.world).count("POST /oauth/revoke");
@@ -7254,7 +7331,10 @@ pub(crate) mod tests {
         std::thread::spawn(move || told.send(memory.disconnect()));
         revoking.recv_timeout(HEARD).unwrap();
         let status = hears.recv_timeout(HEARD).expect("a disconnect waits for a stalled revocation");
-        assert_eq!((status["state"].as_str(), status["problem"]["kind"].as_str()), (Some("disconnected"), Some("not_revoked")));
+        assert_eq!(status["state"], "disconnected");
+        // Given up on, while it is still stalled
+        removal_ended(&rig);
+        assert_eq!(rig.memory.status()["problem"]["kind"], "not_revoked");
         assert!(rig.vault.0.lock().unwrap().is_empty());
         rig.orphans(1);
         drop(go);
@@ -7715,6 +7795,7 @@ pub(crate) mod tests {
             })
         };
         let state = answered.recv_timeout(HEARD);
+        removal_ended(&rig);
         go.send(()).unwrap();
         assert_eq!(state.expect("the sign-in or its disconnect waited for the held read"), "disconnected");
         next.join().unwrap();
@@ -7789,6 +7870,8 @@ pub(crate) mod tests {
             std::thread::spawn(move || rig.memory.disconnect())
         };
         came.recv_timeout(HEARD).expect("the disconnect never came");
+        // It has not waited for its removal, which the next sign-in needs over
+        removal_ended(&rig);
         rig.sign_in();
         assert_eq!(rig.call("clock", json!({}))["result"]["isError"], false);
         let starts = || lock(&rig.world).mcp.iter().filter(|m| m["method"] == "initialize").count();
@@ -7992,6 +8075,7 @@ pub(crate) mod tests {
             })
         };
         let state = answered.recv_timeout(HEARD);
+        removal_ended(&rig);
         go.send(()).unwrap();
         assert_eq!(state.expect("the disconnect waited for the read"), "disconnected");
         disconnecting.join().unwrap();
@@ -8161,6 +8245,7 @@ pub(crate) mod tests {
         assert_eq!(lock(&rig.world).count("POST /oauth/token"), 2);
         assert_eq!(again.status()["issuer"], json!(lock(&rig.world).base));
         again.disconnect();
+        removal_of(&again);
         assert_eq!(lock(&rig.world).revoked, ["refresh-secret-2"]);
         assert!(lock(&elsewhere).seen.is_empty(), "{:?}", lock(&elsewhere).seen);
 
@@ -8179,7 +8264,9 @@ pub(crate) mod tests {
         assert_eq!(rig.vault.get("refresh.2").unwrap().as_deref(), Some("refresh-secret-1"));
         assert_eq!(lock(&rig.world).count("POST /oauth/token"), 1);
         // A disconnect has nowhere to revoke at, and says so; the token went nowhere
-        let status = again.disconnect();
+        again.disconnect();
+        removal_of(&again);
+        let status = again.status();
         assert_eq!((status["state"].as_str(), status["problem"]["kind"].as_str()), (Some("disconnected"), Some("not_revoked")));
         assert!(status["problem"]["text"].as_str().unwrap().contains("could not be read or used"), "{status}");
         assert!(lock(&rig.world).revoked.is_empty() && lock(&elsewhere).seen.is_empty());
@@ -8267,6 +8354,7 @@ pub(crate) mod tests {
         // A disconnect removes the other names too, and keeps the address for the next time
         rig.vault.set("access", "left-by-an-earlier-build").unwrap();
         rig.memory.disconnect();
+        removal_ended(&rig);
         assert!(rig.vault.0.lock().unwrap().is_empty());
         assert_eq!(rig.memory.status()["address"], json!(address));
     }
@@ -8314,6 +8402,7 @@ pub(crate) mod tests {
         let address = format!("{}/mcp", lock(&rig.world).base);
         let status = rig.memory.switch(false);
         assert_eq!((status["on"].as_bool(), status["state"].as_str(), status["address"].as_str()), (Some(false), Some("disconnected"), Some(address.as_str())));
+        removal_ended(&rig);
         assert_eq!(lock(&rig.world).revoked, ["refresh-secret-1"]);
         assert!(rig.vault.0.lock().unwrap().is_empty());
         assert!(!rig.memory.on());
@@ -8424,7 +8513,9 @@ pub(crate) mod tests {
         rig.vault.set("access", "left-by-an-earlier-build").unwrap();
         let counted = Counted { held: rig.vault.clone(), ..Counted::default() };
         let again = Memory::with(&rig.dir, Box::new(counted.clone()), None);
-        let status = again.disconnect();
+        again.disconnect();
+        removal_of(&again);
+        let status = again.status();
         assert!(status["problem"].is_null(), "{status}");
         assert_eq!(*lock(&counted.outside), Vec::<String>::new());
         assert_eq!(*lock(&counted.taken), both(&ours, &theirs));
@@ -8436,7 +8527,9 @@ pub(crate) mod tests {
         let counted = Counted::default();
         counted.held.set("meta", "{}").unwrap();
         let earlier = Memory::with(&dir, Box::new(counted.clone()), None);
-        let status = earlier.disconnect();
+        earlier.disconnect();
+        removal_of(&earlier);
+        let status = earlier.status();
         assert_eq!(*lock(&counted.outside), Vec::<String>::new());
         assert_eq!(*lock(&counted.taken), both(&ours, &theirs));
         // Nothing to revoke with: the plain set's description holds no address, and no refresh token
@@ -8496,6 +8589,7 @@ pub(crate) mod tests {
         again.link.set(|s| s.access_expires = 1);
         let told = again.handle(&Ok("s1".into()), &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "clock", "arguments": {}}})).unwrap();
         assert_eq!(told["result"]["content"][0]["text"], Fail::SignedOut.text());
+        removal_of(&again);
         assert_eq!(*lock(&counted.taken), [both_sets()]);
         assert!(lock(&counted.outside).iter().all(|call| call.starts_with("get ")), "{:?}", lock(&counted.outside));
         assert!(rig.vault.0.lock().unwrap().is_empty());
