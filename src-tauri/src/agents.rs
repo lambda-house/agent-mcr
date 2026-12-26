@@ -1348,6 +1348,12 @@ fn claude_faint_text(plain: &str, styled: &str) -> Option<String> {
     cells.all(|c| c == crate::harness::FAINT_CELL).then(|| claude_frame(plain).map(|(body, _)| body.join("\n").trim().to_string()))?
 }
 
+/// The row of the prompt mark on a whole screen, and the words in the box, as drawn in any style
+pub(crate) fn claude_box_words(plain: &str) -> Option<(usize, String)> {
+    let at = claude_frame_at(plain)?.1;
+    claude_frame(plain).map(|(body, _)| (at, body.join("\n").trim().to_string()))
+}
+
 /// Whether the box holds only what `claude_faint_text` proves, and takes a
 /// new message of this conversation: not a choice of a menu, not a
 /// subagent's view, nor a message about to come back into the box.
