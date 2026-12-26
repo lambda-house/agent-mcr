@@ -7,9 +7,9 @@ import { JournalProvider, type JournalHost, type SessionRowProps } from './host'
 import type { JournalUpdate } from './sessions';
 import { JournalView, REFRESH_INTERVAL, refreshJournal } from './JournalView';
 import { MemoryBrowser } from './MemoryBrowser';
-import { journalSettingsTabs } from './JournalSettings';
+import { journalSettingsTabs, type JournalSettingsOptions } from './JournalSettings';
 import { createJournalStore, detailPanes, MAIN_DETAIL } from './store';
-import { journalPlugin } from './plugin';
+import { journalPlugin, type JournalPluginOptions } from './plugin';
 import { PluginRegistry, Workbench } from '@lambda-house/workbench';
 import type { Session } from './sessions';
 
@@ -380,6 +380,33 @@ describe('settings', () => {
     expect(host.disable).toHaveBeenCalled();
     expect(store.getState().enabled).toBe(false);
   });
+
+  const memoriesTab = async (options?: JournalSettingsOptions) => {
+    const host = fakeHost();
+    const store = createJournalStore({ storage: null, name: 'journal' });
+    const tab = journalSettingsTabs({ store, host }, options).find((t) => t.id === 'memories');
+    await act(async () => root.render(<>{tab?.render()}</>));
+    await flush();
+    return { tab, host };
+  };
+
+  it('shows the user memories below what the app adds, by default', async () => {
+    await memoriesTab({ memories: <p>Memory connection</p> });
+    expect(container.textContent).toMatch(/Memory connection.*User memories.*Enable memory access/);
+    await memoriesTab();
+    expect(container.textContent).toContain('User memories');
+  });
+
+  it('shows only what the app adds when it leaves the user memories out', async () => {
+    const { host } = await memoriesTab({ memories: <p>Memory connection</p>, userMemories: false });
+    expect(container.textContent).toBe('Memory connection');
+    expect(host.memoryAccess).not.toHaveBeenCalled();
+  });
+
+  it('offers no Memories tab when it would be empty', async () => {
+    expect((await memoriesTab({ userMemories: false })).tab).toBeUndefined();
+    expect((await memoriesTab({ memories: false, userMemories: false })).tab).toBeUndefined();
+  });
 });
 
 describe('journalPlugin', () => {
@@ -400,6 +427,16 @@ describe('journalPlugin', () => {
     expect(registry.items('workbench:settings-tab').map((tab) => tab.label)).toEqual(['Session access', 'Memories']);
     expect(registry.items('workbench:surface').map((s) => s.id)).toEqual(['documents', 'journal']);
     expect((await mount(fakeHost(), 'documents', false)).items('workbench:surface').map((s) => s.id)).toEqual(['documents']);
+  });
+
+  it('passes on that the user memories are left out', () => {
+    const labels = (options: JournalPluginOptions) => {
+      const registry = new PluginRegistry();
+      registry.register(journalPlugin({ store: createJournalStore({ storage: null, name: 'journal' }), host: fakeHost() }, options));
+      return registry.items('workbench:settings-tab').map((tab) => tab.label);
+    };
+    expect(labels({ userMemories: false })).toEqual(['Session access']);
+    expect(labels({ userMemories: false, memories: <p>Memory connection</p> })).toEqual(['Session access', 'Memories']);
   });
 
   it('asks for the index only once its surface is shown', async () => {

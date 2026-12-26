@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import { act } from 'react';
+import { exportActiveDocument } from './export';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PluginRegistry, Workbench } from '@lambda-house/workbench';
@@ -192,6 +193,31 @@ describe('the reader beside the plugin', () => {
 });
 
 describe('the toolbar’s document tools', () => {
+  it('exports allowed images and leaves blocked ones as text without loading either', async () => {
+    const reader = fakeReader();
+    reader.store.getState().openDocument('/notes.md', '# Notes');
+    const group = focusedGroupOf(reader.store.getState());
+    host.innerHTML = `<div class="document-panel" data-group="${group.id}">
+      <article class="markdown-body"><span class="remote-image" data-src="https://blocked.invalid/pixel"
+        title="Click to load">&lt;blocked&gt;</span><img src="https://allowed.invalid/image" alt="visible"></article>
+    </div>`;
+    const before = host.innerHTML;
+    const created = vi.spyOn(document, 'createElement');
+    try {
+      await exportActiveDocument(reader, 'html');
+      expect(created.mock.calls.some(([tag]) => tag === 'img')).toBe(false);
+      expect(host.innerHTML).toBe(before);
+      const [name, html] = vi.mocked(reader.host.saveAs).mock.calls[0];
+      expect(name).toBe('notes.html');
+      expect(html).toContain('&lt;blocked&gt;');
+      expect(html).not.toContain('blocked.invalid');
+      expect(html).not.toContain('Click to load');
+      expect(html).toContain('src="https://allowed.invalid/image"');
+    } finally {
+      created.mockRestore();
+    }
+  });
+
   it('edits the document, exports it only while there is one, and shows and changes the focused group’s zoom', () => {
     const reader = fakeReader();
     act(() => root.render(<ReaderProvider reader={reader}><DocumentTools /><DocumentZoom /></ReaderProvider>));
