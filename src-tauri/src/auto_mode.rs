@@ -10,18 +10,18 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-const CONFIG: &str = "auto-mode.json";
+pub(crate) const CONFIG: &str = "auto-mode.json";
 const ACCEPTED: &str = "hasTrustDialogAccepted";
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct Settings {
-    roots: Vec<String>,
+pub(crate) struct Settings {
+    pub roots: Vec<String>,
     /// MCP servers a Claude session under a root may use without asking
     /// (MCR-25). None by default: a rule goes by the name alone, whoever
     /// configured the server, so each name is the operator's to write
     #[serde(rename = "allowedMcpServers")]
-    allowed_servers: Vec<String>,
+    pub allowed_servers: Vec<String>,
 }
 
 const MAX_SERVERS: usize = 32;
@@ -60,6 +60,63 @@ fn refused_server(name: &str) -> Option<&'static str> {
     }
 }
 
+/// The file as every launch reads it, and as the app reads it before it
+/// writes (`auto_roots`, MCR-703): one parser, so the app never writes what a
+/// launch would refuse
+pub(crate) fn parse(bytes: &[u8]) -> Result<Settings, String> {
+    // serde would take a list as well, its items as the parts in their order
+    if bytes.trim_ascii_start().first() != Some(&b'{') {
+        return Err(told(INVALID, &"not an object"));
+    }
+    let settings: Settings = serde_json::from_slice(bytes).map_err(|e| told(INVALID, &e))?;
+    if let Some(why) = refused_servers(&settings.allowed_servers) {
+        return Err(told(INVALID_SERVER, &why));
+    }
+    Ok(settings)
+}
+
+/// What one entry of `roots` is worth to a launch now
+#[derive(Debug, PartialEq)]
+pub(crate) enum RootState {
+    /// Used, for sessions in this resolved folder and below it
+    Used(PathBuf),
+    Missing,
+    NotAFolder,
+    Ignored(&'static str),
+}
+
+/// An entry as a path: absolute, or below the home folder with `~/`
+pub(crate) fn expand(home: &Path, root: &str) -> Result<PathBuf, String> {
+    let as_path = Path::new(root);
+    match as_path.strip_prefix("~") {
+        Ok(rest) if rest.as_os_str().is_empty() => Ok(home.to_path_buf()),
+        Ok(rest) => Ok(home.join(rest)),
+        Err(_) if as_path.is_absolute() => Ok(as_path.to_path_buf()),
+        Err(_) => Err(told(RELATIVE_ROOT, &"a root that is neither absolute nor ~/")),
+    }
+}
+
+/// `canonical_home` and `canonical_config` are resolved by the caller, once
+/// for all entries
+pub(crate) fn root_state(home: &Path, canonical_home: &Path, canonical_config: &Path, root: &str) -> Result<RootState, String> {
+    let path = match dunce::canonicalize(expand(home, root)?) {
+        Ok(path) if path.is_dir() => path,
+        Ok(_) => return Ok(RootState::NotAFolder),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(RootState::Missing),
+        Err(e) => return Err(told(UNRESOLVED_ROOT, &e)),
+    };
+    Ok(if canonical_home.starts_with(&path) {
+        RootState::Ignored("it is the home folder or an ancestor")
+    } else if canonical_config.starts_with(&path) {
+        RootState::Ignored("it contains the Agent MCR config directory")
+    } else if path.starts_with(canonical_config) {
+        // Sessions there would work on Agent MCR's own state (MCR-703)
+        RootState::Ignored("it is inside the Agent MCR config directory")
+    } else {
+        RootState::Used(path)
+    })
+}
+
 #[derive(Default)]
 pub struct RootMatch {
     pub root: Option<String>,
@@ -93,42 +150,21 @@ pub fn matching_root(
     let Some(bytes) = read_config(&path).map_err(|e| told(CANNOT_READ, &e))? else {
         return Ok(matched);
     };
-    let settings: Settings = serde_json::from_slice(&bytes).map_err(|e| told(INVALID, &e))?;
-    if let Some(why) = refused_servers(&settings.allowed_servers) {
-        return Err(told(INVALID_SERVER, &why));
-    }
+    let settings = parse(&bytes)?;
     if settings.roots.is_empty() {
         return Ok(matched);
     }
     let canonical_home = dunce::canonicalize(home).map_err(|e| format!("Cannot resolve home for auto-mode roots: {e}"))?;
     let canonical_config = dunce::canonicalize(config_dir).map_err(|e| format!("Cannot resolve Agent MCR config directory for auto-mode roots: {e}"))?;
     for root in settings.roots {
-        let as_path = Path::new(&root);
-        let expanded = match as_path.strip_prefix("~") {
-            Ok(rest) if rest.as_os_str().is_empty() => home.to_path_buf(),
-            Ok(rest) => home.join(rest),
-            Err(_) if as_path.is_absolute() => as_path.to_path_buf(),
-            Err(_) => return Err(told(RELATIVE_ROOT, &"a root that is neither absolute nor ~/")),
-        };
-        let path = match dunce::canonicalize(&expanded) {
-            Ok(path) if path.is_dir() => path,
-            Ok(_) => continue,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(told(UNRESOLVED_ROOT, &e)),
-        };
-        let reason = if canonical_home.starts_with(&path) {
-            Some("it is the home folder or an ancestor")
-        } else if canonical_config.starts_with(&path) {
-            Some("it contains the Agent MCR config directory")
-        } else {
-            None
-        };
-        if let Some(reason) = reason {
-            let note = format!("ignored auto-mode root {root:?} because {reason}");
-            eprintln!("harness: {note}");
-            matched.rejected.push(note);
-        } else if matched.root.is_none() && cwd.starts_with(&path) {
-            matched.root = Some(root);
+        match root_state(home, &canonical_home, &canonical_config, &root)? {
+            RootState::Used(path) if matched.root.is_none() && cwd.starts_with(&path) => matched.root = Some(root),
+            RootState::Used(_) | RootState::Missing | RootState::NotAFolder => {}
+            RootState::Ignored(reason) => {
+                let note = format!("ignored auto-mode root {root:?} because {reason}");
+                eprintln!("harness: {note}");
+                matched.rejected.push(note);
+            }
         }
     }
     if matched.root.is_some() {
@@ -143,7 +179,7 @@ pub const INVALID_SERVER: &str = "Invalid allowedMcpServers in auto-mode.json: a
 pub const RELATIVE_ROOT: &str = "Invalid root in auto-mode.json: use an absolute path or ~/";
 pub const UNRESOLVED_ROOT: &str = "Cannot resolve a root in auto-mode.json";
 
-fn told(message: &str, detail: &dyn std::fmt::Display) -> String {
+pub(crate) fn told(message: &str, detail: &dyn std::fmt::Display) -> String {
     eprintln!("harness: {message} ({detail})");
     message.to_string()
 }
@@ -171,11 +207,11 @@ pub fn trust_cwd(config: &Path, cwd: &Path) -> Result<(), String> {
 // answers ERROR_SHARING_VIOLATION. Antivirus scans and Claude Code reading
 // or replacing .claude.json hold such handles. A refusal of that kind is
 // tried again for at most SHARING_PATIENCE; elsewhere a refusal is final.
-const SHARING_PATIENCE: Duration = Duration::from_secs(1);
-const SHARING_STEP: Duration = Duration::from_millis(20);
+pub(crate) const SHARING_PATIENCE: Duration = Duration::from_secs(1);
+pub(crate) const SHARING_STEP: Duration = Duration::from_millis(20);
 const ERROR_SHARING_VIOLATION: i32 = 32;
 
-fn transient(e: &io::Error) -> bool {
+pub(crate) fn transient(e: &io::Error) -> bool {
     cfg!(windows)
         && (e.kind() == io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(ERROR_SHARING_VIOLATION))
 }
@@ -247,7 +283,38 @@ impl Drop for ConfigLock {
     }
 }
 
-fn read_config(config: &Path) -> io::Result<Option<Vec<u8>>> {
+const KNOWN_ACCOUNT: &str = "auto-mode.json";
+
+fn file_digest(config_dir: &Path) -> Result<Option<String>, String> {
+    let bytes = read_config(&config_dir.join(CONFIG)).map_err(|e| told(CANNOT_READ, &e))?;
+    Ok(bytes.map(|b| crate::profiles::digest(&b)))
+}
+
+/// The service, on the app's word after a change in Settings or the
+/// operator's "it is mine": the digest of the file as it is now, in the store
+/// that holds the one of roles.yaml (`roles::mark_known`). A notice only
+pub fn mark_known(config_dir: &Path, vault: &dyn crate::vault::Vault) -> Result<(), String> {
+    match file_digest(config_dir)? {
+        Some(d) => vault.set(KNOWN_ACCOUNT, &d),
+        None => vault.delete(KNOWN_ACCOUNT),
+    }
+    .map_err(|why| format!("Not kept: {}", why.0))
+}
+
+/// Whether the file differs from what Settings last wrote: `{"changed": bool,
+/// "first": bool}`, `first` when nothing was kept yet, or `{"unknown": why}`
+pub fn changed(config_dir: &Path, vault: &dyn crate::vault::Vault) -> serde_json::Value {
+    let now = match file_digest(config_dir) {
+        Ok(now) => now,
+        Err(why) => return serde_json::json!({ "unknown": why }),
+    };
+    match vault.get(KNOWN_ACCOUNT) {
+        Ok(known) => serde_json::json!({ "changed": known != now, "first": known.is_none() }),
+        Err(why) => serde_json::json!({ "unknown": why.0 }),
+    }
+}
+
+pub(crate) fn read_config(config: &Path) -> io::Result<Option<Vec<u8>>> {
     patiently(|| match fs::symlink_metadata(config) {
         Ok(meta) if meta.is_file() => fs::read(config).map(Some),
         Ok(_) => Err(io::Error::other("expected a regular file")),
@@ -324,25 +391,26 @@ mod tests {
     fn roots_are_off_by_default_and_canonicalized_on_both_sides() {
         let home = tempfile::tempdir().unwrap();
         let home = dunce::canonicalize(home.path()).unwrap();
+        fs::create_dir(home.join("config")).unwrap();
         let cwd = home.join("work/wt/new");
         let outside = home.join("workshop");
         fs::create_dir_all(&cwd).unwrap();
         fs::create_dir(&outside).unwrap();
-        let root = |cwd: &Path| matching_root(&home, &home, cwd, "claude", false).unwrap().root;
+        let root = |cwd: &Path| matching_root(&home.join("config"), &home, cwd, "claude", false).unwrap().root;
         assert_eq!(root(&cwd), None);
 
-        let settings = home.join(CONFIG);
+        let settings = home.join("config").join(CONFIG);
         fs::write(&settings, br#"{"roots":[]}"#).unwrap();
         assert_eq!(root(&cwd), None);
         fs::write(&settings, br#"{"roots":["~/missing","~/work"]}"#).unwrap();
         assert_eq!(root(&cwd).as_deref(), Some("~/work"));
         assert_eq!(root(&home.join("work")).as_deref(), Some("~/work"));
         assert_eq!(root(&outside), None);
-        assert_eq!(matching_root(&home, &home, &cwd, "claude", true).unwrap().root, None);
-        assert_eq!(matching_root(&home, &home, &cwd, "codex", false).unwrap().root.as_deref(), Some("~/work"));
-        assert_eq!(matching_root(&home, &home, &cwd, "codex", true).unwrap().root, None);
-        assert_eq!(matching_root(&home, &home, &cwd, "shell", false).unwrap().root, None);
-        assert_eq!(matching_root(&home, &home, &cwd, "antigravity", false).unwrap().root, None);
+        assert_eq!(matching_root(&home.join("config"), &home, &cwd, "claude", true).unwrap().root, None);
+        assert_eq!(matching_root(&home.join("config"), &home, &cwd, "codex", false).unwrap().root.as_deref(), Some("~/work"));
+        assert_eq!(matching_root(&home.join("config"), &home, &cwd, "codex", true).unwrap().root, None);
+        assert_eq!(matching_root(&home.join("config"), &home, &cwd, "shell", false).unwrap().root, None);
+        assert_eq!(matching_root(&home.join("config"), &home, &cwd, "antigravity", false).unwrap().root, None);
 
         #[cfg(unix)]
         {
@@ -363,14 +431,17 @@ mod tests {
         let config_parent = home.join("config");
         let config_dir = config_parent.join("agent-mcr");
         fs::create_dir_all(&work).unwrap();
-        fs::create_dir_all(&config_dir).unwrap();
+        fs::create_dir_all(config_dir.join("units")).unwrap();
         let settings = config_dir.join(CONFIG);
-        fs::write(&settings, serde_json::json!({"roots": ["~", base, "~/config", "~/config/agent-mcr"]}).to_string()).unwrap();
+        fs::write(&settings, serde_json::json!({"roots": ["~", base, "~/config", "~/config/agent-mcr", "~/config/agent-mcr/units"]}).to_string()).unwrap();
         let matching = matching_root(&config_dir, &home, &work, "claude", false).unwrap();
         assert_eq!(matching.root, None);
-        assert_eq!(matching.rejected.len(), 4);
+        assert_eq!(matching.rejected.len(), 5);
         assert!(matching.rejected[..2].iter().all(|reason| reason.contains("the home folder or an ancestor")));
-        assert!(matching.rejected[2..].iter().all(|reason| reason.contains("contains the Agent MCR config directory")));
+        assert!(matching.rejected[2..4].iter().all(|reason| reason.contains("contains the Agent MCR config directory")));
+        // Also for a session that works right there (MCR-703, condition 20)
+        assert!(matching.rejected[4].contains("inside the Agent MCR config directory"));
+        assert_eq!(matching_root(&config_dir, &home, &config_dir.join("units"), "claude", false).unwrap().root, None);
 
         fs::write(&settings, br#"{"roots":["~/work","~/config"]}"#).unwrap();
         let matching = matching_root(&config_dir, &home, &work, "claude", false).unwrap();
@@ -392,11 +463,12 @@ mod tests {
         use crate::agents::{windows_args, Launch};
         let fixture = tempfile::tempdir().unwrap();
         let home = dunce::canonicalize(fixture.path()).unwrap();
+        fs::create_dir(home.join("config")).unwrap();
         let worktree = home.join("work/wt/new");
         let outside = home.join("workshop");
         fs::create_dir_all(&worktree).unwrap();
         fs::create_dir(&outside).unwrap();
-        fs::write(home.join(CONFIG), br#"{"roots":["~/work"],"allowedMcpServers":["atlassian","Home-2_b"]}"#).unwrap();
+        fs::write(home.join("config").join(CONFIG), br#"{"roots":["~/work"],"allowedMcpServers":["atlassian","Home-2_b"]}"#).unwrap();
 
         // The seed has no SRE role (MCR-25); this person saved theirs
         crate::roles::save(&home, crate::roles::SAVED_BEFORE).unwrap();
@@ -423,7 +495,7 @@ mod tests {
             (Some(&custom_plan), &worktree, "plan", false),
             (Some(&custom_edit), &worktree, "auto", false),
         ] {
-            let matched = matching_root(&home, &home, cwd, "claude", false).unwrap();
+            let matched = matching_root(&home.join("config"), &home, cwd, "claude", false).unwrap();
             assert_eq!(matched.root.is_some(), cwd == &worktree);
             let launch = Launch { profile: "claude", agent: profile, auto_root: matched.root.as_deref(), allowed_servers: &matched.allowed_servers, settings: "claude-hooks.json", memory: true, ..Default::default() };
             let args = windows_args(&launch).unwrap();
@@ -464,6 +536,7 @@ mod tests {
         use crate::agents::{command_line, windows_args, Launch};
         let fixture = tempfile::tempdir().unwrap();
         let home = dunce::canonicalize(fixture.path()).unwrap();
+        fs::create_dir(home.join("config")).unwrap();
         let work = home.join("work");
         fs::create_dir(&work).unwrap();
         let loaded = crate::profiles::load(&home);
@@ -472,8 +545,8 @@ mod tests {
             .collect();
         assert!(agents.len() > 3);
         for settings in [r#"{"roots":["~/work"]}"#, r#"{"roots":["~/work"],"allowedMcpServers":[]}"#] {
-            fs::write(home.join(CONFIG), settings).unwrap();
-            let matched = matching_root(&home, &home, &work, "claude", false).unwrap();
+            fs::write(home.join("config").join(CONFIG), settings).unwrap();
+            let matched = matching_root(&home.join("config"), &home, &work, "claude", false).unwrap();
             assert!(matched.root.is_some() && matched.allowed_servers.is_empty());
             for agent in &agents {
                 let launch = Launch { profile: "claude", agent: *agent, auto_root: matched.root.as_deref(), allowed_servers: &matched.allowed_servers, settings: "/cfg/claude-hooks.json", memory: true, ..Default::default() };
@@ -493,16 +566,17 @@ mod tests {
         use crate::agents::{command_line, windows_args, Launch};
         let fixture = tempfile::tempdir().unwrap();
         let home = dunce::canonicalize(fixture.path()).unwrap();
+        fs::create_dir(home.join("config")).unwrap();
         let (work, outside) = (home.join("work"), home.join("workshop"));
         fs::create_dir(&work).unwrap();
         fs::create_dir(&outside).unwrap();
-        fs::write(home.join(CONFIG), br#"{"roots":["~/work"],"allowedMcpServers":["atlassian"]}"#).unwrap();
-        let allowed = |cwd: &Path, supervisor| matching_root(&home, &home, cwd, "claude", supervisor).unwrap().allowed_servers;
+        fs::write(home.join("config").join(CONFIG), br#"{"roots":["~/work"],"allowedMcpServers":["atlassian"]}"#).unwrap();
+        let allowed = |cwd: &Path, supervisor| matching_root(&home.join("config"), &home, cwd, "claude", supervisor).unwrap().allowed_servers;
         assert_eq!(allowed(&work, false), ["atlassian"]);
         assert!(allowed(&outside, false).is_empty() && allowed(&work, true).is_empty());
         // Nor with a root that is refused, or none
         for settings in [r#"{"roots":["~"],"allowedMcpServers":["atlassian"]}"#, r#"{"allowedMcpServers":["atlassian"]}"#] {
-            fs::write(home.join(CONFIG), settings).unwrap();
+            fs::write(home.join("config").join(CONFIG), settings).unwrap();
             assert!(allowed(&work, false).is_empty(), "{settings}");
         }
         let servers = ["atlassian".to_string()];
@@ -527,11 +601,12 @@ mod tests {
     fn a_bad_server_name_refuses_the_file() {
         let fixture = tempfile::tempdir().unwrap();
         let home = dunce::canonicalize(fixture.path()).unwrap();
+        fs::create_dir(home.join("config")).unwrap();
         let work = home.join("work");
         fs::create_dir(&work).unwrap();
         let read = |roots: serde_json::Value, servers: serde_json::Value, agent: &str| {
-            fs::write(home.join(CONFIG), serde_json::json!({"roots": roots, "allowedMcpServers": servers}).to_string()).unwrap();
-            matching_root(&home, &home, &work, agent, false)
+            fs::write(home.join("config").join(CONFIG), serde_json::json!({"roots": roots, "allowedMcpServers": servers}).to_string()).unwrap();
+            matching_root(&home.join("config"), &home, &work, agent, false)
         };
         let refused = |servers: serde_json::Value| {
             for (roots, agent) in [(serde_json::json!(["~/work"]), "claude"), (serde_json::json!(["~/work"]), "codex"), (serde_json::json!([]), "claude")] {
@@ -687,5 +762,34 @@ mod tests {
             assert_eq!(fs::read_to_string(&config).unwrap(), damaged);
             assert_eq!(fs::read_dir(home.path()).unwrap().count(), 1);
         }
+    }
+
+    /// MCR-703, condition 18: a notice and nothing more
+    #[test]
+    fn a_change_made_outside_settings_is_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(CONFIG);
+        let vault = crate::vault::Held::default();
+        let is = |changed: bool, first: bool| serde_json::json!({"changed": changed, "first": first});
+        assert_eq!(changed(dir.path(), &vault), is(false, true));
+        // Written by hand before Settings ever wrote it: told once, as such
+        fs::write(&file, br#"{"roots":["~/work"]}"#).unwrap();
+        assert_eq!(changed(dir.path(), &vault), is(true, true));
+        mark_known(dir.path(), &vault).unwrap();
+        assert_eq!(changed(dir.path(), &vault), is(false, false));
+        fs::write(&file, br#"{"roots":["~/work","~/more"]}"#).unwrap();
+        assert_eq!(changed(dir.path(), &vault), is(true, false));
+        fs::remove_file(&file).unwrap();
+        assert_eq!(changed(dir.path(), &vault), is(true, false));
+        mark_known(dir.path(), &vault).unwrap();
+        assert_eq!(changed(dir.path(), &vault), is(false, true));
+        // What cannot be read, or a store that does not answer, is never "unchanged"
+        vault.refuse(Some(crate::vault::KEYCHAIN_REFUSED));
+        assert_eq!(changed(dir.path(), &vault), serde_json::json!({"unknown": crate::vault::KEYCHAIN_REFUSED.0}));
+        assert!(mark_known(dir.path(), &vault).is_err());
+        vault.refuse(None);
+        fs::create_dir(&file).unwrap();
+        assert_eq!(changed(dir.path(), &vault), serde_json::json!({"unknown": CANNOT_READ}));
+        assert!(mark_known(dir.path(), &vault).is_err());
     }
 }

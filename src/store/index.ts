@@ -36,6 +36,9 @@ export type { Heading } from '@lambda-house/reader';
 // Store Interface
 // ============================================================
 
+/** What Settings opens at: the supervisor role in Roles, or the auto-mode roots */
+export type SettingsTarget = 'supervisor' | 'auto-mode';
+
 export interface AppState {
   
   // UI State
@@ -56,7 +59,7 @@ export interface AppState {
 
   // Modal state
   settingsOpen: boolean;
-  settingsTarget?: 'supervisor';
+  settingsTarget?: SettingsTarget;
   /** The command palette is showing. Not persisted. */
   paletteOpen: boolean;
   /** The All session stats popover of the top bar is showing (MCR-495). Not persisted. */
@@ -77,7 +80,7 @@ export interface AppState {
   /** Step a panel's zoom in (1) or out (-1), or reset it to 100% (0). */
   zoomPanel: (panel: ZoomPanel, direction: 1 | -1 | 0) => void;
   setStatusBarPinned: (pinned: boolean) => void;
-  setSettingsOpen: (open: boolean, target?: 'supervisor') => void;
+  setSettingsOpen: (open: boolean, target?: SettingsTarget) => void;
   setPaletteOpen: (open: boolean) => void;
   setAllStatsOpen: (open: boolean) => void;
   setLiveList: (change: (prefs: LiveListPrefs) => LiveListPrefs) => void;

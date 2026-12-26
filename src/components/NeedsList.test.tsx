@@ -24,7 +24,7 @@ const gone = session('g1', 'Old lead', { kind: 'assessment', report: 'needs_huma
 const built = session('d1', 'Packer', { kind: 'notification', report: 'done', text: 'Done: the build', since: 6 } as Mark);
 
 type Props = Parameters<typeof NeedsList>[0];
-const calls = { open: [] as string[], placed: [] as [string, boolean][], seen: [] as { id: string; since: number }[][], closed: 0 };
+const calls = { open: [] as string[], placed: [] as [string, boolean][], seen: [] as { id: string; since: number }[][], closed: 0, roots: 0, offersSeen: 0 };
 let root: Root; let host: HTMLDivElement;
 const flush = async () => { await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); }); };
 const box = () => document.querySelector<HTMLElement>('.nl-list')!;
@@ -40,17 +40,17 @@ const key = async (el: Element, k: string, over: KeyboardEventInit = {}) => { aw
 // Button and list from one `needsList`, as Live draws them
 function View({ read, hosted, open = true, ...rest }: { read: Props['read']; hosted: Hosted[]; open?: boolean } & Partial<Props>) {
   const anchor = useRef<HTMLButtonElement>(null);
-  const list = needsList(read.cockpit, hosted);
+  const list = needsList(read.cockpit, hosted, true);
   return <>
     <NeedsButton list={list} read={read} open={open} anchor={anchor} onToggle={() => {}}/>
-    {open && <NeedsList list={list} read={read} hosted={hosted} label={label} anchor={anchor} focus={null} onOpen={id => calls.open.push(id)} onPlaced={(id, shown) => calls.placed.push([id, shown])} onSeen={async marks => { calls.seen.push(marks); }} onClose={() => { calls.closed++; }} {...rest}/>}
+    {open && <NeedsList list={list} read={read} hosted={hosted} label={label} anchor={anchor} focus={null} onOpen={id => calls.open.push(id)} onPlaced={(id, shown) => calls.placed.push([id, shown])} onSeen={async marks => { calls.seen.push(marks); }} onRoots={() => { calls.roots++; }} onOfferSeen={async () => { calls.offersSeen++; }} onClose={() => { calls.closed++; }} {...rest}/>}
   </>;
 }
 const show = async (c: Cockpit | null, hosted: Hosted[], rest: Partial<Parameters<typeof View>[0]> = {}) => { await act(async () => root.render(<View read={{ cockpit: c, error: '' }} hosted={hosted} {...rest}/>)); await flush(); };
 
 beforeEach(() => {
   vi.resetAllMocks();
-  calls.open = []; calls.placed = []; calls.seen = []; calls.closed = 0;
+  calls.open = []; calls.placed = []; calls.seen = []; calls.closed = 0; calls.roots = 0; calls.offersSeen = 0;
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   host = document.createElement('div'); document.body.appendChild(host); root = createRoot(host);
 });
@@ -736,5 +736,37 @@ describe('the one read', () => {
     await act(async () => { fail(new Error('Harness service unavailable')); await vi.advanceTimersByTimeAsync(0); });
     expect(reads()).toBe(1);
     await pass(EXTRA_READ_GAP_MS); expect(reads()).toBe(2);
+  });
+});
+
+describe('the offer of an auto-mode root (MCR-703)', () => {
+  const offered = (id: string): Cockpit => ({ ...cockpit(), rootOffer: { session: id, at: 5 } });
+  const row = () => box().querySelector<HTMLElement>('[data-offer="auto-mode-root"]');
+  beforeEach(() => { vi.useFakeTimers({ toFake: ['Date'] }); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  it('is one row in fixed words, and leads to the setting, never to the write', async () => {
+    await show(offered('b1'), [builder]);
+    expect(opener().textContent).toContain('1');
+    expect(row()!.textContent).toContain('sessions there ask you for each command');
+    expect(row()!.textContent).not.toContain('/work');
+    expect([...row()!.querySelectorAll('button')].map(b => b.textContent)).toEqual(['Open Settings → Auto mode', 'Open the session', 'Don’t offer again']);
+    await settled(text('Open Settings → Auto mode'));
+    expect(calls.roots).toBe(1);
+    expect(calls.offersSeen).toBe(0);
+  });
+
+  it('goes for good on the click that says so', async () => {
+    await show(offered('b1'), [builder]);
+    await settled(text('Don’t offer again'));
+    expect(calls.offersSeen).toBe(1);
+    expect(calls.roots).toBe(0);
+  });
+
+  it('names no session that is not in the list any more, and shows no row without an offer', async () => {
+    await show(offered('nowhere'), [builder]);
+    expect(text('Open the session')).toBeUndefined();
+    await show(cockpit(), [builder]);
+    expect(row()).toBeNull();
   });
 });

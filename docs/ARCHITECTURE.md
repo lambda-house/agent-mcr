@@ -25,6 +25,7 @@ How to use it: read the index, then only the file for the code you touch. A chan
 - [units.md](architecture/units.md): Feature Delivery runs (`harness/unit_runtime.rs`): consent and history, the `unit` tool, delivery by the lead, recorded verdicts (MCR-666)
 - [typing-holds.md](architecture/typing-holds.md): When nothing is typed into a session: the operator's unsent line (`held`, drafts); which key answers a question (MCR-375); the proof of Codex's empty box (MCR-355)
 - [auto-mode.md](architecture/auto-mode.md): Auto-mode roots (MCR-152, MCR-162): `auto-mode.json`, Codex approval review under a root; Codex sockets (`codex_sockets.rs`)
+- [auto-roots.md](architecture/auto-roots.md): Settings → Auto mode (`auto_roots.rs`, MCR-703): the list, the native question and the one write of `auto-mode.json`
 - [plan-first.md](architecture/plan-first.md): Plan first (MCR-318): who starts in plan mode, the plan in Reports
 - [agent-contract.md](architecture/agent-contract.md): The agent contract (`envelope.rs`, MCR-404): what each agent declares, the permission ladder, what a launch checks, deadlines of connects
 - [inference.md](architecture/inference.md): Inference endpoints (`inference.rs`, MCR-408): `inference.json`, isolated launches, the config home

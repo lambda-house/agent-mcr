@@ -965,6 +965,17 @@ textarea.roles-input { resize: vertical; line-height: 1.4; }
 .roles-yaml textarea { box-sizing: border-box; width: 100%; min-height: 420px; resize: vertical; padding: 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface-1); color: var(--text); font-family: var(--font-mono); font-size: 12px; line-height: 1.5; tab-size: 2; white-space: pre; }
 .roles-yaml textarea:focus { border-color: var(--accent); outline: none; }
 .roles-outside { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; padding: 6px 8px; font-size: 12px; background: var(--warn-bg); color: var(--text); border-left: 3px solid var(--warn); border-radius: 4px; }
+/* Settings → Auto mode (MCR-703) */
+.auto-roots { list-style: none; margin: 0 0 var(--sp-2); padding: 0; border: 1px solid var(--line); border-radius: 6px; }
+.auto-roots li { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); padding: var(--sp-2); }
+.auto-roots li + li { border-top: 1px solid var(--line); }
+.auto-roots span { min-width: 0; }
+.auto-roots code { overflow-wrap: anywhere; font-size: var(--fs-12); }
+.auto-roots small { display: block; color: var(--text-muted); }
+.auto-roots-add small { color: var(--text-muted); }
+.auto-roots-after { margin-top: var(--sp-2); }
+.auto-roots-after p { margin: 0; }
+.auto-roots-after ul { margin: 0; padding-left: var(--sp-4); }
 
 /* The Live list's update and runner bars (MCR-401) */
 .hs-update-bars { display: flex; flex-direction: column; gap: 6px; margin: 6px 8px; }
