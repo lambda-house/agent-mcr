@@ -79,6 +79,8 @@ const PROTOCOL_VERSION: &str = "2025-06-18";
 /// How long the browser sign-in may take before the listener closes.
 const SIGN_IN_LIMIT: Duration = Duration::from_secs(300);
 const TOOLS_FRESH: Duration = Duration::from_secs(60);
+/// How often a long call that waits for its token looks whether macOS asks (`RemoteMcp::lookup`)
+const ASKING_EVERY: Duration = Duration::from_millis(50);
 const QUICK: Duration = Duration::from_secs(15);
 /// What the app waits for is answered inside the control client's ten
 /// seconds: starting a sign-in (discovery and registration).
@@ -1236,7 +1238,8 @@ impl Link {
     }
 
     /// The next thread to come to the point `at` (`gate`) panics there; at
-    /// "thread" the writer's thread does not start (`write_rounds`)
+    /// "thread" the writer's thread does not start (`write_rounds`), at "lookup"
+    /// a call's token lookup (`RemoteMcp::lookup`)
     #[cfg(test)]
     fn trip(&self, at: &'static str) {
         *lock(&self.trips) = Some(at);
@@ -1279,11 +1282,11 @@ impl Link {
         self.on_disk(change);
     }
 
-    /// A renewal on a worker ended, having taken its turn or not
+    /// A token lookup on a worker ended, its renewal having started or not
     #[cfg(test)]
-    fn renewal_ended(&self, took: bool) {
+    fn renewal_ended(&self, started: bool) {
         if let Some(ended) = lock(&self.ended).as_ref() {
-            let _ = ended.send(took);
+            let _ = ended.send(started);
         }
     }
 
@@ -1572,34 +1575,44 @@ impl Link {
         Fail::SignedOut
     }
 
+    /// `bearer_for` a call that waits however long it takes
+    #[cfg(test)]
+    fn bearer(&self, spent: Option<&str>) -> Result<(String, String), Fail> {
+        self.bearer_for(spent, None, &Caller::new(None))
+    }
+
     /// The token for a call, and the memory service's address it goes to
     /// (`resource`), told in one step so a token never goes to another
     /// sign-in's address. `spent` is a token the memory service just
     /// refused: it is replaced unless somebody already did that.
-    fn bearer(&self, spent: Option<&str>) -> Result<(String, String), Fail> {
-        let _one = lock(&self.refreshing);
-        self.bearer_in_turn(spent, None)
+    ///
+    /// `call`: a renewal waits for its turn only while that call waits, and
+    /// never starts after it gave up; one that started runs to its end.
+    ///
+    /// `of`: the sign-in the token must be of, a renewed one included, for the
+    /// Work pane's reads (MCR-426). `None` for agents' calls, which take the
+    /// sign-in there is: when it changed before a renewal was sent, the lookup
+    /// starts over under the new one, once (MCR-434). The number moves before
+    /// the tokens and the state do, all under `keeping`: that is waited for, or
+    /// the old grant would be found under the new number
+    fn bearer_for(&self, spent: Option<&str>, of: Option<u64>, call: &Caller) -> Result<(String, String), Fail> {
+        let _one = lock_while(&self.refreshing, || call.waits()).filter(|_| call.waits()).ok_or_else(|| self.late(RAN_OUT))?;
+        let epoch = self.epoch();
+        match self.bearer_in_turn(spent, of, call) {
+            Err(Fail::NotConnected) if of.is_none() && !call.started() && self.epoch() != epoch => {
+                drop(lock_while(&self.keeping.0, || call.waits()));
+                if !call.waits() {
+                    return Err(self.late(RAN_OUT));
+                }
+                self.bearer_in_turn(spent, None, call)
+            }
+            found => found,
+        }
     }
 
-    /// `bearer` for the Work pane's reads only (MCR-426); agents' calls never
-    /// come here. The token is the sign-in numbered `of`'s, a renewed one
-    /// included (`refresh`), or there is none. `until`: the call gives up
-    /// then, so its renewal waits for its turn until then only, and one that
-    /// only got its turn after that never starts: no worker outlives its call
-    /// in the queue. One that started runs to its end (`RemoteMcp::token`)
-    fn bearer_under(&self, spent: Option<&str>, until: Option<Instant>, of: u64) -> Result<(String, String), Fail> {
-        let _one = match until {
-            None => lock(&self.refreshing),
-            Some(until) => lock_until(&self.refreshing, until).filter(|_| Instant::now() < until).ok_or_else(|| self.late("the call this renewal was for ran out before its turn"))?,
-        };
-        self.bearer_in_turn(spent, Some(of))
-    }
-
-    /// `bearer` once the renewal's turn is in hand. `of`: the Work pane's
-    /// sign-in (`bearer_under`); `None` for agents' calls, which take the
-    /// sign-in there is. Either way what is collected is one sign-in's, or
-    /// nothing is sent
-    fn bearer_in_turn(&self, spent: Option<&str>, of: Option<u64>) -> Result<(String, String), Fail> {
+    /// `bearer_for` once the renewal's turn is in hand. What is collected is
+    /// one sign-in's, or nothing is sent
+    fn bearer_in_turn(&self, spent: Option<&str>, of: Option<u64>, call: &Caller) -> Result<(String, String), Fail> {
         let epoch = self.epoch();
         if of.is_some_and(|of| of != epoch) {
             return Err(Fail::NotConnected);
@@ -1628,7 +1641,7 @@ impl Link {
         }
         // Without a description that holds, there is nowhere a token may be sent
         let Some(meta) = self.meta()? else { return Err(self.signed_out(epoch)) };
-        Ok((self.refresh(&meta, &to, epoch)?, to))
+        Ok((self.refresh(&meta, &to, epoch, call)?, to))
     }
 
     /// The problem while the sign-in works but the vault did not save a
@@ -1681,8 +1694,9 @@ impl Link {
     /// Renew the access token for `resource`, the sign-in's memory service.
     /// Nothing is sent unless the sign-in is still `epoch` once the refresh
     /// token and the client are in hand, so they and `meta`'s issuer are one
-    /// sign-in's, for an agent's call as for the Work pane's (MCR-435)
-    fn refresh(&self, meta: &Meta, resource: &str, epoch: u64) -> Result<String, Fail> {
+    /// sign-in's, for an agent's call as for the Work pane's (MCR-435), nor
+    /// once `call` gave up
+    fn refresh(&self, meta: &Meta, resource: &str, epoch: u64, call: &Caller) -> Result<String, Fail> {
         let refresh = match self.unkept(epoch) {
             Some(unkept) => Some(unkept),
             None => self.vault.get(&self.account("refresh")).map_err(Fail::Vault)?,
@@ -1697,6 +1711,9 @@ impl Link {
         // Not begun while too many requests run on; once sent it is waited for to its
         // end, on this thread and under `refreshing`: the refresh token is spent (`ask`)
         self.room().map_err(|fail| Http::Ours(fail).fail("the authorization server"))?;
+        if !call.start() {
+            return Err(self.late(RAN_OUT));
+        }
         let form = [("grant_type", "refresh_token"), ("refresh_token", refresh.as_str()), ("client_id", client.as_str()), ("resource", resource)];
         let sent = self.agent.post(&meta.token_endpoint).timeout(QUICK).set("Accept", "application/json").send_form(&form);
         let answer = match sent {
@@ -1805,6 +1822,58 @@ impl Link {
     }
 }
 
+/// What a call that gave up on its token is told, and what its lookup ends
+/// with: at the deadline either may be first
+const RAN_OUT: &str = "renewing the sign-in takes longer than this call may wait";
+
+/// A call that waits for its token while a worker looks it up
+/// (`RemoteMcp::lookup`). Whether the renewal started or the call gave up is
+/// settled once, by whichever comes first (MCR-434). The lock is taken alone,
+/// for that moment only
+struct Caller {
+    /// When a short call gives up. `None`: only the call knows, as the time
+    /// macOS asks is not its own
+    until: Option<Instant>,
+    settled: Mutex<Option<Settled>>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Settled {
+    Started,
+    GaveUp,
+}
+
+impl Caller {
+    fn new(until: Option<Instant>) -> Self {
+        Self { until, settled: Mutex::new(None) }
+    }
+
+    /// Whether the call still waits, and no renewal was sent for it
+    fn waits(&self) -> bool {
+        self.settle(None).is_none() && self.until.is_none_or(|until| Instant::now() < until)
+    }
+
+    /// Whether the renewal may be sent: from here on it runs to its end
+    fn start(&self) -> bool {
+        self.waits() && self.settle(Some(Settled::Started)) == Some(Settled::Started)
+    }
+
+    fn started(&self) -> bool {
+        self.settle(None) == Some(Settled::Started)
+    }
+
+    fn give_up(&self) {
+        self.settle(Some(Settled::GaveUp));
+    }
+
+    /// Settle it as `now`, unless it is settled; how it is settled then
+    fn settle(&self, now: Option<Settled>) -> Option<Settled> {
+        let mut settled = lock(&self.settled);
+        *settled = settled.or(now);
+        *settled
+    }
+}
+
 /// What became of the refresh token in a renewal's answer
 enum Rotation {
     /// The answer carries none: the one sent stays valid
@@ -1860,7 +1929,7 @@ pub struct RemoteMcp {
     quick: Duration,
     /// The time an agent's tool call has (`CALL`)
     call: Duration,
-    /// A call with more time than this waits for a renewal itself (`token`)
+    /// A call with more time than this does not count the time macOS asks (`lookup`)
     waits_itself: Duration,
 }
 
@@ -1871,7 +1940,7 @@ impl RemoteMcp {
 
     /// One POST. The answer is the JSON-RPC message with the request's id,
     /// read from a JSON body or from an event stream; `None` for a notification.
-    /// `to` is the sign-in's memory service, told with `token` (`Link::bearer`).
+    /// `to` is the sign-in's memory service, told with `token` (`Link::bearer_for`).
     /// Answered by `until`, or given up on (`Link::ask`).
     fn post(&self, to: &str, token: &str, session: Option<&Session>, message: &Value, until: Instant) -> Result<(Option<Value>, Option<String>), Http> {
         let (to, token, session, message) = (to.to_string(), token.to_string(), session.cloned(), message.clone());
@@ -1920,35 +1989,58 @@ impl RemoteMcp {
         answer.map(|a| (Some(a), session_id)).ok_or_else(|| Http::Transport("the answer is not the one asked for".into()))
     }
 
-    /// The token for a call that must be answered by `until`. A renewal is
-    /// never cut short to make that time: a refresh token that was sent is
-    /// spent, so its answer has to be taken. When the time is short the
-    /// renewal runs on beside the call, which gives up alone.
+    /// The token for a call that must be answered by `until`, looked up on a
+    /// worker (`Link::bearer_for`; `of`: the Work pane's sign-in). A renewal
+    /// that was sent is never cut short: its refresh token is spent, so its
+    /// answer has to be taken. It runs on beside a call that gives up alone.
     ///
-    /// A call that waits itself has no limit on that wait, macOS's Keychain
-    /// question included (MCR-257): the wait moves `until` on by as long, so
-    /// the requests that follow get the time they had, not what is left of it.
-    fn token(&self, spent: Option<&str>, until: &mut Instant) -> Result<(String, String), Fail> {
-        // A call with time for a renewal waits for it itself
-        if left(*until) > self.waits_itself {
-            let began = Instant::now();
-            let token = self.link.bearer(spent);
-            *until += began.elapsed();
-            return token;
+    /// A short call gives up at `until`. A long one waits as long as it had
+    /// left, and the time macOS's Keychain question is open does not count
+    /// (MCR-257). Its wait moves `until` on by as long, so the requests that
+    /// follow get the time they had, not what is left of it.
+    fn lookup(&self, of: Option<u64>, spent: Option<&str>, until: &mut Instant) -> Result<(String, String), Fail> {
+        let (began, mut wait) = (Instant::now(), left(*until));
+        let long = wait > self.waits_itself;
+        let call = Arc::new(Caller::new((!long).then_some(*until)));
+        let (done, found) = mpsc::channel();
+        let started = !self.link.tripped("lookup") && {
+            let (link, spent, call) = (self.link.clone(), spent.map(str::to_string), call.clone());
+            let worker = move || {
+                let _ = done.send(link.bearer_for(spent.as_deref(), of, &call));
+                #[cfg(test)]
+                link.renewal_ended(call.started());
+            };
+            std::thread::Builder::new().name("memory-sign-in".into()).spawn(worker).is_ok()
+        };
+        if !started {
+            return Err(Fail::Unreachable("the lookup of its sign-in could not be started".into()));
         }
-        let until = *until;
-        let (done, result) = std::sync::mpsc::channel();
-        let (link, spent) = (self.link.clone(), spent.map(str::to_string));
-        std::thread::spawn(move || {
-            let _ = done.send(link.bearer(spent.as_deref()));
-            #[cfg(test)]
-            link.renewal_ended(true);
-        });
-        result.recv_timeout(left(until)).unwrap_or_else(|_| Err(self.link.late("renewing the sign-in takes longer than this call may wait")))
+        let token = loop {
+            let since = Instant::now();
+            match found.recv_timeout(if long { wait.min(ASKING_EVERY) } else { wait }) {
+                Ok(token) => break token,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break Err(Fail::Unreachable("the lookup of its sign-in ended without an answer".into())),
+                Err(mpsc::RecvTimeoutError::Timeout) if long && self.link.asking() => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => wait = wait.saturating_sub(since.elapsed()),
+            }
+            if wait.is_zero() {
+                call.give_up();
+                break Err(self.link.late(RAN_OUT));
+            }
+        };
+        if long {
+            *until += began.elapsed();
+        }
+        token
+    }
+
+    /// `lookup` for an agent's call, or the app's look
+    fn token(&self, spent: Option<&str>, until: &mut Instant) -> Result<(String, String), Fail> {
+        self.lookup(None, spent, until)
     }
 
     /// POST with the sign-in, answered by `until`, which a renewal the call
-    /// waits for itself moves on (`token`): a refused token is renewed once.
+    /// waits for moves on (`lookup`): a refused token is renewed once.
     fn signed(&self, session: Option<&Session>, message: &Value, until: &mut Instant) -> Result<(Option<Value>, Option<String>), Fail> {
         let (token, to) = self.token(None, until)?;
         match self.post(&to, &token, session, message, *until) {
@@ -2095,22 +2187,9 @@ impl RemoteMcp {
         }
     }
 
-    /// `token` under the sign-in numbered `of` (`Link::bearer_under`): a
-    /// renewal on a worker waits for its turn until the call's deadline only
+    /// `token` under the sign-in numbered `of`
     fn token_under(&self, spent: Option<&str>, until: &mut Instant, of: u64) -> Result<(String, String), Fail> {
-        if left(*until) > self.waits_itself {
-            let began = Instant::now();
-            let token = self.link.bearer_under(spent, None, of);
-            *until += began.elapsed();
-            return token;
-        }
-        let until = *until;
-        let (done, result) = std::sync::mpsc::channel();
-        let (link, spent) = (self.link.clone(), spent.map(str::to_string));
-        std::thread::spawn(move || {
-            let _ = done.send(link.bearer_under(spent.as_deref(), Some(until), of));
-        });
-        result.recv_timeout(left(until)).unwrap_or_else(|_| Err(self.link.late("renewing the sign-in takes longer than this call may wait")))
+        self.lookup(Some(of), spent, until)
     }
 
     /// A request only before the call's deadline
@@ -2124,11 +2203,16 @@ impl RemoteMcp {
 
 /// A mutex taken by `until` at the latest, or not at all.
 fn lock_until<T>(mutex: &Mutex<T>, until: Instant) -> Option<std::sync::MutexGuard<'_, T>> {
+    lock_while(mutex, || Instant::now() < until)
+}
+
+/// A mutex taken while `waits` says so, or not at all.
+fn lock_while<T>(mutex: &Mutex<T>, waits: impl Fn() -> bool) -> Option<std::sync::MutexGuard<'_, T>> {
     loop {
         match mutex.try_lock() {
             Ok(guard) => return Some(guard),
             Err(std::sync::TryLockError::Poisoned(e)) => return Some(e.into_inner()),
-            Err(std::sync::TryLockError::WouldBlock) if Instant::now() >= until => return None,
+            Err(std::sync::TryLockError::WouldBlock) if !waits() => return None,
             Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
         }
     }
@@ -2410,7 +2494,7 @@ impl Memory {
     /// Whether memory is on and connected, for the app's reads, a kept answer
     /// included. Asks nobody. Before a call, `read_for_app` also asks whether
     /// macOS asks; a renewal a short call hands to a worker waits for its turn
-    /// only until that call's deadline (`Link::bearer_under`), so no worker
+    /// only until that call's deadline (`Link::bearer_for`), so no worker
     /// outlives its call in the queue.
     pub(crate) fn app_connected(&self) -> Result<(), Fail> {
         if !self.on() {
@@ -4812,9 +4896,9 @@ pub(crate) mod tests {
         assert_eq!(rig.memory.read_for_app_under("work_list", json!({}), Duration::from_secs(2), a), Err(Fail::NotConnected));
         assert_eq!(lock(&rig.world).mcp_given.len(), sent);
         // A token, a renewed one after a 401 included, is given only for the sign-in asked for
-        assert_eq!(rig.memory.link.bearer_under(None, None, a), Err(Fail::NotConnected));
-        assert_eq!(rig.memory.link.bearer_under(Some("access-secret-1"), None, a), Err(Fail::NotConnected));
-        assert!(rig.memory.link.bearer_under(None, None, rig.memory.sign_in_number()).is_ok());
+        assert_eq!(rig.memory.link.bearer_for(None, Some(a), &Caller::new(None)), Err(Fail::NotConnected));
+        assert_eq!(rig.memory.link.bearer_for(Some("access-secret-1"), Some(a), &Caller::new(None)), Err(Fail::NotConnected));
+        assert!(rig.memory.link.bearer_for(None, Some(rig.memory.sign_in_number()), &Caller::new(None)).is_ok());
     }
 
     /// MCR-426 review 19220 P1: a Work read whose token is refused renews it
@@ -4847,9 +4931,10 @@ pub(crate) mod tests {
         assert!(rig.memory.read_for_app_under("work_list", json!({}), Duration::from_secs(2), rig.memory.sign_in_number()).is_ok());
     }
 
-    /// MCR-435: the same for an agent's call. Its token is refused, and
-    /// another account signs in while its renewal reads the refresh token:
-    /// the call fails, and that account's grant goes nowhere
+    /// MCR-435: the same for an agent's call, which takes the sign-in there
+    /// is. Its token is refused, and another account signs in while its
+    /// renewal reads the refresh token: that account's grant goes nowhere, and
+    /// the call is asked again with that account's token (MCR-434)
     #[test]
     fn an_agents_renewal_sends_no_grant_collected_across_a_sign_in_change() {
         let rig = Arc::new(Rig::signed_in());
@@ -4858,7 +4943,7 @@ pub(crate) mod tests {
         let (began, go) = rig.vault.hold_get("refresh.2");
         let caller = {
             let rig = rig.clone();
-            std::thread::spawn(move || rig.call("clock", json!({})))
+            std::thread::spawn(move || rig.call("clock", json!({"n": 1})))
         };
         began.recv_timeout(HEARD).expect("the renewal never read the refresh token");
         rig.memory.disconnect();
@@ -4867,7 +4952,8 @@ pub(crate) mod tests {
         let before = renewals();
         let _ = go.send(());
         let told = caller.join().unwrap();
-        assert_eq!(told["result"]["isError"], true, "{told}");
+        assert_eq!(told["result"]["isError"], false, "{told}");
+        assert_eq!(rig.calls("clock"), [json!({}), json!({"n": 1})]);
         assert_eq!(renewals(), before, "a grant collected across the change was sent");
         assert!(lock(&rig.world).spent.is_empty());
         // The sign-in that came is whole
@@ -4895,28 +4981,199 @@ pub(crate) mod tests {
         assert_eq!(rig.calls("clock").last(), Some(&json!({"n": 1})));
     }
 
-    /// MCR-426 review 19220 P3: an agent's renewal waits for its turn as on
-    /// main: woken when the turn is free, and not cut at its call's deadline.
-    /// One handed to a worker runs on beside the start that gave up
+    // ---- a call waits for a renewal within its own time (MCR-434) ----
+
+    /// Signed in, with a renewal due; every call is a long one and has two
+    /// seconds, for a session's start too; a held vault read is not macOS's
+    /// question. What ends on a worker is heard
+    fn due(rig: &mut Rig) -> std::sync::mpsc::Receiver<bool> {
+        rig.memory = Memory::tuned(&rig.dir, Box::new(rig.vault.clone()), |remote| RemoteMcp { quick: AMPLE, call: AMPLE, waits_itself: Duration::ZERO, ..remote });
+        *lock(&rig.memory.link.question_after) = None;
+        rig.memory.link.set(|s| s.access_expires = 1);
+        ended(rig)
+    }
+    fn ended(rig: &Rig) -> std::sync::mpsc::Receiver<bool> {
+        let (ended, end) = std::sync::mpsc::channel();
+        *lock(&rig.memory.link.ended) = Some(ended);
+        end
+    }
+
+    /// A short call's renewal waits for its turn no longer than its call: it
+    /// ends with the turn still taken, and nothing starts once that is free
     #[test]
-    fn an_agents_renewal_on_a_worker_takes_its_turn_whenever_it_comes() {
+    fn a_short_calls_renewal_starts_nothing_after_its_call_gave_up() {
         let rig = Rig::signed_in();
-        let memory = Memory::tuned(&rig.dir, Box::new(rig.vault.clone()), |remote| RemoteMcp { quick: Duration::from_millis(300), ..remote });
-        // Due: the session's start renews the token, on a worker, as its time is short
-        memory.link.set(|s| s.access_expires = 1);
+        rig.memory.link.set(|s| s.access_expires = 1);
+        let end = ended(&rig);
+        let reads = || rig.vault.7.load(Ordering::SeqCst);
+        let before = (lock(&rig.world).count("POST /oauth/token"), reads());
+        let turn = rig.renewal_out();
+        let hello = rig.ask("initialize", json!({}));
+        assert!(hello["result"]["instructions"].as_str().unwrap().contains(RAN_OUT), "{hello}");
+        assert!(!end.recv_timeout(HEARD).expect("the worker outlived its call"), "a renewal started");
+        drop(turn);
+        assert_eq!((lock(&rig.world).count("POST /oauth/token"), reads()), before);
+        // The next call renews
+        assert_eq!(rig.call("clock", json!({}))["result"]["isError"], false);
+        assert_eq!(lock(&rig.world).count("POST /oauth/token"), before.0 + 1);
+    }
+
+    /// A long call ends in its own time behind a vault read that is held, its
+    /// own or another's, when macOS asks nothing. The renewal that read was
+    /// for never starts
+    #[test]
+    fn a_long_call_waits_for_a_renewal_no_longer_than_its_own_time() {
+        let mut rig = Rig::signed_in();
+        let end = due(&mut rig);
         let renewals = || lock(&rig.world).count("POST /oauth/token");
         let before = renewals();
-        let turn = lock(&memory.link.refreshing);
-        let hello = memory.handle(&Ok("s1".into()), &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})).unwrap();
-        assert!(hello["result"].is_object(), "{hello}");
-        // Free well after the start's deadline
-        std::thread::sleep(Duration::from_millis(800));
-        drop(turn);
-        let until = Instant::now() + Duration::from_secs(3);
-        while renewals() == before && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(20));
+        let (began, go) = rig.vault.hold_get("refresh.2");
+        let reads = rig.clock();
+        began.recv_timeout(HEARD).unwrap();
+        let behind = rig.clock();
+        for call in [reads, behind] {
+            let told = call.recv_timeout(HEARD).expect("a call waits for a held vault read");
+            assert!(told.contains(RAN_OUT), "{told}");
         }
-        assert_eq!(renewals(), before + 1, "the worker gave up its turn");
+        go.send(()).unwrap();
+        for _ in 0..2 {
+            assert!(!end.recv_timeout(HEARD).unwrap(), "a renewal started for a call that gave up");
+        }
+        assert_eq!(renewals(), before);
+        assert_eq!(rig.sent("clock"), 0);
+        let told = rig.clock().recv_timeout(HEARD).unwrap();
+        assert!(!told.contains("could not be reached"), "{told}");
+        assert_eq!(renewals(), before + 1);
+    }
+
+    /// The time macOS asks the person is not the call's (MCR-257)
+    #[test]
+    fn a_long_call_waits_on_while_macos_asks() {
+        let mut rig = Rig::signed_in();
+        let _end = due(&mut rig);
+        *lock(&rig.memory.link.question_after) = Some(Duration::ZERO);
+        let (began, go) = rig.vault.hold_get("refresh.2");
+        let call = rig.clock();
+        began.recv_timeout(HEARD).unwrap();
+        assert!(call.recv_timeout(AMPLE + AMPLE / 2).is_err(), "the call gave up while macOS asked");
+        go.send(()).unwrap();
+        let told = call.recv_timeout(HEARD).unwrap();
+        assert!(!told.contains("could not be reached") && !told.contains("macOS"), "{told}");
+        assert_eq!(rig.sent("clock"), 1);
+    }
+
+    /// A renewal that was sent is kept, though its long call gave up; the
+    /// session's start that waited for it holds up no other call
+    #[test]
+    fn a_renewal_that_started_is_kept_though_its_long_call_gave_up() {
+        let mut rig = Rig::signed_in();
+        let end = due(&mut rig);
+        let (came, go) = rig.stall("/oauth/token");
+        let starts = rig.clock();
+        came.recv_timeout(HEARD).unwrap();
+        let behind = rig.clock();
+        for call in [starts, behind] {
+            let told = call.recv_timeout(HEARD).expect("a call waits for a stalled renewal");
+            assert!(told.contains(RAN_OUT), "{told}");
+        }
+        // The one behind it started nothing
+        assert!(!end.recv_timeout(HEARD).unwrap());
+        assert_eq!(rig.vault.get("refresh.2").unwrap().as_deref(), Some("refresh-secret-1"));
+        go.send(()).unwrap();
+        assert!(end.recv_timeout(HEARD).unwrap());
+        assert_eq!(rig.vault.get("refresh.2").unwrap().as_deref(), Some("refresh-secret-2"));
+        let told = rig.clock().recv_timeout(HEARD).unwrap();
+        assert!(!told.contains("could not be reached"), "{told}");
+        assert_eq!(lock(&rig.world).spent, ["refresh-secret-1"]);
+    }
+
+    /// Another account signs in before a renewal that is due was sent: the
+    /// call goes out under the sign-in there is, and a write goes out once
+    #[test]
+    fn a_write_that_waited_through_a_new_sign_in_is_sent_once_under_it() {
+        let rig = Arc::new(Rig::signed_in());
+        assert_eq!(rig.call("clock", json!({}))["result"]["isError"], false);
+        rig.memory.link.set(|s| s.access_expires = 1);
+        let (began, go) = rig.vault.hold_get("refresh.2");
+        let caller = {
+            let rig = rig.clone();
+            std::thread::spawn(move || rig.call("memory_add", json!({"text": "a fact"})))
+        };
+        began.recv_timeout(HEARD).unwrap();
+        rig.memory.disconnect();
+        rig.sign_in();
+        let renewals = lock(&rig.world).count("POST /oauth/token");
+        go.send(()).unwrap();
+        let told = caller.join().unwrap();
+        assert_eq!(told["result"]["isError"], false, "{told}");
+        // The service takes the new sign-in's token only
+        assert_eq!((rig.sent("memory_add"), rig.calls("memory_add")), (1, vec![json!({"text": "a fact"})]));
+        assert_eq!(lock(&rig.world).count("POST /oauth/token"), renewals, "a grant collected across the change was sent");
+        assert!(lock(&rig.world).spent.is_empty());
+    }
+
+    /// The lookup starts over once the change is whole: a disconnect moves the
+    /// number first, and the grant it is about to end is still in the vault
+    #[test]
+    fn a_lookup_does_not_start_over_in_the_middle_of_a_disconnect() {
+        let rig = Arc::new(Rig::signed_in());
+        assert_eq!(rig.call("clock", json!({}))["result"]["isError"], false);
+        rig.memory.link.set(|s| s.access_expires = 1);
+        let end = ended(&rig);
+        let renewals = lock(&rig.world).count("POST /oauth/token");
+        let (began, go) = rig.vault.hold_get("refresh.2");
+        let caller = {
+            let rig = rig.clone();
+            std::thread::spawn(move || rig.call("clock", json!({})))
+        };
+        began.recv_timeout(HEARD).unwrap();
+        // The disconnect has moved the number and removed nothing yet
+        let (taking, take) = rig.vault.hold_get("refresh.2");
+        let leaver = {
+            let rig = rig.clone();
+            std::thread::spawn(move || rig.memory.disconnect_within(HEARD, HEARD))
+        };
+        taking.recv_timeout(HEARD).unwrap();
+        go.send(()).unwrap();
+        assert!(end.recv_timeout(Duration::from_millis(300)).is_err(), "the lookup did not wait for the disconnect");
+        take.send(()).unwrap();
+        leaver.join().unwrap();
+        assert_eq!(caller.join().unwrap()["result"]["isError"], true);
+        assert_eq!(end.recv_timeout(HEARD), Ok(false));
+        assert_eq!(lock(&rig.world).count("POST /oauth/token"), renewals, "the ended grant was renewed");
+        assert_eq!(rig.state(), "disconnected");
+    }
+
+    /// The same once the call gave up: nothing is looked up again
+    #[test]
+    fn a_call_that_gave_up_is_not_started_over_under_a_new_sign_in() {
+        let rig = Rig::signed_in();
+        rig.memory.link.set(|s| s.access_expires = 1);
+        let end = ended(&rig);
+        let (began, go) = rig.vault.hold_get("refresh.2");
+        let hello = rig.ask("initialize", json!({}));
+        assert!(hello["result"]["instructions"].as_str().unwrap().contains(RAN_OUT), "{hello}");
+        began.recv_timeout(HEARD).unwrap();
+        rig.memory.disconnect();
+        rig.sign_in();
+        let renewals = lock(&rig.world).count("POST /oauth/token");
+        // A lookup that starts over reads the access token first
+        let (again, _go) = rig.vault.hold_get("access.2");
+        go.send(()).unwrap();
+        assert_eq!(end.recv_timeout(HEARD), Ok(false));
+        assert!(again.try_recv().is_err(), "the lookup started over");
+        assert_eq!(lock(&rig.world).count("POST /oauth/token"), renewals);
+    }
+
+    /// Without a thread for the lookup the call is told, and the next works
+    #[test]
+    fn a_token_lookup_that_does_not_start_is_an_error() {
+        let rig = Rig::signed_in();
+        rig.memory.link.trip("lookup");
+        let told = rig.clock().recv_timeout(HEARD).expect("a call waits for a lookup that did not start");
+        assert!(told.contains("the lookup of its sign-in could not be started"), "{told}");
+        assert_eq!(rig.sent("clock"), 0);
+        assert_eq!(rig.call("clock", json!({}))["result"]["isError"], false);
     }
 
     /// The longest a test waits to hear from a thread it holds (review round 9):
@@ -4962,11 +5219,11 @@ pub(crate) mod tests {
         let link = memory.link.clone();
         std::thread::spawn(move || {
             let of = link.epoch();
-            let _ = ended.send(link.bearer_under(None, Some(Instant::now() + Duration::from_millis(50)), of));
+            let _ = ended.send(link.bearer_for(None, Some(of), &Caller::new(Some(Instant::now() + Duration::from_millis(50)))));
         });
         let gone = end.recv_timeout(Duration::from_millis(500));
         drop(held);
-        assert!(matches!(gone, Ok(Err(Fail::Unreachable(ref e))) if e.contains("ran out")), "the worker outlived its call: {gone:?}");
+        assert!(matches!(gone, Ok(Err(Fail::Unreachable(ref e))) if e.contains(RAN_OUT)), "the worker outlived its call: {gone:?}");
     }
 
     #[test]
@@ -4979,7 +5236,7 @@ pub(crate) mod tests {
         let link = memory.link.clone();
         let until = Instant::now() + Duration::from_millis(50);
         let of = link.epoch();
-        let late = std::thread::spawn(move || link.bearer_under(None, Some(until), of));
+        let late = std::thread::spawn(move || link.bearer_for(None, Some(of), &Caller::new(Some(until))));
         std::thread::sleep(Duration::from_millis(100));
         drop(held);
         let reached = began.recv_timeout(Duration::from_millis(300)).is_ok();
@@ -4987,9 +5244,9 @@ pub(crate) mod tests {
         drop(go);
         let late = late.join().unwrap();
         assert!(!reached, "the vault was read after the call ran out");
-        assert!(matches!(late, Err(Fail::Unreachable(ref e)) if e.contains("ran out")), "{late:?}");
+        assert!(matches!(late, Err(Fail::Unreachable(ref e)) if e.contains(RAN_OUT)), "{late:?}");
         // Within its time it renews as before
-        assert!(memory.link.bearer_under(None, Some(Instant::now() + Duration::from_secs(2)), memory.link.epoch()).is_ok());
+        assert!(memory.link.bearer_for(None, Some(memory.link.epoch()), &Caller::new(Some(Instant::now() + Duration::from_secs(2)))).is_ok());
     }
 
     #[test]
@@ -5471,7 +5728,8 @@ pub(crate) mod tests {
         let revokes = || lock(&rig.world).count("POST /oauth/revoke");
         assert_eq!(revokes(), 1, "the disconnect itself did not ask to end the grant");
         let _ = go.send(());
-        assert_eq!(caller.join().unwrap()["result"]["isError"], true);
+        let told = caller.join().unwrap().to_string();
+        assert!(told.contains("Memory is not connected"), "{told}");
         // The renewal came back with a new pair after the disconnect: not kept, and given back
         assert_eq!(lock(&rig.world).issued, 2);
         assert!(rig.vault.0.lock().unwrap().is_empty(), "{:?}", rig.vault.0.lock().unwrap().keys());
