@@ -241,6 +241,10 @@ pub enum Fail {
     /// result (see `lacks_model_key`); the HTTP status 402 means the same
     NoModelKey,
     Unreachable(String),
+    /// The call's time ran out before a renewal was sent for it: it waited
+    /// behind another call's, or for the store (MCR-767). To the person it is
+    /// `Unreachable`
+    Behind,
     /// The call's time ran out while a vault call was open long enough to be
     /// macOS's question on screen (MCR-257): neither the service nor the vault
     /// is down, and nothing is to be reconnected or unlocked
@@ -264,6 +268,7 @@ impl Fail {
             Fail::SignedOut => "Memory's sign-in is no longer valid. The operator signs in again in Agent MCR (Settings, Memory).".into(),
             Fail::NoModelKey => "The memory service has no model key for this tenant, so it cannot answer this call. Calls that need no model, such as lists and reads, still work. Tell the operator.".into(),
             Fail::Unreachable(e) => format!("The memory service could not be reached: {e}"),
+            Fail::Behind => Fail::Unreachable(RAN_OUT.into()).text(),
             Fail::KeychainQuestion => "macOS is asking whether Agent MCR may use its stored sign-in. Answer the question on screen; memory works again once you allow it. After an update of a preview build it may ask again, once for each Keychain item it reads.".into(),
             Fail::Vault(vault::KEYCHAIN_REFUSED) => "macOS did not let Agent MCR read its stored sign-in. If you chose Deny, it asks again the next time memory is used.".into(),
             Fail::Vault(why) => format!("Memory's sign-in could not be read from the secret store: {}. The sign-in is kept, and calls work again once the store can be read. Tell the operator if this lasts.", why.0),
@@ -273,14 +278,18 @@ impl Fail {
         }
     }
     /// The same for a session that starts, or asks for its tools: without them
-    /// it gets none once the store can be read, since the bridge announces no
+    /// it gets none once memory works again, since the bridge announces no
     /// new list (MCR-203). `text` alone is right for a call: a session that can
     /// make one has its tools
     fn at_start(&self) -> String {
-        match self {
-            Fail::Vault(_) | Fail::KeychainQuestion => format!("{} If this session has no memory tools now, it does not get them by itself: once the store can be read, the operator reconnects mcr-memory there (/mcp in Claude Code) or restarts the session.", self.text()),
-            _ => self.text(),
-        }
+        let once = match self {
+            Fail::Vault(_) | Fail::KeychainQuestion => "the store can be read",
+            Fail::Behind => "the sign-in is renewed",
+            _ => return self.text(),
+        };
+        let text = self.text();
+        let stop = if text.ends_with('.') { "" } else { "." };
+        format!("{text}{stop} If this session has no memory tools now, it does not get them by itself: once {once}, the operator reconnects mcr-memory there (/mcp in Claude Code) or restarts the session.")
     }
     fn kind(&self) -> &'static str {
         match self {
@@ -288,7 +297,7 @@ impl Fail {
             Fail::NotConnected => "not_connected",
             Fail::SignedOut => "signed_out",
             Fail::NoModelKey => "no_model_key",
-            Fail::Unreachable(_) => "unreachable",
+            Fail::Unreachable(_) | Fail::Behind => "unreachable",
             Fail::KeychainQuestion => "keychain_question",
             Fail::Vault(_) => "vault_unavailable",
             Fail::Unusable => "sign_in_unusable",
@@ -1355,6 +1364,15 @@ impl Link {
         }
     }
 
+    /// `late` for a call whose time ran out before a renewal was sent for it
+    fn behind(&self) -> Fail {
+        if self.asking() {
+            Fail::KeychainQuestion
+        } else {
+            Fail::Behind
+        }
+    }
+
     /// One request to the other side, answered by `until` or given up on
     /// (MCR-434). `send` sends it and reads its answer on a thread of its own,
     /// so the deadline covers the name lookup and the TLS handshake too, which
@@ -1596,13 +1614,13 @@ impl Link {
     /// the tokens and the state do, all under `keeping`: that is waited for, or
     /// the old grant would be found under the new number
     fn bearer_for(&self, spent: Option<&str>, of: Option<u64>, call: &Caller) -> Result<(String, String), Fail> {
-        let _one = lock_while(&self.refreshing, || call.waits()).filter(|_| call.waits()).ok_or_else(|| self.late(RAN_OUT))?;
+        let _one = lock_while(&self.refreshing, || call.waits()).filter(|_| call.waits()).ok_or_else(|| self.behind())?;
         let epoch = self.epoch();
         match self.bearer_in_turn(spent, of, call) {
             Err(Fail::NotConnected) if of.is_none() && !call.started() && self.epoch() != epoch => {
                 drop(lock_while(&self.keeping.0, || call.waits()));
                 if !call.waits() {
-                    return Err(self.late(RAN_OUT));
+                    return Err(self.behind());
                 }
                 self.bearer_in_turn(spent, None, call)
             }
@@ -1712,7 +1730,7 @@ impl Link {
         // end, on this thread and under `refreshing`: the refresh token is spent (`ask`)
         self.room().map_err(|fail| Http::Ours(fail).fail("the authorization server"))?;
         if !call.start() {
-            return Err(self.late(RAN_OUT));
+            return Err(self.behind());
         }
         let form = [("grant_type", "refresh_token"), ("refresh_token", refresh.as_str()), ("client_id", client.as_str()), ("resource", resource)];
         let sent = self.agent.post(&meta.token_endpoint).timeout(QUICK).set("Accept", "application/json").send_form(&form);
@@ -2025,7 +2043,8 @@ impl RemoteMcp {
             }
             if wait.is_zero() {
                 call.give_up();
-                break Err(self.link.late(RAN_OUT));
+                // Its own renewal was sent: the authorization server is the one that does not answer
+                break Err(if call.started() { self.link.late(RAN_OUT) } else { self.link.behind() });
             }
         };
         if long {
@@ -2246,7 +2265,7 @@ impl Backend for RemoteMcp {
             let mut away = lock(&self.away);
             if self.link.epoch() == epoch {
                 *away = match &found {
-                    Err(fail @ (Fail::Unreachable(_) | Fail::KeychainQuestion)) => Some((epoch, Instant::now(), fail.clone())),
+                    Err(fail @ (Fail::Unreachable(_) | Fail::Behind | Fail::KeychainQuestion)) => Some((epoch, Instant::now(), fail.clone())),
                     _ => None,
                 };
             }
@@ -2910,16 +2929,20 @@ impl Memory {
         Ok(tools)
     }
 
-    /// The list this service kept, for a session that asks while the vault
-    /// can't be read (MCR-741): without one it has no memory tools until it is
+    /// The list this service kept, for a session that asks while no token can
+    /// be had: the vault can't be read (MCR-741), or another call's renewal
+    /// takes too long (MCR-767). Without one it has no memory tools until it is
     /// reconnected. Only for the sign-in the frame came under (`of`), and only
-    /// while that one stands: its end moves the number first. However old, as
-    /// a call made with it is still refused until the vault can be read
+    /// while that one stands: its end moves the number first, but a switch-off
+    /// is said before it. However old, as a call made with it still needs a token
     fn kept_tools(&self, of: u64, fail: &Fail) -> Option<Value> {
-        if !matches!(fail, Fail::Vault(_) | Fail::KeychainQuestion) {
+        if !matches!(fail, Fail::Vault(_) | Fail::KeychainQuestion | Fail::Behind) {
             return None;
         }
         self.link.gate("locked");
+        if !self.on() {
+            return None;
+        }
         let held = lock(&self.tools);
         let (listed, _, tools) = held.as_ref()?;
         (*listed == of && self.link.epoch() == of).then(|| tools.clone())
@@ -2931,7 +2954,7 @@ impl Memory {
     /// one's status alone. The answer itself is passed on unchanged.
     fn noted<T>(&self, of: u64, result: Result<T, Fail>) -> Result<T, Fail> {
         match &result {
-            Err(fail @ (Fail::NoModelKey | Fail::Unreachable(_) | Fail::KeychainQuestion | Fail::Vault(_) | Fail::Unusable | Fail::Refused(_))) => self.link.problem(of, fail),
+            Err(fail @ (Fail::NoModelKey | Fail::Unreachable(_) | Fail::Behind | Fail::KeychainQuestion | Fail::Vault(_) | Fail::Unusable | Fail::Refused(_))) => self.link.problem(of, fail),
             // A call that got through says the earlier trouble with the service or the vault is over (`cleared`)
             Ok(_) => {
                 // The problem as the answer found it: one set after is not this call's to clear
@@ -4793,6 +4816,125 @@ pub(crate) mod tests {
         assert_eq!(names(&rig.ask("tools/list", json!({}))).expect("no kept list"), ["memory_list", "watch"]);
     }
 
+    /// Signed in, the list kept, and a renewal of another call sent that the
+    /// authorization server does not answer until told to (`go`). The memory
+    /// has `AMPLE` time and no MCP session yet: with one, a list waits `QUICK`
+    fn listed_behind_a_stalled_renewal(waits_itself: Duration) -> (Arc<Rig>, std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<bool>) {
+        let mut rig = Rig::signed_in();
+        let tools = rig.ask("tools/list", json!({}))["result"].clone();
+        rig.memory = Memory::tuned(&rig.dir, Box::new(rig.vault.clone()), |remote| RemoteMcp { quick: AMPLE, waits_itself, ..remote });
+        *lock(&rig.memory.link.question_after) = None;
+        rig.memory.tools_fresh.store(0, Ordering::Relaxed);
+        *lock(&rig.memory.tools) = Some((rig.memory.link.epoch(), Instant::now(), tools));
+        rig.memory.link.set(|s| s.access_expires = 1);
+        let end = ended(&rig);
+        let (came, go) = rig.stall("/oauth/token");
+        let first = rig.clock();
+        came.recv_timeout(HEARD).expect("the renewal was never sent");
+        assert!(first.recv_timeout(HEARD).expect("a call waits for a stalled renewal").contains(RAN_OUT));
+        (Arc::new(rig), go, end)
+    }
+
+    /// MCR-767: a session that starts behind another call's stalled renewal
+    /// gets the kept list, whether its call or the lookup gives up first. Its
+    /// calls are refused, and work once the renewal is through
+    #[test]
+    fn a_session_started_behind_a_stalled_renewal_gets_the_kept_tools() {
+        for waits_itself in [Duration::ZERO, Duration::from_secs(10)] {
+            let (rig, go, end) = listed_behind_a_stalled_renewal(waits_itself);
+            let told = rig.ask("tools/list", json!({}));
+            assert_eq!(names(&told).unwrap_or_else(|| panic!("no kept list: {told}")), ["memory_list", "clock"]);
+            assert_eq!(rig.memory.link.snapshot().problem.map(|p| p.kind).as_deref(), Some("unreachable"));
+            let told = rig.call("clock", json!({}));
+            assert!(told["result"]["isError"] == true && told["result"]["content"][0]["text"].as_str().unwrap().ends_with(RAN_OUT), "{told}");
+            assert_eq!(rig.sent("clock"), 0);
+            go.send(()).unwrap();
+            while !end.recv_timeout(HEARD).expect("the renewal never ended") {}
+            assert_eq!(rig.call("clock", json!({}))["result"]["isError"], false);
+        }
+    }
+
+    /// MCR-767: without a kept list that session, and its agent, are told to
+    /// reconnect, as for a locked vault (MCR-203). A call is not
+    #[test]
+    fn a_session_behind_a_stalled_renewal_without_a_kept_list_is_told_to_reconnect() {
+        let (rig, _go, _end) = listed_behind_a_stalled_renewal(Duration::ZERO);
+        *lock(&rig.memory.tools) = None;
+        let listed = rig.ask("tools/list", json!({}));
+        let hello = rig.ask("initialize", json!({}));
+        for told in [&listed["error"]["message"], &hello["result"]["instructions"]] {
+            let told = told.as_str().unwrap();
+            assert!(told.contains(&format!("{RAN_OUT}. If this session")), "{told}");
+            assert!(told.ends_with("once the sign-in is renewed, the operator reconnects mcr-memory there (/mcp in Claude Code) or restarts the session."), "{told}");
+        }
+        assert!(!rig.call("clock", json!({})).to_string().contains("reconnects"));
+    }
+
+    /// MCR-767: a list whose own renewal the authorization server does not
+    /// answer is told so, as for a memory service that is away
+    #[test]
+    fn the_kept_tools_are_not_given_when_the_lists_own_renewal_stalls() {
+        let (rig, go, end) = listed_behind_a_stalled_renewal(Duration::ZERO);
+        go.send(()).unwrap();
+        while !end.recv_timeout(HEARD).expect("the renewal never ended") {}
+        rig.memory.link.set(|s| s.access_expires = 1);
+        let (came, _go) = rig.stall("/oauth/token");
+        let told = rig.ask("tools/list", json!({}));
+        came.try_recv().expect("the list sent no renewal");
+        assert!(told["error"]["message"].as_str().unwrap().starts_with("The memory service could not be reached"), "{told}");
+    }
+
+    /// MCR-767: no kept list once memory was disconnected or switched off, or
+    /// the renewal was refused, while the list waited behind it; nor under the
+    /// next sign-in
+    #[test]
+    fn no_kept_tools_behind_a_renewal_once_the_sign_in_ended_or_memory_is_off() {
+        for how in ["disconnected", "refused", "off"] {
+            let (rig, go, end) = listed_behind_a_stalled_renewal(Duration::ZERO);
+            let (came, on) = rig.memory.link.hold("locked");
+            let frame = {
+                let rig = rig.clone();
+                std::thread::spawn(move || rig.ask("tools/list", json!({})))
+            };
+            came.recv_timeout(HEARD).expect("the frame never came");
+            // Off is said before the sign-in's end: the write between the two is held
+            let (writing, write) = rig.memory.link.hold(if how == "off" { "disk" } else { "unused" });
+            let leaver = match how {
+                "refused" => {
+                    lock(&rig.world).token_error = Some((400, "invalid_grant"));
+                    go.send(()).unwrap();
+                    while !end.recv_timeout(HEARD).expect("the renewal never ended") {}
+                    assert_eq!(rig.state(), "signed_out");
+                    None
+                }
+                "off" => {
+                    let rig = rig.clone();
+                    let leaver = std::thread::spawn(move || rig.memory.switch(false));
+                    writing.recv_timeout(HEARD).expect("the switch never came to the disk");
+                    Some(leaver)
+                }
+                _ => {
+                    rig.memory.disconnect();
+                    None
+                }
+            };
+            on.send(()).unwrap();
+            let told = frame.join().unwrap();
+            assert!(names(&told).is_none() && told["error"].is_object(), "{how}: {told}");
+            drop(write);
+            if let Some(leaver) = leaver {
+                leaver.join().unwrap();
+            }
+            assert_eq!(names(&rig.ask("tools/list", json!({}))).unwrap(), [""; 0], "{how}");
+            if how == "disconnected" {
+                // The old renewal still has the turn, and the list kept is the old sign-in's
+                rig.sign_in();
+                let told = rig.ask("tools/list", json!({}));
+                assert!(names(&told).is_none() && told["error"]["message"].as_str().unwrap().contains(RAN_OUT), "{told}");
+            }
+        }
+    }
+
     /// MCR-257: a vault read that waits for macOS's question. The renewal
     /// beside the calls is started here and held in the vault, so the open
     /// read is there before the short call begins: the clock decides nothing.
@@ -5223,7 +5365,7 @@ pub(crate) mod tests {
         });
         let gone = end.recv_timeout(Duration::from_millis(500));
         drop(held);
-        assert!(matches!(gone, Ok(Err(Fail::Unreachable(ref e))) if e.contains(RAN_OUT)), "the worker outlived its call: {gone:?}");
+        assert!(matches!(gone, Ok(Err(Fail::Behind))), "the worker outlived its call: {gone:?}");
     }
 
     #[test]
@@ -5244,7 +5386,7 @@ pub(crate) mod tests {
         drop(go);
         let late = late.join().unwrap();
         assert!(!reached, "the vault was read after the call ran out");
-        assert!(matches!(late, Err(Fail::Unreachable(ref e)) if e.contains(RAN_OUT)), "{late:?}");
+        assert!(matches!(late, Err(Fail::Behind)), "{late:?}");
         // Within its time it renews as before
         assert!(memory.link.bearer_for(None, Some(memory.link.epoch()), &Caller::new(Some(Instant::now() + Duration::from_secs(2)))).is_ok());
     }
