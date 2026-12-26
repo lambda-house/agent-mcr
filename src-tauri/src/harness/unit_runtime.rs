@@ -3131,7 +3131,9 @@ mod tests {
         let second = unit(&lead, json!({"action":"review"})).unwrap()["validator"].as_str().unwrap().to_owned();
         assert!(typed(3).contains("1 earlier rounds left verdicts"));
         // Still open, it has no say in the round that began (MCR-742)
+        let before = unit(&lead, json!({"action":"status"})).unwrap();
         assert!(unit(&first, json!({"action":"verdict","verdict":"approve"})).unwrap_err().contains("The next review gets a new validator"));
+        assert_eq!(unit(&lead, json!({"action":"status"})).unwrap(), before);
         h.runner(json!({"op":"signal","id":first,"signal":"HUP"})).unwrap();
         // A validator lost before its verdict is replaced for the same review, by the lead or by the operator
         h.runner(json!({"op":"signal","id":second,"signal":"HUP"})).unwrap();
@@ -3475,11 +3477,14 @@ mod tests {
         let second = unit(lead, json!({"action":"review","head":newer,"pr":7})).unwrap();
         let second = second["validator"].as_str().unwrap();
         assert_eq!(validators(), json!([row(&lost, &commit, "lost", false), row(validator, &commit, "judged", true), row(second, &newer, "running", true)]));
-        // One verdict each: the open one can judge neither the new head nor its own again, whatever it names
+        // One verdict each: the open one can judge neither the new head nor its own again, whatever it names,
+        // and what the lead sees of the new round stays as it was
+        let before = unit(lead, json!({"action":"status"})).unwrap();
         for late in [json!({"action":"verdict","verdict":"approve"}), json!({"action":"verdict","verdict":"reject","head":newer,"runId":run})] {
             assert!(unit(validator, late).unwrap_err().contains("Your verdict is recorded"));
         }
-        assert_eq!(unit(lead, json!({"action":"status"})).unwrap()["rounds"].as_array().unwrap().len(), 1);
+        assert_eq!(unit(lead, json!({"action":"status"})).unwrap(), before);
+        assert_eq!((before["rounds"].as_array().unwrap().len(), &before["rounds"][0]["head"]), (1, &json!(commit)));
         // The new one has no verdict yet, and that does hold the next review back
         let third = next("third");
         unit(engineer, json!({"action":"ready","head":third})).unwrap();
@@ -3865,7 +3870,8 @@ mod tests {
         assert!(checkouts[0] != checkouts[1] && checkouts.iter().all(|path| path.exists()));
 
         for (id, pid) in [(&lead, 101), (&engineer, 102), (&first, 103), (&second, 104)] {
-            h.runner(json!({"op":"test-set","id":id,"set":{"pid":pid}})).unwrap();
+            // Nothing typed, as the runner counts the keys of a session's view
+            h.runner(json!({"op":"test-set","id":id,"set":{"pid":pid,"viewInputs":0,"inputPending":0}})).unwrap();
         }
         let finish = |id: &str| {
             h.agent_tool(id, "set_status", &json!({"role":"member"})).unwrap();
@@ -3884,7 +3890,11 @@ mod tests {
             looked.set(looked.get() + 1);
             [101, 102, 103, 104].map(|pid| super::super::Process { pid, command: "claude".into(), ..Default::default() }).to_vec()
         };
-        let tick = || h.close_units_with(runner::now_ms() + 6000, quiet);
+        // The service sees each exit in the runner's list; no watcher runs here
+        let tick = || {
+            h.runner_sessions().unwrap();
+            h.close_units_with(runner::now_ms() + 6000, quiet);
+        };
         let signalled = || lock(&events).iter().filter_map(|e: &String| e.strip_prefix("signal ").map(str::to_owned)).collect::<Vec<_>>();
         until(tick, || signalled().len() >= 2);
         // Neither has a reason to close now, and every tick is over when it returns: a launch of another test only defers it
