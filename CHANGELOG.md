@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Disconnecting from memory, switching it off and connecting again no longer hang while the system's secret store is busy, for example while macOS asks about the Keychain. A disconnect ends the sign-in at once and answers within ten seconds; the tokens are removed when the store answers, and Settings then says if anything stayed behind. Until then a new Connect is refused and says why (MCR-439). A Connect now also stops, with the reason, when the store can't remove the description an earlier sign-in left there (MCR-768).
+
 ## Agent MCR 202612.26.1 (2026-12-26)
 
 - **Spatial Grid Mode** now comes with Agent MCR: all your agents as cards on one grid, grouped by project. Open a card to use its terminal, and show Changes, Memory & Documents or Profile & Usage beside it (MCR-683). Switch it on in Settings → Plugins, under Built-in plugins. It is off by default, needs no build and no approval, and is updated with each release. It was the external plugin Simple Mode (`rex-mode`), and the grid takes the place of that plugin's sidebar and tabs. Whether it was on, your card places and your pinned folders carry over; if you go back to an earlier version, Simple Mode starts without them. If the grid opens and you do not want it, switch it off in Settings → Plugins. An old `rex-mode` copy no longer runs, and Settings → Plugins says what to do with it and with its linked source. If you build Spatial Grid Mode yourself, your approved copy is used in place of the shipped one while Runtime plugins is on in Settings → Features, and its card says so (MCR-686).

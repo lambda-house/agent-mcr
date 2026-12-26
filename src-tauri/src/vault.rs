@@ -832,8 +832,8 @@ pub struct Held(
     std::sync::Mutex<Option<std::time::Duration>>,
     /// The time each `take` was given, in order
     pub std::sync::Mutex<Vec<std::time::Duration>>,
-    /// How long the next call alone takes
-    std::sync::Mutex<Option<std::time::Duration>>,
+    /// The next `delete` of one account waits until it is let go, after saying it began (`hold_delete`)
+    std::sync::Mutex<Option<HeldGet>>,
     /// Every `get` from now waits until it is let go; the first says it began (`block_next`)
     std::sync::Mutex<Option<std::sync::Arc<Gate>>>,
     /// How many `get`s were begun
@@ -842,6 +842,8 @@ pub struct Held(
     std::sync::Mutex<Option<HeldGet>>,
     /// The next `set` of one account waits until it is let go, after saying it began (`hold_set`)
     std::sync::Mutex<Option<HeldGet>>,
+    /// The accounts whose `delete` is refused, and why (`refuse_delete`)
+    std::sync::Mutex<std::collections::BTreeMap<String, Unavailable>>,
 );
 
 /// One account's next read, held (`Held::hold_get`): the account, the word that it began, the wait for the go
@@ -892,14 +894,18 @@ impl Held {
         };
     }
 
+    /// Refuse to remove what is kept under `account` only (`Some`), or remove it again (`None`)
+    pub fn refuse_delete(&self, account: &str, why: Option<Unavailable>) {
+        let mut refused = self.10.lock().unwrap();
+        match why {
+            Some(why) => refused.insert(account.into(), why),
+            None => refused.remove(account),
+        };
+    }
+
     /// Take this long over every call (`Some`), or answer at once (`None`)
     pub fn slow(&self, each: Option<std::time::Duration>) {
         *self.3.lock().unwrap() = each;
-    }
-
-    /// Take this long over the next call only
-    pub fn slow_next(&self, by: std::time::Duration) {
-        *self.5.lock().unwrap() = Some(by);
     }
 
     /// Make every `get` from now wait, as a Keychain read waits while macOS
@@ -932,9 +938,17 @@ impl Held {
         (began_heard, go)
     }
 
+    /// The next `delete` of `account` alone waits until `go` is sent or dropped,
+    /// after `began` heard it; then it removes
+    pub fn hold_delete(&self, account: &str) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (began, began_heard) = std::sync::mpsc::channel();
+        let (go, wait) = std::sync::mpsc::channel();
+        *self.5.lock().unwrap() = Some((account.to_string(), began, wait));
+        (began_heard, go)
+    }
+
     fn refused(&self) -> Result<(), Unavailable> {
-        let next = self.5.lock().unwrap().take();
-        let slow = next.or(*self.3.lock().unwrap());
+        let slow = *self.3.lock().unwrap();
         if let Some(slow) = slow {
             std::thread::sleep(slow);
         }
@@ -975,7 +989,15 @@ impl Vault for Held {
         Ok(())
     }
     fn delete(&self, account: &str) -> Result<(), Unavailable> {
+        let held = self.5.lock().unwrap().take_if(|(of, _, _)| of == account);
+        if let Some((_, began, go)) = held {
+            let _ = began.send(());
+            let _ = go.recv();
+        }
         self.refused()?;
+        if let Some(why) = self.10.lock().unwrap().get(account) {
+            return Err(*why);
+        }
         self.0.lock().unwrap().remove(account);
         Ok(())
     }
