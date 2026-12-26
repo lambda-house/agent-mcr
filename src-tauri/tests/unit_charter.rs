@@ -158,7 +158,9 @@ fn the_shipped_lead_without_plan_first_needs_a_new_approval() {
 
 #[test]
 fn the_shipped_roles_do_not_carry_the_shipped_unit() {
-    let unit = Definition::parse(FEATURE_DELIVERY).unwrap();
+    let mut unit = Definition::parse(FEATURE_DELIVERY).unwrap();
+    // As a preset saved before MCR-760 does: the role still refuses it
+    unit.spec.members["engineer"].requests.extend([Action::PushBranch, Action::OpenPr]);
     let mut here = seed();
     // Whatever the seed offers as evaluator, this installation has none
     here.roles.remove("evaluator-claude");

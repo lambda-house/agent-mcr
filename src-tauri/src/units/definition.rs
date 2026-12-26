@@ -126,7 +126,7 @@ pub struct Member {
     /// A role of the installation's `roles.yaml`, by name
     pub role: String,
     pub activation: Activation,
-    /// Sessions at once, not over the run: each new head has a new reviewer session
+    /// Sessions at once, not over the run: each new head has a new reviewer session, beside earlier ones that left a verdict
     pub max_sessions: u32,
     /// Names in the unit's own `skills`
     pub skills: Vec<String>,
@@ -635,7 +635,7 @@ mod tests {
             ("to: [supervisor, engineer]", "to: [validator, engineer]", "is on both sides"),
             ("    - { from: evaluator, type: observes, to: [supervisor, engineer, validator] }\n", "", "members.evaluator: no relation"),
             // Who asks for what
-            ("open-pr,", "open-pr, merge-pr,", "merge-pr is not for the Builder"),
+            ("build, test, read-ci", "build, test, merge-pr", "merge-pr is not for the Builder"),
             ("merge-pr]", "push-branch]", "push-branch is not for the Director"),
             ("post-evaluation]", "post-verdict]", "post-verdict is not for the Observer"),
             // When it starts, and how many
@@ -649,8 +649,8 @@ mod tests {
         refused(&[
             ("local-build, ", "", "inputs: local-build is missing"),
             (" base,", "", "inputs: base is missing"),
-            ("build, test, read-ci", "build, read-ci", "members.engineer.requests: push-branch needs"),
-            ("build, test, read-ci", "test, read-ci", "members.engineer.requests: push-branch needs"),
+            ("build, test, read-ci", "build, push-branch", "members.engineer.requests: push-branch needs"),
+            ("build, test, read-ci", "test, push-branch", "members.engineer.requests: push-branch needs"),
             ("file-followup, ", "", "delivery.followups: no member"),
             (", ci-environment]", "]", "inputs: ci-environment is missing"),
             ("test-ci-environment, ", "", "no member asks for test-ci-environment"),

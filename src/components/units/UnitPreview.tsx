@@ -67,7 +67,10 @@ export default function UnitPreview({ definition, gaps, onCheckAgain, draft }: {
             <DescList items={[
               { label: 'Role', value: <><code>{member.role}</code>{gap && <span className="units-gap">{gap}</span>}</> },
               { label: 'Starts', value: id === 'evaluator' ? 'Inactive in this pilot' : STARTS[member.activation] },
-              { label: 'At once', value: `${member.max_sessions} session${member.max_sessions === 1 ? '' : 's'}` },
+              // Only one without a verdict: one that left its verdict may still run beside the next (MCR-742)
+              member.activation === 'harness'
+                ? { label: 'Sessions', value: 'One per review; the next waits for its verdict' }
+                : { label: 'At once', value: `${member.max_sessions} session${member.max_sessions === 1 ? '' : 's'}` },
               { label: 'Skills', value: member.skills.length ? member.skills.join(', ') : 'None' },
               { label: 'Asks to', value: <Words of={member.requests}/> },
             ]}/>
