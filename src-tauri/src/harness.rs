@@ -3686,7 +3686,7 @@ impl Store {
                     mark: mark.filter(|a| a.kind != "permission" && a.kind != "notification" && a.report.is_none()).map(|a| (a.since, a.text.clone())),
                     unlisted: t.foreign.is_some() || mark.is_some_and(|a| a.untaken.is_some()),
                     work: t.waiting_work.as_ref().map(|text| (mark.map_or(t.typed, |a| a.since), text.clone())),
-                    flags: t.flags.iter().map(|f| (f.since, f.rule.says().into())).collect(),
+                    flags: crate::tracker::watchdog::said(&t.flags).into_iter().map(|(since, text)| (since, text.into())).collect(),
                 }
             })
             .collect()
@@ -8599,7 +8599,7 @@ impl Harness {
                 }
                 tracked.track = None;
                 (tracked.acts, tracked.end_asked) = (Vec::new(), None);
-                let flags: Vec<&str> = std::mem::take(&mut tracked.flags).iter().map(|f| f.rule.says()).collect();
+                let flags: Vec<&str> = crate::tracker::watchdog::said(&std::mem::take(&mut tracked.flags)).into_iter().map(|(_, text)| text).collect();
                 out["harness"] = json!(tracked);
                 if info["exit"].is_null() && !flags.is_empty() {
                     out["flags"] = json!(flags);
@@ -10952,8 +10952,7 @@ impl Harness {
     /// Typings nobody learned the end of (D20): the task failed, the messages
     /// count as announced, and the hold stays for the operator to end. A task
     /// the agent took into the turn that ran then ended with that turn.
-    fn judge_attempts(&self) {
-        let now = now_ms();
+    fn judge_attempts(&self, now: u64) {
         if lock(&self.store).unsure_over(now).is_empty() {
             return;
         }
@@ -11462,8 +11461,7 @@ impl Harness {
     /// Typed notices and tasks that the session did not take in the wait
     /// time (MCR-292, `Store::untaken`): the operator is told of each.
     /// Nothing is typed here, and no session state changes.
-    fn check_notices(&self) {
-        let now = now_ms();
+    fn check_notices(&self, now: u64) {
         if !lock(&self.store).untaken_due(now) {
             return;
         }
@@ -15615,13 +15613,14 @@ pub fn serve(dir: &Path) -> Result<(), String> {
     let mut looked = items::Looked::default();
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(3));
-        let stood = lock(&stalls.store).clock.pass(now_ms());
+        let now = now_ms();
+        let stood = lock(&stalls.store).clock.pass(now);
         stalls.check_items(&mut looked);
         stalls.stalled();
         // Nobody had the time that passed while this loop stood still
         if !stood {
-            stalls.raise_flags();
-            stalls.judge_attempts();
+            stalls.raise_flags(now);
+            stalls.judge_attempts(now);
         }
         // Queued tasks of sessions that report no start (Codex) are retried here
         let waiting: BTreeSet<String> = lock(&stalls.store).tasks.values().filter(|t| t.state == "queued").map(|t| t.session.clone()).collect();
@@ -15629,7 +15628,7 @@ pub fn serve(dir: &Path) -> Result<(), String> {
             stalls.pump(&session);
         }
         if !stood {
-            stalls.check_notices();
+            stalls.check_notices(now);
         }
         let unread: BTreeSet<String> = lock(&stalls.store).messages.values().filter(|m| m.read == 0 && !m.notified).map(|m| m.to.clone()).collect();
         for session in unread {
@@ -23002,7 +23001,7 @@ mod tests {
             }
             t.behind_turn = t.behind_turn.map(|at| at.saturating_sub(UNSURE_MS));
         });
-        h.judge_attempts();
+        h.judge_attempts(now_ms());
     }
 
     /// D20: an attempt is in the state file before the first byte goes out,
@@ -23106,7 +23105,7 @@ mod tests {
         h.update(|s| apply_hook(s, "a", "PostToolUse", &json!({"session_id": "conv", "agent_id": "sub", "tool_name": "Read"})));
         assert_eq!(lock(&h.store).unsure_over(now_ms()), ["a"]);
         h.update(|s| apply_hook(s, "a", "PostToolUse", &json!({"session_id": "conv", "tool_name": "Read"})));
-        h.judge_attempts();
+        h.judge_attempts(now_ms());
         assert_eq!(the_task(&h).state, "working");
         assert!(tracked_a(&h).draft && tracked_a(&h).attempt.is_some_and(|a| a.unsure));
         h.update(|s| apply_hook(s, "a", "Stop", &json!({"session_id": "conv", "last_assistant_message": "done"})));
@@ -23129,7 +23128,7 @@ mod tests {
             assert_eq!(write_refusal(&lock(&h.store), "a"), Some(UNSURE_LINE));
             assert_eq!(h.submit("a", "more").unwrap_err(), UNSURE_LINE);
             let typed = typed_so_far(&h).len();
-            h.judge_attempts();
+            h.judge_attempts(now_ms());
             assert_eq!(the_task(&h).state, "working");
             if sent {
                 h.update(|s| apply_hook(s, "a", "UserPromptSubmit", &json!({"session_id": "conv", "prompt": "do it"})));
@@ -26906,7 +26905,7 @@ Esc to cancel";
                 assert_eq!((typed_lines(&h, "p"), enters(&h)), (vec!["Check it".to_string()], 1), "{case}");
                 let wait = lock(&h.store).turn_wait_ms();
                 age_awaited(&h, "p", wait);
-                h.check_notices();
+                h.check_notices(now_ms());
                 assert_eq!(lock(&h.store).sessions["p"].attention.as_ref().and_then(|a| a.untaken.as_deref()), Some("task"), "{case}");
                 if other {
                     h.update(|s| s.sessions.get_mut("p").unwrap().attention = Some(Attention { kind: "assessment".into(), text: "Look at this".into(), since: now_ms(), report: Some("needs_human".into()), ..Attention::default() }));
@@ -36156,7 +36155,7 @@ Esc to cancel";
         assert_eq!(lock(&harness.store).tasks["ta"].state, "working");
         // No turn start in the wait time: the stall mark (MCR-301)
         age_awaited(&harness, "q", wait);
-        harness.check_notices();
+        harness.check_notices(now_ms());
         assert_eq!(tracked().attention.and_then(|a| a.untaken), Some("task".into()));
         // Its turn start takes it; its turn end completes it
         harness.hook("q", "UserPromptSubmit", &json!({"session_id": conversation}));
@@ -36172,7 +36171,7 @@ Esc to cancel";
         assert_eq!(*seen.lock().unwrap(), [false, true]);
         assert_eq!(awaited(&tracked()), ["notice"]);
         age_awaited(&harness, "q", wait);
-        harness.check_notices();
+        harness.check_notices(now_ms());
         assert_eq!(tracked().attention.and_then(|a| a.untaken), Some("notice".into()));
         harness.hook("q", "UserPromptSubmit", &json!({"session_id": conversation}));
         assert!(tracked().awaits.is_empty() && tracked().attention.is_none());
@@ -37322,7 +37321,7 @@ Esc to cancel";
         assert_eq!(seen.lock().unwrap().iter().map(|(_, armed)| *armed).collect::<Vec<_>>(), [false, true]);
         assert!(tracked().awaits.is_empty());
         age_awaited(&harness, "ex", wait);
-        harness.check_notices();
+        harness.check_notices(now_ms());
         assert!(tracked().attention.is_none(), "a normal wake gets no mark");
 
         // 2. The turn starts after the delivery returned: taken the same way
@@ -37372,7 +37371,7 @@ Esc to cancel";
         });
         assert_eq!(awaited(&tracked()), ["notice"]);
         age_awaited(&harness, "ex", wait);
-        harness.check_notices();
+        harness.check_notices(now_ms());
         assert_eq!(tracked().attention.and_then(|a| a.untaken), Some("notice".into()));
 
         // 4. A task: its turn start at the Enter takes it; a tool use does not
@@ -37421,14 +37420,14 @@ Esc to cancel";
         // A slow start: nothing happens
         age_awaited(&harness, "ex", wait - 5_000);
         let before = unchanged();
-        harness.check_notices();
+        harness.check_notices(now_ms());
         assert!(!tracked().awaits.is_empty() && tracked().attention.is_none());
         assert_eq!(unchanged(), before);
 
         // The wait time passes without a sign: the mark, with its own typed
         // reason, and nothing else
         age_awaited(&harness, "ex", 5_000);
-        harness.check_notices();
+        harness.check_notices(now_ms());
         assert_eq!(unchanged(), before);
         let t = tracked();
         assert!(t.awaits.is_empty());
@@ -37437,7 +37436,7 @@ Esc to cancel";
         // The same words without the reason are not that mark (17958, 5)
         assert!(!untaken_mark(&Attention { untaken: None, ..a.clone() }));
         // Asked again, nudged again: still nothing typed, nothing changed
-        harness.check_notices();
+        harness.check_notices(now_ms());
         harness.nudge("ex");
         assert_eq!(unchanged(), before);
         // Any other mark takes its place (it informs only)
@@ -37459,7 +37458,7 @@ Esc to cancel";
         age_awaited(&harness, "ex", wait);
         let before = unchanged();
         assert_eq!((before.0.as_str(), before.5[0].1.as_str()), ("working", "working"));
-        harness.check_notices();
+        harness.check_notices(now_ms());
         assert_eq!(unchanged(), before);
         assert_eq!(tracked().attention.and_then(|a| a.untaken), Some("task".into()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -37588,7 +37587,7 @@ Esc to cancel";
         assert_eq!(enters("agy"), 2);
         assert_eq!(agy().awaits.iter().map(|a| a.since + wait - 10_000).collect::<Vec<_>>(), [since]);
         age_awaited(&harness, "agy", 10_000);
-        harness.check_notices();
+        harness.check_notices(now_ms());
         assert_eq!(agy().attention.and_then(|a| a.untaken), Some("notice".into()));
         assert_eq!(agy().state, "working");
         // Its sign is reading the inbox
@@ -37607,10 +37606,10 @@ Esc to cancel";
         assert_eq!(enters("cx"), 1);
         assert!(cx().awaits.is_empty());
         age_awaited(&harness, "cx", wait * 2);
-        harness.check_notices();
+        harness.check_notices(now_ms());
         assert!(cx().attention.is_none());
         harness.update(|s| apply_hook(s, "cx", "codex-notify", &json!({"type": "agent-turn-complete", "thread-id": "T"})));
-        harness.check_notices();
+        harness.check_notices(now_ms());
         assert_eq!(harness.update(|s| s.take_unread("cx")).len(), 1);
         assert!(cx().attention.is_none());
         harness.update(|s| {
@@ -37642,14 +37641,14 @@ Esc to cancel";
         assert_eq!(awaited(&tracked()), ["notice", "task"]);
         // 2 s later: the notice's time is up, the task's is not
         age_awaited(&harness, "ex", 2_000);
-        harness.check_notices();
+        harness.check_notices(now_ms());
         let t = tracked();
         assert_eq!(t.attention.as_ref().and_then(|a| a.untaken.as_deref()), Some("notice"));
         assert_eq!(awaited(&t), ["task"]);
         assert!(now_ms().saturating_sub(t.awaits[0].since) < 10_000);
         // The task's own wait time passes: its mark
         age_awaited(&harness, "ex", wait);
-        harness.check_notices();
+        harness.check_notices(now_ms());
         assert_eq!(tracked().attention.and_then(|a| a.untaken), Some("task".into()));
         assert!(tracked().awaits.is_empty());
         // The task's turn start takes both

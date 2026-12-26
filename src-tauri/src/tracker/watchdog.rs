@@ -71,19 +71,28 @@ pub struct Flag {
 pub struct Clock {
     began: u64,
     last: u64,
+    /// When it was last set back, or began: a time that is ahead of it by more
+    /// than a pass is from before that, and counts from here
+    back: u64,
     /// When each ended, and how long it was
     stood: Vec<(u64, u64)>,
 }
 
 impl Clock {
     pub fn begin(now: u64) -> Self {
-        Self { began: now, last: now, stood: Vec::new() }
+        Self { began: now, last: now, back: now, stood: Vec::new() }
     }
 
     /// Another pass of the loop. True when it stood still before this one,
     /// which then judges nobody.
     pub fn pass(&mut self, now: u64) -> bool {
-        let away = now.saturating_sub(std::mem::replace(&mut self.last, now));
+        let last = std::mem::replace(&mut self.last, now);
+        if now < last {
+            self.back = now;
+            self.began = self.began.min(now);
+            self.stood.retain(|(end, _)| *end <= now);
+        }
+        let away = now.saturating_sub(last);
         let stood = self.began != 0 && away > STOOD_MS;
         if stood {
             self.stood.retain(|(end, _)| now.saturating_sub(*end) < STOOD_KEPT_MS);
@@ -93,7 +102,7 @@ impl Clock {
     }
 
     pub fn spent(&self, since: u64, now: u64) -> u64 {
-        let since = since.max(self.began);
+        let since = if since > now + STOOD_MS { self.back } else { since }.max(self.began);
         let stood: u64 = self.stood.iter().filter(|(end, _)| *end > since).map(|(end, long)| (*long).min(end - since)).sum();
         now.saturating_sub(since).saturating_sub(stood)
     }
@@ -115,7 +124,7 @@ pub struct Member {
     pub idle: bool,
     /// Of that state
     pub since: u64,
-    /// Its state comes from hooks
+    /// Its hooks speak during a turn, not only at its end
     pub hooks: bool,
     /// The last hook of it or of a session below it, in this run of the service
     pub heard: u64,
@@ -148,8 +157,8 @@ pub struct Spans {
 fn stands(m: &Member, flag: &Flag) -> bool {
     match flag.rule {
         Rule::Untaken => m.untaken || m.entered.iter().any(|e| e.since == flag.since),
-        // A task that failed is not read anywhere: a sign of the session ends it
-        Rule::Uncertain if flag.task.is_some() => m.heard <= flag.at,
+        // A task that failed is not read anywhere: a sign of the session ends it, or its next work
+        Rule::Uncertain if flag.task.is_some() => m.heard <= flag.at && !(m.working && m.since > flag.at),
         Rule::Uncertain => m.unread,
         Rule::Held => m.undelivered.is_some(),
         Rule::Silent => m.working && m.since == flag.since && m.heard <= flag.at,
@@ -168,17 +177,17 @@ fn owes(m: &Member) -> Option<u64> {
 pub fn judge(m: &Member, flags: &[Flag], spans: Spans, clock: &Clock, now: u64) -> Vec<Flag> {
     let mut all: Vec<Flag> = flags.iter().filter(|f| stands(m, f)).cloned().collect();
     let mut raise = |rule: Rule, since: u64, task: Option<String>, owed: bool| {
-        if !all.iter().any(|f| f.rule == rule) {
+        // A notice and a task can both lie there, and not the same session is told of them
+        if !all.iter().any(|f| f.rule == rule && (rule != Rule::Untaken || f.since == since)) {
             all.push(Flag { rule, since, at: now, task, owed });
         }
     };
     let over = |since: u64, span: u64| clock.spent(since, now) >= span;
-    // The task first: a notice's mark does not take the place of a task's
-    let due = |e: &&Entered| !e.told && over(e.since, spans.untaken);
-    if let Some(e) = m.entered.iter().filter(due).max_by_key(|e| e.task.is_some()) {
+    for e in m.entered.iter().filter(|e| !e.told && over(e.since, spans.untaken)) {
         raise(Rule::Untaken, e.since, e.task.clone(), true);
     }
-    if let Some((since, task)) = &m.uncertain {
+    // Read meanwhile, a notice has nothing more to say
+    if let Some((since, task)) = m.uncertain.as_ref().filter(|(_, task)| task.is_some() || m.unread) {
         // The assigner is told of the failed task as of any
         raise(Rule::Uncertain, *since, task.clone(), task.is_none());
     }
@@ -194,6 +203,12 @@ pub fn judge(m: &Member, flags: &[Flag], spans: Spans, clock: &Clock, now: u64) 
         raise(Rule::IdleOwing, since, m.task.as_ref().map(|(id, _)| id.clone()), true);
     }
     all
+}
+
+/// What the operator reads of a session's flags: each rule once.
+pub fn said(flags: &[Flag]) -> Vec<(u64, &'static str)> {
+    let first = |(i, f): &(usize, &Flag)| !flags[..*i].iter().any(|g| g.rule == f.rule);
+    flags.iter().enumerate().filter(first).map(|(_, f)| (f.since, f.rule.says())).collect()
 }
 
 /// Who is to be told now that a wait is late: 1 the supervisor, 2 the
@@ -250,10 +265,13 @@ mod tests {
             let m = Member { entered: entered(task), ..idle.clone() };
             case(&m, 300_000, (Rule::Untaken, true), std::slice::from_ref(&idle));
         }
-        // One flag at a time, and the task's first
+        // Two deliveries are two flags, each with its own message, and one line for the operator
         let both = Member { entered: vec![Entered { since: T, ..Entered::default() }, Entered { since: T + 5, task: Some("t1".into()), told: false }], ..idle.clone() };
         let flags = judge(&both, &[], SPANS, &Clock::default(), T + 400_000);
-        assert_eq!(flags.iter().map(|f| f.task.as_deref()).collect::<Vec<_>>(), [Some("t1")]);
+        assert_eq!(flags.iter().map(|f| (f.task.as_deref(), f.owed)).collect::<Vec<_>>(), [(None, true), (Some("t1"), true)]);
+        assert_eq!(said(&flags), [(T, Rule::Untaken.says())]);
+        // The later one also when the first one's flag stands already
+        assert_eq!(judge(&both, &flags[..1], SPANS, &Clock::default(), T + 400_000), flags);
         // The mark took the entry's place, and the flag stands with it
         let marked = Member { untaken: true, ..idle.clone() };
         assert_eq!(judge(&marked, &flags, SPANS, &Clock::default(), T + 400_001), flags);
@@ -270,6 +288,8 @@ mod tests {
         let unread = Member { unread: true, ..Member::default() };
         assert_eq!(judge(&unread, &flags, SPANS, &Clock::default(), T + 90_000), flags);
         assert_eq!(judge(&Member::default(), &flags, SPANS, &Clock::default(), T + 90_000), []);
+        // Its messages were read before anybody could be told
+        assert_eq!(rules(&Member { unread: false, ..notice.clone() }, T + 30_000), []);
         // A task's assigner hears that it failed: the flag sends nothing
         let task = Member { uncertain: Some((T, Some("t1".into()))), ..Member::default() };
         let flags = judge(&task, &[], SPANS, &Clock::default(), T + 30_000);
@@ -277,6 +297,11 @@ mod tests {
         assert_eq!(judge(&Member::default(), &flags, SPANS, &Clock::default(), T + 90_000), flags);
         let heard = Member { heard: T + 60_000, ..Member::default() };
         assert_eq!(judge(&heard, &flags, SPANS, &Clock::default(), T + 90_000), []);
+        // An agent without hooks: its next work is the sign
+        for (since, stands) in [(T, 1), (T + 60_000, 0)] {
+            let works = Member { working: true, since, ..Member::default() };
+            assert_eq!(judge(&works, &flags, SPANS, &Clock::default(), T + 90_000).len(), stands);
+        }
     }
 
     #[test]
@@ -341,6 +366,22 @@ mod tests {
         let m = Member { idle: true, since: T, task: Some(("t1".into(), T)), ..Member::default() };
         assert_eq!(judge(&m, &[], SPANS, &clock, now), []);
         assert_eq!(judge(&m, &[], SPANS, &clock, now + OWING_MS).len(), 1);
+    }
+
+    #[test]
+    fn a_clock_that_is_set_back_stops_no_deadline() {
+        let mut clock = Clock::begin(T);
+        clock.pass(T + 3_000);
+        let now = T - HOUR_MS;
+        assert!(!clock.pass(now));
+        // From before it was set back, and after
+        for since in [T - 1_000, T + 3_000, now] {
+            assert_eq!(clock.spent(since, now + OWING_MS), OWING_MS, "{since}");
+        }
+        // What came in during this very pass is new, not old
+        assert_eq!(clock.spent(now + OWING_MS + 5, now + OWING_MS), 0);
+        // The service began after it was set back
+        assert_eq!(Clock::begin(now).spent(T, now + OWING_MS), OWING_MS);
     }
 
     #[test]

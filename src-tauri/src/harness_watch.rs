@@ -46,7 +46,8 @@ impl Store {
             working: t.state == "working" && t.attempt.is_none() && prompt_mark(t).is_none(),
             idle: t.state == "idle",
             since: t.since,
-            hooks: t.hooked && adapter(&t.profile).is_agent(),
+            // A Codex that only notifies says nothing until its turn ends (`awaits_sign`)
+            hooks: t.hooked && adapter(&t.profile).is_agent() && (adapter(&t.profile).reports_from_start() || t.own_hooks),
             heard: below.iter().filter_map(|b| self.sessions.get(b)).map(|b| b.heard_at).fold(t.heard_at, u64::max),
             asks: t.attention.as_ref().is_some_and(tells) || self.open_report(id).is_some(),
             entered: t.awaits.iter().map(|a| Entered { since: a.since, task: of_task(&a.what).map(|x| x.id.clone()), told: a.told }).collect(),
@@ -154,8 +155,9 @@ impl Store {
             on == id || t.former_ids.iter().any(|f| f == on)
         };
         let run = t.unit_run.as_ref().filter(|_| t.unit_member.as_deref() == Some("validator"));
+        let leads = |h: &Tracked| h.unit_run.as_ref() == run && h.unit_member.as_deref() == Some("supervisor");
         let knows = |who: &str| {
-            self.tasks.values().any(|x| x.session == id && x.by == who && !x.told) || run.is_some_and(|run| self.sessions.get(who).is_some_and(|h| h.unit_run.as_ref() == Some(run)))
+            self.tasks.values().any(|x| x.session == id && x.by == who && !x.told) || (run.is_some() && self.sessions.get(who).is_some_and(leads))
         };
         // One message to a session, however many waits it has
         let waits: BTreeMap<String, String> =
@@ -167,10 +169,10 @@ impl Store {
 }
 
 impl Harness {
-    /// One look of the watchdog at each live session. `stood`: the loop stood
-    /// still before it, so nobody had the time that passed.
-    pub(super) fn raise_flags(&self) {
-        let now = now_ms();
+    /// One look of the watchdog at each live session. `now` is the pass's:
+    /// what comes due later in the pass waits for the next, or `judge_attempts`
+    /// and `check_notices` would take it before it was flagged.
+    pub(super) fn raise_flags(&self, now: u64) {
         if lock(&self.store).flags_now(now).is_empty() {
             return;
         }
@@ -235,7 +237,7 @@ mod tests {
     fn a_session_that_shows_no_sign_is_flagged_and_its_supervisor_told_once() {
         let (_dir, h) = rig(Tracked { since: now_ms() - 31 * MIN, ..agent("working", Some("lead")) });
         for _ in 0..3 {
-            h.raise_flags();
+            h.raise_flags(now_ms());
         }
         assert_eq!(rules(&h, "ex"), [(Rule::Silent, false)]);
         let told = inbox(&h, "lead");
@@ -245,8 +247,33 @@ mod tests {
         assert!(lock(&h.store).flags_now(now_ms()).is_empty());
         // A sign of it, and the flag is gone
         lock(&h.store).sessions.get_mut("ex").unwrap().heard_at = now_ms() + 1;
-        h.raise_flags();
+        h.raise_flags(now_ms());
         assert_eq!(rules(&h, "ex"), []);
+    }
+
+    /// Codex with its default settings says nothing before its turn ends.
+    #[test]
+    fn a_codex_that_only_notifies_is_not_taken_for_silent() {
+        for own_hooks in [false, true] {
+            let (_dir, h) = rig(Tracked { profile: "codex".into(), own_hooks, since: now_ms() - 31 * MIN, ..agent("working", Some("lead")) });
+            h.raise_flags(now_ms());
+            assert_eq!((rules(&h, "ex").len(), inbox(&h, "lead").len()), if own_hooks { (1, 1) } else { (0, 0) });
+        }
+    }
+
+    /// What comes due while a pass runs is judged in the next one.
+    #[test]
+    fn a_notice_is_flagged_before_its_mark_is_made() {
+        let (_dir, h) = rig(agent("idle", Some("lead")));
+        let now = now_ms();
+        let wait = lock(&h.store).turn_wait_ms();
+        h.update(|s| arm(s.sessions.get_mut("ex").unwrap(), "notice", now - wait + 1));
+        for (at, flags) in [(now, 0), (now + 1, 1)] {
+            h.raise_flags(at);
+            h.check_notices(at);
+            assert_eq!((rules(&h, "ex").len(), lock(&h.store).sessions["ex"].attention.is_some()), (flags, flags == 1));
+        }
+        assert_eq!(inbox(&h, "lead").len(), 1);
     }
 
     #[test]
@@ -256,10 +283,10 @@ mod tests {
             let t = s.sessions.get_mut("lead").unwrap();
             (t.state, t.since) = ("working".into(), now_ms() - 2 * HOUR);
         });
-        h.raise_flags();
+        h.raise_flags(now_ms());
         assert_eq!(rules(&h, "lead"), []);
         lock(&h.store).sessions.get_mut("ex").unwrap().heard_at = now_ms() - 31 * MIN;
-        h.raise_flags();
+        h.raise_flags(now_ms());
         // Nobody supervises it: the operator reads the flag, and no message is owed
         assert_eq!(rules(&h, "lead"), [(Rule::Silent, false)]);
         assert!(lock(&h.store).messages.is_empty());
@@ -272,10 +299,10 @@ mod tests {
             s.tasks.insert("t1".into(), working_task("lead", now_ms() - 9 * MIN));
             s.waits.insert("w".into(), Wait { id: "w".into(), session: "ex".into(), expect_by: u64::MAX, ..Wait::default() });
         });
-        h.raise_flags();
+        h.raise_flags(now_ms());
         assert_eq!(rules(&h, "ex"), []);
         h.update(|s| s.waits.get_mut("w").unwrap().cleared = 1);
-        h.raise_flags();
+        h.raise_flags(now_ms());
         assert_eq!(rules(&h, "ex"), [(Rule::IdleOwing, false)]);
         let told = inbox(&h, "lead");
         // Ids, and nothing that an agent wrote
@@ -283,7 +310,7 @@ mod tests {
         // `lead` waits for that task: its own idleness is no flag
         h.update(|s| s.tasks.insert("t2".into(), Task { id: "t2".into(), session: "lead".into(), ..working_task("", 1) }));
         h.update(|s| s.sessions.get_mut("lead").unwrap().since = 1);
-        h.raise_flags();
+        h.raise_flags(now_ms());
         assert_eq!(rules(&h, "lead"), []);
     }
 
@@ -296,7 +323,7 @@ mod tests {
                 s.tasks.insert("t1".into(), working_task("boss", now_ms()));
                 arm(s.sessions.get_mut("ex").unwrap(), what, now_ms() - 6 * MIN);
             });
-            h.raise_flags();
+            h.raise_flags(now_ms());
             assert_eq!(rules(&h, "ex"), [(Rule::Untaken, false)], "{what}");
             let told = [inbox(&h, "boss").len(), inbox(&h, "lead").len()];
             assert_eq!(told, if what == "task" { [1, 0] } else { [0, 1] }, "{what}");
@@ -313,7 +340,7 @@ mod tests {
                 s.messages.insert("m".into(), Message { id: "m".into(), to: "ex".into(), created: now_ms() - 2 * MIN, ..Message::default() });
             });
             let before = lock(&h.store).sessions["ex"].clone();
-            h.raise_flags();
+            h.raise_flags(now_ms());
             assert_eq!(rules(&h, "ex"), [(Rule::Held, false)]);
             let store = lock(&h.store);
             let after = &store.sessions["ex"];
@@ -326,11 +353,11 @@ mod tests {
     #[test]
     fn a_fifth_message_in_an_hour_waits_and_is_not_lost() {
         let (_dir, h) = rig(Tracked { since: now_ms() - 31 * MIN, acts: vec![now_ms() - 59 * MIN; 4], ..agent("working", Some("lead")) });
-        h.raise_flags();
+        h.raise_flags(now_ms());
         assert_eq!((rules(&h, "ex"), inbox(&h, "lead").len()), (vec![(Rule::Silent, true)], 0));
         assert!(lock(&h.store).flags_now(now_ms()).is_empty(), "it is not written again while it waits");
         h.update(|s| s.sessions.get_mut("ex").unwrap().acts[0] = now_ms() - HOUR);
-        h.raise_flags();
+        h.raise_flags(now_ms());
         assert_eq!((rules(&h, "ex"), inbox(&h, "lead").len()), (vec![(Rule::Silent, false)], 1));
         // The same for the other rules' messages: nothing is written while they wait
         h.update(|s| {
@@ -361,6 +388,16 @@ mod tests {
         assert_eq!(lost(&|s| s.sessions.get_mut("ex").unwrap().end_asked = Some(now_ms() - HOUR)).len(), 1);
         assert_eq!(lost(&|s| s.restarting.extend(["ex".to_string()])).len(), 0);
         assert_eq!(lost(&|s| s.waits.values_mut().for_each(|w| w.cleared = 1)).len(), 0);
+        // A unit's lead hears of its validator from `tell_lost_validators`, and nobody else does
+        for (member, told) in [("supervisor", 0), ("implementer", 1)] {
+            let run = |s: &mut Store| {
+                for (id, member) in [("ex", "validator"), ("lead", member)] {
+                    let t = s.sessions.get_mut(id).unwrap();
+                    (t.unit_run, t.unit_member) = (Some("r".into()), Some(member.into()));
+                }
+            };
+            assert_eq!(lost(&run).len(), told, "{member}");
+        }
         // Its task fails, and the assigner is told of that (`tell_assigners`)
         assert_eq!(lost(&|s| s.tasks.extend([("t1".to_string(), working_task("lead", 1))])).len(), 0);
     }
@@ -375,11 +412,11 @@ mod tests {
             assert!(h.tracker.get().unwrap().emptied());
             h.tracker.get().unwrap().state(&track).items.flags.len()
         };
-        h.raise_flags();
+        h.raise_flags(now_ms());
         assert_eq!((pass(), pass()), (1, 1));
         // An executor of `lead` that ends takes its flag with it
         h.update(|s| s.sessions.get_mut("ex").unwrap().state = "idle".into());
-        h.raise_flags();
+        h.raise_flags(now_ms());
         assert_eq!((pass(), pass()), (0, 0));
         let page = h.track_history(&json!({ "track": track })).unwrap();
         let events: Vec<Value> = page["events"].as_array().unwrap().iter().map(|e| e["what"]["item"].clone()).collect();
@@ -395,7 +432,7 @@ mod tests {
     #[test]
     fn flags_and_what_was_told_survive_a_restart_of_the_service() {
         let (dir, h) = rig(Tracked { since: now_ms() - 31 * MIN, ..agent("working", Some("lead")) });
-        h.raise_flags();
+        h.raise_flags(now_ms());
         h.update(|s| {
             s.silent_seconds = 1200;
             s.told_outdated.insert(("lead".into(), false, "n".into(), 5, true));
@@ -405,7 +442,7 @@ mod tests {
         assert_eq!(rules(&h, "ex"), [(Rule::Silent, false)]);
         assert_eq!(lock(&h.store).silent_ms(), 1_200_000);
         assert_eq!(lock(&h.store).told_outdated.len(), 1);
-        h.raise_flags();
+        h.raise_flags(now_ms());
         assert_eq!(inbox(&h, "lead").len(), 1);
         let mut row = json!(lock(&h.store).sessions["ex"]);
         row["flags"].as_array_mut().unwrap().push(json!({ "rule": "of-a-later-build", "since": 1, "at": 1 }));

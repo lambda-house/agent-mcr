@@ -1275,10 +1275,11 @@ Reports, messages, tasks, waits and the needs that sessions declare become track
 >
 > - **A flag is state of the session's record**, and the track records when it was raised, when it ended and which message a rule sent. The flag and its message are one write of the state file. So a message needs no id made from its verdict, and there is nothing to confirm.
 > - **A row of the needs list** stands for a session's flags only where no other row speaks of that session. The session's own row shows every flag.
-> - **What counts for the four an hour** is a message or a banner. A flag does not, nor does the operator's mark of *untaken*, nor the last message about a member that ended. A message whose flag ends while it waits is not sent: it would say what is no longer so.
-> - **idle-owing** takes as a wait, beside a registered one: an open task the session gave, a question it asked and has no answer to, and anything that waits for the operator.
+> - **What counts for the four an hour** is a message or a banner. A flag does not, nor does the operator's mark of *untaken* with its banner, nor the last message about a member that ended. The mark and the banner of *held* come together, so both wait when the four are used; the flag does not wait. A message whose flag ends while it waits is not sent: it would say what is no longer so.
+> - **A session with no listener** gets the flag alone, which is a row of the needs list. The operator's mark beside it would say the same twice; only *untaken* and *held* have one, as before.
+> - **idle-owing** is about a task the session was given and works on; one that is still queued is *held*. It takes as a wait, beside a registered one: an open task the session gave, a question it asked and has no answer to, and anything that waits for the operator.
 > - **held** does not count a session that is at work, which takes nothing by itself, nor one of an agent whose state is not known, unless an unsent line or a prompt holds it.
-> - **silent** can be set from 10 min to 4 h, 30 min by default.
+> - **silent** can be set from 10 min to 4 h, 30 min by default. It judges only an agent whose hooks speak during a turn: not a Codex with its default settings, which says nothing before the turn ends.
 > - **lost-member**: a validator that ended with no verdict is told to its lead as before, also when its end was asked for: the lead needs it to go on. An end counts as asked for when it comes within 5 min of the request.
 > - Two wordings were wrong and are corrected: the service, not the watchdog, holds an uncertain session's input box, and it does so at once; and *uncertain* names the errors as the table of ends does.
 
