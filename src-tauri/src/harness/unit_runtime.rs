@@ -74,8 +74,9 @@ const FACTS: usize = 400;
 const STALE: &str = "The project, preset, sign-in or roles changed. Review the current charter again.";
 const MAX_BYTES: u64 = 8 * 1024 * 1024;
 /// Nothing prunes a history (MCR-678), so the way on is another one: a Local unit's belongs to its folder, a Work unit's to its project.
-/// A new charter takes the most room by far, so a run whose charter is held can often go on (MCR-753)
-const FULL: &str = "This Units history is full (8 MB). This step was not saved and started nothing, and what the history holds is kept. A run under way can go on as long as its own steps are still saved: end its sessions in Live only once they are refused too. A start under a new or changed charter needs the most room. For new work start a Local unit in another checkout or folder, or use another Work project.";
+/// A text no charter held yet takes the most room by far, so a run under way can often go on (MCR-753)
+const FULL: &str = "This Units history is full (8 MB). This step was not saved and started nothing, and what the history holds is kept. A run under way can go on as long as its own steps are still saved: end its sessions in Live only once they are refused too. A start after a role or the preset changed needs the most room. For new work start a Local unit in another checkout or folder, or use another Work project.";
+const TEXT_LOST: &str = "This Units history lacks a text that a run was started with. This step was not saved and started nothing, and what the history holds is kept.";
 static SERIAL: Mutex<()> = Mutex::new(());
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
@@ -417,6 +418,17 @@ struct Plan {
     unit: Definition,
 }
 
+impl Plan {
+    /// What a run started under this charter is held to, kept with its history
+    fn pin(&self, r: &Request) -> Value {
+        json!({
+            "engineers":self.roles["supervisor"].profile.limits.max_executors, "definition":self.unit,"skills":self.skills.text(),"skillDigest":self.skills.digest(),
+            "roles":self.roles.iter().map(|(name,l)|(name,&l.text)).collect::<BTreeMap<_,_>>(),
+            "project":r.project,"binding":r.binding(),"revision":r.revision
+        })
+    }
+}
+
 fn plan(dir: &Path, r: &Request, unit: Definition, sign_in: &str) -> Result<Plan, String> {
     let (here, mut raw) = resolve(dir, &unit);
     // Evaluation is out of this runtime: its member is never started
@@ -547,6 +559,64 @@ struct Book {
     // A build before MCR-666 refuses a history that holds any (unknown field)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     facts: Vec<Fact>,
+    /// The long texts of the pins, each once, by the digest of its bytes (MCR-678). A build before
+    /// it refuses a history that holds any (unknown field)
+    #[serde(default, skip_serializing_if = "Texts::is_empty")]
+    texts: Texts,
+}
+
+type Texts = BTreeMap<String, String>;
+
+/// What stands in a pin for its definition, skills and role texts: their digests in `Book::texts`
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Shared {
+    definition: String,
+    skills: String,
+    roles: BTreeMap<String, String>,
+}
+
+/// `pin` with its long texts moved to `texts`. A pin this build does not know the shape of, or
+/// could not give back exactly, stays whole
+fn fold(pin: Value, texts: &mut Texts) -> Value {
+    let folded = || {
+        let mut small = pin.as_object()?.clone();
+        if small.contains_key("texts") {
+            return None;
+        }
+        let definition = small.remove("definition").filter(Value::is_object)?.to_string();
+        let Value::String(skills) = small.remove("skills")? else { return None };
+        let roles: BTreeMap<String, String> = serde_json::from_value(small.remove("roles")?).ok()?;
+        let mut own = Texts::new();
+        let mut keep = |text: String| {
+            let name = digest(text.as_bytes());
+            own.insert(name.clone(), text);
+            name
+        };
+        let shared = Shared { definition: keep(definition), skills: keep(skills), roles: roles.into_iter().map(|(name, text)| (name, keep(text))).collect() };
+        small.insert("texts".into(), json!(shared));
+        let small = Value::Object(small);
+        (whole(&small, &own)?.to_string() == pin.to_string()).then_some((small, own))
+    };
+    match folded() {
+        Some((small, own)) => {
+            texts.extend(own);
+            small
+        }
+        None => pin,
+    }
+}
+
+/// The pin `fold` took the texts out of
+fn whole(pin: &Value, texts: &Texts) -> Option<Value> {
+    let mut pin = pin.as_object()?.clone();
+    let shared = Shared::deserialize(pin.remove("texts")?).ok()?;
+    let text = |digest: &String| texts.get(digest);
+    let roles = shared.roles.iter().map(|(name, d)| Some((name, text(d)?))).collect::<Option<BTreeMap<_, _>>>()?;
+    pin.insert("definition".into(), serde_json::from_str(text(&shared.definition)?).ok()?);
+    pin.insert("skills".into(), json!(text(&shared.skills)?));
+    pin.insert("roles".into(), json!(roles));
+    Some(pin.into())
 }
 
 /// What a member recorded with the `unit` tool, kept with the session the
@@ -668,7 +738,15 @@ impl Journal<'_> {
         let bytes = features::read_capped(&self.dir.join(format!("{}-{hash}.{suffix}", self.account)), MAX_BYTES)?
             .filter(|b| digest(b) == hash)
             .ok_or("Missing or altered Units history")?;
-        serde_json::from_slice(&bytes).map_err(|_| "Unreadable Units history".into())
+        let mut book: Book = serde_json::from_slice(&bytes).map_err(|_| "Unreadable Units history")?;
+        if !book.texts_hold() {
+            return Err("Unreadable Units history".into());
+        }
+        // An earlier build kept each pin whole. The next save writes them folded; a look writes nothing
+        for pin in book.pins.values_mut() {
+            *pin = fold(pin.take(), &mut book.texts);
+        }
+        Ok(book)
     }
 
     // Revocation must survive a restart and even the original file reappearing.
@@ -728,6 +806,10 @@ impl Journal<'_> {
         ))
     }
     fn save(&self, book: &Book) -> Result<(), String> {
+        // The receipt would vouch for what is written here, so a history that lost a text is not
+        if !book.texts_hold() {
+            return Err(TEXT_LOST.into());
+        }
         let bytes = serde_json::to_vec(book).map_err(|e| e.to_string())?;
         if bytes.len() as u64 > MAX_BYTES {
             return Err(FULL.into());
@@ -746,6 +828,14 @@ impl Journal<'_> {
 }
 
 impl Book {
+    /// Each text is the one its digest names, and each a pin names is here
+    fn texts_hold(&self) -> bool {
+        let named = |shared: &Value| {
+            Shared::deserialize(shared).is_ok_and(|s| [&s.definition, &s.skills].into_iter().chain(s.roles.values()).all(|d| self.texts.contains_key(d)))
+        };
+        self.texts.iter().all(|(name, text)| *name == digest(text.as_bytes())) && self.pins.values().filter_map(|pin| pin.get("texts")).all(named)
+    }
+
     /// A Local unit needs no opt-in and no approval (owner, 20 Dec 2026, MCR-676): only what blocks a launch stops it
     fn approved(&self, p: &Plan) -> bool {
         (p.local || (self.binding.is_some() && self.approved.as_ref() == Some(&p.digest))) && p.blockers.is_empty()
@@ -1389,13 +1479,10 @@ impl Book {
         if r.shared() {
             request["cwd"] = json!(r.repository);
         }
-        self.pins.entry(p.charter.clone()).or_insert_with(|| {
-            json!({
-                "engineers":p.roles["supervisor"].profile.limits.max_executors, "definition":p.unit,"skills":p.skills.text(),"skillDigest":p.skills.digest(),
-                "roles":p.roles.iter().map(|(name,l)|(name,&l.text)).collect::<BTreeMap<_,_>>(),
-                "project":r.project,"binding":r.binding(),"revision":r.revision
-            })
-        });
+        if !self.pins.contains_key(&p.charter) {
+            let pin = fold(p.pin(r), &mut self.texts);
+            self.pins.insert(p.charter.clone(), pin);
+        }
         self.records.push(Record {
             run_id,
             digest: p.charter.clone(),
@@ -2712,6 +2799,343 @@ mod tests {
         assert_ne!(local_project("/one"), local_project("/two"));
     }
 
+    /// A pin as builds before MCR-678 kept it, every text in it
+    fn full_pin(r: &Request, p: &Plan) -> Value {
+        json!({
+            "engineers":p.roles["supervisor"].profile.limits.max_executors, "definition":p.unit,"skills":p.skills.text(),"skillDigest":p.skills.digest(),
+            "roles":p.roles.iter().map(|(name,l)|(name,&l.text)).collect::<BTreeMap<_,_>>(),
+            "project":r.project,"binding":r.binding(),"revision":r.revision
+        })
+    }
+
+    /// `book` as such a build wrote it
+    fn old_image(book: &Book) -> Value {
+        let mut image = serde_json::to_value(book).unwrap();
+        image.as_object_mut().unwrap().remove("texts");
+        for (charter, pin) in &book.pins {
+            image["pins"][charter] = whole(pin, &book.texts).unwrap_or_else(|| pin.clone());
+        }
+        image
+    }
+
+    /// Put `image` in place of the history, with its receipt, as a save by another build leaves it
+    fn put(journal: &Journal, image: &Value) -> String {
+        let bytes = serde_json::to_vec(image).unwrap();
+        for old in std::fs::read_dir(journal.dir).unwrap().flatten() {
+            if old.file_name().to_string_lossy().starts_with(&journal.account) {
+                std::fs::remove_file(old.path()).unwrap();
+            }
+        }
+        let hash = digest(&bytes);
+        for suffix in ["json", "backup"] {
+            std::fs::write(journal.dir.join(format!("{}-{hash}.{suffix}", journal.account)), &bytes).unwrap();
+        }
+        journal.vault.set(&journal.account, &hash).unwrap();
+        hash
+    }
+
+    /// What a save may change: each file with its bytes, and the receipt
+    fn on_disk(journal: &Journal) -> (BTreeMap<String, Vec<u8>>, Option<String>) {
+        let files = std::fs::read_dir(journal.dir).unwrap().flatten().filter(|f| f.file_name().to_string_lossy().starts_with(&journal.account));
+        (files.map(|f| (f.file_name().to_string_lossy().into_owned(), std::fs::read(f.path()).unwrap())).collect(), journal.vault.get(&journal.account).unwrap())
+    }
+
+    fn ready(journal: &Journal) -> Book {
+        let Opened::Ready(book) = journal.open_for(Action::Status, None, "").unwrap() else { panic!("no history") };
+        book
+    }
+
+    fn launched(run: &str, charter: &str, member: &str) -> Record {
+        Record {
+            run_id: run.into(), digest: charter.into(), issue: "MCR-1234".into(), member: member.into(), session: "a".repeat(12),
+            head: (member == "validator").then(|| "a".repeat(40)), at: 1_794_787_200_000, confirmed: true, closed: true, replaces: None,
+        }
+    }
+
+    /// The three kinds of unit, each with its request on `base`
+    fn kinds(dir: &Path) -> [(&'static str, Request); 3] {
+        let work = |repository: &str| {
+            let mut r = Request::parse(request(dir)).unwrap();
+            r.repository = repository.into();
+            r
+        };
+        let local = |base: &str| {
+            let mut r = work("/home/person/projects/example-store");
+            (r.local, r.base, r.project) = (true, base.into(), local_project(&r.repository));
+            (r.local_build, r.ci_environment) = ("local".into(), "none".into());
+            r
+        };
+        [("Work", work("/home/person/projects/example-store")), ("Local on a branch", local("main")), ("Local without a branch", local(""))]
+    }
+
+    // MCR-678: a history grew by all of the role guides, the definition and the skills with each charter
+    #[test]
+    fn one_more_charter_adds_no_text_the_history_holds() {
+        let temp = tempfile::tempdir().unwrap();
+        for (kind, mut r) in kinds(temp.path()) {
+            let mut book = Book { binding: Some("a".repeat(64)), approved: Some("a".repeat(64)), ..Book::default() };
+            let mut sizes = Vec::new();
+            for (n, change) in ["", "x", "y"].into_iter().enumerate() {
+                // Another repository or folder changes the charter and no text
+                r.repository.replace_range(r.repository.len() - change.len().., change);
+                let p = prepare(temp.path(), &r, "first");
+                let pin = fold(p.pin(&r), &mut book.texts);
+                assert_eq!(whole(&pin, &book.texts).unwrap().to_string(), full_pin(&r, &p).to_string());
+                let (full, small) = (full_pin(&r, &p).to_string().len(), pin.to_string().len());
+                assert!(book.pins.insert(p.charter.clone(), pin).is_none(), "{kind}: the same charter twice");
+                for member in ["supervisor", "engineer", "validator"] {
+                    book.records.push(launched(&n.to_string().repeat(32), &p.charter, member));
+                }
+                sizes.push((full, small, serde_json::to_vec(&book).unwrap().len()));
+            }
+            // The definition, the skills and three roles
+            assert_eq!(book.texts.len(), 5, "{kind}");
+            let (full, small, one) = sizes[0];
+            let more = sizes[2].2 - sizes[1].2;
+            let fit = |first: usize, more: usize| 1 + (MAX_BYTES as usize - first) / more;
+            let before = full - small + more;
+            eprintln!("{kind}: pin {full} -> {small} bytes; one more charter with three sessions {before} -> {more}; in 8 MB {} -> {}", fit(before, before), fit(one, more));
+            assert!(more < 2_000 && fit(one, more) > 4_000, "{kind}: {more}");
+        }
+    }
+
+    // A saved preset beside the shipped one: what both say is held once, what differs is held for each
+    #[test]
+    fn a_changed_preset_shares_the_texts_it_did_not_change() {
+        let temp = tempfile::tempdir().unwrap();
+        let [(_, mut r), ..] = kinds(temp.path());
+        let shipped = prepare(temp.path(), &r, "first");
+        // The lead's skill, so the lead's role text, the skills and the definition; no other member's
+        r.revision = "b".repeat(32);
+        let saved = plan(temp.path(), &r, units::parse_pilot(&with_backlog().replace("Clarify scope", "Clarify new scope")).unwrap(), "first").unwrap();
+        let mut book = Book::default();
+        for p in [&shipped, &saved] {
+            let pin = fold(p.pin(&r), &mut book.texts);
+            book.pins.insert(p.charter.clone(), pin);
+        }
+        let held = |p: &Plan, at: &str| book.pins[&p.charter].pointer(&format!("/texts/{at}")).unwrap().clone();
+        for (at, same) in [("definition", false), ("skills", false), ("roles/supervisor", false), ("roles/engineer", true), ("roles/validator", true)] {
+            assert_eq!(held(&shipped, at) == held(&saved, at), same, "{at}");
+        }
+        assert_eq!(book.texts.len(), 8);
+        for p in [&shipped, &saved] {
+            assert_eq!(whole(&book.pins[&p.charter], &book.texts).unwrap().to_string(), full_pin(&r, p).to_string());
+            assert_eq!(book.texts[held(p, "roles/supervisor").as_str().unwrap()], p.roles["supervisor"].text);
+            Snapshot::read(&book.texts[held(p, "skills").as_str().unwrap()], p.skills.digest()).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_old_history_is_folded_at_its_next_save_and_loses_nothing() {
+        let temp = tempfile::tempdir().unwrap();
+        let vault = crate::vault::Held::default();
+        let journal = Journal { dir: temp.path(), vault: &vault, account: "test".into() };
+        let mut pins = BTreeMap::new();
+        for (_, r) in kinds(temp.path()) {
+            let p = prepare(temp.path(), &r, "first");
+            pins.insert(p.charter.clone(), full_pin(&r, &p));
+        }
+        // Shapes this build does not know stay whole beside the others, and so does one it could take apart in part
+        let mut part = pins.first_key_value().unwrap().1.clone();
+        part["roles"]["engineer"] = json!(7);
+        let mut extra = pins.first_key_value().unwrap().1.clone();
+        extra["later"] = json!({"kept":[1, 2.5, null]});
+        let unknown = BTreeMap::from([("plain".to_string(), json!("text")), ("part".to_string(), part), ("list".to_string(), json!([1]))]);
+        let mut all = pins.clone();
+        all.extend(unknown.clone());
+        all.insert("extra".into(), extra);
+        let run = launched("r", pins.keys().next().unwrap(), "validator");
+        let image = json!({"records":[run],"pins":all,"binding":"bound","approved":"charter","facts":[{"runId":"r","session":"e","at":1,"what":{"ready":{"head":"a".repeat(40)}}}]});
+        put(&journal, &image);
+
+        // A look, however often, writes nothing
+        let untouched = on_disk(&journal);
+        for _ in 0..2 {
+            assert_eq!(ready(&journal).pins.len(), all.len());
+        }
+        assert_eq!(on_disk(&journal), untouched);
+
+        let mut book = ready(&journal);
+        book.approved = Some("another".into());
+        journal.save(&book).unwrap();
+        let (files, receipt) = on_disk(&journal);
+        assert_eq!(files.len(), 2, "one image and its backup");
+        let written: Value = serde_json::from_slice(&files[&format!("test-{}.json", receipt.unwrap())]).unwrap();
+        for charter in pins.keys().map(String::as_str).chain(["extra"]) {
+            let pin = &written["pins"][charter];
+            assert!(pin["texts"].is_object() && pin.get("roles").is_none() && pin.get("definition").is_none() && pin.get("skills").is_none(), "{charter}");
+        }
+        for (charter, pin) in &unknown {
+            assert_eq!(&written["pins"][charter], pin, "{charter}");
+        }
+        let kept = ready(&journal);
+        for (charter, pin) in &all {
+            let read = &kept.pins[charter];
+            assert_eq!(whole(read, &kept.texts).unwrap_or_else(|| read.clone()).to_string(), pin.to_string(), "{charter}");
+        }
+        let mut expected = image;
+        expected["approved"] = json!("another");
+        assert_eq!(old_image(&kept)["records"], expected["records"]);
+        for field in ["binding", "approved", "pins", "facts"] {
+            assert_eq!(old_image(&kept)[field], expected[field], "{field}");
+        }
+    }
+
+    #[test]
+    fn a_nearly_full_old_history_takes_a_new_charter() {
+        let temp = tempfile::tempdir().unwrap();
+        let vault = crate::vault::Held::default();
+        let journal = Journal { dir: temp.path(), vault: &vault, account: "test".into() };
+        let [(_, mut r), ..] = kinds(temp.path());
+        let p = prepare(temp.path(), &r, "first");
+        let (mut pins, mut room) = (BTreeMap::new(), MAX_BYTES as usize - 100);
+        let size = loop {
+            r.repository = format!("/home/person/projects/{:05}", pins.len());
+            let pin = full_pin(&r, &p);
+            // Its key, quotes, colon and comma
+            let size = pin.to_string().len() + 68;
+            if size > room {
+                break size;
+            }
+            room -= size;
+            pins.insert(format!("{:064}", pins.len()), pin);
+        };
+        let hash = put(&journal, &json!({"records":[],"pins":pins,"binding":null,"approved":null}));
+        let before = std::fs::metadata(temp.path().join(format!("test-{hash}.json"))).unwrap().len();
+        assert!(before <= MAX_BYTES && before + size as u64 > MAX_BYTES, "{before}");
+        let mut book = ready(&journal);
+        r.repository = "/home/person/projects/new".into();
+        let pin = fold(p.pin(&r), &mut book.texts);
+        book.pins.insert(p.charter.clone(), pin);
+        journal.save(&book).unwrap();
+        let kept = ready(&journal);
+        assert_eq!((kept.pins.len(), kept.texts.len()), (pins.len() + 1, 5));
+        for (charter, pin) in &pins {
+            assert_eq!(&whole(&kept.pins[charter], &kept.texts).unwrap(), pin);
+        }
+        assert!(on_disk(&journal).0.values().all(|b| b.len() < 1024 * 1024));
+    }
+
+    // MCR-678: `Before` is the history as builds up to 202612.24.1 read it. They call one with a field
+    // they do not know damaged: a revocation then marks the receipt and touches no file
+    #[test]
+    fn an_older_build_refuses_a_folded_history_and_the_newer_one_restores_it() {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        struct Before {
+            #[serde(default)]
+            recovered_from: Option<String>,
+            binding: Option<String>,
+            approved: Option<String>,
+            records: Vec<Record>,
+            pins: BTreeMap<String, Value>,
+            #[serde(default)]
+            facts: Vec<Fact>,
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let vault = crate::vault::Held::default();
+        let journal = Journal { dir: temp.path(), vault: &vault, account: "test".into() };
+        let [(_, r), ..] = kinds(temp.path());
+        let p = prepare(temp.path(), &r, "first");
+        let full = full_pin(&r, &p);
+        let image = json!({"records":[launched("r", &p.charter, "supervisor")],"pins":{&p.charter:full},"binding":"bound","approved":"charter"});
+        let old = |hash: &str| serde_json::from_slice::<Before>(&std::fs::read(temp.path().join(format!("test-{hash}.json"))).unwrap());
+        // One this build only looked at still opens there
+        let hash = put(&journal, &image);
+        ready(&journal);
+        assert!(old(&hash).is_ok());
+
+        journal.save(&ready(&journal)).unwrap();
+        let (files, receipt) = on_disk(&journal);
+        let hash = receipt.unwrap();
+        assert!(old(&hash).err().unwrap().to_string().contains("unknown field `texts`"));
+        // Not blocked there, it opens here as it was
+        assert_eq!(ready(&journal).binding.as_deref(), Some("bound"));
+        // Blocked there, it is restored here with every run and text, and asks for consent again
+        vault.set("test", &format!("revoked:{hash}")).unwrap();
+        let Opened::Recovery(offer) = journal.open_for(Action::Status, None, "shipped").unwrap() else { panic!() };
+        assert_eq!(offer["recovery"]["digest"], json!(hash));
+        journal.open_for(Action::Recover, Some(&hash), "shipped").unwrap();
+        let book = ready(&journal);
+        assert!(book.binding.is_none() && book.approved.is_none());
+        assert_eq!((book.records.len(), whole(&book.pins[&p.charter], &book.texts)), (1, Some(full)));
+        for (name, bytes) in files {
+            assert_eq!(std::fs::read(temp.path().join(name)).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn a_missing_or_altered_text_is_neither_read_nor_written() {
+        let temp = tempfile::tempdir().unwrap();
+        let vault = crate::vault::Held::default();
+        let journal = Journal { dir: temp.path(), vault: &vault, account: "test".into() };
+        let [(_, r), ..] = kinds(temp.path());
+        let p = prepare(temp.path(), &r, "first");
+        let make = || {
+            let mut book = Book { binding: Some("bound".into()), ..Book::default() };
+            let pin = fold(p.pin(&r), &mut book.texts);
+            book.pins.insert(p.charter.clone(), pin);
+            book
+        };
+        journal.save(&make()).unwrap();
+        let held = on_disk(&journal);
+        type Harm = fn(&mut Book, &str);
+        let harms: [(&str, Harm); 4] = [
+            ("missing", |b, charter| {
+                let gone = b.pins[charter]["texts"]["roles"]["engineer"].as_str().unwrap().to_string();
+                b.texts.remove(&gone).unwrap();
+            }),
+            ("altered", |b, charter| {
+                let at = b.pins[charter]["texts"]["skills"].as_str().unwrap().to_string();
+                b.texts.get_mut(&at).unwrap().push(' ');
+            }),
+            ("another reference", |b, charter| b.pins.get_mut(charter).unwrap()["texts"]["definition"] = json!("0".repeat(64))),
+            ("no reference", |b, charter| {
+                b.pins.get_mut(charter).unwrap()["texts"].as_object_mut().unwrap().remove("roles").unwrap();
+            }),
+        ];
+        for (what, harm) in harms {
+            let mut book = make();
+            harm(&mut book, &p.charter);
+            // No image, no backup and no receipt
+            assert_eq!(journal.save(&book).err().as_deref(), Some(TEXT_LOST), "{what}");
+            assert_eq!(on_disk(&journal), held, "{what}");
+        }
+        // Even with a receipt that vouches for it, such a history is damaged, not one with fewer texts
+        for (what, harm) in harms {
+            let mut book = make();
+            harm(&mut book, &p.charter);
+            let hash = put(&journal, &serde_json::to_value(&book).unwrap());
+            for action in [Action::Status, Action::Start] {
+                assert!(journal.open_for(action, None, "").err().unwrap().contains("missing or damaged"), "{what}");
+            }
+            assert_eq!(vault.get("test").unwrap().unwrap(), hash);
+        }
+    }
+
+    // Every reader of a pin in this file takes what stays in it. The `unit` tool and Live's lookup
+    // read an old history in the two tests of a whole run
+    #[test]
+    fn a_folded_pin_answers_as_the_whole_one_did() {
+        let temp = tempfile::tempdir().unwrap();
+        for (kind, r) in kinds(temp.path()) {
+            let p = prepare(temp.path(), &r, "first");
+            let mut book = Book::default();
+            book.records.push(launched("r", &p.charter, "supervisor"));
+            book.pins.insert(p.charter.clone(), full_pin(&r, &p));
+            let [(_, mut elsewhere), ..] = kinds(temp.path());
+            elsewhere.repository.push('x');
+            let answers = |b: &Book| (b.in_scope(&b.records[0], &r), b.in_scope(&b.records[0], &elsewhere), b.shared("r"), b.pins[&p.charter]["engineers"].clone());
+            let before = answers(&book);
+            assert_eq!((before.0, before.1, before.2), (true, false, kind == "Local without a branch"), "{kind}");
+            let pin = fold(book.pins[&p.charter].clone(), &mut book.texts);
+            assert!(pin["texts"].is_object(), "{kind}");
+            book.pins.insert(p.charter.clone(), pin);
+            assert_eq!(answers(&book), before, "{kind}");
+        }
+    }
+
     // MCR-663: a history written before the backups has its receipt and its file, and no copy until the next save
     #[test]
     fn a_history_from_before_the_backups_opens_and_is_never_reset_without_one() {
@@ -3283,6 +3707,14 @@ mod tests {
         let kept = call(&req).unwrap();
         assert_eq!(kept["optedIn"], true);
         assert_eq!(kept["runs"][0]["session"], lead);
+        // As a build before MCR-678 wrote it, the history answers the same
+        let journal = h.unit_journal(&local_project(repo.to_str().unwrap())).unwrap();
+        let book = ready(&journal);
+        assert!(!book.texts.is_empty());
+        put(&journal, &old_image(&book));
+        assert_eq!(call(&req).unwrap(), kept);
+        assert_eq!(context(json!({"session":lead})).unwrap(), json!([seat]));
+        assert_eq!(context(json!({"repository":repo})).unwrap(), json!([binding]));
         // Without the experiment or the background consent nothing is answered
         std::fs::remove_file(dir.join("features.json")).unwrap();
         assert!(context(json!({"session":lead})).is_err());
@@ -3392,17 +3824,8 @@ mod tests {
         // The lead sees it run, and is told once when it ends without a verdict (MCR-667)
         let validators = || unit(lead, json!({"action":"status"})).unwrap()["validators"].clone();
         let row = |id: &str, head: &str, state: &str, live: bool| json!({"validator":id,"head":head,"state":state,"live":live});
-        // The timer's call defers to a launch, and another test's launch may hold that lock
-        let looked_at = |id: &str| {
-            for _ in 0..400 {
-                h.tell_lost_validators();
-                if lock(&h.store).sessions[id].unit_end_seen {
-                    return;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(25));
-            }
-            panic!("nobody looked at the end of {id}");
-        };
+        // The timer's call defers to a launch, as a close does
+        let looked_at = |id: &str| until(|| h.tell_lost_validators(), || lock(&h.store).sessions[id].unit_end_seen);
         assert_eq!(validators(), json!([row(&lost, &commit, "running", true)]));
         h.tell_lost_validators();
         assert!(!inbox(lead).contains("without a verdict"));
@@ -3415,6 +3838,12 @@ mod tests {
             book.records.iter_mut().find(|e| e.session == lost).unwrap().confirmed = confirmed;
             journal.save(&book).unwrap();
         };
+        // As a build before MCR-678 wrote it, the history gives the tool the same answer
+        let folded = unit(lead, json!({"action":"status"})).unwrap();
+        let book = ready(&journal);
+        assert!(!book.texts.is_empty());
+        put(&journal, &old_image(&book));
+        assert_eq!(unit(lead, json!({"action":"status"})).unwrap(), folded);
         confirm(false);
         assert_eq!(validators(), json!([row(&lost, &commit, "unconfirmed", false)]));
         looked_at(&lost);

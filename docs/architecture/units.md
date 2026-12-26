@@ -15,7 +15,7 @@ The lead starts engineers and requests a fresh validator for work reported teste
 
 Members attest to Git and CI results. Work's `check` compares the approved head with the last recorded PR head. It stops no command; branch protection matters. Work ends at the recorded merge.
 
-Revocation on damaged history blocks the project. Restore only a receipt-matching backup; Work then needs fresh consent. Builds before MCR-666 refuse histories with delivery records. Replacement leads inherit live engineers. Missing launches are verified or closed. Nothing prunes a history (MCR-678): its 8 MB hold about 335 charters, then refuse new ones; start new work in another folder or Work project. Final done closes idle members, lead last, even after opt-out.
+Revoking damaged history blocks the project. Restore only a receipt-matching backup; Work then needs fresh consent. Builds before MCR-666 refuse histories with delivery records; before MCR-678, all newer. Replacement leads inherit live engineers. Missing launches are verified or closed. Nothing prunes a history: 8 MB hold 5,000 charters without delivery records; then use another folder or Work project. Final done closes idle members, lead last, even after opt-out.
 
 ## Launch from Live
 
