@@ -357,7 +357,7 @@ mod tests {
     use super::super::track::tests::{fact, opened};
     use super::super::track::{Command, Event, Fact, Leaving, Prompt, Track};
     use super::*;
-    use teob::runtime::{Aggregate, Effect};
+    use teob::runtime::{Aggregate, Effect, TurnContext};
 
     /// A track after `commands`, with every event it wrote.
     #[derive(Default)]
@@ -383,7 +383,7 @@ mod tests {
         }
 
         async fn command(&mut self, command: Command) {
-            for effect in Track.decide(&self.state, &command).await.unwrap() {
+            for effect in Track.decide(&self.state, &command, &TurnContext::at(1)).unwrap() {
                 if let Effect::Persist(new) = effect {
                     new.iter().for_each(|e| Track.evolve(&mut self.state, e).unwrap());
                     self.events.extend(new);

@@ -1,16 +1,14 @@
 # Session tracker
 
-The session tracker (D20, MCR-721). Code: `tracker/` (`track.rs` the aggregate, `host.rs` the engine) and `harness_tracks.rs` (`harness::tracks`, a child module so that it reads the store's own fields). Decision and slices: [AGENT_HARNESS_DESIGN.md](../AGENT_HARNESS_DESIGN.md), "Session tracker".
+The session tracker (D20, MCR-721). Code: `tracker/` (`track.rs` the aggregate, `host.rs` the engine) and `harness_tracks.rs`. Decision: [AGENT_HARNESS_DESIGN.md](../AGENT_HARNESS_DESIGN.md).
 
 ## What it does
 
 - Each session with none above it has a *track*: an event-sourced entity whose journal records the lifecycle of that session and of all below it. Executors and unit members are members of their root's track.
 - It records joins, ends, restarts, states with their source, who is above whom, reports, waits, needs, messages, tasks and [flags](watchdog.md). Nothing decides by a track or shows one.
 - **Names.** *Track* in code, ids `trk-…`. *Cockpit tracks* are something else. On screen: *Timeline*.
-- The journal is `tracker/journal.sqlite` in the config directory. The harness service alone opens it: the engine allows one process a file.
-- The app reads it with the op `track_history`.
-
-Related: [sequence-numbers.md](sequence-numbers.md) (a state's evidence), [harness-service.md](harness-service.md) (the state file), [units.md](units.md) (unit runs).
+- The journal is `tracker/journal.sqlite` in the config directory. Only the harness service opens it: one process a file.
+- The app reads it with `track_history`.
 
 ## Rules
 
@@ -26,10 +24,10 @@ Related: [sequence-numbers.md](sequence-numbers.md) (a state's evidence), [harne
 
 **A failed append**
 - It is tried again under the same id, then counted (`failed` in `stats`) and never taken for a success. More than 10,000 waiting facts are dropped and counted.
-- A journal the engine cannot open or refuses (a later schema) is left as it is. The service runs without it and goes on counting.
+- A journal the engine cannot open or refuses (a later schema) is left as it is. The service runs on without it.
 
 **Items: reports, waits, needs, messages, tasks** (`harness_items.rs`)
-- The store decides, the track records: each update compares the store's items with a mirror of the track's (`Items::changes`) and sends what differs. So nothing is imported, and a lost fact is a difference again once the track was read back.
+- The store decides, the track records: each update compares the store's items with a mirror of the track's (`Items::changes`) and sends what differs. A lost fact is a difference again once the track was read back.
 - At a start the journal and the state file repair each other: which is later is not known, so what is open in the journal comes back and what is closed in either stays closed.
 - What the Supervisor and other parts of no session ask is in the service's own track.
 - A track's state holds a message or a task only while it is open. Neither keeps an ended track open.
@@ -37,25 +35,30 @@ Related: [sequence-numbers.md](sequence-numbers.md) (a state's evidence), [harne
 - A plan's text, any text that looks like a token, names, and the text of the harness's own messages are taken out before a fact exists.
 
 **The start**
-- Each track gets what the store holds (`Sweep`), and each difference is an event marked `swept`. The service waits 2 s for this, then serves. The count goes on from the larger of the store's and the journal's: the state file is not synced to the disk, and the journal is.
+- Each track gets what the store holds (`Sweep`), and each difference is an event marked `swept`. The service waits 2 s for this, then serves. The count goes on from the larger of the store's and the journal's: only the journal is synced to the disk.
 - When sessions of the state file could not be read (MCR-99) the track records `unread` and takes no absent member for ended.
 
 **Members**
 - A member has a stable key; its session ids are aliases. A restart and a resume from History keep both (`Store::mark_for`); a resume opens an ended track again. A fork, and a second session on a conversation that already runs, are new members.
 - A session is a member of the lead of its unit run, else of the session its supervisor chain ends at. When its lead is removed it goes on in a track of its own, and both journals name the move.
 
+**The end of a track**
+- Deleted 90 days after its last fact (`delete_old_tracks`). `Store::ended_tracks` dates it, as its records go earlier; the start dates the rest from now. A date never goes back. One with an open item is kept while a record names it.
+- First no record names it, so nothing more is told to it; then the journal deletes it, at each look until done. A later resume gets a new track.
+
 **What the journal never holds:** an unsent line, plan text, terminal output, a token, a session's name, folder or status text.
 
 ## The engine
 
-- `teob` and `teob-local` come from the public mirror `teob-cc/teob-rs`, pinned by commit. Raising the pin has no way back: an earlier build refuses a journal with a later schema.
+- `teob` and `teob-local` come from the public mirror `teob-cc/teob-rs`, pinned by commit. An earlier build refuses a journal with a later schema.
 - The journal's address is `sqlite:` with the path percent-encoded. `sqlite://` reads a Windows drive letter as a host (CORE-1038).
-- The engine keeps the last 256 answers per track, in each snapshot. Only the feeder repeats an id, right after it failed.
+- The engine keeps the last 256 answers per track. Only the feeder repeats an id, right after it failed.
 
 ## Known limits
 
 - An input that never arrives (a lost hook, a dialog only the screen shows) is not in the journal either.
 - On macOS an append outlives the service, not certainly a power cut.
-- An earlier build drops the marks when it writes the state file. A session that ran through it starts a new track, and the old one stays open in the journal. Its open items are told to the new one.
-- A track is swept only while a record names it: a session, or one that ended in the last seven days.
-- Ended tracks are kept: the engine cannot delete one entity's history yet (CORE-1026).
+- An earlier build drops the marks when it writes the state file. A session that ran through it starts a new track; the old one stays.
+- A track is swept only while a session names it, or one ended in the last seven days.
+- Never deleted: the service's own track, and one no record or date names. Freed pages keep old text until used again.
+- A clock months off can delete early or late.

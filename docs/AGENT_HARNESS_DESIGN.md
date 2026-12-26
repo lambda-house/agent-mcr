@@ -1147,7 +1147,7 @@ E1 to E3 widen nothing a profile may hold. E1 is first so that the editor of E3 
 
 ## Session tracker (D20, MCR-721)
 
-**Status:** design of 2026-12-25, revised the same day after six reviews (MCR-722 comments 20871, 20899, 20909, 20920, 20923 and 20927). Built so far: the engine and the lifecycle (MCR-723), the reports, waits and needs (MCR-724), the messages and tasks (MCR-725), and the watchdog (MCR-726), see `docs/architecture/tracker.md`, `docs/architecture/delivery.md` and `docs/architecture/watchdog.md`. Slices: MCR-722 (prerequisites), MCR-723 to MCR-727.
+**Status:** design of 2026-12-25, revised the same day after six reviews (MCR-722 comments 20871, 20899, 20909, 20920, 20923 and 20927). Built so far: the engine and the lifecycle (MCR-723), the reports, waits and needs (MCR-724), the messages and tasks (MCR-725), the watchdog (MCR-726), and the deletion of ended tracks (the first part of MCR-727), see `docs/architecture/tracker.md`, `docs/architecture/delivery.md` and `docs/architecture/watchdog.md`. Slices: MCR-722 (prerequisites), MCR-723 to MCR-727.
 
 **Goal.** The needs list, Reports and messaging give one answer for one situation, and that answer can be traced. Each top-level session has a tracker beside it that records its lifecycle and what it said to the owner, to other sessions and to memory, judges by rules whether the session is stuck, and holds the history of a unit's work in one ordered journal. The session log stays the source of detail.
 
@@ -1350,7 +1350,7 @@ Left open by the spike and checked by the first slice (MCR-723), in its tests an
 - No downgrade. A build before the new schema number does not refuse the newer state file: it keeps a copy aside, uses what it knows and writes on (`read_store`). It runs without the open messages, reports, tasks, waits and needs, which stay in the journal. It also drops the track id from each session's record, so a newer build finds a session's track again by the session ids the track holds. What the older build makes in that time is imported at the next start of a newer build (Import, above).
 - Pending items of a complete import can be lost in one case: the service ends after it wrote the state file's new number and before every track was told, and an older build runs next. That build writes the file without the import's id, so the next import drops those pending items, and the file no longer holds them. The copy the import kept aside does, and is the way back.
 - A journal file the engine refuses (its SQL schema baseline) or cannot open is not replaced by the service. Tools that write answer "not recorded", the needs list shows one row of the service's own, and the owner chooses in the app: a build that reads the file, or to move it aside and start an empty one. That choice loses the unread messages and the open tasks, needs, reports and waits, and the dialog says so. A file that cannot be moved aside leaves the service in the first state.
-- The engine cannot delete one entity's history yet (CORE-1026); until it can, ended tracks are kept.
+- An ended track is deleted 90 days after the last thing recorded in it (CORE-1026, MCR-727). The service's own track is not, nor is one that nothing in the state file names any more, since the engine cannot list its tracks. The file does not shrink: SQLite uses the freed pages again, and until then the old bytes stay in them.
 - The app still polls. The revision removes the flicker, not the delay.
 
 ## Engineering defaults

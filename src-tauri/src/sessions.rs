@@ -3542,7 +3542,7 @@ mod tests {
         };
         // The second's next event is read, and its save refused once
         let refused = second.to_string_lossy().to_string();
-        index.database.as_mut().unwrap().batch(&format!("CREATE TRIGGER no_update BEFORE UPDATE ON files WHEN NEW.path='{refused}' BEGIN SELECT RAISE(ABORT,'rejected'); END;")).unwrap();
+        index.database.as_mut().unwrap().batch(sqlx::AssertSqlSafe(format!("CREATE TRIGGER no_update BEFORE UPDATE ON files WHEN NEW.path='{refused}' BEGIN SELECT RAISE(ABORT,'rejected'); END;"))).unwrap();
         append(&second, json!({"type":"user","message":{"content":"two"}}));
         age(&second);
         index.walked = None;
@@ -3723,7 +3723,7 @@ mod tests {
         index.open_cache(&cache).unwrap();
         drain(&mut index, &home);
         let refused = first.to_string_lossy().to_string();
-        index.database.as_mut().unwrap().batch(&format!("CREATE TRIGGER no_update BEFORE UPDATE ON files WHEN NEW.path='{refused}' BEGIN SELECT RAISE(ABORT,'rejected'); END;")).unwrap();
+        index.database.as_mut().unwrap().batch(sqlx::AssertSqlSafe(format!("CREATE TRIGGER no_update BEFORE UPDATE ON files WHEN NEW.path='{refused}' BEGIN SELECT RAISE(ABORT,'rejected'); END;"))).unwrap();
         // The refused one is newer, so it is read and saved first
         append(&second, json!({"type":"user","message":{"content":"two"}}));
         let older = std::time::SystemTime::now() - Duration::from_secs(60);

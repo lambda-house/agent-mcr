@@ -161,14 +161,15 @@ impl Index {
         let db = self.database.as_mut().ok_or("Missing index")?;
         let key = path.to_string_lossy();
         // Memory and compaction summaries occupy sequence numbers too.
+        // The four parts are constants of this function; the values are bound.
         let query = |op: &str, order: &str, limit: usize, column: &str| {
-            format!(
+            sqlx::AssertSqlSafe(format!(
                 "SELECT {column} FROM events WHERE path=?1 AND seq{op}?2
                  AND json_extract(body,'$.kind') IN ('user','assistant','tool','result','error')
                  ORDER BY seq {order} LIMIT {limit}"
-            )
+            ))
         };
-        let mut rows = db.rows(&query(op, order, 51, "body"), &[&key, &bound.to_string()])?;
+        let mut rows = db.rows(query(op, order, 51, "body"), &[&key, &bound.to_string()])?;
         let more = rows.len() > 50;
         rows.truncate(50);
         if !forward {
@@ -194,7 +195,7 @@ impl Index {
         };
         let other = !db
             .rows(
-                &query(reverse_op, reverse_order, 1, "seq"),
+                query(reverse_op, reverse_order, 1, "seq"),
                 &[&key, &edge.to_string()],
             )?
             .is_empty();
