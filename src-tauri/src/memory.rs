@@ -85,8 +85,9 @@ const QUICK: Duration = Duration::from_secs(15);
 /// What the app waits for is answered inside the control client's ten
 /// seconds: starting a sign-in (discovery and registration).
 const FOR_THE_APP: Duration = Duration::from_secs(7);
-/// A disconnect, all of it, inside the control client's ten seconds: the vault
-/// gets at most `VAULT_SHARE` of it, the revocation what is left.
+/// How long a disconnect waits for its removal, inside the control client's ten
+/// seconds. The removal goes on without it (MCR-439): the vault gets `VAULT_SHARE`
+/// however little of this is left, the revocation what is left, down to `REVOKE_LEAST`.
 const DISCONNECT: Duration = Duration::from_millis(if cfg!(test) { 900 } else { 9000 });
 const VAULT_SHARE: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 3000 });
 /// How long the end of a sign-in that is no disconnect (a grant refused, a
@@ -6194,14 +6195,16 @@ pub(crate) mod tests {
         let rig = Arc::new(Rig::signed_in());
         rig.vault.slow(Some(Duration::from_millis(200)));
         lock(&rig.memory.link.waited).clear();
-        // Held before it waits, for as long as the vault takes over its first read
+        // Held before it waits, until the vault's first read is over: the second began, or, when
+        // the first alone used the share up, the removal said that the vault was late
         let (came, go) = rig.memory.link.hold("disconnected");
         let reads = rig.vault.7.load(Ordering::SeqCst);
         let asked = Instant::now();
         let told = aside(&rig, |rig| rig.memory.disconnect());
         came.recv_timeout(HEARD).unwrap();
         let held = Instant::now();
-        while rig.vault.7.load(Ordering::SeqCst) < reads + 2 {
+        let late = || rig.memory.link.snapshot().problem.is_some_and(|p| p.text != not_answered().text);
+        while rig.vault.7.load(Ordering::SeqCst) < reads + 2 && !late() {
             assert!(held.elapsed() < HEARD, "the vault was not asked");
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -6252,6 +6255,28 @@ pub(crate) mod tests {
         assert!(rig.vault.0.lock().unwrap().is_empty());
         // Only against a hang
         assert!(answered < DISCONNECT + Duration::from_secs(2), "{answered:?}");
+    }
+
+    /// MCR-772: a disconnect that waited for its removal to end answers with what
+    /// became of it, not with the note from before. The removal is held until the
+    /// disconnect waits, so a status read before that is always the earlier one
+    #[test]
+    fn a_disconnect_answers_with_what_its_ended_removal_found() {
+        let rig = Arc::new(Rig::signed_in());
+        lock(&rig.world).revoke_fails = true;
+        lock(&rig.memory.link.waited).clear();
+        let (came, go) = rig.memory.link.hold("remove");
+        let told = aside(&rig, |rig| rig.memory.disconnect_within(HEARD, VAULT_SHARE));
+        came.recv_timeout(HEARD).expect("the removal never began");
+        let asked = Instant::now();
+        while lock(&rig.memory.link.waited).is_empty() {
+            assert!(asked.elapsed() < HEARD, "the disconnect does not wait for its removal");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        go.send(()).unwrap();
+        let status = told.recv_timeout(HEARD).unwrap();
+        assert_eq!((status["state"].as_str(), status["problem"]["kind"].as_str()), (Some("disconnected"), Some("not_revoked")), "{status}");
+        assert!(rig.vault.0.lock().unwrap().is_empty());
     }
 
     /// MCR-439: a write to the vault that macOS holds has the turn. The
@@ -6803,8 +6828,9 @@ pub(crate) mod tests {
         assert!(vault_busy().contains("Connect again"));
     }
 
-    /// MCR-772: the note stays when the service restarts before the removal ran. Then nothing
-    /// removes the tokens or revokes the grant, so it names both, and where to revoke
+    /// MCR-772, the texts alone; no service restarts here. The first is what stays when one does
+    /// before the removal ran: nothing removes the tokens or revokes the grant then, so it names
+    /// both, and where to revoke
     #[test]
     fn the_note_of_an_unfinished_removal_names_the_tokens_and_the_grant() {
         let text = not_answered().text;
