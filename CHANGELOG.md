@@ -21,6 +21,7 @@
 - Three small faults of the panes beside a session are mended. In the Memory pane a second memory folder has its gap above its name again, the refresh button of Changes no longer lights up under the pointer while it cannot be used, and in Spatial Grid the ticket links of the Profile pane look like links (MCR-728, MCR-719).
 - A fault in the older `local-model-server.json` is now named by the field and the place it has in that file (MCR-752).
 - A session that starts while the secret store is locked now has its memory tools, if the Agent MCR service had listed them since it started and memory is still connected by the same sign-in. A call is refused until the store can be read, and then works without a reconnect. After a restart of the service, such a session still has to be reconnected (MCR-741).
+- The **User memories** list is gone from Settings → Memories, which now holds only the connection to a memory service. To read the memories of a session, open it in **Past** and choose its **Memories** tab: it has those of the session, of its project and the user-wide ones, and asks you the first time (MCR-470).
 
 ## Agent MCR 202612.24.1 (2026-12-24)
 
