@@ -32,7 +32,7 @@ Some features change what the service does: memory, Slack, Codex hooks, program 
 | Claude Code, Codex (notify), Terminal | The built-in agents | 0.1 | |
 | Background consent and upgrades | Asks before the two background items; Stop everything; restarts the service after an upgrade; asks about the runner | 0.2.0, 0.2.1 | |
 | In-app updater | Asks Homebrew once a day; Update now runs `brew upgrade` in a visible terminal | 0.3.1 | Ungated: every later fix arrives through it. Homebrew installs only. |
-| Update history | The changelog in Settings → About; what changed after an update; a newer version's notes before updating | next | Notes come from the tap's local checkout, with no request of the app's own. |
+| Update history | The changelog in Settings → About; what changed after an update; a newer version's notes before updating | 202612.12.1 | Notes come from the tap's local checkout, with no request of the app's own. |
 | Welcome card and install panel | First run: agents found, background question, notifications, features preset, first session | 0.2.1, 0.2.3 | |
 | Past (journal) and session access | Find and continue earlier conversations, behind one grant | 0.2.0 | Qwen Code and OpenCode coverage in 0.3.0. |
 | Changes, Memory | Read-only Git work tree, and the memory notes and agent documents, beside a session | 0.2.0, 0.2.1 | Work-tree picker in 0.3.0. The Memory pane was "Documents" until MCR-462: memory first, by type, also in a work tree. |
