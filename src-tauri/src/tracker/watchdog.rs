@@ -106,6 +106,11 @@ impl Clock {
         stood
     }
 
+    /// Whether the clock was set back since the last pass.
+    pub fn is_back(&self, now: u64) -> bool {
+        now < self.last
+    }
+
     /// A recorded time as this clock counts it. Of two times, ask for each
     /// before the later is taken: one from before the clock was set back
     /// would hide the other.
@@ -167,9 +172,9 @@ pub struct Spans {
 fn stands(m: &Member, flag: &Flag, clock: &Clock, now: u64) -> bool {
     let [heard, since, at] = [m.heard, m.since, flag.at].map(|t| clock.real(t, now));
     match flag.rule {
-        // The sign that takes it ends it (`end_untaken`): the mark is no witness,
-        // for another can take its place, and a notice and a task share it
-        Rule::Untaken => true,
+        // The sign that takes it ends it (`end_untaken`), or the end of that task: the mark is
+        // no witness, for another can take its place, and a notice and a task share it
+        Rule::Untaken => flag.task.as_ref().is_none_or(|id| m.task.as_ref().is_some_and(|(open, _)| open == id)),
         // A task that failed is not read anywhere: a sign of the session ends it, or its next work
         Rule::Uncertain if flag.task.is_some() => heard <= at && !(m.working && since > at),
         Rule::Uncertain => m.unread,
@@ -275,7 +280,7 @@ mod tests {
     #[test]
     fn untaken() {
         let entered = |task: Option<&str>| vec![Entered { since: T, task: task.map(str::to_owned), told: false }];
-        let idle = Member { idle: true, since: T, ..Member::default() };
+        let idle = Member { idle: true, since: T, task: Some(("t1".into(), T)), waits: true, ..Member::default() };
         for task in [None, Some("t1")] {
             let m = Member { entered: entered(task), ..idle.clone() };
             case(&m, 300_000, (Rule::Untaken, true), &[]);
@@ -289,6 +294,8 @@ mod tests {
         assert_eq!(judge(&both, &flags[..1], SPANS, &Clock::default(), T + 400_000), flags);
         // A mark took the entry's place, and the flag stands until something takes what was entered
         assert_eq!(judge(&idle, &flags, SPANS, &Clock::default(), T + 400_001), flags);
+        // The task ended in some other way: nobody has to take it
+        assert_eq!(judge(&Member { task: None, ..idle.clone() }, &flags, SPANS, &Clock::default(), T + 400_002), flags[..1]);
         // Told behind another mark by an earlier build: no news
         let told = Member { entered: vec![Entered { since: T, told: true, ..Entered::default() }], ..idle };
         assert_eq!(rules(&told, T + 400_000), []);

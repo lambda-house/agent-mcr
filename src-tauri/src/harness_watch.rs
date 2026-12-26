@@ -4,7 +4,7 @@
 //! session or answers a prompt: `nudge` announces the message, with its own
 //! rules, in the session that receives it.
 use super::*;
-use crate::tracker::watchdog::{judge, may_act, Entered, Flag, Member, Rule, Spans, OWING_MS};
+use crate::tracker::watchdog::{judge, may_act, Clock, Entered, Flag, Member, Rule, Spans, OWING_MS};
 use crate::tracker::Change;
 
 pub(super) const SILENT_DEFAULT_S: u64 = 1800;
@@ -55,7 +55,7 @@ impl Store {
             since: t.since,
             // A Codex that only notifies says nothing until its turn ends (`awaits_sign`)
             hooks: t.hooked && adapter(&t.profile).is_agent() && (adapter(&t.profile).reports_from_start() || t.own_hooks),
-            heard: below.iter().filter_map(|b| self.sessions.get(b)).map(|b| real(b.heard_at)).fold(real(t.heard_at), u64::max),
+            heard: below.iter().filter_map(|b| self.sessions.get(b)).map(|b| b.heard_at).fold(t.heard_at, u64::max),
             asks: t.attention.as_ref().is_some_and(tells) || self.open_report(id).is_some(),
             entered: t.awaits.iter().map(|a| Entered { since: a.since, task: of_task(&a.what).map(|x| x.id.clone()), told: a.told }).collect(),
             uncertain: t.attempt.as_ref().filter(|_| unsure.iter().any(|u| u == id)).and_then(|a| match of_task(&a.what) {
@@ -186,6 +186,36 @@ impl Harness {
         for to in self.update(|s| s.flag(now)) {
             self.nudge(&to);
         }
+    }
+
+    /// The service's loop begins. The clock may have been set back since the
+    /// service before this one.
+    pub(super) fn begin(&self, now: u64) {
+        lock(&self.store).clock = Clock::begin(now);
+        self.cut_times(now);
+    }
+
+    /// One turn of that loop begins: whether it stood still (`Clock::pass`).
+    pub(super) fn pass(&self, now: u64) -> bool {
+        let back = lock(&self.store).clock.is_back(now);
+        if back {
+            self.cut_times(now);
+        }
+        lock(&self.store).clock.pass(now)
+    }
+
+    /// Cuts times ahead of a clock that was set back to its new time: they
+    /// would look new when it gets to them again, and one hang would be told
+    /// twice (MCR-770). Only times that say how long ago something was: one
+    /// that something is known by is left as it is.
+    fn cut_times(&self, now: u64) {
+        self.update(|s| {
+            for t in s.sessions.values_mut() {
+                t.heard_at = t.heard_at.min(now);
+                t.end_asked = t.end_asked.map(|at| at.min(now));
+                t.acts.iter_mut().for_each(|at| *at = (*at).min(now));
+            }
+        });
     }
 
     /// Hangs a session up because an agent, or the harness for a finished
@@ -448,6 +478,72 @@ mod tests {
             s.move_messages("lead", "lead2");
         });
         assert_eq!(inbox(&h, "lead2").len(), 1);
+    }
+
+    /// The clock reaches its old time again, where what was heard before it
+    /// was set back would look like a new sign (MCR-770).
+    #[test]
+    fn a_session_that_hangs_is_told_of_once_also_when_the_clock_was_set_back() {
+        let (_dir, h) = rig(agent("working", Some("lead")));
+        let old = now_ms() + 9 * HOUR;
+        h.pass(old);
+        h.update(|s| {
+            let t = s.sessions.get_mut("ex").unwrap();
+            (t.since, t.heard_at, t.acts) = (old - MIN, old - 2_000, vec![old; 4]);
+        });
+        let back = old - HOUR;
+        let mut raised = Vec::new();
+        for now in (0..3 * 60).map(|n| back + n * MIN) {
+            // Each minute in steps in which the loop does not stand still
+            for step in 0..3 {
+                h.pass(now + step * MIN / 3);
+            }
+            h.raise_flags(now + 2 * MIN / 3);
+            let flags = lock(&h.store).sessions["ex"].flags.iter().map(|f| f.at).collect::<Vec<_>>();
+            assert!(flags.len() <= 1);
+            raised.extend(flags);
+        }
+        raised.dedup();
+        assert_eq!(raised.len(), 1);
+        // The four messages from before the step count for an hour from it
+        assert_eq!(inbox(&h, "lead").len(), 1);
+    }
+
+    /// Asked for long ago, by a clock that was set back since: it does not
+    /// count as asked for when the clock gets there again.
+    #[test]
+    fn an_end_asked_for_before_the_clock_was_set_back_is_soon_forgotten() {
+        // Seen by the running service, or by the next one as it starts
+        for (after, restart, told) in [(MIN, false, 0), (HOUR, false, 1), (MIN, true, 0), (HOUR, true, 1)] {
+            let (_dir, h) = rig(agent("idle", None));
+            let now = now_ms();
+            h.pass(now + HOUR - after);
+            h.update(|s| {
+                s.waits.insert("w".into(), Wait { id: "w".into(), session: "lead".into(), reference: "ex".into(), expect_by: u64::MAX, ..Wait::default() });
+                s.sessions.get_mut("ex").unwrap().end_asked = Some(now + HOUR - after);
+            });
+            if restart {
+                h.begin(now - after);
+            } else {
+                h.pass(now - after);
+            }
+            h.update(|s| s.end("ex"));
+            assert_eq!(inbox(&h, "lead").len(), told);
+        }
+    }
+
+    /// One write: a service that stops between two would tell it again, or not at all.
+    #[test]
+    fn the_mark_and_the_message_of_a_held_session_are_one_write() {
+        let (_dir, h) = rig(Tracked { draft: true, typed: now_ms() - 9 * MIN, since: 1, ..agent("idle", Some("lead")) });
+        h.update(|s| {
+            s.messages.insert("m".into(), Message { id: "m".into(), to: "ex".into(), created: now_ms() - 9 * MIN, ..Message::default() });
+        });
+        let before = lock(&h.store).version;
+        h.tell_held();
+        let store = lock(&h.store);
+        assert!(store.sessions["ex"].attention.is_some());
+        assert_eq!((store.version - before, store.messages.values().filter(|m| m.to == "lead").count()), (1, 1));
     }
 
     /// The signal did not go out: an end that comes now is one nobody asked for.

@@ -15629,13 +15629,13 @@ pub fn serve(dir: &Path) -> Result<(), String> {
         units.tell_lost_validators();
     });
 
-    lock(&harness.store).clock = crate::tracker::watchdog::Clock::begin(now_ms());
+    harness.begin(now_ms());
     let stalls = harness.clone();
     let mut looked = items::Looked::default();
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(3));
         let now = now_ms();
-        let stood = lock(&stalls.store).clock.pass(now);
+        let stood = stalls.pass(now);
         stalls.check_items(&mut looked);
         stalls.stalled();
         // Nobody had the time that passed while this loop stood still
