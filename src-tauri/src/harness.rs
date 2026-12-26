@@ -20,6 +20,7 @@ use crate::peer;
 use crate::memory::{self, Memory};
 use crate::slack::{self, Slack};
 use crate::harness_perf::Perf;
+use crate::tracker::watchdog::{late, Rule};
 use crate::launch_gate::{self, Channel};
 use crate::agents::{adapter, is_uuid, known_adapter, modified_ms, sh, Interrupt, Line, adapters, profiles};
 use crate::runner::{self, lock, now_ms, Client, Unit};
@@ -44,6 +45,8 @@ mod prompts;
 mod items;
 #[path = "harness_tracks.rs"]
 mod tracks;
+#[path = "harness_watch.rs"]
+mod watch;
 #[cfg(test)]
 #[path = "harness_baseline.rs"]
 mod baseline;
@@ -80,11 +83,8 @@ const CLOSE_LIST_WAIT: Duration = Duration::from_secs(2);
 const MAX_OPEN_WAITS: usize = 10;
 const MAX_WAITS: usize = 400;
 const WAIT_KINDS: [&str; 6] = ["pipeline", "integration", "human", "peer", "timer", "other"];
-/// The shortest time between the two steps of an escalation
-const MIN_ESCALATION_MS: u64 = 5 * 60_000;
-/// The shortest wait worth registering, and how often one session's waits may wake somebody
+/// The shortest wait worth registering
 const MIN_WAIT_HOURS: f64 = 5.0 / 60.0;
-const MAX_ESCALATIONS_PER_HOUR: usize = 4;
 pub const MAX_WAITS_REGISTERED: usize = 20;
 /// How the attention raised for a late wait begins: only that one is taken away when the wait ends
 const LATE_WAIT: &str = "A wait it registered ran late and nobody resolved it";
@@ -2221,6 +2221,18 @@ pub struct Tracked {
     /// the turn that runs, and start none: `judge_attempts`
     #[serde(skip_serializing_if = "Option::is_none")]
     behind_turn: Option<u64>,
+    /// What the watchdog found and is still so (`watch`), with the session's row
+    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "watch::lenient_flags")]
+    flags: Vec<crate::tracker::watchdog::Flag>,
+    /// When it caused a message or a banner of the watchdog, in the last hour
+    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "watch::lenient_acts")]
+    acts: Vec<u64>,
+    /// When an agent or the harness asked for its end (`Harness::hang_up`)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    end_asked: Option<u64>,
+    /// Its last hook, in this run of the service
+    #[serde(skip)]
+    heard_at: u64,
     /// Minimum `hook-depth` seen on this session's `agy-hook` calls; deeper
     /// calls come from nested `agy` processes started by a shell tool.
     #[serde(skip)]
@@ -3195,6 +3207,17 @@ struct Store {
     /// `TURN_WAIT_DEFAULT_S`
     #[serde(default)]
     turn_wait_seconds: u64,
+    /// How long a session may work with no sign of it before the watchdog says
+    /// so (MCR-726), set in Settings; 0: `watch::SILENT_DEFAULT_S`
+    #[serde(default, skip_serializing_if = "is_zero")]
+    silent_seconds: u64,
+    /// Cockpit entries whose publisher was told that they are behind
+    /// (`tell_outdated`): a new service does not say it again
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    told_outdated: BTreeSet<ToldOutdated>,
+    /// What the watchdog's times leave out
+    #[serde(skip)]
+    clock: crate::tracker::watchdog::Clock,
     waits: BTreeMap<String, Wait>,
     /// Sessions the service forgot (MCR-403), by id: the conversations they
     /// ran, so that a resume from Past takes their id as a former one.
@@ -3663,6 +3686,7 @@ impl Store {
                     mark: mark.filter(|a| a.kind != "permission" && a.kind != "notification" && a.report.is_none()).map(|a| (a.since, a.text.clone())),
                     unlisted: t.foreign.is_some() || mark.is_some_and(|a| a.untaken.is_some()),
                     work: t.waiting_work.as_ref().map(|text| (mark.map_or(t.typed, |a| a.since), text.clone())),
+                    flags: crate::tracker::watchdog::said(&t.flags).into_iter().map(|(since, text)| (since, text.into())).collect(),
                 }
             })
             .collect()
@@ -3722,10 +3746,11 @@ impl Store {
     /// the store knows it from here on. Prompts and waits end with the process,
     /// but the operator can still have a report to read.
     fn end(&mut self, id: &str) -> bool {
-        let Some(t) = self.sessions.get_mut(id) else { return false };
-        if t.state == ENDED {
+        if !self.sessions.get(id).is_some_and(|t| t.state != ENDED) {
             return false;
         }
+        self.lost(id, "ended, and nobody asked for it");
+        let Some(t) = self.sessions.get_mut(id) else { return false };
         let open = self.reports.iter().rev().find(|r| r.session == id && r.asks() && t.closing.is_none());
         t.attention = t.attention.take().filter(|a| a.report.is_some()).or_else(|| open.map(|r| r.mark(r.created)));
         t.waiting_work = None;
@@ -3738,6 +3763,7 @@ impl Store {
         t.draft_word = DraftWord::Unsaid;
         t.entered = None;
         t.held_told = false;
+        t.flags = Vec::new();
         t.tags.state = Some((ENDED.into(), seq::Source::Exit));
         t.state = ENDED.into();
         t.since = now_ms();
@@ -3939,7 +3965,7 @@ impl Store {
     /// operator's unsent line, nothing else stands in the way, and neither the
     /// mark nor the session's own report says so yet.
     fn held_waits(&self, now: u64) -> Vec<String> {
-        let old = |at: u64| now.saturating_sub(at) >= HELD_TELL_MS;
+        let old = |at: u64| self.clock.spent(at, now) >= HELD_TELL_MS;
         let waits = |id: &str| {
             self.messages.values().any(|m| m.to == id && m.read == 0 && !m.notified && old(m.created))
                 || self.tasks.values().any(|t| t.session == id && t.state == "queued" && old(t.created))
@@ -3953,7 +3979,7 @@ impl Store {
             mark_free(&t.attention) || (t.attention.as_ref().is_some_and(|a| a.text != said) && t.waiting_work.as_deref().is_none_or(|text| text != said && is_held_mark(text)))
         };
         // Only where the draft is what holds it: a working session takes nothing anyway
-        self.sessions.iter().filter(|(id, t)| t.draft && old(t.typed) && t.state == "idle" && says_wait(t) && unsaid(t) && waits(id)).map(|(id, _)| id.clone()).collect()
+        self.sessions.iter().filter(|(id, t)| t.draft && old(t.typed) && t.state == "idle" && says_wait(t) && unsaid(t) && (t.held_told || t.waiting_work.is_some() || self.can_act(id, now)) && waits(id)).map(|(id, _)| id.clone()).collect()
     }
 
     /// Say so on each of them (`held_waits`): on its own open report, else as
@@ -3972,6 +3998,7 @@ impl Store {
                 t.waiting_work = Some(mark.into());
             }
             if !told {
+                crate::tracker::watchdog::may_act(&mut t.acts, &self.clock, now);
                 found.push((id, label(t), listener(t), mark));
             }
         }
@@ -4385,7 +4412,7 @@ impl Store {
     /// Attempts nobody learned the end of in `UNSURE_MS`, and idle sessions
     /// whose task started no turn in that time after the one it went in behind.
     fn unsure_over(&self, now: u64) -> Vec<String> {
-        let over = |since: u64| now.saturating_sub(since) >= UNSURE_MS;
+        let over = |since: u64| self.clock.spent(since, now) >= UNSURE_MS;
         let due = |t: &Tracked| match &t.attempt {
             Some(a) => a.unsure && over(a.at),
             None => t.state == "idle" && t.behind_turn.is_some_and(|at| at != 0 && over(at)),
@@ -4570,7 +4597,7 @@ impl Store {
             let mut i = 0;
             while i < t.awaits.len() {
                 let (what, since, told) = { let a = &t.awaits[i]; (a.what.clone(), a.since, a.told) };
-                if now.saturating_sub(since) < wait {
+                if self.clock.spent(since, now) < wait {
                     i += 1;
                     continue;
                 }
@@ -4603,7 +4630,7 @@ impl Store {
     /// the operator was not told yet, or the mark that stood in its way went.
     fn untaken_due(&self, now: u64) -> bool {
         let wait = self.turn_wait_ms();
-        self.sessions.values().any(|t| t.awaits.iter().any(|a| now.saturating_sub(a.since) >= wait && (!a.told || mark_free(&t.attention) || t.state == ENDED)))
+        self.sessions.values().any(|t| t.awaits.iter().any(|a| self.clock.spent(a.since, now) >= wait && (!a.told || mark_free(&t.attention) || t.state == ENDED)))
     }
 
     /// Unread messages of a session, oldest first, marked read.
@@ -5758,9 +5785,16 @@ fn arm(tracked: &mut Tracked, what: &str, now: u64) -> bool {
 fn took(tracked: &mut Tracked, turn_start: bool) {
     let takes = |what: &str| turn_start || what != "task";
     tracked.awaits.retain(|a| !takes(&a.what));
+    end_untaken(tracked, turn_start);
     if tracked.attention.as_ref().is_some_and(|a| untaken_mark(a) && a.untaken.as_deref().is_some_and(takes)) {
         tracked.attention = None;
     }
+}
+
+/// What the watchdog said of a notice, and with `task` of a task, that was not
+/// taken is over: a sign took it, or the operator typed there.
+fn end_untaken(tracked: &mut Tracked, task: bool) {
+    tracked.flags.retain(|f| f.rule != Rule::Untaken || (f.task.is_some() && !task));
 }
 
 /// A turn of the session's own started (D20): it is what the text started
@@ -6171,7 +6205,7 @@ fn read_store(bytes: &[u8]) -> Result<(Store, Vec<String>), String> {
             lost.push("reports: all of it".into());
         }
     }
-    for (part, good) in [("outside_supervisors", Value::is_boolean as fn(&Value) -> bool), ("codex_hooks", Value::is_boolean), ("codex_hooks_seen", Value::is_string), ("program_query", Value::is_boolean), ("turn_wait_seconds", Value::is_u64), ("schema", |v: &Value| v.as_u64().is_some_and(|n| u32::try_from(n).is_ok()))] {
+    for (part, good) in [("outside_supervisors", Value::is_boolean as fn(&Value) -> bool), ("codex_hooks", Value::is_boolean), ("codex_hooks_seen", Value::is_string), ("program_query", Value::is_boolean), ("turn_wait_seconds", Value::is_u64), ("silent_seconds", Value::is_u64), ("told_outdated", |v: &Value| BTreeSet::<ToldOutdated>::deserialize(v).is_ok()), ("schema", |v: &Value| v.as_u64().is_some_and(|n| u32::try_from(n).is_ok()))] {
         if all.get(part).is_some_and(|v| !good(v)) {
             all.remove(part);
             lost.push(format!("{part}: all of it"));
@@ -6924,6 +6958,7 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
     // A hook that arrives after the end changes nothing: no mark, no state, no task typed
     let Some(tracked) = store.sessions.get_mut(session).filter(|t| t.state != ENDED) else { return false };
     tracked.heard += 1;
+    tracked.heard_at = now_ms();
     tracked.policy.hook(now_ms());
     // OpenCode's plugin names the conversation its session started, and
     // that is all it says: it binds the conversation (or marks one that is
@@ -7440,6 +7475,10 @@ fn end_turn_without_hook(s: &mut Store, id: &str, heard: u64) -> bool {
     true
 }
 
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
 /// A cockpit entry its publisher was told about: its part, whether it is a
 /// track, its id, its stamp, and whether the reason was the operator's typing.
 type ToldOutdated = (String, bool, String, u64, bool);
@@ -7554,8 +7593,6 @@ pub struct Harness {
     /// here too
     #[cfg(test)]
     launch_os: Option<&'static str>,
-    /// Cockpit entries whose publisher was told that they are behind (`tell_outdated`)
-    outdated_told: Mutex<BTreeSet<ToldOutdated>>,
     /// The pairs of sessions refused as a possible loop that the operator was
     /// told of by a banner, unordered, with the time (MCR-296): one banner per
     /// pair per `SENT_WINDOW_MS`. In memory only: after a restart of the
@@ -7933,7 +7970,11 @@ impl crate::upgrade::RunnerRestart for Harness {
         // As if it had ended now: its queue fails, its askers are
         // told, its until-end notes go, and its waits close, although
         // `end` already ran while it was restarting
-        self.update(|s| s.restarting.remove(id));
+        self.update(|s| {
+            if s.restarting.remove(id) && s.sessions.get(id).is_some_and(|t| t.state == ENDED) {
+                s.lost(id, "was to be restarted, which failed: it has ended");
+            }
+        });
         self.runner_event(&json!({"id": id, "event": "exited"}));
         self.update(|s| s.close_waits(id));
     }
@@ -7995,7 +8036,7 @@ impl Harness {
         // The run's part of the sign-in (MCR-427): made here, so that no
         // bridge thread waits for it at its first work call
         crate::work::identity(0);
-        let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] pauses: Mutex::new(BTreeMap::new()), #[cfg(test)] during_write: Mutex::new(None), #[cfg(test)] on_screen: Mutex::new(None), #[cfg(test)] after_ancestry: Mutex::new(None), #[cfg(test)] after_spawn: Mutex::new(None), #[cfg(test)] bind_step: Mutex::new(None), #[cfg(test)] bind_connect: Mutex::new(None), #[cfg(test)] folder_probe: Mutex::new(None), #[cfg(test)] resolve_probe: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] record_wait: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] review_check: Ok(()), #[cfg(test)] launch_os: None, outdated_told: Mutex::new(BTreeSet::new()), loop_told: Mutex::new(BTreeMap::new()), unrecorded_told: AtomicBool::new(false), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), plugin_links: crate::plugin_links::PluginLinkManager::open(dir), observed: Default::default(), roles_known: crate::roles::known_vault(), screens: Mutex::new(BTreeMap::new()), look_tried: Mutex::new(BTreeMap::new()), own_text: Mutex::new(BTreeMap::new()), box_missing: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeMap::new()), rested: Mutex::new(BTreeMap::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), proof_marks: Mutex::new(BTreeMap::new()), #[cfg(test)] shown_stale: Mutex::new(BTreeSet::new()), #[cfg(test)] shown_mark: Mutex::new(BTreeMap::new()), #[cfg(test)] lost_write: Mutex::new(None), #[cfg(test)] moved_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] timed_out_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), hints_looked: Mutex::new(0), contexts: crate::transcript_stats::Contexts::new(), tracker: std::sync::OnceLock::new(), perf: Perf::new() };
+        let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] pauses: Mutex::new(BTreeMap::new()), #[cfg(test)] during_write: Mutex::new(None), #[cfg(test)] on_screen: Mutex::new(None), #[cfg(test)] after_ancestry: Mutex::new(None), #[cfg(test)] after_spawn: Mutex::new(None), #[cfg(test)] bind_step: Mutex::new(None), #[cfg(test)] bind_connect: Mutex::new(None), #[cfg(test)] folder_probe: Mutex::new(None), #[cfg(test)] resolve_probe: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] record_wait: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] review_check: Ok(()), #[cfg(test)] launch_os: None, loop_told: Mutex::new(BTreeMap::new()), unrecorded_told: AtomicBool::new(false), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), plugin_links: crate::plugin_links::PluginLinkManager::open(dir), observed: Default::default(), roles_known: crate::roles::known_vault(), screens: Mutex::new(BTreeMap::new()), look_tried: Mutex::new(BTreeMap::new()), own_text: Mutex::new(BTreeMap::new()), box_missing: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeMap::new()), rested: Mutex::new(BTreeMap::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), proof_marks: Mutex::new(BTreeMap::new()), #[cfg(test)] shown_stale: Mutex::new(BTreeSet::new()), #[cfg(test)] shown_mark: Mutex::new(BTreeMap::new()), #[cfg(test)] lost_write: Mutex::new(None), #[cfg(test)] moved_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] timed_out_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), hints_looked: Mutex::new(0), contexts: crate::transcript_stats::Contexts::new(), tracker: std::sync::OnceLock::new(), perf: Perf::new() };
         // What the first update is compared with (MCR-330): the store as read
         // and set up above, serialised as it would be written, so an update
         // that changes nothing after a start is no change. Before anything
@@ -8568,7 +8609,12 @@ impl Harness {
                     out["cwdGone"] = json!(true);
                 }
                 tracked.track = None;
+                (tracked.acts, tracked.end_asked) = (Vec::new(), None);
+                let flags: Vec<&str> = crate::tracker::watchdog::said(&std::mem::take(&mut tracked.flags)).into_iter().map(|(_, text)| text).collect();
                 out["harness"] = json!(tracked);
+                if info["exit"].is_null() && !flags.is_empty() {
+                    out["flags"] = json!(flags);
+                }
                 // As answers show it, with its time and whether it is stale (MCR-702)
                 out["harness"]["modeNow"] = json!(tracked.seen_mode(now_ms()));
                 // What waits behind its report or another mark is shown on that mark
@@ -8860,6 +8906,7 @@ impl Harness {
             s.move_reports(id, &new_id);
             s.move_prompts(id, &new_id, now_ms());
             s.cockpit.moved(id, &new_id);
+            s.told_outdated = std::mem::take(&mut s.told_outdated).into_iter().map(|k| if k.0 == id { (new_id.clone(), k.1, k.2, k.3, k.4) } else { k }).collect();
             // Also in the answers to its needs that stand unsent in a box
             for a in s.sessions.values_mut().filter_map(|t| t.placed.as_mut()?.answers.as_mut()).filter(|a| a.part == id) {
                 a.part = new_id.clone();
@@ -10916,8 +10963,7 @@ impl Harness {
     /// Typings nobody learned the end of (D20): the task failed, the messages
     /// count as announced, and the hold stays for the operator to end. A task
     /// the agent took into the turn that ran then ended with that turn.
-    fn judge_attempts(&self) {
-        let now = now_ms();
+    fn judge_attempts(&self, now: u64) {
         if lock(&self.store).unsure_over(now).is_empty() {
             return;
         }
@@ -11426,8 +11472,7 @@ impl Harness {
     /// Typed notices and tasks that the session did not take in the wait
     /// time (MCR-292, `Store::untaken`): the operator is told of each.
     /// Nothing is typed here, and no session state changes.
-    fn check_notices(&self) {
-        let now = now_ms();
+    fn check_notices(&self, now: u64) {
         if !lock(&self.store).untaken_due(now) {
             return;
         }
@@ -11446,15 +11491,26 @@ impl Harness {
         if lock(&self.store).held_waits(now).is_empty() {
             return;
         }
-        for (id, who, supervisor, mark) in self.update(|s| s.overdue_holds(now)) {
-            let (line, note) = match mark {
-                UNSURE_MARK => ("text that may not have been sent", UNSURE_NOTE),
-                UNSENT_MARK => ("text that was not sent", UNSENT_NOTE),
-                _ => ("your unsent line", HELD_NOTE),
-            };
-            notify_user(&format!("Agent MCR: {who} is held by {line}"), mark, Some(&id));
+        let words = |mark: &str| match mark {
+            UNSURE_MARK => ("text that may not have been sent", UNSURE_NOTE),
+            UNSENT_MARK => ("text that was not sent", UNSENT_NOTE),
+            _ => ("your unsent line", HELD_NOTE),
+        };
+        // The mark and the message in one write: it is not told a second time
+        let found = self.update(|s| {
+            let found = s.overdue_holds(now);
+            for (id, who, supervisor, mark) in &found {
+                if let Some(supervisor) = supervisor {
+                    let text = format!("Your executor {who:?} (mcr:{id}) is idle but takes no message or task: {}. The operator was told.", words(mark).1);
+                    s.tell_judged(id, Rule::Held, supervisor, text);
+                }
+            }
+            found
+        });
+        for (id, who, supervisor, mark) in found {
+            notify_user(&format!("Agent MCR: {who} is held by {}", words(mark).0), mark, Some(&id));
             if let Some(supervisor) = supervisor {
-                self.notice(&supervisor, format!("Your executor {who:?} (mcr:{id}) is idle but takes no message or task: {note}. The operator was told."));
+                self.nudge(&supervisor);
             }
         }
     }
@@ -11464,7 +11520,7 @@ impl Harness {
     /// at, or that session is no more. The panel marks such an entry by
     /// itself; this is so that the document is corrected and not only
     /// masked. An ordinary inbox message. Once per entry, stamp and reason
-    /// while the service runs: a restart of the service says it once more.
+    /// (`told_outdated`).
     fn tell_outdated(&self) {
         if lock(&self.store).cockpit.parts.is_empty() {
             return;
@@ -11497,12 +11553,6 @@ impl Harness {
     fn tell_about(&self, found: Vec<cockpit::Outdated>, root: Option<String>) {
         // Told per entry, stamp and reason: the operator typing there a second time is no news
         let key = |o: &cockpit::Outdated| (o.by.clone(), o.track, o.id.clone(), o.updated, o.typed.is_some());
-        let news: Vec<cockpit::Outdated> = {
-            let mut told = lock(&self.outdated_told);
-            // What is no longer behind may be said again when it is, under a new stamp
-            told.retain(|k| found.iter().any(|o| key(o) == *k));
-            found.into_iter().filter(|o| !told.contains(&key(o))).collect()
-        };
         // Who would be told, looked up without writing: an entry nobody can be
         // told about stays news at every tick, and `update` writes the whole
         // state file and wakes every waiter
@@ -11510,16 +11560,21 @@ impl Harness {
             let to = if o.by == cockpit::ROOT { root.clone() } else { Some(o.by.clone()) };
             to.filter(|to| s.sessions.get(to).is_some_and(|t| t.state != ENDED))
         };
-        let news: Vec<cockpit::Outdated> = {
+        let (news, stale): (Vec<&cockpit::Outdated>, bool) = {
             let store = lock(&self.store);
-            news.into_iter().filter(|o| receiver(&store, o).is_some()).collect()
+            let told = &store.told_outdated;
+            (found.iter().filter(|o| !told.contains(&key(o)) && receiver(&store, o).is_some() && store.can_act(&o.session, now_ms())).collect(), told.iter().any(|k| !found.iter().any(|o| key(o) == *k)))
         };
-        if news.is_empty() {
+        if news.is_empty() && !stale {
             return;
         }
-        let posted: Vec<(ToldOutdated, String)> = self.update(|s| {
-            let mut posted = Vec::new();
-            for o in &news {
+        let receivers = self.update(|s| {
+            // What is no longer behind may be said again when it is, under a new stamp
+            s.told_outdated.retain(|k| found.iter().any(|o| key(o) == *k));
+            let mut receivers = BTreeSet::new();
+            // One line of the operator can put several entries behind: that is one act of the session
+            let mut acts: BTreeMap<&str, bool> = BTreeMap::new();
+            for o in news {
                 let Some(to) = receiver(s, o) else { continue };
                 // The harness's own sentence: sessions are named by id, never by a label an agent wrote
                 let entry = format!("{} {:?}", if o.track { "track" } else if o.need { "need" } else { "action" }, o.id);
@@ -11530,21 +11585,18 @@ impl Harness {
                     Some(_) => format!("Cockpit: the operator typed into session mcr:{} after you published {entry}, which still says it waits for them there. The panel shows that they typed; ask that session what they said if you need it, then {fix}.", o.session),
                     None => format!("Cockpit: {entry} that you published points the operator at session mcr:{}, which has ended or is gone. The panel says so; {fix}.", o.session),
                 };
-                s.post(Message { to: to.clone(), text, ..Message::default() });
+                if !*acts.entry(&o.session).or_insert_with(|| s.act(&o.session, now_ms())) {
+                    continue;
+                }
+                s.tell_judged(&o.by, Rule::Outdated, &to, text);
                 if o.need {
                     s.remarks.push((o.by.clone(), crate::tracker::Change::NeedOutdated { need: o.id.clone(), asked: o.updated, at: now_ms() }));
                 }
-                posted.push((key(o), to));
+                s.told_outdated.insert(key(o));
+                receivers.insert(to);
             }
-            posted
+            receivers
         });
-        let mut told = lock(&self.outdated_told);
-        let mut receivers = BTreeSet::new();
-        for (k, to) in posted {
-            told.insert(k);
-            receivers.insert(to);
-        }
-        drop(told);
         // An ordinary message: its notice is typed when the publisher is idle
         // and has no unsent line (`nudge`), so the entry is corrected within a turn
         for to in receivers {
@@ -11557,12 +11609,12 @@ impl Harness {
     /// A timer in the service, so nothing has to poll.
     fn escalate_waits(&self) {
         let now = now_ms();
-        let due = |w: &Wait| w.cleared == 0 && match w.escalated {
-            0 => w.expect_by <= now,
-            1 => now.saturating_sub(w.escalated_at) >= w.expect_by.saturating_sub(w.created).max(MIN_ESCALATION_MS),
-            _ => false,
+        let due = |w: &Wait| late(w, now).is_some();
+        let goes = {
+            let store = lock(&self.store);
+            store.waits.values().any(|w| due(w) && store.can_act(&w.session, now))
         };
-        if !lock(&self.store).waits.values().any(due) {
+        if !goes {
             return;
         }
         // The runner's rows name the Supervisor (MCR-333: the full list is not built for it)
@@ -11574,7 +11626,7 @@ impl Harness {
             for id in ids {
                 let Some(wait) = s.waits.get(&id).cloned() else { continue };
                 // One session's waits wake somebody a few times an hour at most; the rest waits its turn
-                if s.waits.values().filter(|w| w.session == wait.session && w.escalated > 0 && now.saturating_sub(w.escalated_at) < 3_600_000).count() >= MAX_ESCALATIONS_PER_HOUR {
+                if !s.act(&wait.session, now) {
                     continue;
                 }
                 let name = s.sessions.get(&wait.session).map(label).unwrap_or_default();
@@ -11594,7 +11646,7 @@ impl Harness {
                 };
                 let mut raised = false;
                 if let (1, Some(to)) = (step, &reviewer) {
-                    s.post(Message { to: to.clone(), text: format!("The session {name:?} (mcr:{}) registered a wait (id {}) and expected it to be over by now. {words} Look at the session: if you can unblock it, do, and end the wait with wait_resolve; if only the operator can, tell them with report. If nobody resolves it, the operator is told.", wait.session, wait.id), ..Message::default() });
+                    s.tell_judged(&wait.session, Rule::WaitLate, to, format!("The session {name:?} (mcr:{}) registered a wait (id {}) and expected it to be over by now. {words} Look at the session: if you can unblock it, do, and end the wait with wait_resolve; if only the operator can, tell them with report. If nobody resolves it, the operator is told.", wait.session, wait.id));
                     told.push(to.clone());
                 } else {
                     // A session that already waits on the operator keeps that mark; the banner carries this one
@@ -11602,6 +11654,7 @@ impl Harness {
                         t.attention = Some(Attention { kind: "assessment".into(), text: format!("{LATE_WAIT}. Its words: {:?}", wait.on), since: now, ..Attention::default() });
                         raised = true;
                     }
+                    s.judged(&wait.session, Rule::WaitLate, None);
                     banners.push((format!("Agent MCR: {name} waits longer than it expected"), format!("Its words: {:?}", wait.on), wait.session.clone()));
                 }
                 if let Some(w) = s.waits.get_mut(&id) {
@@ -12666,7 +12719,7 @@ impl Harness {
                     let _typing = lock(&writer);
                     lock(&self.store).may_end(me, &id)?;
                     // Hangup, as when its terminal closes: the conversation is saved and can be resumed
-                    self.runner(json!({"op": "signal", "id": id, "signal": "HUP"}))?;
+                    self.hang_up(&id)?;
                 }
                 let cleanup = self.finish_worktree(&id);
                 let summary = cleanup.as_ref().map(|(_, summary)| format!(" {summary}")).unwrap_or_default();
@@ -13988,6 +14041,11 @@ impl Harness {
                     let seconds = seconds.ok_or_else(|| format!("turnWaitSeconds: 0 (the default, {TURN_WAIT_DEFAULT_S}) or {} to {}", TURN_WAIT_RANGE_S.start(), TURN_WAIT_RANGE_S.end()))?;
                     self.update(|s| s.turn_wait_seconds = seconds);
                 }
+                if !req["silentSeconds"].is_null() {
+                    let seconds = req["silentSeconds"].as_u64().filter(|n| *n == 0 || watch::SILENT_RANGE_S.contains(n));
+                    let seconds = seconds.ok_or_else(|| format!("silentSeconds: 0 (the default, {}) or {} to {}", watch::SILENT_DEFAULT_S, watch::SILENT_RANGE_S.start(), watch::SILENT_RANGE_S.end()))?;
+                    self.update(|s| s.silent_seconds = seconds);
+                }
                 // The operator has seen what the load left out. Not while
                 // the service writes nothing: that must stay said
                 if req["storeNoticeSeen"] == true && !self.frozen {
@@ -14000,7 +14058,7 @@ impl Harness {
                 let program = this_program();
                 let s = lock(&self.store);
                 // `ladder`: this service starts every launch with the ladder's guards (MCR-407 P1-1)
-                Ok(json!({ "outsideSupervisors": s.outside_supervisors, "codexHooks": s.codex_hooks, "codexHooksReporting": s.codex_hooks_seen == program, "programQuery": s.program_query, "turnWaitSeconds": s.turn_wait_ms() / 1000, "storeNotice": s.notice, "ladder": crate::agents::envelope::LADDER }))
+                Ok(json!({ "outsideSupervisors": s.outside_supervisors, "codexHooks": s.codex_hooks, "codexHooksReporting": s.codex_hooks_seen == program, "programQuery": s.program_query, "turnWaitSeconds": s.turn_wait_ms() / 1000, "silentSeconds": s.silent_ms() / 1000, "storeNotice": s.notice, "ladder": crate::agents::envelope::LADDER }))
             }
             // The inference endpoints and the agents' defaults (MCR-408): read,
             // or set (`settings`), with what each agent speaks
@@ -14132,7 +14190,7 @@ impl Harness {
                         t.state != ENDED
                             && ((t.draft != draft && (draft || may_clear(t)))
                                 || (enter && draft && !stays(t))
-                                || (sends(t) && (t.unit_handoff.is_some() || t.injected != 0 || store.open_report(id).is_some() || t.attention.as_ref().is_some_and(|a| a.kind != "permission")))
+                                || (sends(t) && (t.unit_handoff.is_some() || t.injected != 0 || store.open_report(id).is_some() || t.attention.as_ref().is_some_and(|a| a.kind != "permission") || t.flags.iter().any(|f| f.rule == Rule::Untaken)))
                                 || (sends(t) && (now.saturating_sub(t.operator_sent) >= SENT_STEP_MS || store.cockpit.points_at(id))))
                     })
                 };
@@ -14175,6 +14233,7 @@ impl Harness {
                                 // A line sent while an answered prompt's tool runs answers the
                                 // report behind it too; the prompt's own mark stays until the agent moves on
                                 t.closing = Some(ANSWERED);
+                                end_untaken(t, true);
                                 if t.attention.as_ref().is_some_and(|a| a.kind != "permission") {
                                     t.attention = None;
                                 }
@@ -14783,7 +14842,7 @@ impl Harness {
                 let exited = self.exited_managed(id);
                 if !exited {
                     // Hangup, as when a terminal window closes: interactive shells ignore SIGTERM
-                    self.runner(json!({"op": "signal", "id": id, "signal": "HUP"}))?;
+                    self.hang_up(id)?;
                 }
                 let mut out = json!({ "ended": true });
                 if let Some((worktree, summary)) = self.finish_worktree(id) {
@@ -15570,26 +15629,37 @@ pub fn serve(dir: &Path) -> Result<(), String> {
         units.tell_lost_validators();
     });
 
+    harness.begin(now_ms());
     let stalls = harness.clone();
     let mut looked = items::Looked::default();
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(3));
+        let now = now_ms();
+        let stood = stalls.pass(now);
         stalls.check_items(&mut looked);
         stalls.stalled();
-        stalls.judge_attempts();
+        // Nobody had the time that passed while this loop stood still
+        if !stood {
+            stalls.raise_flags(now);
+            stalls.judge_attempts(now);
+        }
         // Queued tasks of sessions that report no start (Codex) are retried here
         let waiting: BTreeSet<String> = lock(&stalls.store).tasks.values().filter(|t| t.state == "queued").map(|t| t.session.clone()).collect();
         for session in waiting {
             stalls.pump(&session);
         }
-        stalls.check_notices();
+        if !stood {
+            stalls.check_notices(now);
+        }
         let unread: BTreeSet<String> = lock(&stalls.store).messages.values().filter(|m| m.read == 0 && !m.notified).map(|m| m.to.clone()).collect();
         for session in unread {
             stalls.nudge(&session);
         }
         stalls.tell_assigners();
         stalls.check_drafts();
-        stalls.tell_held();
+        if !stood {
+            stalls.tell_held();
+        }
         stalls.escalate_waits();
         stalls.tell_can_be_ended();
         stalls.tell_outdated();
@@ -22952,7 +23022,7 @@ mod tests {
             }
             t.behind_turn = t.behind_turn.map(|at| at.saturating_sub(UNSURE_MS));
         });
-        h.judge_attempts();
+        h.judge_attempts(now_ms());
     }
 
     /// D20: an attempt is in the state file before the first byte goes out,
@@ -23056,7 +23126,7 @@ mod tests {
         h.update(|s| apply_hook(s, "a", "PostToolUse", &json!({"session_id": "conv", "agent_id": "sub", "tool_name": "Read"})));
         assert_eq!(lock(&h.store).unsure_over(now_ms()), ["a"]);
         h.update(|s| apply_hook(s, "a", "PostToolUse", &json!({"session_id": "conv", "tool_name": "Read"})));
-        h.judge_attempts();
+        h.judge_attempts(now_ms());
         assert_eq!(the_task(&h).state, "working");
         assert!(tracked_a(&h).draft && tracked_a(&h).attempt.is_some_and(|a| a.unsure));
         h.update(|s| apply_hook(s, "a", "Stop", &json!({"session_id": "conv", "last_assistant_message": "done"})));
@@ -23079,7 +23149,7 @@ mod tests {
             assert_eq!(write_refusal(&lock(&h.store), "a"), Some(UNSURE_LINE));
             assert_eq!(h.submit("a", "more").unwrap_err(), UNSURE_LINE);
             let typed = typed_so_far(&h).len();
-            h.judge_attempts();
+            h.judge_attempts(now_ms());
             assert_eq!(the_task(&h).state, "working");
             if sent {
                 h.update(|s| apply_hook(s, "a", "UserPromptSubmit", &json!({"session_id": "conv", "prompt": "do it"})));
@@ -26856,7 +26926,7 @@ Esc to cancel";
                 assert_eq!((typed_lines(&h, "p"), enters(&h)), (vec!["Check it".to_string()], 1), "{case}");
                 let wait = lock(&h.store).turn_wait_ms();
                 age_awaited(&h, "p", wait);
-                h.check_notices();
+                h.check_notices(now_ms());
                 assert_eq!(lock(&h.store).sessions["p"].attention.as_ref().and_then(|a| a.untaken.as_deref()), Some("task"), "{case}");
                 if other {
                     h.update(|s| s.sessions.get_mut("p").unwrap().attention = Some(Attention { kind: "assessment".into(), text: "Look at this".into(), since: now_ms(), report: Some("needs_human".into()), ..Attention::default() }));
@@ -36106,7 +36176,7 @@ Esc to cancel";
         assert_eq!(lock(&harness.store).tasks["ta"].state, "working");
         // No turn start in the wait time: the stall mark (MCR-301)
         age_awaited(&harness, "q", wait);
-        harness.check_notices();
+        harness.check_notices(now_ms());
         assert_eq!(tracked().attention.and_then(|a| a.untaken), Some("task".into()));
         // Its turn start takes it; its turn end completes it
         harness.hook("q", "UserPromptSubmit", &json!({"session_id": conversation}));
@@ -36122,7 +36192,7 @@ Esc to cancel";
         assert_eq!(*seen.lock().unwrap(), [false, true]);
         assert_eq!(awaited(&tracked()), ["notice"]);
         age_awaited(&harness, "q", wait);
-        harness.check_notices();
+        harness.check_notices(now_ms());
         assert_eq!(tracked().attention.and_then(|a| a.untaken), Some("notice".into()));
         harness.hook("q", "UserPromptSubmit", &json!({"session_id": conversation}));
         assert!(tracked().awaits.is_empty() && tracked().attention.is_none());
@@ -37272,7 +37342,7 @@ Esc to cancel";
         assert_eq!(seen.lock().unwrap().iter().map(|(_, armed)| *armed).collect::<Vec<_>>(), [false, true]);
         assert!(tracked().awaits.is_empty());
         age_awaited(&harness, "ex", wait);
-        harness.check_notices();
+        harness.check_notices(now_ms());
         assert!(tracked().attention.is_none(), "a normal wake gets no mark");
 
         // 2. The turn starts after the delivery returned: taken the same way
@@ -37322,7 +37392,7 @@ Esc to cancel";
         });
         assert_eq!(awaited(&tracked()), ["notice"]);
         age_awaited(&harness, "ex", wait);
-        harness.check_notices();
+        harness.check_notices(now_ms());
         assert_eq!(tracked().attention.and_then(|a| a.untaken), Some("notice".into()));
 
         // 4. A task: its turn start at the Enter takes it; a tool use does not
@@ -37371,14 +37441,14 @@ Esc to cancel";
         // A slow start: nothing happens
         age_awaited(&harness, "ex", wait - 5_000);
         let before = unchanged();
-        harness.check_notices();
+        harness.check_notices(now_ms());
         assert!(!tracked().awaits.is_empty() && tracked().attention.is_none());
         assert_eq!(unchanged(), before);
 
         // The wait time passes without a sign: the mark, with its own typed
         // reason, and nothing else
         age_awaited(&harness, "ex", 5_000);
-        harness.check_notices();
+        harness.check_notices(now_ms());
         assert_eq!(unchanged(), before);
         let t = tracked();
         assert!(t.awaits.is_empty());
@@ -37387,7 +37457,7 @@ Esc to cancel";
         // The same words without the reason are not that mark (17958, 5)
         assert!(!untaken_mark(&Attention { untaken: None, ..a.clone() }));
         // Asked again, nudged again: still nothing typed, nothing changed
-        harness.check_notices();
+        harness.check_notices(now_ms());
         harness.nudge("ex");
         assert_eq!(unchanged(), before);
         // Any other mark takes its place (it informs only)
@@ -37409,7 +37479,7 @@ Esc to cancel";
         age_awaited(&harness, "ex", wait);
         let before = unchanged();
         assert_eq!((before.0.as_str(), before.5[0].1.as_str()), ("working", "working"));
-        harness.check_notices();
+        harness.check_notices(now_ms());
         assert_eq!(unchanged(), before);
         assert_eq!(tracked().attention.and_then(|a| a.untaken), Some("task".into()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -37538,7 +37608,7 @@ Esc to cancel";
         assert_eq!(enters("agy"), 2);
         assert_eq!(agy().awaits.iter().map(|a| a.since + wait - 10_000).collect::<Vec<_>>(), [since]);
         age_awaited(&harness, "agy", 10_000);
-        harness.check_notices();
+        harness.check_notices(now_ms());
         assert_eq!(agy().attention.and_then(|a| a.untaken), Some("notice".into()));
         assert_eq!(agy().state, "working");
         // Its sign is reading the inbox
@@ -37557,10 +37627,10 @@ Esc to cancel";
         assert_eq!(enters("cx"), 1);
         assert!(cx().awaits.is_empty());
         age_awaited(&harness, "cx", wait * 2);
-        harness.check_notices();
+        harness.check_notices(now_ms());
         assert!(cx().attention.is_none());
         harness.update(|s| apply_hook(s, "cx", "codex-notify", &json!({"type": "agent-turn-complete", "thread-id": "T"})));
-        harness.check_notices();
+        harness.check_notices(now_ms());
         assert_eq!(harness.update(|s| s.take_unread("cx")).len(), 1);
         assert!(cx().attention.is_none());
         harness.update(|s| {
@@ -37592,14 +37662,14 @@ Esc to cancel";
         assert_eq!(awaited(&tracked()), ["notice", "task"]);
         // 2 s later: the notice's time is up, the task's is not
         age_awaited(&harness, "ex", 2_000);
-        harness.check_notices();
+        harness.check_notices(now_ms());
         let t = tracked();
         assert_eq!(t.attention.as_ref().and_then(|a| a.untaken.as_deref()), Some("notice"));
         assert_eq!(awaited(&t), ["task"]);
         assert!(now_ms().saturating_sub(t.awaits[0].since) < 10_000);
         // The task's own wait time passes: its mark
         age_awaited(&harness, "ex", wait);
-        harness.check_notices();
+        harness.check_notices(now_ms());
         assert_eq!(tracked().attention.and_then(|a| a.untaken), Some("task".into()));
         assert!(tracked().awaits.is_empty());
         // The task's turn start takes both

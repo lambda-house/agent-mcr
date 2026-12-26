@@ -8,7 +8,7 @@ import { useFeatures } from '../utils/features';
 
 vi.mock('../utils/harness', async importOriginal => ({
   ...await importOriginal<object>(),
-  harnessApi: { status: vi.fn(), list: vi.fn(), forget: vi.fn(), outsideSupervisors: vi.fn(), codexHooks: vi.fn(), programQuery: vi.fn(), turnWait: vi.fn(), background: vi.fn(), stopBackground: vi.fn() },
+  harnessApi: { status: vi.fn(), list: vi.fn(), forget: vi.fn(), outsideSupervisors: vi.fn(), codexHooks: vi.fn(), programQuery: vi.fn(), turnWait: vi.fn(), silent: vi.fn(), background: vi.fn(), stopBackground: vi.fn() },
 }));
 const prefs: { profiles: Profile[] } = {
   profiles: ['claude', 'codex', 'antigravity', 'pi', 'opencode', 'shell'].map(id => ({ id, label: id === 'shell' ? 'Terminal' : id, command: id === 'shell' ? '' : id, canSupervise: id === 'claude', taskTracking: ['claude', 'codex'].includes(id) })),
@@ -92,6 +92,22 @@ it('sets how long a typed notice or task waits to be taken, and hides the row fo
   expect(harnessApi.turnWait).toHaveBeenLastCalledWith(900);
   expect(choice()!.value).toBe('900');
   expect(host.textContent).toContain('waits 15 min');
+});
+
+it('sets how long a session may work with no sign of it, and hides the row for an older service (MCR-726)', async () => {
+  const choice = () => host.querySelector('select[aria-label="Say that a session may be stuck"]') as HTMLSelectElement | null;
+  for (const silentSeconds of [null, 1800]) {
+    await act(async () => root.unmount());
+    root = createRoot(host);
+    vi.mocked(harnessApi.status).mockResolvedValue({ runner: { protocol: 1, pid: 7, version: '0.1.0', exe: '/x' }, profiles: prefs.profiles, home: '/Users/me', silentSeconds });
+    await act(async () => root.render(<HarnessSettingsSection/>)); await flush();
+    expect(choice()?.value).toBe(silentSeconds ? '1800' : undefined);
+  }
+  expect(host.textContent).toContain('Nothing is stopped or typed in the session');
+  vi.mocked(harnessApi.silent).mockResolvedValue(3600);
+  await act(async () => { choice()!.value = '3600'; choice()!.dispatchEvent(new Event('change', { bubbles: true })); }); await flush();
+  expect(harnessApi.silent).toHaveBeenLastCalledWith(3600);
+  expect(host.textContent).toContain('has worked for 60 min');
 });
 
 it('says the mark only informs: nothing is typed again and nothing changes (MCR-292)', () => {
