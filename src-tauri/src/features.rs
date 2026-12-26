@@ -60,6 +60,8 @@ pub struct Feature {
 pub const SUPERVISION: &str = "supervision";
 pub const PLAN_FIRST: &str = "plan-first";
 pub const MEMORY: &str = "memory";
+/// The Work pane alone (MCR-431): it also needs `MEMORY`, whose service it reads
+pub const WORK: &str = "work";
 pub const SLACK: &str = "slack";
 pub const LOCAL_MODEL: &str = "local-model";
 pub const CODEX_HOOKS: &str = "codex-hooks";
@@ -94,6 +96,12 @@ pub const FEATURES: &[Feature] = &[
         channel: Channel::Alpha,
         label: "Memory for agents",
         summary: "Sessions get the mcr-memory tools of a memory service you connect in Settings → Memories.",
+    },
+    Feature {
+        id: WORK,
+        channel: Channel::Alpha,
+        label: "Work pane",
+        summary: "A pane in Live lists the work items of one project in your connected memory: ready, in work, held and closed. It only reads them, and needs Memory for agents.",
     },
     Feature {
         id: SLACK,
@@ -428,6 +436,22 @@ mod tests {
         assert!(!resolve(&Choice::default(), &[], RUNTIME_PLUGINS));
         // Stable and unknown ids are always on
         assert!(resolve(&stable, &[], "live"));
+    }
+
+    // MCR-431: Experimental, and memory in use does not bring it along
+    #[test]
+    fn the_work_pane_is_on_only_with_experimental_or_its_own_switch() {
+        let presets = [None, Some(Channel::Stable), Some(Channel::Beta), Some(Channel::Alpha)];
+        assert_eq!(presets.map(|p| resolve(&choice(p, &[]), &[MEMORY], WORK)), [false, false, false, true]);
+        assert!(resolve(&choice(Some(Channel::Stable), &[(WORK, true)]), &[], WORK));
+        assert!(!resolve(&choice(Some(Channel::Alpha), &[(WORK, false)]), &[MEMORY], WORK));
+        // Memory in use on disk leaves the pane off and its switch free
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("memory-state.json"), json!({"on": true}).to_string()).unwrap();
+        let s = status(dir.path(), None);
+        let of = |id: &str| s["features"].as_array().unwrap().iter().find(|f| f["id"] == id).cloned().unwrap();
+        assert_eq!((&of(MEMORY)["on"], &of(MEMORY)["inUse"]), (&json!(true), &json!(true)));
+        assert_eq!((&of(WORK)["on"], &of(WORK)["inUse"], &of(WORK)["channel"]), (&json!(false), &json!(false), &json!("alpha")));
     }
 
     #[test]
