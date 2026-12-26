@@ -367,8 +367,9 @@ mod tests {
 
     #[test]
     fn the_journal_is_read_in_pages_and_outlives_the_service() {
-        // Each of these means something in an address
-        let dir = tempfile::Builder::new().prefix("Application Support % ? # é").tempdir().unwrap();
+        // Each of these means something in an address; Windows allows no `?` in a name
+        let name = if cfg!(windows) { "Application Support % # é" } else { "Application Support % ? # é" };
+        let dir = tempfile::Builder::new().prefix(name).tempdir().unwrap();
         let tracker = Tracker::open(dir.path());
         tracker.push(vec![joined("t"), state("t", 2), state("t", 3)]);
         assert!(tracker.drain(Duration::from_secs(30)));

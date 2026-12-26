@@ -585,7 +585,12 @@ mod tests {
         assert!(h.tracker.get().unwrap().drain(Duration::from_secs(30)));
         drop(h);
         let (journal, away) = (d.path().join("tracker"), d.path().join("away"));
-        std::fs::rename(&journal, &away).unwrap();
+        // The tracker's thread closes the file after the drop, and Windows moves no folder with an open file
+        let until = Instant::now() + Duration::from_secs(30);
+        while let Err(e) = std::fs::rename(&journal, &away) {
+            assert!(Instant::now() < until, "the journal stayed open: {e}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         // A file where the folder should be
         std::fs::write(&journal, "").unwrap();
         let h = harness(d.path());
