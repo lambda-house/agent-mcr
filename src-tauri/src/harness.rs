@@ -38970,7 +38970,7 @@ Esc to cancel";
         assert!(t.row(&exec).worktree.is_none());
         let again = t.restart(&exec);
         assert_eq!(t.row(&again).supervisor.as_deref(), Some(lead.as_str()));
-        assert!(t.h.tracker.get().unwrap().drain(Duration::from_secs(30)));
+        assert!(t.h.tracker.get().unwrap().emptied());
         let page = t.h.track_history(&json!({"session": lead})).unwrap();
         let events: Vec<&Value> = page["events"].as_array().unwrap().iter().map(|e| &e["what"]).collect();
         let count = |kind: &str| events.iter().filter(|e| e["kind"] == kind).count();
