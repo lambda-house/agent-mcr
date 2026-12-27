@@ -24,7 +24,13 @@ export interface Status {
   runs: Run[];
   delivery?: Delivery[];
   started?: Started;
+  /** Where a Work unit's lead pushes, as the app read it from Git: the project page of `origin` */
+  remote?: string;
+  /** Only in the answer to a check that names an issue (MCR-677) */
+  start?: StartCheck;
 }
+/** Whether a run can start for a Work item now: why not, with the run that holds it, or the ended run a further attempt follows */
+export interface StartCheck { refused?: string; held?: { runId: string; session: string } | null; earlier?: string }
 export interface Recovery { digest: string; backup: string }
 export type Answer = Status | { revision: string; recovery: Recovery } | { revision: string; restored: true };
 export type Action = 'recover' | 'status' | 'optIn' | 'revoke' | 'approve' | 'start' | 'engineer' | 'validate' | 'replaceLead' | 'replaceValidator' | 'reconcile' | 'closeMissing';
@@ -75,19 +81,25 @@ export type Unavailable = (agent?: string) => string;
 /** The roles a start needs and this installation lacks. The inactive member's role is not asked for. */
 export const roleGaps = (unit: SavedUnit) => (unit.gaps ?? []).filter(g => !unit.members.some(m => m.activation === 'run-end' && g.startsWith(`members.${m.id}.`)));
 
-export interface Ask { action: Action; binding: Binding; revision: string; digest?: string; run?: Run; issue?: string; head?: string }
+export interface Ask { action: Action; binding: Binding; revision: string; digest?: string; run?: Run; issue?: string; head?: string;
+  /** A Work item's Jira issue, beside `issue` */
+  issueKey?: string;
+  /** The ended run of this item, as the check named it, that a start is a further attempt after */
+  earlier?: string }
 
 /** One request to the runtime. The app checks the folder and asks the person; the service checks the rest. */
-export function unitRuntime({ action, binding, revision, digest, run, issue, head }: Ask): Promise<Answer> {
+export function unitRuntime({ action, binding, revision, digest, run, issue, head, issueKey, earlier }: Ask): Promise<Answer> {
   const { local, ...work } = binding;
   const request = {
     ...work,
     ...(local ? { local: true, project: '', localBuild: 'local', ciEnvironment: 'none' } : {}),
-    revision, action, runId: run?.runId,
+    revision, action, runId: action === 'start' ? earlier : run?.runId,
     target: ['replaceLead', 'replaceValidator', 'reconcile', 'closeMissing'].includes(action) ? run?.session : undefined,
     // A check and a revocation depend on no charter: they are asked whatever was last read
     digest: action === 'status' || action === 'revoke' ? undefined : digest,
-    issue: action === 'start' ? issue?.trim() : undefined,
+    // A check that names an issue is told whether a run can start for it
+    issue: action === 'start' || action === 'status' ? issue?.trim() : undefined,
+    issueKey: action === 'start' || action === 'status' ? issueKey : undefined,
     // Where the members share the folder nobody names a commit: the service names the review
     head: shared(binding) ? undefined : action === 'validate' ? head : action === 'replaceValidator' ? run?.head ?? undefined : undefined,
   };

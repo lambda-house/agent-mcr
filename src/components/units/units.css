@@ -37,6 +37,8 @@
 
 /* A unit's launch form and its runs, in Live's dialogs (MCR-670) */
 .units-runs { display: grid; gap: var(--sp-2); min-width: 0; color: var(--text); font-size: var(--fs-13); }
+/* In an opened row of the Work pane (MCR-677): as narrow as the pane */
+.units-from-item { display: grid; gap: var(--sp-2); min-width: 0; font-size: var(--fs-12); overflow-wrap: anywhere; }
 .units-launch-mode { display: inline-flex; gap: var(--sp-1); }
 .units-launch-grid { display: grid; grid-template-columns: max-content minmax(0, 1fr); align-items: center; gap: var(--sp-2) var(--sp-3); min-width: 0; margin: 0; padding: 0; border: 0; }
 .units-launch-grid > span:first-child, .units-launch-grid > label { color: var(--text-muted); font-size: var(--fs-12); }

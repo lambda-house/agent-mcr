@@ -10,16 +10,18 @@ import { isTauri } from '../utils/tauri';
 import { formatAge } from '../utils/agent';
 import { sharedPoll } from '../utils/sharedPoll';
 import { FEATURE, featureOn, useFeature, useFeatures } from '../utils/features';
-import { IN_PROGRESS_LABEL, WORK_GROUPS, boundText, filterWords, forgetDropped, inProgressInJira, jiraKey, jiraLabel, jiraUrl, keepChoice, keepDropped, keptChoice, matchesFilter, offeredProject, projectNameOk, waitsFor, workGroups, type WorkAway, type WorkBound, type WorkItem, type WorkLine, type WorkProject } from '../utils/work';
+import { IN_PROGRESS_LABEL, WORK_GROUPS, boundText, filterWords, forgetDropped, inProgressInJira, jiraKey, jiraLabel, jiraUrl, keepChoice, keepDropped, keptChoice, matchesFilter, offeredProject, projectNameOk, waitsFor, workGroups, type WorkAway, type WorkBound, type WorkItem, type WorkLine, type WorkProject, type WorkRow } from '../utils/work';
 import { FeatureGate } from './FeaturesSettings';
 import { ReferenceLink } from './RowReferences';
+import UnitFromItem from './units/UnitFromItem';
 import '../styles/harness.css';
 import '../styles/work.css';
 
 // Work (MCR-426): one work-graph project of teob memory, read only, in Live
 // beside Reports and Bulletin. The service reads it with its own sign-in and
 // keeps each answer 30 s (`work.rs`); the pane reads it every 30 s while it is
-// on screen. What memory returns is data: plain text, no action on it. The one
+// on screen. What memory returns is data: plain text. An opened
+// item has one action, a unit that works on it (`UnitFromItem`, MCR-677). The one
 // link is a row's Jira issue (owner's decision on the review of PR #95: "keep
 // both"): `jiraUrl` builds it from a key that passes `JIRA_KEY` and the site
 // Settings → Links names for it (MCR-25). It is the Board's `ReferenceLink`: the
@@ -154,7 +156,8 @@ function JiraLink({ labels }: { labels: string[] }) {
 }
 
 /** What an opened row shows: memory's `work_show`, as text */
-function Opened({ project, id, signIn }: { project: string; id: string; signIn?: string }) {
+function Opened({ memory, project, row, signIn }: { memory: string; project: string; row: WorkRow; signIn?: string }) {
+  const { id } = row;
   const [shown, setShown] = useState<WorkItem | WorkAway | null>(null);
   const [error, setError] = useIncidentState('work.read.failed', '');
   useEffect(() => {
@@ -187,10 +190,12 @@ function Opened({ project, id, signIn }: { project: string; id: string; signIn?:
         <p className="hs-board-text">{c.text}</p>
       </li>)}
     </ul>}
+    {/* The one way from here to a run (MCR-677). Its status is this read's, newer than the row's */}
+    <UnitFromItem item={{ memory, project, id, title: row.title, labels: row.labels, status: item.status ?? row.status, signIn }} onStarted={() => void refreshWork()}/>
   </div>;
 }
 
-function Row({ line, group, project, signIn, bound, open, hidden, onToggle }: { line: WorkLine; group: string; project: string; signIn?: string; bound?: WorkBound; open: boolean; hidden: boolean; onToggle: () => void }) {
+function Row({ line, group, memory, project, signIn, bound, open, hidden, onToggle }: { line: WorkLine; group: string; memory: string; project: string; signIn?: string; bound?: WorkBound; open: boolean; hidden: boolean; onToggle: () => void }) {
   const { row, why } = line;
   const age = group === 'closed' ? (row.closed ? `closed ${formatAge(row.closed)}` : 'closed') : (row.created ? `created ${formatAge(row.created)}` : '');
   const detail = group === 'inWork' && why?.claim
@@ -213,7 +218,7 @@ function Row({ line, group, project, signIn, bound, open, hidden, onToggle }: { 
       </button>
       <JiraLink labels={row.labels}/>
     </div>
-    {open && <Opened project={project} id={row.id} signIn={signIn}/>}
+    {open && <Opened memory={memory} project={project} row={row} signIn={signIn}/>}
   </li>;
 }
 
@@ -242,7 +247,7 @@ function Project({ answer, filter, onFilter }: { answer: WorkProject; filter: st
       return <div key={g.key} className="hs-board-group" role="group" aria-label={g.title} hidden={!n}>
         <h3 className="hs-board-group-head"><strong>{g.title}</strong><small>{words.length ? `${n} of ${lines.length}` : lines.length}</small></h3>
         {/* An opened row the filter leaves out is hidden, not taken away: shown again, it would be read again */}
-        <ul>{lines.filter(l => found.has(l.row.id) || open.has(l.row.id)).map(line => <Row key={line.row.id} line={line} group={g.key} project={answer.project} signIn={answer.signIn} bound={answer.bound?.[line.row.id]} open={open.has(line.row.id)} hidden={!found.has(line.row.id)} onToggle={() => toggle(line.row.id)}/>)}</ul>
+        <ul>{lines.filter(l => found.has(l.row.id) || open.has(l.row.id)).map(line => <Row key={line.row.id} line={line} group={g.key} memory={answer.memory} project={answer.project} signIn={answer.signIn} bound={answer.bound?.[line.row.id]} open={open.has(line.row.id)} hidden={!found.has(line.row.id)} onToggle={() => toggle(line.row.id)}/>)}</ul>
       </div>;
     })}
     {(answer.omitted > 0 || answer.closedEarlier > 0) && <p className="hs-board-help">
