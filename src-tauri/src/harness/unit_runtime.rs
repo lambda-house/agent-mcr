@@ -85,6 +85,8 @@ const FACTS: usize = 400;
 const STALE: &str = "The project, preset, sign-in or roles changed. Review the current charter again.";
 /// A start the check before it did not show: refused, as the operator would get more than they read
 const CHANGED: &str = "What your auto-mode roots or this repository give the unit changed since the check. Check again, then start it.";
+/// The same for a later member the operator asked for, whose question showed what is left for its run
+const NOT_SHOWN: &str = "What your auto-mode roots or this repository give this run is not what its question showed, so no member started. Choose the step again: its question shows what the member gets now.";
 /// What a run's start showed named another folder than Git gives by now: a member there would work where nobody agreed to
 pub(super) const ELSEWHERE: &str = "This repository now puts checkouts in another folder than the start of this run showed, so no member starts there. Start a new run: its check shows that folder.";
 /// Follows an error after the trust write was tried
@@ -136,8 +138,8 @@ pub(crate) struct Request {
     run_id: Option<String>,
     target: Option<String>,
     head: Option<String>,
-    /// At a start, the digest of the `Grant` its check showed, `covered` in the status. It is compared and nothing more:
-    /// a request can name no root, server or checkout
+    /// The digest of the `Grant` the operator was shown, `covered` in the status: by a start's check, or by the app's
+    /// question for a run's later member. It is compared and nothing more: a request can name no root, server or checkout
     #[serde(default, skip_serializing_if = "Option::is_none")]
     covered: Option<String>,
     /// The commit of the base the app fetched and showed for a Work start (MCR-794). The app overwrites what a page sends
@@ -373,6 +375,15 @@ impl Request {
             return Err(STALE.into());
         }
         Ok(())
+    }
+
+    /// The digest of what this check says the member gets. The service would refuse the step without one, so the check's
+    /// own reason is given in place of a question
+    pub(crate) fn shown(&self, status: &Value) -> Result<Value, String> {
+        match &status["covered"] {
+            Value::String(digest) => Ok(json!(digest)),
+            _ => Err(status["autoMode"].as_str().unwrap_or(STALE).into()),
+        }
     }
 
     /// `remote` is where a Work unit's lead pushes, read by the app
@@ -1798,6 +1809,16 @@ enum Trust {
     Uncovered,
 }
 
+/// Who asks for a member's launch. It is the entry the request came in by, which the service opens by the caller's own
+/// process: `unit_runtime` for the app alone, `unit_tool` for a session. No request names it
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum By {
+    /// They answered a question: the launch is held to what that showed
+    Operator,
+    /// Nobody was asked: the run's grant alone holds
+    Lead,
+}
+
 impl Covered {
     fn grant(&self) -> Grant {
         Grant {
@@ -2105,6 +2126,7 @@ impl Harness {
     #[allow(clippy::too_many_arguments)]
     fn unit_launch(
         &self,
+        by: By,
         r: &Request,
         value: Value,
         p: &Plan,
@@ -2135,7 +2157,11 @@ impl Harness {
             (found, Some(grant))
         } else {
             let grant = r.run_id.as_ref().and_then(|run| book.grants.get(run)).cloned();
-            (found.held(grant.as_ref())?, grant)
+            let found = found.held(grant.as_ref())?;
+            if by == By::Operator && r.covered != Some(found.grant().digest()?) {
+                return Err(NOT_SHOWN.into());
+            }
+            (found, grant)
         };
         let Covered { matched: shown, trust, .. } = found;
         let main = if let Trust::Repository(main) = trust { Some(main) } else { None };
@@ -2298,7 +2324,7 @@ impl Harness {
             r.action = action;
             let value = serde_json::to_value(&*r).map_err(|e| e.to_string())?;
             *r = Request::parse(value.clone())?;
-            self.unit_launch(r, value, &p, book, &journal, &sign_in, under)
+            self.unit_launch(By::Lead, r, value, &p, book, &journal, &sign_in, under)
         };
         if local && (matches!(act, "followup" | "check" | "merged") || args.get("pr").is_some()) {
             return Err("Local runs stop at review. No pull request or merge is permitted.".into());
@@ -2518,7 +2544,7 @@ impl Harness {
     }
 
     /// The real folder the members of a run in `r`'s folder get, and the operator's root over it, as each launch
-    /// would find it now. An error is the sentence that says why nobody could tell. Asks Git: never under a lock
+    /// would find it now. An error is the sentence that says why nobody could tell. Asks Git: never under the store's lock
     fn covered(&self, r: &Request) -> Result<Covered, String> {
         let repo = Path::new(&r.repository);
         let folder = if r.shared() {
@@ -2595,12 +2621,13 @@ impl Harness {
         }
         let p = plan(&self.dir, &r, units::parse_pilot(&yaml)?, &sign_in)?;
         // Not in the charter: the root is the operator's own setting. An approval neither freezes it nor ends when it
-        // changes, and a start is held to what its check showed. The question for a run's later step names its run, and
-        // is told what is left for that run. Unit runs names none in its check: its line is about a new run
+        // changes, and what the operator confirms is held to what they were shown. The question for a run's later step
+        // names its run, and is told what is left for that run. Unit runs names none in its check: its line is about a
+        // new run
         let later = r.run_id.as_ref().filter(|_| r.action == Action::Status && r.issue.is_none());
         let covered = covered.map(|found| found.and_then(|found| if let Some(run) = later { found.held(book.grants.get(run)) } else { Ok(found) }));
         let shown = match &covered {
-            Some(Ok(found)) if later.is_none() => Some(found.grant().digest()?),
+            Some(Ok(found)) => Some(found.grant().digest()?),
             _ => None,
         };
         let auto = covered.map(|found| auto_line(&found, &p.roles));
@@ -2656,7 +2683,7 @@ impl Harness {
                 if !opted || !book.approved(&p) {
                     return Err("Approve this project and charter first".into());
                 }
-                let session = self.unit_launch(&r, value, &p, &mut book, &journal, &sign_in, under)?;
+                let session = self.unit_launch(By::Operator, &r, value, &p, &mut book, &journal, &sign_in, under)?;
                 // The launch's own word for what it started: the page selects this session and guesses none
                 started = book
                     .records
@@ -4675,7 +4702,8 @@ mod tests {
             let state = status(req);
             let mut again = req.clone();
             again["runId"] = state["runs"].as_array().unwrap().iter().find(|e| e["session"] == json!(lead)).unwrap()["runId"].clone();
-            (again["digest"], again["action"], again["target"]) = (state["digest"].clone(), json!("replaceLead"), json!(lead));
+            checked(&status(&again), &mut again);
+            (again["action"], again["target"]) = (json!("replaceLead"), json!(lead));
             call(&again).unwrap()["started"]["session"].as_str().unwrap().to_owned()
         };
         let req = local(&repo);
@@ -4799,7 +4827,9 @@ mod tests {
             status(&req)
         };
         let old = of_run(&req, &members[0]);
-        assert!(old["autoMode"].as_str().unwrap().contains("did not show it. A new run can use it") && old["covered"].is_null(), "{old}");
+        assert!(old["autoMode"].as_str().unwrap().contains("did not show it. A new run can use it"), "{old}");
+        // Each question has the digest of its own answer
+        assert!(old["covered"].is_string() && old["covered"] != status(&req)["covered"], "{old}");
         // The folder again as before the first start: a repository of its own
         let track = home.join("second");
         let first = track.join("repo");
@@ -5609,6 +5639,113 @@ mod tests {
         assert!(refused.contains(&format!("under the current sign-in. {TRUST_LEFT}. The branch")), "{refused}");
         assert!(crate::runner::lock(&h.pauses).is_empty() && busy.is_dir());
         assert_eq!(crate::runner::lock(&spawned).len(), count);
+        super::super::tests::stop_test_runner(&dir, server);
+    }
+
+    /// The question for a run's later member shows what is left of its grant, and the member gets that or nothing: a root
+    /// that is back by the click gives no more than was answered. The lead's own launches have the run's grant alone
+    #[cfg(unix)]
+    #[test]
+    fn a_later_member_gets_what_its_own_question_showed() {
+        use crate::runner::lock;
+        use std::sync::Arc;
+        let base = crate::ipc::test_socket_dir("unitlater");
+        std::fs::create_dir_all(&base).unwrap();
+        let temp = tempfile::tempdir_in(base).unwrap();
+        let home = dunce::canonicalize(temp.path()).unwrap();
+        let dir = home.join("config");
+        std::fs::create_dir(&dir).unwrap();
+        runner::set_consent(&dir, true).unwrap();
+        std::fs::write(dir.join("features.json"), r#"{"preset":"alpha"}"#).unwrap();
+        std::fs::write(dir.join("auto-mode.json"), json!({"roots":["~/alias"],"allowedMcpServers":["linear"]}).to_string()).unwrap();
+        let (spawned, server) = super::super::tests::recording_runner(&dir, Arc::new(Mutex::new(Vec::new())), std::time::Duration::ZERO, false);
+        let mut h = Harness::open(&dir);
+        h.launch_home = Some(home.clone());
+        let rig = crate::memory::tests::Rig::signed_in();
+        h.memory = rig.memory.clone();
+        let call = |req: &Value| h.control(&json!({"op":"unit_runtime","request":req}));
+        let auto = |id: &str| {
+            let argv = lock(&spawned).iter().find(|row| row["id"] == id).unwrap()["argv"].to_string();
+            assert_eq!(argv.contains("'--permission-mode' 'auto'"), argv.contains("mcp__linear"), "{argv}");
+            argv.contains("mcp__linear")
+        };
+        let end = |id: &str| h.runner(json!({"op":"signal","id":id,"signal":"HUP"})).unwrap();
+        for work in [false, true] {
+            let place = home.join(if work { "work" } else { "local" });
+            let (repo, alias) = (place.join("repo"), home.join("alias"));
+            let head = crate::worktrees::tests::init(&repo);
+            fetched(&repo, &head);
+            let there = |there: bool| if there { std::os::unix::fs::symlink(&place, &alias).unwrap() } else { std::fs::remove_file(&alias).unwrap() };
+            there(true);
+            let mut req = request(&repo);
+            if !work {
+                (req["local"], req["project"]) = (json!(true), json!(""));
+            }
+            checked(&call(&req).unwrap(), &mut req);
+            for action in ["optIn", "approve"].iter().filter(|_| work) {
+                req["action"] = json!(action);
+                call(&req).unwrap();
+            }
+            let mut start = req.clone();
+            (start["action"], start["issue"]) = (json!("start"), json!(if work { "MCR-669" } else { "Correct addition" }));
+            let started = call(&shown(&start)).unwrap()["started"].clone();
+            let lead = started["session"].as_str().unwrap().to_owned();
+            assert!(auto(&lead));
+            (req["action"], req["runId"]) = (json!("status"), started["runId"].clone());
+            let left = || {
+                let git = |args: &[&str]| crate::worktrees::tests::git(&repo, args);
+                let kept = lock(&h.store).sessions.len();
+                (lock(&spawned).len(), kept, call(&req).unwrap()["runs"].clone(), git(&["worktree", "list"]), git(&["branch", "--list"]), std::fs::read(home.join(".claude.json")).unwrap())
+            };
+            // As the app does it: its question asks what this run's member gets, and the step says what that was
+            let confirmed = |action: &str, target: Option<&str>| {
+                let asked = |says: &str| {
+                    let state = call(&req).unwrap();
+                    assert!(state["autoMode"].as_str().unwrap().contains(says), "{action}: {state}");
+                    let mut step = req.clone();
+                    checked(&state, &mut step);
+                    (step["action"], step["target"]) = (json!(action), json!(target));
+                    if matches!(action, "validate" | "replaceValidator") {
+                        step["head"] = json!(head);
+                    }
+                    step
+                };
+                there(false);
+                let mut step = asked("No auto-mode root is used");
+                there(true);
+                let before = left();
+                assert_eq!(call(&step).unwrap_err(), NOT_SHOWN, "{action}");
+                step.as_object_mut().unwrap().remove("covered");
+                assert_eq!(call(&step).unwrap_err(), NOT_SHOWN, "{action}");
+                assert_eq!(left(), before, "{action}");
+                let more = asked("Your auto-mode root ~/alias covers");
+                if action == "engineer" {
+                    // The other way round it is less than was shown, and still not what was
+                    there(false);
+                    assert_eq!(call(&more).unwrap_err(), NOT_SHOWN);
+                    there(true);
+                    assert_eq!(left(), before);
+                }
+                let id = call(&more).unwrap()["started"]["session"].as_str().unwrap().to_owned();
+                assert!(auto(&id), "{action}");
+                id
+            };
+            confirmed("engineer", None);
+            // Nobody is asked about the lead's own launch. It has the run's grant with no digest, and one it names is not read
+            for args in [json!({"action":"engineer"}), json!({"action":"engineer","covered":"0".repeat(64)})] {
+                let id = h.agent_tool(&lead, "unit", &args).unwrap()["started"].as_str().unwrap().to_owned();
+                assert!(auto(&id));
+                end(&id);
+            }
+            if !work {
+                let validator = confirmed("validate", None);
+                end(&validator);
+                confirmed("replaceValidator", Some(&validator));
+            }
+            end(&lead);
+            confirmed("replaceLead", Some(&lead));
+            there(false);
+        }
         super::super::tests::stop_test_runner(&dir, server);
     }
 

@@ -3463,6 +3463,30 @@ describe('a unit from + (MCR-670, MCR-676)', () => {
     expect(host.textContent).not.toContain('auto-mode root');
   });
 
+  it('says nothing of an auto-mode root for a start that was refused, and leaves the note of a unit that runs (MCR-669)', async () => {
+    vi.mocked(harnessApi.list).mockResolvedValue([ended, running, lead]);
+    let refuses = true;
+    let root = '/first';
+    answer = request => {
+      if (request.action !== 'start') return { ...ready, autoMode: `Your auto-mode root ${root} covers /work/wt` };
+      if (refuses) throw 'What your auto-mode roots give the unit changed since the check.';
+      return started;
+    };
+    await show();
+    await startUnit();
+    expect(starts()).toHaveLength(1);
+    expect(said('Starting the unit in /work/repo failed. What your auto-mode roots give the unit changed')).toBeDefined();
+    expect(host.textContent).not.toContain('Your auto-mode root');
+    refuses = false;
+    await startUnit();
+    expect(host.textContent).toContain('Unit in /work/repo: Your auto-mode root /first covers');
+    refuses = true; root = '/second';
+    await startUnit();
+    expect(starts()).toHaveLength(3);
+    expect(host.textContent).toContain('Your auto-mode root /first covers');
+    expect(host.textContent).not.toContain('/second');
+  });
+
   it('starts in any folder, as a session does (owner, 20 Dec 2026): with no branch to start from, with no base, and the members work in the folder itself', async () => {
     const earlier = { local: true, project: '', repository: '/work/repo', base: 'develop', localBuild: 'local', ciEnvironment: 'none' };
     vi.mocked(harnessApi.list).mockResolvedValue([ended, running, lead]);

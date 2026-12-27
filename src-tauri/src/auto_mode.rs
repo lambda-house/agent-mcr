@@ -493,8 +493,9 @@ mod tests {
         fs::create_dir_all(&config).unwrap();
         fs::create_dir_all(home.join("track/repo")).unwrap();
         let wt = home.join("track/wt");
-        #[allow(unused_mut)]
-        let mut cases = vec![("~/track/wt", true), ("~/track/wt/", true), ("~/track", true), ("~/track/w", false), ("~/track/wt/one", false), ("~/gone/wt", false), ("~/track/repo", false)];
+        let plain = [("~/track/wt", true), ("~/track/wt/", true), ("~/track", true), ("~/track/w", false), ("~/track/wt/one", false), ("~/gone/wt", false), ("~/track/repo", false)];
+        let links: &[(&str, bool)] = if cfg!(unix) { &[("~/by-parent/wt", true), ("~/by-link", true), ("~/by-two", true)] } else { &[] };
+        let cases: Vec<_> = plain.iter().chain(links).copied().collect();
         #[cfg(unix)]
         {
             use std::os::unix::fs::symlink;
@@ -502,7 +503,6 @@ mod tests {
             symlink("track/wt", home.join("by-link")).unwrap();
             symlink("by-link", home.join("by-two")).unwrap();
             symlink("loop", home.join("loop")).unwrap();
-            cases.extend([("~/by-parent/wt", true), ("~/by-link", true), ("~/by-two", true)]);
         }
         let set = |root: &str| fs::write(config.join(CONFIG), serde_json::json!({"roots":[root],"allowedMcpServers":["atlassian"]}).to_string()).unwrap();
         let before: Vec<_> = cases.iter().map(|(root, covers)| {

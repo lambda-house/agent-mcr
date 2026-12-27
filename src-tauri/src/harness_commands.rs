@@ -600,8 +600,10 @@ fn unit_question(
             message.push_str(&checked.approval_details(&status)?);
         } else if checked.work_start() {
             checked.may_start(&status)?;
-            // The start is held to what this question shows, not to an earlier check of the page
-            request["covered"] = status["covered"].clone();
+        }
+        if checked.starts_member() {
+            // The launch is held to what this question shows, not to an earlier check of the page
+            request["covered"] = checked.shown(&status)?;
         }
         // Whether an auto-mode root covers the members' folder now, as the check says it (MCR-669)
         if let Some(line) = status["autoMode"].as_str() {
@@ -3048,8 +3050,9 @@ mod tests {
                 asked.borrow_mut().push(sent["request"]["action"].clone());
                 Ok(status.clone())
             })?;
-            // The start is held to what its own question showed
-            assert_eq!(request["covered"], if action == "start" { status["covered"].clone() } else { json!("0".repeat(64)) });
+            // Each launch is held to what its own question showed
+            let launches = matches!(action, "start" | "engineer" | "validate" | "replaceLead" | "replaceValidator");
+            assert_eq!(request["covered"], if launches { status["covered"].clone() } else { json!("0".repeat(64)) }, "{action}");
             Ok::<_, String>(message)
         };
         let base = crate::git::Base { commit: "c".repeat(40), date: "2026-12-27T10:00:00+01:00".into(), subject: "Fix".into(), behind: None, own: None };
@@ -3083,6 +3086,14 @@ mod tests {
             status[field] = value;
             assert!(question("start", remote(), &status).unwrap_err().contains(why), "{field} {why}");
         }
+        // Nobody could tell what the member gets: the check's reason, and no question whose step would be refused
+        let mut unread = good.clone();
+        (unread["autoMode"], unread["covered"]) = (json!("The file cannot be used"), Value::Null);
+        for action in ["start", "engineer", "validate", "replaceLead", "replaceValidator"] {
+            assert_eq!(question(action, remote(), &unread).unwrap_err(), "The file cannot be used", "{action}");
+        }
+        // An approval starts nobody, and shows that reason
+        assert!(question("approve", remote(), &unread).unwrap().unwrap().contains("The file cannot be used"));
         // A check asks nothing, and a missing remote stands in its answer instead
         assert_eq!(question("status", Err("No remote".into()), &good).unwrap(), None);
     }
@@ -3110,7 +3121,7 @@ mod tests {
         let asked = std::cell::RefCell::new(None);
         let service = |op: Value| {
             sent.borrow_mut().push(op["request"].clone());
-            Ok(json!({"digest":digest,"optedIn":true,"approved":true,"blockers":[],"roles":"The roles","start":{}}))
+            Ok(json!({"digest":digest,"optedIn":true,"approved":true,"blockers":[],"roles":"The roles","covered":"f".repeat(64),"start":{}}))
         };
         let answer = unit_request(request).and_then(|(checked, request, fetch)| {
             unit_step(&checked, request, fetch, || folder.clone().map(|name| remote.root().join(name)), service, |message| {

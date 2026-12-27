@@ -860,11 +860,12 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
       const checked = await unitRuntime({ action: 'status', binding, revision: saved.revision });
       if (!('digest' in checked)) { stopped('Its Units history waits for a verified restore: open Unit runs from this folder\'s + to restore it.'); return; }
       if (checked.blockers.length) { stopped(checked.blockers.join(' ')); return; }
-      if (unitsLive.current) setUnitAuto(checked.autoMode ? `Unit in ${where}: ${checked.autoMode}` : '');
       let started;
       try { started = await unitRuntime({ action: 'start', binding, revision: saved.revision, digest: checked.digest, covered: checked.covered }); }
       // A start that failed may have left a launch to check: nothing here sends it again
       catch (reason) { unitUnconfirmed(incident('units.project.failed', `Starting the unit in ${where} failed. ${err(reason)} Nothing is started twice: open Unit runs from this folder's + to check for a launch.`)); return; }
+      // Said of a unit that started only: a refused start leaves nobody working under a root (MCR-669)
+      if (unitsLive.current) setUnitAuto(checked.autoMode ? `Unit in ${where}: ${checked.autoMode}` : '');
       const lead = 'started' in started ? started.started : undefined;
       if (lead) unitStarted(lead.session, unitsLive.current, pane);
       else unitUnconfirmed(`The unit started in ${where}, and this service did not name the lead's session: open Unit runs from this folder's + to find it.`);
