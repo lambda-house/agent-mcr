@@ -551,8 +551,9 @@ fn unit_ground(checked: &harness::unit_runtime::Request, fetch: Option<&dyn Fn()
     if fetched.page != pushed.page {
         return Err(format!("The remote origin of {repository} fetches from another project than it pushes to. Give it one address for both, then check again"));
     }
-    if let Some(ssh) = fetched.ssh.filter(|ssh| pushed.ssh.as_ref() != Some(ssh)) {
-        remote.push_str(&format!(", fetched with SSH {ssh}"));
+    if fetched.ssh != pushed.ssh {
+        let said: Vec<String> = [(pushed.ssh, "push"), (fetched.ssh, "fetch")].into_iter().filter_map(|(ssh, on)| Some(format!("SSH {} for the {on}", ssh?))).collect();
+        remote = format!("{} ({})", pushed.page, said.join("; "));
     }
     let Some(folder) = fetch else {
         return Ok(Some(UnitGround { remote, base: None }));
@@ -3237,7 +3238,17 @@ mod tests {
         assert!(start.asked.unwrap().contains("Remote origin https://github.com/acme/app (SSH user me, port 2222)\n"));
         git(&["remote", "set-url", "--push", "origin", "git@github.com:acme/app"]);
         let check = step(&remote, json!({})).answer.unwrap();
-        assert_eq!(check["remote"], "https://github.com/acme/app, fetched with SSH user me, port 2222");
+        assert_eq!(check["remote"], "https://github.com/acme/app (SSH user me, port 2222 for the fetch)");
+        git(&["remote", "set-url", "--push", "origin", "ssh://git@github.com:2200/acme/app"]);
+        let check = step(&remote, json!({})).answer.unwrap();
+        assert_eq!(check["remote"], "https://github.com/acme/app (SSH port 2200 for the push; SSH user me, port 2222 for the fetch)");
+        git(&["remote", "set-url", "origin", "git@github.com:acme/app"]);
+        let start = step(&remote, json!({"action":"start","issue":"w-3"}));
+        assert!(start.asked.unwrap().contains("Remote origin https://github.com/acme/app (SSH port 2200 for the push)\n"));
+        // The usual port of https is no other project
+        git(&["remote", "set-url", "origin", "https://github.com:443/acme/app"]);
+        git(&["remote", "set-url", "--push", "origin", "https://github.com/acme/app"]);
+        assert_eq!(step(&remote, json!({"fetch":false})).answer.unwrap()["remote"], "https://github.com/acme/app");
     }
 
     #[test]
@@ -3245,6 +3256,7 @@ mod tests {
         for (address, page) in [
             ("https://github.com/acme/app", "https://github.com/acme/app"),
             ("https://me:a-word@github.com/acme/app.git", "https://github.com/acme/app"),
+            ("https://github.com:443/acme/app", "https://github.com/acme/app"),
             ("https://git.example.com:8443/acme/app", "https://git.example.com:8443/acme/app"),
             ("ssh://git@github.com:22/acme/app", "https://github.com/acme/app"),
             ("git@github.com:acme/app.git", "https://github.com/acme/app"),

@@ -142,9 +142,12 @@ function Form({ at, item, onDone, onStarted }: { at: string; item: WorkSource; o
       else if ('digest' in next) setStatus({ ...next, start: next.start ?? start, remote: next.remote ?? status?.remote, base: action === 'status' ? next.base : next.base ?? status?.base });
     } catch (reason) {
       if (cancelled(reason)) {
-        // A no in the app's dialog starts nothing: what was checked stays. The start's question came after a fetch
+        // A no in the app's dialog starts nothing: what was checked stays. The start's question came after a fetch,
+        // which may have brought another commit than the check named
         if (action === 'start') note();
-        if (mounted.current) setNotice(action === 'start' ? `Cancelled. No unit was started. origin/${binding.base} in the checkout is as the app fetched it for the question.` : 'Cancelled. Nothing was changed.');
+        if (!mounted.current) return;
+        if (action === 'start') setStatus(checked => checked && { ...checked, base: undefined });
+        setNotice(action === 'start' ? `Cancelled. No unit was started. origin/${binding.base} in the checkout is as the app fetched it for the question.` : 'Cancelled. Nothing was changed.');
         return;
       }
       const why = reason instanceof Error ? reason.message : String(reason);

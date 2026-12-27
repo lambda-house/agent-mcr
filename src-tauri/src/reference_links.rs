@@ -363,6 +363,8 @@ pub fn remotes(listing: &str) -> Vec<Value> {
 /// The page of the project a remote names by host and path, if the two name one
 pub(crate) fn project_page(scheme: &str, host: &str, path: &str) -> Option<(Kind, String)> {
     let host = host.to_ascii_lowercase();
+    // The usual port is the page without one
+    let host = host.strip_suffix(":443").filter(|_| scheme == "https").unwrap_or(&host);
     let kind = if host.contains("gitlab") { Kind::Gitlab } else { Kind::Github };
     let url = format!("{scheme}://{host}/{}", path.strip_suffix(".git").unwrap_or(path));
     project(kind, &url).is_ok().then_some((kind, url))

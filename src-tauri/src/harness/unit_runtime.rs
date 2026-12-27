@@ -973,11 +973,17 @@ impl Book {
         self.pins.get(&e.digest).is_some_and(|pin| pin["binding"] == json!(binding) && pin["project"] == r.project)
     }
 
-    /// A run of this project that an earlier build saved with the base written as the checkout names it, which nothing
-    /// starts with any more (MCR-794). It is listed under the plain name, to read, and a launch in it that never came
-    /// up can be closed, or it would hold its item for good: `in_scope` decides all else
+    /// A run of this project with another base than the one asked for (MCR-794): one an earlier build saved with the
+    /// base written as the checkout names it, or any with a launch that never came up. That launch holds its item
+    /// whatever its base, and no opt-in may reach that one any more, so it can be closed from here. The run is listed
+    /// to read, and `in_scope` decides all else
     fn past(&self, e: &Record, r: &Request) -> bool {
-        !r.local && OLD_BASES.iter().any(|old| self.bound_to(e, r, charter::Project { base: Some(format!("{old}{}", r.base)), ..r.binding() }))
+        let Some(base) = self.pins.get(&e.digest).and_then(|pin| pin["binding"]["base"].as_str()) else { return false };
+        !r.local
+            && base != r.base
+            && self.bound_to(e, r, charter::Project { base: Some(base.into()), ..r.binding() })
+            && (OLD_BASES.iter().any(|old| base.strip_prefix(old) == Some(&r.base))
+                || self.records.iter().any(|x| x.run_id == e.run_id && !x.confirmed))
     }
 
     fn facts<'a>(&'a self, run: &'a str) -> impl Iterator<Item = &'a Fact> {
@@ -1413,7 +1419,7 @@ impl Book {
                 .iter()
                 .any(|row| row["id"].as_str().is_none_or(|id| id.is_empty() || id == e.session))
             {
-                return Err("Cannot close a listed session or rely on an incomplete runner list".into());
+                return Err("Cannot close a listed session, also one that ended, or rely on an incomplete runner list. Close the session in Live, or choose Settings → Harnesses → Forget ended sessions, then try again".into());
             }
             e.closed = true;
             return Ok(());
@@ -2782,9 +2788,11 @@ mod tests {
         let mut engineer = ask("engineer");
         engineer.as_object_mut().unwrap().remove("issueKey");
         engineer["runId"] = run.clone();
-        call(&engineer).unwrap();
         // The base goes on between two members, or its ref goes back: the run keeps its commit
         fetched(&repo, &behind);
+        call(&engineer).unwrap();
+        // Or a fetch prunes it
+        git(&["update-ref", "-d", "refs/remotes/origin/main"]);
         // Closed during the run: its own members still start, as the lead may have closed it with its merge
         show("closed");
         call(&engineer).unwrap();
@@ -4598,44 +4606,57 @@ mod tests {
             assert_eq!(call(&ask(&other, "status")).unwrap()["runs"], json!([]));
         }
 
-        // Its launch was never confirmed: the item is held until the operator closes it
-        let mut book = saved();
-        book.records[0].confirmed = false;
-        journal.save(&book).unwrap();
-        call(&ask(&req, "optIn")).unwrap();
-        call(&ask(&req, "approve")).unwrap();
-        let held = "resolve the uncertain launch";
-        assert!(call(&ask(&req, "start")).unwrap_err().contains(held));
-        let mut step = req.clone();
-        (step["runId"], step["target"]) = (started["runId"].clone(), json!(lead));
-        step.as_object_mut().unwrap().remove("issue");
-        // Not while the runner lists its session, and it is not taken into the run either
-        assert!(call(&ask(&step, "closeMissing")).unwrap_err().contains("Cannot close a listed session"));
-        call(&ask(&step, "reconcile")).unwrap_err();
-        for op in [json!({"op":"signal","id":lead,"signal":"HUP"}), json!({"op":"test-show"}), json!({"op":"forget","id":lead})] {
-            h.runner(op).unwrap();
+        // Its launch was never confirmed: the item is held until the operator closes it, however its base was written
+        let mut started = started;
+        for (count, base) in ["refs/heads/main", "heads/main", "release/2"].into_iter().enumerate() {
+            let lead = started["session"].as_str().unwrap().to_owned();
+            let mut book = saved();
+            book.records.drain(..count.min(1));
+            let mut pin = book.pins[&book.records[0].digest].clone();
+            pin["binding"]["base"] = json!(base);
+            book.records[0].digest = digest(base.as_bytes());
+            book.pins.insert(book.records[0].digest.clone(), pin);
+            book.records[0].confirmed = false;
+            (book.binding, book.approved) = (None, None);
+            journal.save(&book).unwrap();
+            call(&ask(&req, "optIn")).unwrap();
+            call(&ask(&req, "approve")).unwrap();
+            let held = "resolve the uncertain launch";
+            assert!(call(&ask(&req, "start")).unwrap_err().contains(held), "{base}");
+            let listed = call(&ask(&req, "status")).unwrap();
+            assert_eq!((&listed["runs"][0]["session"], &listed["runs"][0]["past"]), (&json!(lead), &json!(true)), "{base}");
+            let mut step = req.clone();
+            (step["runId"], step["target"]) = (started["runId"].clone(), json!(lead));
+            step.as_object_mut().unwrap().remove("issue");
+            // Not while the runner lists its session, and it is not taken into the run either
+            assert!(call(&ask(&step, "closeMissing")).unwrap_err().contains("Cannot close a listed session"));
+            call(&ask(&step, "reconcile")).unwrap_err();
+            for op in [json!({"op":"signal","id":lead,"signal":"HUP"}), json!({"op":"test-show"}), json!({"op":"forget","id":lead})] {
+                h.runner(op).unwrap();
+            }
+            let before = saved();
+            let answer = call(&ask(&step, "closeMissing")).unwrap();
+            assert_eq!((&answer["runs"][0]["past"], &answer["runs"][0]["closed"]), (&json!(true), &json!(true)), "{answer}");
+            // The close is all that changed, and nothing started
+            let mut after = saved();
+            assert!(after.records[0].closed && !after.records[0].confirmed);
+            after.records[0].closed = false;
+            assert_eq!(json!(after), json!(before));
+            assert_eq!(lock(&spawned).len(), count + 1);
+            let mut dead = step.clone();
+            dead["head"] = json!(commit);
+            for action in ["engineer", "validate", "replaceLead", "replaceValidator", "reconcile", "closeMissing"] {
+                call(&ask(&dead, action)).unwrap_err();
+            }
+            // The item takes a further attempt, as after any run that ended
+            assert_eq!(call(&ask(&req, "status")).unwrap()["start"], json!({"earlier":started["runId"]}));
+            let mut again = ask(&req, "start");
+            again["runId"] = started["runId"].clone();
+            let new = call(&again).unwrap()["started"].clone();
+            assert_ne!(new["runId"], started["runId"]);
+            assert_eq!((lock(&spawned).len(), saved().records[1].base_commit.as_ref()), (count + 2, Some(&commit)));
+            started = new;
         }
-        let before = saved();
-        let answer = call(&ask(&step, "closeMissing")).unwrap();
-        assert_eq!((&answer["runs"][0]["past"], &answer["runs"][0]["closed"]), (&json!(true), &json!(true)), "{answer}");
-        // The close is all that changed, and nothing started
-        let mut after = saved();
-        assert!(after.records[0].closed && !after.records[0].confirmed);
-        after.records[0].closed = false;
-        assert_eq!(json!(after), json!(before));
-        assert_eq!(lock(&spawned).len(), 1);
-        let mut dead = step.clone();
-        dead["head"] = json!(commit);
-        for action in ["engineer", "validate", "replaceLead", "replaceValidator", "reconcile", "closeMissing"] {
-            call(&ask(&dead, action)).unwrap_err();
-        }
-        // The item takes a further attempt, as after any run that ended
-        assert_eq!(call(&ask(&req, "status")).unwrap()["start"], json!({"earlier":started["runId"]}));
-        let mut again = ask(&req, "start");
-        again["runId"] = started["runId"].clone();
-        let new = call(&again).unwrap()["started"].clone();
-        assert_ne!(new["runId"], started["runId"]);
-        assert_eq!((lock(&spawned).len(), saved().records[1].base_commit.as_ref()), (2, Some(&commit)));
         super::super::tests::stop_test_runner(&dir, server);
     }
 

@@ -370,27 +370,32 @@ pub fn create(
         Request::Branch(Branch { branch, base, start, .. }) => {
             let name = branch_folder(&repo, &branch, deadline)?;
             let full = format!("refs/heads/{branch}");
-            let base_head = commit(&repo, &base, deadline)?;
-            let new_head = match start {
-                Some(start) if commit(&repo, &start, deadline)? == start => start,
-                Some(_) => return Err("worktree.start must be a full commit id".into()),
-                None => base_head.clone(),
-            };
-            let base_ref = checked(
-                &repo,
-                &[
-                    "rev-parse",
-                    "--symbolic-full-name",
-                    "--verify",
-                    "--end-of-options",
-                    &base,
-                ],
-                deadline,
-            )?;
-            let base = match line(&base_ref.stdout)? {
-                r if r == full => return Err("The worktree branch cannot also be its base".into()),
-                r if r.starts_with("refs/heads/") || r.starts_with("refs/remotes/") => r.to_owned(),
-                _ => base_head.clone(),
+            if let Some(start) = &start {
+                if commit(&repo, start, deadline)? != *start {
+                    return Err("worktree.start must be a full commit id".into());
+                }
+            }
+            let (base, new_head) = match start {
+                // The commit is all a named start needs: a fetch may have pruned the remote's branch since (MCR-794).
+                // The clean-up still asks for it by this name, and a missing one holds nothing
+                Some(start) if base.starts_with("refs/remotes/") => {
+                    checked(&repo, &["check-ref-format", &base], deadline)?;
+                    (base, start)
+                }
+                start => {
+                    let base_head = commit(&repo, &base, deadline)?;
+                    let base_ref = checked(
+                        &repo,
+                        &["rev-parse", "--symbolic-full-name", "--verify", "--end-of-options", &base],
+                        deadline,
+                    )?;
+                    let base = match line(&base_ref.stdout)? {
+                        r if r == full => return Err("The worktree branch cannot also be its base".into()),
+                        r if r.starts_with("refs/heads/") || r.starts_with("refs/remotes/") => r.to_owned(),
+                        _ => base_head.clone(),
+                    };
+                    (base, start.unwrap_or(base_head))
+                }
             };
             // A symbolic branch name (MCR-204 review 18097) would send the
             // checkout, or a new branch, to the ref it names. This refuses
@@ -1174,6 +1179,22 @@ pub mod tests {
         // Merged into the base: the clean-up takes it
         pending.keep().cleanup(deadline()).unwrap();
         assert!(!path.exists());
+
+        // A remote's branch that was pruned: the commit is enough, and the clean-up keeps what it can't find merged
+        let pruned = "refs/remotes/origin/release/2";
+        for (base, start) in [(pruned, None), (pruned, Some("0".repeat(40))), ("refs/remotes/origin/a..b", Some(first.clone())), ("release/2", Some(first.clone()))] {
+            let mut request = json!({"repo": repo, "branch": "late", "base": base});
+            if let Some(start) = &start {
+                request["start"] = json!(start);
+            }
+            assert!(create(serde_json::from_value(request).unwrap(), None, None, Path::new("/none"), "test").is_err(), "{base} {start:?}");
+        }
+        let late = make(&repo, json!({"repo": repo, "branch": "late", "base": pruned, "start": first})).keep();
+        assert_eq!(git(&late.path, &["rev-parse", "HEAD"]), first);
+        assert!(matches!(&late.checkout, Checkout::Branch { base, .. } if base == pruned));
+        assert!(late.cleanup(deadline()).unwrap_err().why.contains("unpushed or unmerged"));
+        git(&repo, &["update-ref", pruned, "main"]);
+        late.cleanup(deadline()).unwrap();
     }
 
     #[test]

@@ -455,6 +455,7 @@ it('offers only the close of an unconfirmed launch in a run of an earlier build�
   await show();
   const run = host.querySelector('.units-run')!;
   expect(run.textContent).toContain('Its unconfirmed launch holds the task until you close it under Recovery.');
+  expect(run.textContent).toContain('close it in Live or choose Settings → Harnesses → Forget ended sessions first.');
   expect(run.querySelector('details')!.open).toBe(true);
   expect([...run.querySelectorAll('details button')].map(b => b.textContent)).toEqual(['Close missing launch…']);
   await click('Close missing launch…');

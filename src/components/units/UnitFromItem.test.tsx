@@ -211,12 +211,15 @@ it('asks for a check after a start whose answer was lost, also when the row went
 });
 
 it('keeps what was checked after a no in the app’s dialog', async () => {
-  result = ready;
+  result = { ...ready, base: BASE };
   await filled();
   await click('Check project');
+  expect(text()).toContain('Starts from');
   vi.mocked(invoke).mockImplementationOnce(async () => { throw 'Cancelled'; });
   await act(async () => primary().click());
   expect(text()).toContain('Cancelled. No unit was started. origin/main in the checkout is as the app fetched it for the question.');
+  // The question named the commit of its own fetch
+  expect(text()).not.toContain('Starts from');
   expect(host.querySelector('[role=alert]')).toBeNull();
   expect(primary().textContent).toBe('Start unit…');
   expect(primary().disabled).toBe(false);
