@@ -885,6 +885,9 @@ struct Other {
     /// With the names a record has here, also where an earlier build wrote them otherwise
     record: Record,
     merged: bool,
+    /// The pull request its run opened. None where an earlier build kept no remote and the folder is another one: a number
+    /// alone doesn't say of which repository it is
+    pr: Option<u64>,
     repository: String,
 }
 
@@ -1407,6 +1410,12 @@ impl Book {
         });
     }
 
+    /// What a run's pin says of its remote. None: an earlier build kept none
+    fn remote_of(&self, run: &str) -> Option<&str> {
+        let record = self.records.iter().find(|e| e.run_id == run)?;
+        self.pins.get(&record.digest)?["remote"].as_str()
+    }
+
     /// The pull request and the head the lead asks a review for
     fn opened(&mut self, run: &str, lead: &str, head: &str, pr: u64) -> Result<(), String> {
         if self.merged(run) {
@@ -1418,9 +1427,14 @@ impl Book {
         {
             return Err(format!("No engineer recorded {head} as built and tested"));
         }
-        // One pull request holds one run's work
-        if self.facts.iter().any(|f| f.run_id != run && matches!(f.what, What::Opened { pr: n, .. } if n == pr)) {
+        // One pull request holds one run's work, and its number is one of its remote: `origin` may have named another
+        // repository for an earlier run. A run of this folder whose remote nobody kept counts, as it may be the same
+        let same = |other: &str| self.remote_of(run).zip(self.remote_of(other)).is_none_or(|(own, other)| own == other);
+        if self.facts.iter().any(|f| f.run_id != run && matches!(f.what, What::Opened { pr: n, .. } if n == pr) && same(&f.run_id)) {
             return Err(format!("Pull request #{pr} belongs to another run of this repository"));
+        }
+        if let Some(other) = self.others.iter().find(|o| o.pr == Some(pr)) {
+            return Err(format!("Pull request #{pr} belongs to another run of this repository: {}, started from {}", other.record.run_id, other.repository));
         }
         let last = self.facts(run).filter_map(|f| match &f.what {
             What::Opened { head, pr } => Some((head.clone(), *pr)),
@@ -2436,6 +2450,7 @@ impl Harness {
                 continue;
             };
             let merged: std::collections::BTreeSet<String> = book.facts.iter().filter(|f| matches!(f.what, What::Merged { .. })).map(|f| f.run_id.clone()).collect();
+            let opened: BTreeMap<String, u64> = book.facts.iter().filter_map(|f| if let What::Opened { pr, .. } = f.what { Some((f.run_id.clone(), pr)) } else { None }).collect();
             // An earlier build kept no Jira key beside a Work item. The lead's session has it while Live lists that
             let keys: BTreeMap<String, String> = {
                 let store = super::lock(&self.store);
@@ -2457,7 +2472,8 @@ impl Harness {
                     e.issue = if item { format!("{history}/{}", e.issue) } else { format!("jira:{}", e.issue) };
                     e.jira_key = e.issue.strip_prefix("jira:").map(str::to_owned).or_else(|| keys.get(&e.run_id).cloned()).filter(|_| repository == r.repository);
                 }
-                others.push(Other { merged: merged.contains(&e.run_id), repository: repository.to_owned(), record: e });
+                let pr = opened.get(&e.run_id).copied().filter(|_| history.starts_with(WORK) || repository == r.repository);
+                others.push(Other { merged: merged.contains(&e.run_id), pr, repository: repository.to_owned(), record: e });
             }
         }
         Ok((others, unread))
@@ -2651,7 +2667,10 @@ impl Harness {
                         return Err("This local commit already has a verdict".into());
                     }
                 } else {
+                    // For the pull request alone: whether the run may go on is not asked of another history here
+                    (book.others, _) = self.unit_others(&journal.account, &r)?;
                     book.opened(&run, me, &head, number()?)?;
+                    book.others.clear();
                     // Keep the new PR head even when the launch is refused.
                     journal.save(&book)?;
                 }
@@ -3634,7 +3653,7 @@ mod tests {
             (other.confirmed, other.at) = (true, at - 60_000);
             let named = (other.run_id.clone(), other.session.clone());
             if elsewhere {
-                book.others.push(Other { record: other, merged: false, repository: "/elsewhere".into() });
+                book.others.push(Other { record: other, merged: false, pr: None, repository: "/elsewhere".into() });
             } else {
                 book.records.insert(0, other);
             }
@@ -3821,6 +3840,80 @@ mod tests {
         let gone = step(&here, "status", Value::Null).unwrap();
         assert!(gone["blockers"].to_string().contains("no remote named origin"), "{gone}");
         assert!(step(&here, "optIn", Value::Null).unwrap_err().contains("no remote named origin"));
+        super::super::tests::stop_test_runner(&dir, server);
+    }
+
+    /// MCR-797: a pull request's number is one of its remote. Two runs of one repository can't have the same one, from
+    /// whatever checkout, and a run of the repository `origin` names now is free to have a number of the earlier one
+    #[cfg(unix)]
+    #[test]
+    fn a_pull_request_holds_one_run_of_its_remote() {
+        use std::sync::Arc;
+        let base = crate::ipc::test_socket_dir("mcr797p");
+        std::fs::create_dir_all(&base).unwrap();
+        let temp = tempfile::tempdir_in(base).unwrap();
+        let dir = dunce::canonicalize(temp.path()).unwrap();
+        let [repo, clone] = ["repo", "clone"].map(|name| {
+            let repo = dir.join("track").join(name);
+            fetched(&repo, &crate::worktrees::tests::init(&repo));
+            repo
+        });
+        runner::set_consent(&dir, true).unwrap();
+        std::fs::write(dir.join("features.json"), r#"{"preset":"alpha"}"#).unwrap();
+        let (_spawned, server) = super::super::tests::recording_runner(&dir, Arc::new(Mutex::new(Vec::new())), std::time::Duration::ZERO, false);
+        let mut h = Harness::open(&dir);
+        h.launch_home = Some(dir.join("home"));
+        // Both steps of the operator, a start, and the commit an engineer recorded: the lead, its run and that commit
+        let begun = |repo: &Path, key: &str| {
+            let call = |req: &Value| h.control(&json!({"op":"unit_runtime","request":shown(req)})).unwrap();
+            let mut req = request(repo);
+            checked(&call(&req), &mut req);
+            for action in ["optIn", "approve"] {
+                req["action"] = json!(action);
+                call(&req);
+            }
+            (req["action"], req["source"]) = (json!("start"), jira(key));
+            let started = call(&req)["started"].clone();
+            let (lead, run) = (started["session"].as_str().unwrap().to_owned(), started["runId"].as_str().unwrap().to_owned());
+            let head = crate::worktrees::tests::git(repo, &["rev-parse", "HEAD"]).trim().to_owned();
+            let journal = h.unit_journal(&work_history(repo.to_str().unwrap())).unwrap();
+            let Opened::Ready(mut book) = journal.open_for(Action::Status, None, "").unwrap() else { panic!("no history") };
+            book.ready(&run, "eng", head.clone());
+            journal.save(&book).unwrap();
+            (lead, run, head)
+        };
+        let review = |(lead, _, head): &(String, String, String), pr: u64| h.agent_tool(lead, "unit", &json!({"action":"review","head":head,"pr":pr}));
+        let first = begun(&repo, "MCR-1");
+        review(&first, 1).unwrap();
+        // The other checkout of the same repository
+        let second = begun(&clone, "MCR-2");
+        let refused = review(&second, 1).unwrap_err();
+        assert!(refused.contains("#1 belongs to another run") && refused.contains(&first.1) && refused.contains(repo.to_str().unwrap()), "{refused}");
+        review(&second, 2).unwrap();
+        // `origin` names another repository now, which has a #1 and a #2 of its own
+        pointed(&repo, "moved");
+        let moved = begun(&repo, "MCR-3");
+        review(&moved, 1).unwrap();
+        // The first run as one of this remote, of a third one, and of one that an earlier build did not keep, which may be
+        // the same: whether it can take the number that the run of `moved` has
+        let own = h.unit_journal(&work_history(repo.to_str().unwrap())).unwrap();
+        let book = || match own.open_for(Action::Status, None, "").unwrap() {
+            Opened::Ready(book) => book,
+            Opened::Recovery(_) => panic!("no history"),
+        };
+        let head = "a".repeat(40);
+        for (remote, taken) in [(json!("https://github.com/acme/moved"), true), (json!("https://github.com/acme/third"), false), (Value::Null, true)] {
+            let mut book = book();
+            let mut pin = book.pins[&book.records[0].digest].clone();
+            pin["remote"] = remote;
+            book.pins.insert("b".repeat(64), pin);
+            for e in book.records.iter_mut().filter(|e| e.run_id == first.1) {
+                e.digest = "b".repeat(64);
+            }
+            book.facts.retain(|f| f.run_id != first.1);
+            book.ready(&first.1, "eng", head.clone());
+            assert_eq!(book.opened(&first.1, &first.0, &head, 1).is_err(), taken);
+        }
         super::super::tests::stop_test_runner(&dir, server);
     }
 
@@ -4216,7 +4309,7 @@ mod tests {
         assert!(matches!(&late.facts.last().unwrap().what, What::Merged { head, pr: 7, commit: at } if *head == b && *at == commit));
         assert_eq!((late.checked(run), &late.state(run)["merged"]), (None, &json!(commit)));
         assert!(late.record_merge(run, lead, Some(b.clone()), commit).unwrap_err().contains("is recorded"));
-        // And no other run takes this one's pull request
+        // And no other run takes this one's pull request. With no remote kept, as here, it may be the same one
         book.ready("other", "eng", a.clone());
         assert!(book.opened("other", lead, &a, 7).unwrap_err().contains("another run"));
         // Another run's records count for nothing here
