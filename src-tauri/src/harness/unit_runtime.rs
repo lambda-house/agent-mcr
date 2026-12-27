@@ -1757,7 +1757,7 @@ impl Harness {
         req["unitRequest"]["project"] = json!(r.project);
         let declared = refs::Declared::of(&req, under)?;
         if let Some((project, id)) = declared.refs.first().and_then(|key| refs::work_item(key)) {
-            self.unit_item(&project, &id, sign_in, r.action == Action::Start)?;
+            self.unit_item(project, id, sign_in, r.action == Action::Start)?;
         }
         self.check_unit_identity(sign_in)?;
         // Commit the attempt first. A lost spawn reply never frees a
@@ -2113,7 +2113,7 @@ impl Harness {
         let asked = match r.issue.as_deref().filter(|_| !local && r.action == Action::Status) {
             Some(issue) => {
                 let reference = r.reference(issue)?;
-                Some(refs::work_item(&reference).map_or(Ok(()), |(project, id)| self.unit_item(&project, &id, &sign_in, true)))
+                Some(refs::work_item(&reference).map_or(Ok(()), |(project, id)| self.unit_item(project, id, &sign_in, true)))
             }
             None => None,
         };
