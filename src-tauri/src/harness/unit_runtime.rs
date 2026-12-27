@@ -1797,7 +1797,9 @@ impl Harness {
                 }
                 let writer = self.writer(&e.session);
                 let _typing = super::lock(&writer);
-                (e, self.hang_up(&e.session))
+                let result = self.record_retirement(&lead.session, &lead.run_id, &e.session, &e.member)
+                    .and_then(|()| self.hang_up(&e.session));
+                (e, result)
             })
             .collect();
         // One wait for all, with no lock of the store. A refused hangup is not waited for, but looked at: it may have exited itself

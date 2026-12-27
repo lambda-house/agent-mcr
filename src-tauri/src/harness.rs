@@ -36,6 +36,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 mod supervision;
+mod unit_handover;
 pub(crate) mod unit_runtime;
 
 #[path = "harness_seq.rs"]
@@ -2660,6 +2661,9 @@ pub fn title_name(title: &str, cwd: &str) -> String {
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Message {
+    /// Captured before retiring a member under a superseded charter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) unit_handover: Option<unit_handover::Handover>,
     pub id: String,
     /// Sending session; empty when the harness itself reports something
     pub from: String,
@@ -11979,6 +11983,9 @@ impl Harness {
             "id": m.id, "from": { "id": m.from, "name": m.from_name }, "at": m.created, "text": m.text,
             "expectsReply": m.expects_reply && !m.answered, "inReplyTo": m.in_reply_to,
         });
+        if let Some(handover) = &m.unit_handover {
+            item["unitHandover"] = json!(handover);
+        }
         if let Some(about) = &m.slack {
             item["source"] = json!("slack");
             item["slack"] = about.clone();
