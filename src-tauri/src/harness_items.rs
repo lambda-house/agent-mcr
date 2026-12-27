@@ -477,8 +477,8 @@ impl Store {
 /// The tracks the service has yet to compare with what it told them.
 #[derive(Default)]
 pub(super) struct Looked {
-    states: BTreeMap<String, State>,
-    again: Option<Instant>,
+    pub(super) states: BTreeMap<String, State>,
+    pub(super) again: Option<Instant>,
 }
 
 impl Harness {
@@ -493,6 +493,7 @@ impl Harness {
         let again = idle && looked.again.is_none_or(|at| at.elapsed() >= AGAIN);
         let mut lacking = Vec::new();
         let mut ahead = Vec::new();
+        let mut runs = Vec::new();
         {
             let mut store = lock(&self.store);
             for (track, state) in &looked.states {
@@ -505,6 +506,11 @@ impl Harness {
                 if behind && !again {
                     return true;
                 }
+                let lacking_runs = store.runs_lacking(track, state);
+                if behind && !lacking_runs.is_empty() {
+                    looked.again = Some(Instant::now());
+                }
+                runs.extend(lacking_runs);
                 if !store.differs(track, state) {
                     store.unlearned.remove(track);
                 } else {
@@ -520,6 +526,9 @@ impl Harness {
         // store counted, and would refuse each number it already has
         if !ahead.is_empty() {
             self.update(|s| ahead.iter().for_each(|(track, facts)| s.holders(track).into_iter().for_each(|m| m.facts = m.facts.max(*facts))));
+        }
+        if !runs.is_empty() {
+            self.update(|s| runs.iter().for_each(|run| s.tell_run_again(run)));
         }
         if !lacking.is_empty() {
             self.update(|s| {

@@ -53,6 +53,8 @@ pub(super) fn new_track() -> String {
 pub(super) struct Place {
     pub track: String,
     seen: Seen,
+    /// When the operator last sent a line in its terminal (`Tracked::operator_sent`)
+    typed: u64,
 }
 
 impl Place {
@@ -67,7 +69,7 @@ impl Store {
     }
 
     /// The lead's session of each unit run; a live one before an ended one
-    fn leads(&self) -> BTreeMap<&str, &str> {
+    pub(super) fn leads(&self) -> BTreeMap<&str, &str> {
         let mut leads: Vec<_> = self.sessions.iter().filter(|(_, t)| t.unit_member.as_deref() == Some("supervisor")).collect();
         leads.sort_by_key(|(id, t)| (self.on(id, t), t.launched));
         leads.into_iter().filter_map(|(id, t)| Some((t.unit_run.as_deref()?, id.as_str()))).collect()
@@ -128,7 +130,7 @@ impl Store {
                 run: t.unit_run.clone(),
                 prompt: t.attention.as_ref().filter(|a| a.kind == "permission").map(|a| Prompt { kind: a.kind.clone(), since: a.since }),
             };
-            places.insert(key, Place { track, seen });
+            places.insert(key, Place { track, seen, typed: t.operator_sent });
         }
         places
     }
@@ -153,6 +155,9 @@ impl Store {
             if (&was.seen.profile, &was.seen.under) != (&seen.profile, &seen.under) {
                 found.push((track, Fact::Placed { member: member.clone(), profile: seen.profile.clone(), under: seen.under.clone() }));
             }
+            if was.seen.session == seen.session && now.typed > was.typed {
+                found.push((track, Fact::Typed { member: member.clone() }));
+            }
             if was.seen.prompt != seen.prompt {
                 found.push((track, Fact::Prompt { member: member.clone(), prompt: seen.prompt.clone() }));
             }
@@ -174,8 +179,12 @@ impl Store {
             };
             left.push((was.track.as_str(), Fact::Left { member: member.clone(), leaving }));
         }
-        let items = self.item_facts(&after, &moved, at);
-        let all = found.into_iter().chain(items.iter().map(|(track, fact)| (track.as_str(), fact.clone()))).chain(left);
+        let mut told = self.run_facts();
+        for (session, fact) in std::mem::take(&mut self.asides) {
+            told.extend(self.track_of(&session).map(|track| (track, fact)));
+        }
+        told.extend(self.item_facts(&after, &moved, at));
+        let all = found.into_iter().chain(told.iter().map(|(track, fact)| (track.as_str(), fact.clone()))).chain(left);
         let facts: Vec<Numbered> = all
             .filter_map(|(track, fact)| {
                 let Some((root, number)) = self.next_fact(track) else {
@@ -239,6 +248,15 @@ impl Store {
         self.holders(track).into_iter().for_each(|m| (m.track, m.facts) = (None, 0));
         self.mirrors.remove(track);
         self.unlearned.remove(track);
+    }
+
+    /// For the next pass: a fact of `session` that no difference in the store
+    /// shows. Without a tracker there is nobody to tell.
+    pub(super) fn aside(&mut self, session: &str, fact: impl FnOnce(String) -> Fact) {
+        let member = self.sessions.get(session).and_then(|t| Some(t.track.as_ref()?.member.clone()));
+        if let Some(member) = member.filter(|_| self.tracks.is_some()) {
+            self.asides.push((session.to_owned(), fact(member)));
+        }
     }
 
     fn evidence_of(&self, session: &str) -> Option<Evidence> {
@@ -513,6 +531,24 @@ mod tests {
         let of = state(&h, &track);
         assert_eq!((live(&of), of.members["deep"].under.as_deref(), of.root.as_str()), (vec!["deep", "exec", "lead"], Some("exec"), "lead"));
         assert_eq!(state(&h, &track_of(&h, "other")).members.len(), 1);
+    }
+
+    /// That it happened and when, never what; nothing for what was typed before
+    /// the track saw the session, or in the session a restart replaced
+    #[test]
+    fn a_line_the_operator_sent_is_an_event_without_its_words() {
+        let d = tempfile::tempdir().unwrap();
+        let h = harness(d.path());
+        h.update(|s| s.sessions.insert("a".into(), Tracked { operator_sent: 5, ..row("idle", 1) }));
+        let track = track_of(&h, "a");
+        let typed = || kinds(&h, &track).iter().filter(|kind| *kind == "typed").count();
+        assert_eq!(typed(), 0);
+        h.update(|s| s.sessions.get_mut("a").unwrap().operator_sent = 70_000);
+        h.update(|s| s.sessions.get_mut("a").unwrap().name = "renamed".into());
+        assert_eq!(typed(), 1);
+        let page = h.track_history(&json!({ "track": track })).unwrap();
+        let event = page["events"].as_array().unwrap().iter().find(|e| e["what"]["kind"] == "typed").unwrap();
+        assert_eq!((&event["what"], event["at"].as_u64() > Some(0)), (&json!({ "kind": "typed", "member": "a" }), true));
     }
 
     #[test]

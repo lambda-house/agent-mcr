@@ -2,7 +2,7 @@ import { useIncidentState } from '../utils/incidents';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ListTree, RotateCw } from 'lucide-react';
 import { keepSame } from '@lambda-house/ui';
-import { duration, flagName, line, newest, stateName, timelineApi, withOlder, type Tally, type Timeline, type TrackStats } from '../utils/timeline';
+import { duration, flagName, line, newest, runFigures, stateName, timelineApi, withOlder, type Tally, type Timeline, type TrackStats } from '../utils/timeline';
 import type { Hosted } from '../utils/harness';
 
 const err = (e: unknown) => e instanceof Error ? e.message : String(e);
@@ -99,6 +99,10 @@ function Numbers({ stats, name }: { stats: TrackStats; name: (member: string) =>
       {stats.countedFrom !== null && <p className="hs-stats-note">Counted since {new Date(stats.countedFrom).toLocaleString()}: an earlier version recorded the events before that and did not count them.</p>}
       {stats.lost > 0 && <p className="hs-stats-note">{stats.lost === 1 ? 'One event was' : `${stats.lost} events were`} lost on the way to the journal.</p>}
     </section>
+    {(stats.runs ?? []).map(run => <section key={run.run} className="hs-timeline-run">
+      <h4>Unit run{run.issue && ` · ${run.issue}`}{run.pr !== null && ` · pull request ${run.pr}`}</h4>
+      <dl>{runFigures(run, name).map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
+    </section>)}
     <section>
       <h4>Time by state</h4>
       <ul className="hs-timeline-members">

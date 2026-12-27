@@ -8,6 +8,8 @@
 //! verified. The merge gate compares those records and stops no command.
 use super::{agent_found, Facts, Harness, Origin, ENDED};
 mod cleanup;
+mod told;
+pub(super) use told::Shown;
 use crate::agents::envelope::Rung;
 use crate::profiles::{self, digest, Launchable};
 use crate::units::{self, charter, definition::Definition, delivery, resolve, skills::Snapshot};
@@ -1911,6 +1913,7 @@ impl Harness {
             }
             _ => return Err(format!("A {member} has no unit action {act}")),
         };
+        self.tell_run(&book, &run, told::refused(args, &out).map(|step| (me, step)));
         let state = book.state(&run);
         for (key, value) in state.as_object().into_iter().flatten() {
             out[key] = value.clone();
@@ -2083,6 +2086,7 @@ impl Harness {
                     .map(|e| json!({"runId":e.run_id,"member":e.member,"session":e.session}));
             }
         }
+        self.tell_runs(&book);
         self.check_unit_identity(&sign_in)?;
         let opted = local || book.binding.as_ref() == Some(&binding);
         let runs: Vec<_> = book.records.iter().filter(|e| opted && book.in_scope(e, &r)).collect();

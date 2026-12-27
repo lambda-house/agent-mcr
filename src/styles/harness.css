@@ -331,6 +331,9 @@
 .hs-timeline-events .is-ask strong { color: var(--accent); }
 .hs-timeline-events .is-warn strong { color: var(--warn); }
 .hs-stats .hs-timeline-members li { display: block; overflow-wrap: anywhere; }
+/* A run's reasons for what is not known are sentences: they wrap */
+.hs-stats .hs-timeline-run dl { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+.hs-stats .hs-timeline-run :is(dt, dd) { overflow: visible; max-width: none; overflow-wrap: anywhere; white-space: normal; }
 .hs-changes-untracked { overflow-wrap: anywhere; }
 .hs-changes-diff { border-bottom: 0; min-height: 0; }
 .hs-changes-diff h4 { text-transform: none; letter-spacing: 0; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

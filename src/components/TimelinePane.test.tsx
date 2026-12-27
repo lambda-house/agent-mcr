@@ -54,6 +54,19 @@ describe('Timeline pane', () => {
     expect(host.textContent).not.toContain('Counted since');
   });
 
+  it('shows each unit run of the track in numbers, and none for a track without one', async () => {
+    const run = { run: 'r', issue: 'AB-1', local: false, started: 1, ended: 2, outcome: 'merged', pr: 7, took: 7_200_000, firstVerdict: null, readyToVerdict: null, verdictToMerge: null, rounds: 2, maxRounds: 4, round: 2, lost: 0, refused: 0, findings: null,
+      waited: 300_000, waits: [{ member: 'm2', ms: 300_000, stops: 1 }], unknown: { firstVerdict: 'The clock was set back meanwhile' } };
+    vi.mocked(timelineApi.read).mockResolvedValueOnce(timeline({ runs: [run] })).mockResolvedValueOnce(timeline());
+    await show();
+    const shown = host.querySelector('.hs-timeline-run')!;
+    expect(shown.querySelector('h4')!.textContent).toBe('Unit run · AB-1 · pull request 7');
+    const figures = Object.fromEntries([...shown.querySelectorAll('dl > div')].map(d => [d.querySelector('dt')!.textContent, d.querySelector('dd')!.textContent]));
+    expect(figures).toMatchObject({ Outcome: 'merged', Took: '2 h', 'Review rounds': '2 of at most 4', 'Waited in codex abcdef': '5 min, 1 time', 'Time to the first verdict': 'Not known: The clock was set back meanwhile' });
+    await click('Refresh timeline');
+    expect(host.querySelector('.hs-timeline-run')).toBeNull();
+  });
+
   it('names the session a message came from, also by an id it had before a restart', async () => {
     const from = (seq: number, id: string) => ({ seq, at: seq, what: { kind: 'item', author: 'm1', item: { change: 'messagePosted', message: { from: id, text: '' } } } });
     vi.mocked(timelineApi.read).mockResolvedValue({ ...timeline({ members: timeline().stats!.members.map(m => m.member === 'm1' ? { ...m, sessions: ['h0', 'h1'] } : m) }), events: [from(1, 'h0'), from(2, 'abcdef123456'), from(3, 'elsewhere')] });
