@@ -9987,13 +9987,13 @@ impl Harness {
         // Before the trust below, so that a launch refused here records none (MCR-669)
         if let Origin::Unit(_) = origin {
             self.reserve_unit_conversation(agent_session.as_deref())?;
-            self.check_unit_spawn(req, &declared.under)?;
         }
         // Folder trust goes into the person's own Claude Code config only for
         // a launch that reads it: an endpoint session's config is its own
         // home's, where nothing is written (owner, 10 Dec 2026; review of f45eabb)
         let mut trust_failed = false;
-        if launch.claude_uses_auto() && launch.inference.is_none() {
+        let trusts = launch.claude_uses_auto() && launch.inference.is_none();
+        if trusts {
             #[cfg(not(test))]
             let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|dir| !dir.is_empty()).map(PathBuf::from);
             #[cfg(test)]
@@ -10019,6 +10019,10 @@ impl Harness {
                         trust_failed = true;
                     }
                 }
+                // After Git, which can take seconds. It is asked again after the write, which can wait too
+                self.check_unit_spawn(req, &declared.under)?;
+                #[cfg(test)]
+                self.pause("trusting");
             }
             let folders: Vec<&Path> = folders.iter().map(PathBuf::as_path).collect();
             let trust = auto_mode::claude_config(&home, config_dir.as_deref()).and_then(|config| auto_mode::trust_cwd(&config, &folders));
@@ -10064,6 +10068,9 @@ impl Harness {
             made.still_named().map_err(|e| format!("Codex's temporary folder changed before its launch: {e}"))?;
         }
         if let Origin::Unit(unit) = origin {
+            // The last word before the spawn: nobody who withdrew meanwhile gets a member
+            self.check_unit_spawn(req, &declared.under)
+                .map_err(|e| if trusts { format!("{}. {}", e.trim_end_matches('.'), unit_runtime::TRUST_LEFT) } else { e })?;
             meta["unitRun"] = req["unitRun"].clone();
             meta["unitMember"] = req["role"].clone();
             unit.sent.set(true);
@@ -15181,7 +15188,7 @@ struct UnitLaunch {
     shown: auto_mode::RootMatch,
     /// The main checkout whose trust the launch records, held to the same
     main: Option<PathBuf>,
-    /// Where the run's start said that members work: no checkout is taken elsewhere. None if no root was shown
+    /// Where the run's start said that members work: no checkout is taken elsewhere. None for a run from before MCR-669
     members: Option<PathBuf>,
 }
 

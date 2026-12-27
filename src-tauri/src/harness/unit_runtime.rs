@@ -87,6 +87,8 @@ const STALE: &str = "The project, preset, sign-in or roles changed. Review the c
 const CHANGED: &str = "What your auto-mode roots or this repository give the unit changed since the check. Check again, then start it.";
 /// What a run's start showed named another folder than Git gives by now: a member there would work where nobody agreed to
 pub(super) const MOVED: &str = "This repository now puts checkouts in another folder than the start of this run showed, so no member starts there. Start a new run: its check shows that folder.";
+/// Follows an error after the trust write was tried
+pub(super) const TRUST_LEFT: &str = "Claude Code's own config may already record the folder trust";
 const MAX_BYTES: u64 = 8 * 1024 * 1024;
 /// Nothing prunes a history (MCR-678), so the way on is another one: a Local unit's belongs to its folder, a Work unit's to its project.
 /// A text no charter held yet takes the most room by far, so a run under way can often go on (MCR-753)
@@ -663,21 +665,22 @@ struct Book {
     /// it refuses a history that holds any (unknown field)
     #[serde(default, skip_serializing_if = "Texts::is_empty")]
     texts: Texts,
-    /// What each run's start showed of the operator's own settings, by run id. A run without one gets nothing of them
+    /// What each run's start showed, by run id. A run without one, from before MCR-669, gets nothing of the operator's settings
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     grants: BTreeMap<String, Grant>,
 }
 
-/// The most a run gets of the operator's auto-mode settings: what the check before its start showed (MCR-669). A later
-/// launch gets of it what is still found then, so a root that begins to match and a repository a member rewrote add nothing
+/// Where a run's members work, and the most it gets of the operator's auto-mode settings: what the check before its start
+/// showed (MCR-669). A later launch gets of it what is still found then, so a root that begins to match and a repository a
+/// member rewrote add nothing. Outside every root the folder alone is held
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Grant {
-    root: String,
-    /// The root's own folder, resolved
-    folder: PathBuf,
-    /// Where the check said that the members work: their own folder, or the one that holds their checkouts
+    /// Their own folder, or the one that holds their checkouts
     members: PathBuf,
+    root: Option<String>,
+    /// The root's own folder, resolved
+    folder: Option<PathBuf>,
     servers: Vec<String>,
     /// The main checkout a launch records as trusted
     main: Option<PathBuf>,
@@ -1702,15 +1705,14 @@ enum Trust {
 }
 
 impl Covered {
-    /// None outside every root: nothing of the operator's settings is used then
-    fn grant(&self) -> Option<Grant> {
-        Some(Grant {
-            root: self.matched.root.clone()?,
-            folder: self.matched.folder.clone()?,
+    fn grant(&self) -> Grant {
+        Grant {
             members: self.folder.clone(),
+            root: self.matched.root.clone(),
+            folder: self.matched.folder.clone(),
             servers: self.matched.allowed_servers.clone(),
             main: if let Trust::Repository(main) = &self.trust { Some(main.clone()) } else { None },
-        })
+        }
     }
 
     /// Held to what the run's start showed
@@ -1719,8 +1721,8 @@ impl Covered {
             return Err(MOVED.into());
         }
         let shown = grant.map(|g| crate::auto_mode::RootMatch {
-            root: Some(g.root.clone()),
-            folder: Some(g.folder.clone()),
+            root: g.root.clone(),
+            folder: g.folder.clone(),
             allowed_servers: g.servers.clone(),
             rejected: Vec::new(),
         });
@@ -2026,12 +2028,10 @@ impl Harness {
         let found = self.covered(r)?;
         let (found, grant) = if r.action == Action::Start {
             let grant = found.grant();
-            if let Some(grant) = &grant {
-                if r.covered != Some(grant.digest()?) {
-                    return Err(CHANGED.into());
-                }
+            if r.covered != Some(grant.digest()?) {
+                return Err(CHANGED.into());
             }
-            (found, grant)
+            (found, Some(grant))
         } else {
             let grant = r.run_id.as_ref().and_then(|run| book.grants.get(run)).cloned();
             (found.held(grant.as_ref())?, grant)
@@ -2076,7 +2076,7 @@ impl Harness {
                 return Err(error);
             }
             Err(error) => {
-                let trust = if unit.shown.root.is_some() { " Claude Code's own config may already record the folder trust." } else { "" };
+                let trust = if unit.shown.root.is_some() { format!(" {TRUST_LEFT}.") } else { String::new() };
                 return Err(format!(
                     "{error}. Unit launch unconfirmed. Check Live for {} before proceeding.{trust}",
                     record.session
@@ -2492,7 +2492,7 @@ impl Harness {
         let later = r.run_id.as_ref().filter(|_| r.action == Action::Status && r.issue.is_none());
         let covered = covered.map(|found| found.and_then(|found| if let Some(run) = later { found.held(book.grants.get(run)) } else { Ok(found) }));
         let shown = match &covered {
-            Some(Ok(found)) if later.is_none() => found.grant().map(|g| g.digest()).transpose()?,
+            Some(Ok(found)) if later.is_none() => Some(found.grant().digest()?),
             _ => None,
         };
         let auto = covered.map(|found| auto_line(&found, &p.roles));
@@ -2653,6 +2653,12 @@ mod tests {
     fn with_backlog() -> String {
         FEATURE_DELIVERY.replace("role: evaluator-claude", "role: backlog")
     }
+    /// The digests a check showed, as the page sends them back
+    pub(super) fn checked(status: &Value, request: &mut Value) {
+        for name in ["digest", "covered"] {
+            request[name] = status[name].clone();
+        }
+    }
     fn request(dir: &Path) -> Value {
         json!({"action":"status","project":"sample","repository":dir,"base":"main","localBuild":"local","ciEnvironment":"test","revision":"shipped"})
     }
@@ -2753,7 +2759,7 @@ mod tests {
         };
         let mut req = request(&repo);
         let call = |req: &Value| h.control(&json!({"op":"unit_runtime","request":req}));
-        req["digest"] = call(&req).unwrap()["digest"].clone();
+        checked(&call(&req).unwrap(), &mut req);
         for action in ["optIn", "approve"] {
             req["action"] = json!(action);
             call(&req).unwrap();
@@ -2815,7 +2821,7 @@ mod tests {
         heir["revision"] = json!(units::save(&dir, with_backlog(), "shipped").unwrap());
         for action in ["status", "optIn", "approve"] {
             heir["action"] = json!(action);
-            heir["digest"] = call(&heir).unwrap()["digest"].clone();
+            checked(&call(&heir).unwrap(), &mut heir);
         }
         (heir["action"], heir["target"]) = (json!("replaceLead"), json!(lead));
         let replaced = call(&heir).unwrap()["started"]["session"].as_str().unwrap().to_owned();
@@ -3939,7 +3945,7 @@ mod tests {
         let revision = units::save(dir, with_backlog(), "shipped").unwrap();
         req["revision"] = json!(revision);
         let call = |r: &Value| h.control(&json!({"op":"unit_runtime","request":r}));
-        req["digest"] = call(&req).unwrap()["digest"].clone();
+        checked(&call(&req).unwrap(), &mut req);
         req["action"] = json!("optIn");
         call(&req).unwrap();
         req["action"] = json!("approve");
@@ -3994,7 +4000,7 @@ mod tests {
         req["project"] = json!("");
         let status = call(&req).unwrap();
         assert_eq!(status["blockers"], json!([]));
-        req["digest"] = status["digest"].clone();
+        checked(&status, &mut req);
         for action in ["optIn", "approve"] {
             req["action"] = json!(action);
             call(&req).unwrap();
@@ -4075,7 +4081,7 @@ mod tests {
         // Nobody opted this repository in or approved a charter: the check says a unit may start
         let status = call(&req).unwrap();
         assert_eq!((&status["optedIn"], &status["approved"], &status["blockers"]), (&json!(true), &json!(true), &json!([])));
-        req["digest"] = status["digest"].clone();
+        checked(&status, &mut req);
         req["action"] = json!("start");
         // The app asks nothing for it, and a Work start is still asked
         assert_eq!(Request::parse(req.clone()).unwrap().question(None), None);
@@ -4171,7 +4177,7 @@ mod tests {
         let status = call(&req).unwrap();
         assert_eq!((&status["approved"], &status["blockers"]), (&json!(true), &json!([])));
         assert!(status["limitations"].to_string().contains("every member works in the folder itself"));
-        req["digest"] = status["digest"].clone();
+        checked(&status, &mut req);
         req["action"] = json!("start");
         assert_eq!(Request::parse(req.clone()).unwrap().question(None), None);
         // The role guide wins over a member's task, so it says the same of such a folder: an
@@ -4277,7 +4283,7 @@ mod tests {
             req.as_object_mut().unwrap().remove(key);
         }
         req["action"] = json!("status");
-        req["digest"] = call(&req).unwrap()["digest"].clone();
+        checked(&call(&req).unwrap(), &mut req);
         (req["action"], req["runId"], req["target"]) = (json!("replaceLead"), row(&lead)["runId"].clone(), json!(lead));
         // Its process takes a while to exit, and two may not write here at once: the replacement waits for the exit
         h.runner(json!({"op":"test-late-exit","lists":8})).unwrap();
@@ -4302,7 +4308,7 @@ mod tests {
             req.as_object_mut().unwrap().remove(key);
         }
         req["action"] = json!("status");
-        req["digest"] = call(&req).unwrap()["digest"].clone();
+        checked(&call(&req).unwrap(), &mut req);
         (req["action"], req["runId"], req["target"]) = (json!("replaceLead"), row(&lead)["runId"].clone(), json!(heir));
         let third = call(&req).unwrap()["started"]["session"].as_str().unwrap().to_owned();
         let told = h.agent_tool(&third, "read_inbox", &json!({})).unwrap().to_string();
@@ -4500,7 +4506,6 @@ mod tests {
         // first, which makes that folder, no more than a later one, which finds the root over all of it
         roots(r#"{"roots":["~/track/wt/.."],"allowedMcpServers":["atlassian"]}"#);
         assert!(said(&req).contains(&format!("No auto-mode root is used for {}", wt.display())) && !wt.exists(), "{}", said(&req));
-        assert!(status(&req)["covered"].is_null());
         let members = run(&req);
         for id in members.iter().chain([&replaced(&req, &members[0])]) {
             assert!(wt.is_dir() && !line(id).contains("'--permission-mode' 'auto'") && !line(id).contains("atlassian"), "{}", line(id));
@@ -4574,15 +4579,18 @@ mod tests {
 
         // A member that turns the repository into another one's worktree: that one's main checkout is under the root too,
         // and no launch of the run records it
+        let turned = |first: &Path, other: &Path| {
+            let (foreign, linked) = (crate::worktrees::tests::init(other), first.with_file_name("linked"));
+            crate::worktrees::tests::git(other, &["worktree", "add", "-q", "--no-checkout", "--detach", linked.to_str().unwrap(), &foreign]);
+            std::fs::remove_dir_all(first.join(".git")).unwrap();
+            std::fs::copy(linked.join(".git"), first.join(".git")).unwrap();
+        };
         let (first, req) = under("fourth");
         let other = home.join("fourth/other");
-        let foreign = crate::worktrees::tests::init(&other);
         roots(r#"{"roots":["~/fourth"]}"#);
         let lead = led(&req);
         assert!(recorded(&lead, first.to_str().unwrap()));
-        crate::worktrees::tests::git(&other, &["worktree", "add", "-q", "--no-checkout", "--detach", home.join("fourth/linked").to_str().unwrap(), &foreign]);
-        std::fs::remove_dir_all(first.join(".git")).unwrap();
-        std::fs::copy(home.join("fourth/linked/.git"), first.join(".git")).unwrap();
+        turned(&first, &other);
         assert_eq!(crate::worktrees::main_checkout(&first).unwrap(), MainCheckout::At(other.clone()));
         let told = of_run(&req, &lead)["autoMode"].as_str().unwrap().to_owned();
         assert!(told.contains("the unit's start did not show it") && !told.contains(other.to_str().unwrap()), "{told}");
@@ -4592,13 +4600,9 @@ mod tests {
 
         // Turned into one whose checkouts go to another folder below the same root: nobody agreed to a member there
         let (first, req) = under("fifth");
-        let other = home.join("fifth/deep/other");
-        let foreign = crate::worktrees::tests::init(&other);
         roots(r#"{"roots":["~/fifth"]}"#);
         let lead = led(&req);
-        crate::worktrees::tests::git(&other, &["worktree", "add", "-q", "--no-checkout", "--detach", home.join("fifth/linked").to_str().unwrap(), &foreign]);
-        std::fs::remove_dir_all(first.join(".git")).unwrap();
-        std::fs::copy(home.join("fifth/linked/.git"), first.join(".git")).unwrap();
+        turned(&first, &home.join("fifth/deep/other"));
         assert_eq!(of_run(&req, &lead)["autoMode"], MOVED);
         let claudes = || std::fs::read_to_string(home.join(".claude.json")).unwrap();
         let (count, before) = (lock(&spawned).len(), claudes());
@@ -4608,6 +4612,24 @@ mod tests {
         assert!(!home.join("fifth/deep/wt").exists());
         // A new run's check shows that folder
         assert!(said(&req).contains(&format!("Your auto-mode root ~/fifth covers {},", home.join("fifth/deep/wt").display())), "{}", said(&req));
+
+        // The folder is held with no root too, at both ends: a start after the question, and a run's later member
+        for (name, root) in [("rooted", "~/rooted"), ("bare", "~/elsewhere")] {
+            let (first, mut req) = under(name);
+            roots(&json!({"roots":[root]}).to_string());
+            let state = status(&req);
+            turned(&first, &home.join(format!("{name}-away/other")));
+            (req["digest"], req["covered"], req["action"]) = (state["digest"].clone(), state["covered"].clone(), json!("start"));
+            let count = lock(&spawned).len();
+            assert_eq!(call(&req).unwrap_err(), CHANGED);
+            assert_eq!((lock(&spawned).len(), &status(&req)["runs"]), (count, &json!([])));
+            assert!(said(&req).contains(&format!("No auto-mode root is used for {}", home.join(format!("{name}-away/wt")).display())));
+        }
+        let (first, req) = under("later");
+        let lead = led(&req);
+        turned(&first, &home.join("later-away/other"));
+        assert!(unit(&lead, json!({"action":"engineer"})).unwrap_err().contains(MOVED));
+        assert!(!home.join("later-away/wt").exists());
 
         // A folder outside Git that a member makes a repository of still stands for itself, and its record is the one
         let plain = home.join("sixth");
@@ -4756,7 +4778,7 @@ mod tests {
         assert_eq!(context(json!({"repository":repo})).unwrap(), json!([]));
         let status = call(&req).unwrap();
         assert!(status.get("started").is_none());
-        req["digest"] = status["digest"].clone();
+        checked(&status, &mut req);
         for action in ["optIn", "approve"] {
             req["action"] = json!(action);
             assert!(call(&req).unwrap().get("started").is_none());
@@ -5134,7 +5156,7 @@ mod tests {
         let approve = || {
             let mut ask = req.clone();
             ask["action"] = json!("status");
-            ask["digest"] = call(&ask).unwrap()["digest"].clone();
+            checked(&call(&ask).unwrap(), &mut ask);
             ask["action"] = json!("approve");
             assert_eq!(call(&ask).unwrap()["approved"], true);
         };
@@ -5154,6 +5176,24 @@ mod tests {
         for who in [lead, engineer, last] {
             assert!(unit(who, json!({"action":"status"})).unwrap_err().contains("approval changed"));
         }
+        // MCR-669: who disconnects while a launch waits for Claude's config, here held by another program, gets no member.
+        // The lead of this start could push and merge
+        req["action"] = json!("status");
+        let state = call(&req).unwrap();
+        (req["digest"], req["covered"], req["issue"]) = (state["digest"].clone(), state["covered"].clone(), json!("MCR-669"));
+        for action in ["optIn", "approve"] {
+            req["action"] = json!(action);
+            call(&req).unwrap();
+        }
+        req["action"] = json!("start");
+        let count = crate::runner::lock(&spawned).len();
+        let (memory, busy) = (h.memory.clone(), home.join(".claude.json.lock"));
+        std::fs::create_dir(&busy).unwrap();
+        crate::runner::lock(&h.pauses).insert("trusting", Box::new(move || drop(memory.disconnect())));
+        let refused = call(&req).unwrap_err();
+        assert!(refused.contains(&format!("under the current sign-in. {TRUST_LEFT}. The branch")), "{refused}");
+        assert!(crate::runner::lock(&h.pauses).is_empty() && busy.is_dir());
+        assert_eq!(crate::runner::lock(&spawned).len(), count);
         super::super::tests::stop_test_runner(&dir, server);
     }
 
@@ -5182,7 +5222,7 @@ mod tests {
             let mut req = req.clone();
             req["revision"] = json!(revision);
             let ask = |req: &Value| h.control(&json!({"op":"unit_runtime","request":req}));
-            req["digest"] = ask(&req).unwrap()["digest"].clone();
+            checked(&ask(&req).unwrap(), &mut req);
             move |set: Value| {
                 let mut req = req.clone();
                 req.as_object_mut().unwrap().extend(set.as_object().unwrap().clone());
@@ -5317,7 +5357,7 @@ mod tests {
         let replace = |req: &mut Value, target: &str| {
             h.runner(json!({"op":"signal","id":target,"signal":"HUP"})).unwrap();
             let mut ask = req.clone();
-            ask["digest"] = h.control(&json!({"op":"unit_runtime","request":ask})).unwrap()["digest"].clone();
+            checked(&h.control(&json!({"op":"unit_runtime","request":ask})).unwrap(), &mut ask);
             (ask["action"], ask["target"]) = (json!("replaceLead"), json!(target));
             ask["runId"] = json!(lock(&h.store).sessions[target].unit_run);
             let question = Request::parse(ask.clone()).unwrap().question(None).unwrap();
@@ -5339,7 +5379,7 @@ mod tests {
         let review = |lead: &str| unit(lead, json!({"action":"review","head":commit})).map(|made| made["validator"].as_str().unwrap().to_owned());
 
         let mut start = req.clone();
-        start["digest"] = h.control(&json!({"op":"unit_runtime","request":req})).unwrap()["digest"].clone();
+        checked(&h.control(&json!({"op":"unit_runtime","request":req})).unwrap(), &mut start);
         (start["action"], start["issue"]) = (json!("start"), json!("Correct addition"));
         let first = h.control(&json!({"op":"unit_runtime","request":start})).unwrap()["started"]["session"].as_str().unwrap().to_owned();
         // One ends before the replacement, with work in its checkout: as when the service stops between the hangup and the word
@@ -5428,7 +5468,7 @@ mod tests {
         (req["local"], req["project"]) = (json!(true), json!(""));
         let ask = |set: Value| {
             let mut req = req.clone();
-            req["digest"] = h.control(&json!({"op":"unit_runtime","request":req})).unwrap()["digest"].clone();
+            checked(&h.control(&json!({"op":"unit_runtime","request":req})).unwrap(), &mut req);
             req.as_object_mut().unwrap().extend(set.as_object().unwrap().clone());
             h.control(&json!({"op":"unit_runtime","request":req})).unwrap()["started"].clone()
         };
@@ -5516,9 +5556,9 @@ mod tests {
             req.as_object_mut().unwrap().extend(set.as_object().unwrap().clone());
             h.control(&json!({"op":"unit_runtime","request":req}))
         };
-        let digest = ask(json!({})).unwrap()["digest"].clone();
+        let status = ask(json!({})).unwrap();
         let ask = |mut set: Value| {
-            set["digest"] = digest.clone();
+            checked(&status, &mut set);
             ask(set)
         };
         let latest = || ask(json!({})).unwrap()["runs"].as_array().unwrap().last().unwrap().clone();
@@ -5638,7 +5678,7 @@ mod tests {
         let mut req = request(&repo);
         (req["local"], req["project"]) = (json!(true), json!(""));
         let call = |req: &Value| h.control(&json!({"op":"unit_runtime","request":req}));
-        req["digest"] = call(&req).unwrap()["digest"].clone();
+        checked(&call(&req).unwrap(), &mut req);
         (req["action"], req["issue"]) = (json!("start"), json!("Correct addition"));
         let lead = call(&req).unwrap()["started"]["session"].as_str().unwrap().to_owned();
         let start = || h.agent_tool(&lead, "unit", &json!({"action":"engineer"})).unwrap()["started"].as_str().unwrap().to_owned();
@@ -5739,7 +5779,7 @@ mod tests {
         let mut req = request(&repo);
         (req["local"], req["project"]) = (json!(true), json!(""));
         let call = |req: &Value| h.control(&json!({"op":"unit_runtime","request":req}));
-        req["digest"] = call(&req).unwrap()["digest"].clone();
+        checked(&call(&req).unwrap(), &mut req);
         (req["action"], req["issue"]) = (json!("start"), json!("Correct addition"));
         let lead = call(&req).unwrap()["started"]["session"].as_str().unwrap().to_owned();
         let unit = |who: &str, args: Value| h.agent_tool(who, "unit", &args).unwrap();
@@ -5822,7 +5862,7 @@ mod tests {
         let mut req = request(&folder);
         (req["local"], req["project"], req["base"]) = (json!(true), json!(""), json!(""));
         let call = |req: &Value| h.control(&json!({"op":"unit_runtime","request":req}));
-        req["digest"] = call(&req).unwrap()["digest"].clone();
+        checked(&call(&req).unwrap(), &mut req);
         (req["action"], req["issue"]) = (json!("start"), json!("Tidy the notes"));
         let lead = call(&req).unwrap()["started"]["session"].as_str().unwrap().to_owned();
         let engineer = h.agent_tool(&lead, "unit", &json!({"action":"engineer"})).unwrap()["started"].as_str().unwrap().to_owned();
@@ -5894,7 +5934,7 @@ mod tests {
         req["revision"] = json!(rev);
         let status = call(&h, &req).unwrap();
         assert_eq!(status["blockers"], json!([]));
-        req["digest"] = status["digest"].clone();
+        checked(&status, &mut req);
         req["action"] = json!("approve");
         assert!(call(&h, &req).is_err());
         req["action"] = json!("optIn");
@@ -5987,7 +6027,7 @@ mod tests {
         assert_eq!(renewed["charter"], started["charter"]);
         req["action"] = json!("optIn");
         assert!(call(&h, &req).is_err());
-        req["digest"] = renewed["digest"].clone();
+        checked(&renewed, &mut req);
         assert_eq!(call(&h, &req).unwrap()["runs"], reviewed["runs"]);
         req["action"] = json!("start");
         assert!(call(&h, &req).is_err());
@@ -6103,7 +6143,7 @@ mod tests {
         let edited = call(&h, &req).unwrap();
         assert_eq!(edited["approved"], false);
         assert_eq!(edited["runs"], retry["runs"]);
-        req["digest"] = edited["digest"].clone();
+        checked(&edited, &mut req);
         req["action"] = json!("approve");
         call(&h, &req).unwrap();
         req["action"] = json!("engineer");
@@ -6144,7 +6184,7 @@ mod tests {
         req["digest"] = Value::Null;
         assert_eq!(call(&h, &req).unwrap()["optedIn"], false);
         req["revision"] = edited["revision"].clone();
-        req["digest"] = edited["digest"].clone();
+        checked(&edited, &mut req);
         req["action"] = json!("status");
         let revoked = call(&h, &req).unwrap();
         assert_eq!(revoked["optedIn"], false);

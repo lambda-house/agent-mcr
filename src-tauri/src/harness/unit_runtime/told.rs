@@ -251,7 +251,7 @@ mod tests {
                 (request["local"], request["project"]) = (json!(true), json!(""));
             }
             let mut rig = Rig { h, dir, repo, request, run: String::new(), lead: String::new(), server, _temp: temp, _memory: memory };
-            rig.request["digest"] = rig.operator("status")["digest"].clone();
+            super::super::tests::checked(&rig.operator("status"), &mut rig.request);
             if !local {
                 rig.operator("optIn");
                 rig.operator("approve");
@@ -500,7 +500,7 @@ mod tests {
         let charter = crate::units::definition::FEATURE_DELIVERY.replace("role: evaluator-claude", "role: backlog");
         rig.request["revision"] = json!(crate::units::save(&rig.dir, charter, "shipped").unwrap());
         rig.request.as_object_mut().unwrap().remove("digest");
-        rig.request["digest"] = rig.operator("status")["digest"].clone();
+        super::super::tests::checked(&rig.operator("status"), &mut rig.request);
         rig.operator("optIn");
         rig.operator("approve");
         (rig.request["target"], rig.request["runId"]) = (json!(old), json!(rig.run));

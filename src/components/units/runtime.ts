@@ -23,7 +23,7 @@ export interface Status {
   limitations: string[];
   /** Whether an auto-mode root of the operator covers the members' folder now, and what follows (MCR-669). It blocks nothing */
   autoMode?: string | null;
-  /** The digest of what a start then gets of that. The start sends it back, and is refused if it would get something else */
+  /** The digest of the members' folder and what a start then gets of that. The start sends it back, and is refused if it would get something else */
   covered?: string | null;
   runs: Run[];
   delivery?: Delivery[];
