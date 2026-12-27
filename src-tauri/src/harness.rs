@@ -9681,10 +9681,14 @@ impl Harness {
             if original_dir.as_deref() != Some(Path::new(folder)) {
                 return Err("The folder does not match the Unit's".into());
             }
-        } else if matches!(origin, Origin::Unit(_)) {
+        } else if let Origin::Unit(unit) = origin {
             let repo = req["worktree"]["repo"].as_str().ok_or("Missing Unit repository")?;
             if !pending.as_ref().is_some_and(|tree| tree.matches_unit(Path::new(repo), req["worktree"]["commit"].as_str())) {
                 return Err("The checkout does not match the Unit repository, new branch or exact head".into());
+            }
+            // The checkout as it was made: Git may name another repository by now than at the run's start (MCR-669)
+            if unit.members.is_some() && unit.members.as_deref() != pending.as_ref().and_then(|tree| tree.worktree().path.parent()) {
+                return Err(unit_runtime::MOVED.into());
             }
         }
         let dir = match &pending {
@@ -9980,6 +9984,11 @@ impl Harness {
         }
         // The runner's independent endpoint for `restart_route`, empty for none.
         meta["endpointHome"] = json!(endpoint_home.as_ref().and_then(|h| h.file_name()).and_then(|n| n.to_str()).unwrap_or(""));
+        // Before the trust below, so that a launch refused here records none (MCR-669)
+        if let Origin::Unit(_) = origin {
+            self.reserve_unit_conversation(agent_session.as_deref())?;
+            self.check_unit_spawn(req, &declared.under)?;
+        }
         // Folder trust goes into the person's own Claude Code config only for
         // a launch that reads it: an endpoint session's config is its own
         // home's, where nothing is written (owner, 10 Dec 2026; review of f45eabb)
@@ -9998,15 +10007,11 @@ impl Harness {
             // Claude Code looks a worktree's trust up at the main checkout, so a unit's member gets that too, under the
             // same root only and if the unit's start showed it (MCR-669). Others keep to their own folder
             if let Origin::Unit(unit) = origin {
-                // A launch the charter refuses by now records nothing. It is asked again just before the spawn
-                self.check_unit_spawn(req, &declared.under)?;
                 use crate::worktrees::MainCheckout;
                 match crate::worktrees::main_checkout(&dir) {
-                    Ok(MainCheckout::At(main)) if Some(&main) == unit.main.as_ref() && root_folder.as_ref().is_some_and(|root| main.starts_with(root)) => {
-                        if main != dir {
-                            folders.push(main);
-                        }
-                    }
+                    // Recorded as the member's own folder already, also where a member made a repository of it
+                    Ok(MainCheckout::At(main)) if main == dir => {}
+                    Ok(MainCheckout::At(main)) if Some(&main) == unit.main.as_ref() && root_folder.as_ref().is_some_and(|root| main.starts_with(root)) => folders.push(main),
                     // Outside Git the folder's own record is the one Claude Code looks up
                     Ok(MainCheckout::NoRepository) if req["worktree"].is_null() => {}
                     _ => {
@@ -10059,8 +10064,6 @@ impl Harness {
             made.still_named().map_err(|e| format!("Codex's temporary folder changed before its launch: {e}"))?;
         }
         if let Origin::Unit(unit) = origin {
-            self.reserve_unit_conversation(agent_session.as_deref())?;
-            self.check_unit_spawn(req, &declared.under)?;
             meta["unitRun"] = req["unitRun"].clone();
             meta["unitMember"] = req["role"].clone();
             unit.sent.set(true);
@@ -15178,6 +15181,8 @@ struct UnitLaunch {
     shown: auto_mode::RootMatch,
     /// The main checkout whose trust the launch records, held to the same
     main: Option<PathBuf>,
+    /// Where the run's start said that members work: no checkout is taken elsewhere. None if no root was shown
+    members: Option<PathBuf>,
 }
 
 /// A request to create a session as the app or a supervisor sent it, without

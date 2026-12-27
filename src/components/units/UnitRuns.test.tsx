@@ -61,7 +61,7 @@ it('reads a project without a task, and offers each recovery only where the reco
   expect(asked()).toEqual([expect.objectContaining({ action: 'status', project: 'demo', repository: '/repo', base: 'main', localBuild: 'build', ciEnvironment: 'test', revision: 'r', digest: undefined, issue: undefined })]);
   expect(host.textContent).toContain("A project's runs are listed while it is opted in.");
   // Said, and nothing is held back for it (MCR-669)
-  expect(host.textContent).toContain('Whether a root covers the folder');
+  expect(host.textContent).toContain('For a new run: Whether a root covers the folder');
   expect(host.querySelector('input[placeholder*="Describe"]')).toBeNull();
   expect(button('Review charter…')).toBeUndefined();
   result = { ...status, optedIn: true };

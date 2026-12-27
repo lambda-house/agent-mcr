@@ -1312,6 +1312,21 @@ pub static SHELL_ENVELOPE: Envelope = Envelope {
 };
 
 pub struct Claude;
+
+/// Claude Code's own servers, which `--strict-mcp-config` may still load, and the tool that publishes a file: denied to
+/// a `reads_only` launch besides its profile's list, which has a limit. Never `mcp__*`: that takes `mcp__mcr` too
+const OWN_SERVERS: [&str; 9] = [
+    "Artifact",
+    "mcp__claude-artifacts",
+    "mcp__claude-in-chrome",
+    "mcp__claude-code-remote",
+    "mcp__computer-use",
+    "mcp__ide",
+    // Reserved names in Claude Code's docs; in a rule a space becomes `_`
+    "mcp__workspace",
+    "mcp__Claude_Preview",
+    "mcp__Claude_Browser",
+];
 pub struct Codex;
 pub struct Qwen;
 pub struct Shell;
@@ -2009,7 +2024,13 @@ impl Claude {
         let mode = l.claude_mode();
         // Always a profile: the launch's own, or the bare one (`line_profile`)
         let mut words = match l.line_profile() {
-            Some(p) => self.profile_launch_words(&p, mode, cmd_exe, &config_guard(Path::new(l.settings).parent().unwrap_or(Path::new("")))?),
+            Some(p) => {
+                let mut guard = config_guard(Path::new(l.settings).parent().unwrap_or(Path::new("")))?;
+                if l.reads_only {
+                    guard.extend(OWN_SERVERS.map(String::from));
+                }
+                self.profile_launch_words(&p, mode, cmd_exe, &guard)
+            }
             None => vec!["--permission-mode".into(), mode.into()],
         };
         if l.reads_only {
@@ -4661,7 +4682,11 @@ mod tests {
     /// operator's folder turns them off for its launch. The marker changes nothing else
     #[test]
     fn a_reading_launch_turns_claude_codes_own_servers_off() {
-        let p = full_claude();
+        let mut p = full_claude();
+        // The longest list a profile may hold, one of them a rule the launch adds too: every rule is on the line, once
+        p.tools.deny = (0..31).map(|n| format!("Bash(own{n} *)")).chain(["mcp__ide".into()]).collect();
+        // Written out here, so that a name lost from the launch's own list fails
+        let servers = ["Artifact", "mcp__claude-artifacts", "mcp__claude-in-chrome", "mcp__claude-code-remote", "mcp__computer-use", "mcp__ide", "mcp__workspace", "mcp__Claude_Preview", "mcp__Claude_Browser"];
         let of = |reads_only| Launch { profile: "claude", agent: Some(&p), settings: "/cfg/hooks.json", mcp: "/cfg/mcp.json", reads_only, ..Default::default() };
         let (with, without) = (of(true), of(false));
         let off = ("CLAUDE_CODE_DISABLE_ARTIFACT", "1".to_string());
@@ -4674,6 +4699,10 @@ mod tests {
             // Before every list, which would take it for one more value
             assert!(at < words.iter().position(|w| w == "--permission-mode").unwrap(), "{words:?}");
             words.remove(at);
+            let list = |words: &[String]| words.iter().skip_while(|w| *w != "--disallowedTools").skip(1).take_while(|w| !w.starts_with("--")).cloned().collect::<Vec<_>>();
+            let denied = list(&words);
+            assert!(p.tools.deny.iter().map(String::as_str).chain(servers).all(|rule| denied.iter().filter(|d| *d == rule).count() == 1), "{denied:?}");
+            words.retain(|w| w == "mcp__ide" || !servers.contains(&w.as_str()));
             assert_eq!(words, plain);
         }
         // Its settings file says the same, with and without a role's own overrides, and nothing else changes in it
