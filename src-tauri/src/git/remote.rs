@@ -36,6 +36,15 @@ impl fmt::Display for Origin {
     }
 }
 
+/// The host and the path of the project that a displayed `Origin` names, to tell whether two are one repository. A server
+/// has other ports and users for https and SSH, so they are left out. No page holds a space: what follows one is `Origin`'s
+/// word on SSH
+pub fn project(shown: &str) -> (&str, &str) {
+    let page = shown.split(' ').next().unwrap_or(shown);
+    let (place, path) = page.strip_prefix("https://").unwrap_or(page).split_once('/').unwrap_or((page, ""));
+    (place.split(':').next().unwrap_or(place), path)
+}
+
 /// `origin` of `repository`, or why no Work unit can use it: it needs one push and one fetch address,
 /// both of the same project.
 pub fn origin(repository: &str) -> Result<Origin, String> {
@@ -160,6 +169,32 @@ mod tests {
             }
         }
         assert!(origin(tmp.path().join("gone").to_str().unwrap()).unwrap_err().starts_with("Git did not answer for "));
+    }
+
+    /// MCR-797: whatever is displayed beside the page, its reader finds the same project
+    #[test]
+    fn one_project_is_read_from_every_way_to_reach_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = dunce::canonicalize(tmp.path()).unwrap().join("repo");
+        crate::worktrees::tests::init(&repo);
+        let git = |args: &[&str]| crate::worktrees::tests::git(&repo, args);
+        git(&["remote", "add", "origin", "https://git.example.com/acme/app"]);
+        let page = "https://git.example.com/acme/app";
+        for (fetch, push, shown) in [
+            (page, page, page),
+            ("https://git.example.com:8443/acme/app", "https://git.example.com:8443/acme/app", "https://git.example.com:8443/acme/app"),
+            ("ssh://git@git.example.com:2222/acme/app.git", "ssh://git@git.example.com:2222/acme/app.git", "https://git.example.com/acme/app (SSH port 2222)"),
+            ("me@git.example.com:acme/app", "me@git.example.com:acme/app", "https://git.example.com/acme/app (SSH user me)"),
+            ("ssh://git@git.example.com:2222/acme/app", page, "https://git.example.com/acme/app (SSH port 2222 for the fetch)"),
+            ("ssh://git@git.example.com:2222/acme/app", "me@git.example.com:acme/app", "https://git.example.com/acme/app (SSH user me for the push; SSH port 2222 for the fetch)"),
+        ] {
+            git(&["remote", "set-url", "origin", fetch]);
+            git(&["remote", "set-url", "--push", "origin", push]);
+            let origin = origin(repo.to_str().unwrap()).unwrap().to_string();
+            assert_eq!((origin.as_str(), project(&origin)), (shown, ("git.example.com", "acme/app")));
+        }
+        assert_ne!(project("https://git.example.com/acme/app"), project("https://git.example.com/acme/other"));
+        assert_ne!(project("https://git.example.com/acme/app"), project("https://git.example.org/acme/app"));
     }
 
     #[test]

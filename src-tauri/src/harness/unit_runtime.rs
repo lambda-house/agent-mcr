@@ -46,10 +46,12 @@ fn local_project(repo: &str) -> String {
     format!("{LOCAL}{}", digest(repo.as_bytes()))
 }
 
-/// Whether two runs' remotes are one repository. A Git host may take Acme/App for acme/app: without case at most too much
-/// is held. For matching runs only: a consent is held to the remote as it is written
+/// Whether two runs' remotes are one repository, however each reaches it. A Git host may take Acme/App for acme/app:
+/// without case, ports and users at most too much is held. For matching runs only: a consent is held to the remote as it
+/// is written
 fn one_remote(a: &str, b: &str) -> bool {
-    a.eq_ignore_ascii_case(b)
+    let ((host, path), (other, its)) = (crate::git::project(a), crate::git::project(b));
+    host.eq_ignore_ascii_case(other) && path.eq_ignore_ascii_case(its)
 }
 
 fn work_history(repo: &str) -> String {
@@ -3744,6 +3746,21 @@ mod tests {
             assert!(start["refused"].as_str().unwrap().contains(&format!("started from {}", repo.display())), "{start}");
             assert!(step(&there, "start", source).unwrap_err().contains("already a run for this issue"));
         }
+        // However its `origin` reaches the repository
+        for (fetch, push) in [
+            ("https://github.com/acme/app", "https://github.com/acme/app"),
+            ("https://github.com:8443/acme/app", "https://github.com:8443/acme/app"),
+            ("ssh://git@github.com:2222/acme/app.git", "ssh://git@github.com:2222/acme/app.git"),
+            ("me@github.com:acme/app", "me@github.com:acme/app"),
+            ("ssh://git@github.com:2222/acme/app", "https://github.com/acme/app"),
+        ] {
+            crate::worktrees::tests::git(&clone, &["config", "remote.origin.url", fetch]);
+            crate::worktrees::tests::git(&clone, &["config", "remote.origin.pushurl", push]);
+            let start = step(&there, "status", jira("MCR-1")).unwrap()["start"].clone();
+            assert_eq!(start["held"]["session"], lead, "{fetch} {push}: {start}");
+        }
+        crate::worktrees::tests::git(&clone, &["config", "remote.origin.url", "git@github.com:Acme/App.git"]);
+        crate::worktrees::tests::git(&clone, &["config", "--unset", "remote.origin.pushurl"]);
         // Another issue, or the same key in another repository, is free
         let free = step(&there, "status", jira("MCR-2")).unwrap();
         assert_eq!((&free["start"], &free["remote"]), (&json!({}), &json!("https://github.com/Acme/App")));
@@ -3906,15 +3923,18 @@ mod tests {
             h.unit_journal(&work_history(repo.to_str().unwrap())).unwrap().save(&book).unwrap();
         };
         let review = || h.agent_tool(lead, "unit", &json!({"action":"review","head":head,"pr":1}));
-        elsewhere("https://github.com/acme/app");
-        let refused = review().unwrap_err();
-        assert!(refused.contains("#1 belongs to another run") && refused.contains(&first) && refused.contains(repo.to_str().unwrap()), "{refused}");
+        for shown in ["https://github.com/acme/app", "https://github.com/acme/app (SSH port 2222)", "https://github.com/acme/app (SSH user me)", "https://github.com/acme/app (SSH port 2222 for the fetch)"] {
+            elsewhere(shown);
+            let refused = review().unwrap_err();
+            assert!(refused.contains("#1 belongs to another run") && refused.contains(&first) && refused.contains(repo.to_str().unwrap()), "{shown}: {refused}");
+        }
         // Its `origin` named another repository, which has a #1 of its own
         elsewhere("https://github.com/acme/other");
         review().unwrap();
         // An earlier run of the same folder, before `origin` was pointed at this repository. The remote that an earlier
         // build did not keep may be the same
-        for (remote, taken) in [(json!("https://github.com/acme/app"), true), (json!("https://github.com/acme/other"), false), (Value::Null, true)] {
+        let ways = ["", " (SSH port 2222)", " (SSH user me)", " (SSH port 2222 for the fetch)"].map(|ssh| (json!(format!("https://github.com/acme/app{ssh}")), true));
+        for (remote, taken) in ways.into_iter().chain([(json!("https://github.com:8443/acme/app"), true), (json!("https://github.com/acme/other"), false), (Value::Null, true)]) {
             let mut book = book();
             let mut pin = book.pins[&book.records[0].digest].clone();
             pin["remote"] = remote;
@@ -3923,7 +3943,7 @@ mod tests {
             (e.run_id, e.digest) = (first.clone(), "b".repeat(64));
             book.records.push(e);
             book.ready(&first, "eng", head.clone());
-            assert_eq!(book.opened(&first, "first", &head, 1).is_err(), taken);
+            assert_eq!(book.opened(&first, "first", &head, 1).is_err(), taken, "{}", book.pins[&"b".repeat(64)]["remote"]);
         }
         super::super::tests::stop_test_runner(&dir, server);
     }
