@@ -323,6 +323,17 @@ pub fn checkouts(repo: &Path) -> Result<PathBuf, String> {
     Ok(beside(&repo, &common)?.join("wt"))
 }
 
+/// The main checkout's top folder of the repository around `dir`, where Claude Code keeps the trust of each of its
+/// worktrees (MCR-669). None for a bare repository, a submodule or metadata kept elsewhere; an error where Git finds no
+/// repository. It asks Git, so never with the store locked
+pub fn main_checkout(dir: &Path) -> Result<Option<PathBuf>, String> {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let common = git_path(dir, "--git-common-dir", deadline)?;
+    let Some(main) = common.parent().filter(|_| common.file_name() == Some(OsStr::new(".git"))) else { return Ok(None) };
+    // Git's own word that it is one: a bare repository may be named .git too, and settings may name another folder
+    Ok(git_path(main, "--show-toplevel", deadline).ok().filter(|top| top == main))
+}
+
 pub fn create(
     request: Request,
     track: Option<&Path>,
@@ -1048,6 +1059,33 @@ pub mod tests {
     pub fn git(cwd: &Path, args: &[&str]) -> String {
         let out = checked(cwd, args, deadline()).unwrap();
         line(&out.stdout).unwrap().to_owned()
+    }
+
+    #[test]
+    fn the_main_checkout_is_gits_own_and_never_a_bare_repository_or_a_submodule() {
+        let tmp = tempfile::tempdir().unwrap();
+        let top = dunce::canonicalize(tmp.path()).unwrap();
+        let repo = top.join("repo");
+        init(&repo);
+        fs::create_dir(repo.join("inside")).unwrap();
+        let tree = top.join("tree");
+        git(&repo, &["worktree", "add", "-q", "--no-checkout", "--detach", tree.to_str().unwrap()]);
+        for dir in [&repo, &repo.join("inside"), &tree] {
+            assert_eq!(main_checkout(dir).unwrap().as_ref(), Some(&repo), "{}", dir.display());
+        }
+        // Bare, also under the name of a checkout's own metadata
+        for name in ["bare.git", "bare/.git"] {
+            let bare = top.join(name);
+            fs::create_dir_all(&bare).unwrap();
+            git(&bare, &["init", "--bare", "-q"]);
+            assert_eq!(main_checkout(&bare).unwrap(), None, "{name}");
+        }
+        // A submodule's metadata lies in its superproject's: as Git leaves it, without its network rules
+        let module = repo.join("module");
+        fs::create_dir_all(repo.join(".git/modules")).unwrap();
+        git(&top, &["init", "-q", "--separate-git-dir", repo.join(".git/modules/module").to_str().unwrap(), module.to_str().unwrap()]);
+        assert_eq!(main_checkout(&module).unwrap(), None);
+        assert!(main_checkout(&top).is_err());
     }
 
     pub fn init(repo: &Path) -> String {

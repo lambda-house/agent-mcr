@@ -9584,6 +9584,8 @@ impl Harness {
         let exe = crate::peer::current_exe().map_err(|e| e.to_string())?.display().to_string();
         // Asked once for the launch: the files and the command line agree (MCR-246)
         let local_unit = matches!(origin, Origin::Unit(_)) && req["unitRequest"]["local"] == true;
+        // The seat comes from the unit's own reservation, as its folder does: no caller names either
+        let reads_only = local_unit && req["worktree"].is_null() && req["role"] == "validator";
         let memory = !local_unit && self.memory.on();
         for (name, content) in agent.files(&exe, supervisor, memory) {
             let path = self.dir.join(name);
@@ -9597,7 +9599,7 @@ impl Harness {
         let mcp = self.dir.join(mcp);
         // Claude reads --settings after spawn. Concurrent roles, restarts and
         // changes to memory must never replace a different launch's settings.
-        let settings = match chosen.as_ref().and_then(|c| agent.role_settings(&exe, supervisor, memory, &c.profile.context.inventory)) {
+        let settings = match chosen.as_ref().and_then(|c| agent.role_settings(&exe, supervisor, memory, reads_only, &c.profile.context.inventory)) {
             Some(value) => {
                 let bytes = serde_json::to_vec_pretty(&value).map_err(|e| e.to_string())?;
                 let path = self.dir.join(format!("role-settings-{}.json", crate::profiles::digest(&bytes)));
@@ -9774,22 +9776,31 @@ impl Harness {
         // keeps its plain line when the roots cannot be read; for the others
         // an unreadable file refuses the start (MCR-418)
         let mut roots_unread = false;
-        let (root, mut rejected, allowed_servers) = match agent.envelope().surface.under_root {
-            crate::agents::envelope::UnderRoot::Sockets if !codex_could && !review_candidate => (None, Vec::new(), Vec::new()),
+        let (matched, mut rejected) = match agent.envelope().surface.under_root {
+            crate::agents::envelope::UnderRoot::Sockets if !codex_could && !review_candidate => Default::default(),
             crate::agents::envelope::UnderRoot::Sockets => match auto_mode::matching_root(&self.dir, &home, &dir, &profile, supervisor) {
-                Ok(m) => (m.root, m.rejected, Vec::new()),
+                Ok(mut m) => {
+                    m.allowed_servers.clear();
+                    let notes = std::mem::take(&mut m.rejected);
+                    (m, notes)
+                }
                 Err(e) => {
                     let note = format!("auto-mode roots not used: {e}");
                     eprintln!("harness: {note}");
                     roots_unread = true;
-                    (None, vec![note], Vec::new())
+                    (Default::default(), vec![note])
                 }
             },
             _ => {
-                let m = auto_mode::matching_root(&self.dir, &home, &dir, &profile, supervisor)?;
-                (m.root, m.rejected, m.allowed_servers)
+                let mut m = auto_mode::matching_root(&self.dir, &home, &dir, &profile, supervisor)?;
+                if let Origin::Unit(unit) = origin {
+                    m = m.within(&unit.shown);
+                }
+                let notes = std::mem::take(&mut m.rejected);
+                (m, notes)
             }
         };
+        let auto_mode::RootMatch { root, folder: root_folder, allowed_servers, .. } = matched;
         // A Unit approval never delegates an endpoint. A member's root is the operator's own, matched
         // above as any session's (owner, 27 Dec 2026, MCR-669): the unit's request names none
         if matches!(origin, Origin::Unit(_)) && inference.is_some() {
@@ -9861,8 +9872,6 @@ impl Harness {
                 },
             };
         let above_refuses = (!codex_review_ceiling_allows).then(|| self.review_refused_above(above.as_deref(), replacing, &sessions)).flatten();
-        // The seat comes from the unit's own reservation, as the folder does above: no caller names either
-        let reads_only = matches!(origin, Origin::Unit(_)) && local_unit && req["worktree"].is_null() && req["role"] == "validator";
         let mut launch = Launch {
             supervisor,
             plan_first,
@@ -9986,7 +9995,23 @@ impl Harness {
                 None
             };
             let trust = auto_mode::claude_config(&home, config_dir.as_deref())
-                .and_then(|config| auto_mode::trust_cwd(&config, &dir));
+                .and_then(|config| {
+                    auto_mode::trust_cwd(&config, &dir)?;
+                    // Claude Code looks a worktree's trust up at the main checkout, so a unit's member gets that too,
+                    // under the same root only and if the check named it (MCR-669). Others keep to their own folder
+                    let Origin::Unit(unit) = origin else { return Ok(()) };
+                    match crate::worktrees::main_checkout(&dir) {
+                        Ok(Some(main)) if Some(&main) == unit.main.as_ref() && root_folder.as_ref().is_some_and(|root| main.starts_with(root)) => {
+                            if main == dir { Ok(()) } else { auto_mode::trust_cwd(&config, &main) }
+                        }
+                        // Outside Git the folder's own record is the one Claude Code looks up
+                        Err(_) if req["worktree"].is_null() => Ok(()),
+                        _ => {
+                            rejected.push("no Claude folder trust recorded for the repository's main checkout: Claude Code may ask".into());
+                            Ok(())
+                        }
+                    }
+                });
             if let Err(reason) = trust {
                 if replacing.is_some() {
                     return Err(format!("Restart refused before ending the session: {reason}"));
@@ -10028,12 +10053,12 @@ impl Harness {
         if let Some(made) = &tmp {
             made.still_named().map_err(|e| format!("Codex's temporary folder changed before its launch: {e}"))?;
         }
-        if let Origin::Unit(sent) = origin {
+        if let Origin::Unit(unit) = origin {
             self.reserve_unit_conversation(agent_session.as_deref())?;
             self.check_unit_spawn(req, &declared.under)?;
             meta["unitRun"] = req["unitRun"].clone();
             meta["unitMember"] = req["role"].clone();
-            sent.set(true);
+            unit.sent.set(true);
         }
         // Before the process exists: any conversation it creates is younger (MCR-179)
         let launched = now_ms();
@@ -15138,14 +15163,24 @@ impl Harness {
     }
 }
 
+/// A unit's launch, made by `unit_launch` alone: no request holds a part of it
+#[derive(PartialEq, Eq, Debug)]
+struct UnitLaunch {
+    /// Set only once the runner might have received a spawn. A refusal
+    /// before this point can safely release the journal reservation.
+    sent: std::cell::Cell<bool>,
+    /// The operator's root as the check finds it just before: the member gets no more (MCR-669)
+    shown: auto_mode::RootMatch,
+    /// The main checkout whose trust the same check said a launch records
+    main: Option<PathBuf>,
+}
+
 /// A request to create a session as the app or a supervisor sent it, without
 /// the field that names an assigning session.
 /// Who asked for a launch: the operator in the app, or an agent over MCP.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Origin<'a> {
-    /// Set only once the runner might have received a spawn. A refusal
-    /// before this point can safely release the journal reservation.
-    Unit(&'a std::cell::Cell<bool>),
+    Unit(&'a UnitLaunch),
     Operator,
     Agent,
 }

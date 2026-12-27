@@ -3454,6 +3454,11 @@ describe('a unit from + (MCR-670, MCR-676)', () => {
     expect(shown()).toEqual(['lead-1']);
     expect(document.querySelector('[role="dialog"], [role="alert"]')).toBeNull();
     const note = [...host.querySelectorAll('[role="status"]')].find(e => e.textContent!.includes('Unit in /work/repo: Your auto-mode root /work covers /work/wt'))!;
+    // However long the names in it are, they scroll in a part of their own and Dismiss stays outside it
+    const scrolled = note.querySelector('.hs-unit-auto-text')!;
+    expect(scrolled.textContent).toContain('/work/wt');
+    expect(scrolled.getAttribute('tabindex')).toBe('0');
+    expect(scrolled.querySelector('button')).toBeNull();
     await act(async () => note.querySelector('button')!.click());
     expect(host.textContent).not.toContain('auto-mode root');
   });

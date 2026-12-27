@@ -1731,7 +1731,7 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
       <div className="hs-list-body">
       {error && <div className="hs-error" role="alert">{error}</div>}
       {unitFailures.map(said => <div key={said} className="hs-error" role="alert">{said} <Button variant="ghost" size="xs" onClick={() => setUnitFailures(all => all.filter(one => one !== said))}>Dismiss</Button></div>)}
-      {unitAuto && <div className="hs-modal-hint" role="status">{unitAuto} <Button variant="ghost" size="xs" onClick={() => setUnitAuto('')}>Dismiss</Button></div>}
+      {unitAuto && <div className="hs-modal-hint hs-unit-auto" role="status"><div className="hs-unit-auto-text" tabIndex={0}>{unitAuto}</div><Button variant="ghost" size="xs" onClick={() => setUnitAuto('')}>Dismiss</Button></div>}
       {bannerNote && <div className="hs-error" role="status">{bannerNote}</div>}
       {worktreeNote && <div className="hs-error" role="status">{worktreeNote}</div>}
       {status?.storeNotice && (() => {

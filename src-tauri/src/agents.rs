@@ -968,7 +968,7 @@ pub trait Adapter: Sync {
     }
     /// A role-specific replacement for the shared settings file. Keep the
     /// same directory so the file-tool guard still covers all launch files.
-    fn role_settings(&self, _exe: &str, _supervisor: bool, _memory: bool, _inventory: &crate::profiles::Inventory) -> Option<serde_json::Value> {
+    fn role_settings(&self, _exe: &str, _supervisor: bool, _memory: bool, _reads_only: bool, _inventory: &crate::profiles::Inventory) -> Option<serde_json::Value> {
         None
     }
     /// The two of its files a launch names on its command line, as `files`
@@ -1671,11 +1671,15 @@ impl Adapter for Claude {
         files.extend(claude_plugin().into_iter().map(|(name, content)| (format!("claude-plugin/{name}"), content)));
         files
     }
-    fn role_settings(&self, exe: &str, supervisor: bool, memory: bool, inventory: &crate::profiles::Inventory) -> Option<serde_json::Value> {
-        if inventory.skills_off.is_empty() && inventory.plugins_off.is_empty() {
+    fn role_settings(&self, exe: &str, supervisor: bool, memory: bool, reads_only: bool, inventory: &crate::profiles::Inventory) -> Option<serde_json::Value> {
+        if !reads_only && inventory.skills_off.is_empty() && inventory.plugins_off.is_empty() {
             return None;
         }
         let mut settings = claude_settings(exe, supervisor, memory);
+        // Beside the variable of `env`, which a settings file's own `env` could set again
+        if reads_only {
+            settings["enableArtifact"] = false.into();
+        }
         for skill in &inventory.skills_off {
             settings["skillOverrides"][skill] = "off".into();
         }
@@ -4110,8 +4114,8 @@ mod tests {
             assert!(json(&Claude, supervisor, false).get("autoMemoryEnabled").is_none());
             // A role's own settings file replaces that one
             let inventory = crate::profiles::Inventory { skills_off: vec!["loop".into()], ..Default::default() };
-            assert_eq!(Claude.role_settings("/x", supervisor, true, &inventory).unwrap()["autoMemoryEnabled"], false);
-            assert!(Claude.role_settings("/x", supervisor, false, &inventory).unwrap().get("autoMemoryEnabled").is_none());
+            assert_eq!(Claude.role_settings("/x", supervisor, true, false, &inventory).unwrap()["autoMemoryEnabled"], false);
+            assert!(Claude.role_settings("/x", supervisor, false, false, &inventory).unwrap().get("autoMemoryEnabled").is_none());
         }
         // Only these two: the other `memory` settings stay the person's
         assert_eq!(json(&Qwen, false, true)["memory"], serde_json::json!({ "enableManagedAutoMemory": false, "enableManagedAutoDream": false }));
@@ -4672,6 +4676,14 @@ mod tests {
             words.remove(at);
             assert_eq!(words, plain);
         }
+        // Its settings file says the same, with and without a role's own overrides, and nothing else changes in it
+        let mut inventory = crate::profiles::Inventory::default();
+        let mut own = Claude.role_settings("/x", false, false, true, &inventory).unwrap();
+        assert_eq!(own.as_object_mut().unwrap().remove("enableArtifact"), Some(json!(false)));
+        assert_eq!(own, claude_settings("/x", false, false));
+        inventory.skills_off = vec!["old".into()];
+        assert_eq!(Claude.role_settings("/x", false, false, true, &inventory).unwrap()["enableArtifact"], false);
+        assert!(Claude.role_settings("/x", false, false, false, &inventory).unwrap().get("enableArtifact").is_none());
     }
 
     #[test]
@@ -4709,11 +4721,11 @@ mod tests {
     #[test]
     fn claude_inventory_preserves_hooks_and_supervisor_permissions() {
         let mut inventory = crate::profiles::Inventory::default();
-        assert!(Claude.role_settings("/x", false, false, &inventory).is_none());
+        assert!(Claude.role_settings("/x", false, false, false, &inventory).is_none());
         inventory.skills_off = vec!["old".into()];
         inventory.plugins_off = vec!["unused@market".into()];
         for (supervisor, memory) in [(true, true), (false, false)] {
-            let mut settings = Claude.role_settings("/x", supervisor, memory, &inventory).unwrap();
+            let mut settings = Claude.role_settings("/x", supervisor, memory, false, &inventory).unwrap();
             let map = settings.as_object_mut().unwrap();
             assert_eq!(map.remove("skillOverrides"), Some(json!({"old":"off"})));
             assert_eq!(map.remove("enabledPlugins"), Some(json!({"unused@market":false})));

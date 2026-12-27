@@ -91,8 +91,10 @@ it('names the item, where its title comes from, the saved unit and the key of it
   expect(text()).toContain('<b>Ready</b> one');
   expect(host.querySelector('form b')).toBeNull();
   expect(text()).toContain('The title comes from memory');
-  // What asks, and what no longer does after it (MCR-669)
-  expect(text()).toContain('asks you before the opt-in, the charter approval and the start. After that the lead pushes unit branches, opens one pull request and merges it without asking.');
+  // What the lead may do, apart from which prompts can still come (MCR-669)
+  expect(text()).toContain('asks you before the opt-in, the charter approval and the start. After that the lead may push unit branches, open one pull request and merge it, and the app asks nothing more.');
+  expect(text()).toContain('outside your auto-mode roots only the lead’s push and merge are allowed beforehand, so opening the pull request and other steps can still ask you in its session.');
+  expect(text()).not.toContain('without asking');
   expect(text()).toContain('Feature delivery, saved revision saved1');
   expect(field('Jira issue').value).toBe('MCR-426');
   expect(text()).not.toContain('differs');

@@ -105,7 +105,11 @@ pub(crate) fn root_state(home: &Path, canonical_home: &Path, canonical_config: &
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(RootState::Missing),
         Err(e) => return Err(told(UNRESOLVED_ROOT, &e)),
     };
-    Ok(if canonical_home.starts_with(&path) {
+    Ok(judged(path, canonical_home, canonical_config))
+}
+
+fn judged(path: PathBuf, canonical_home: &Path, canonical_config: &Path) -> RootState {
+    if canonical_home.starts_with(&path) {
         RootState::Ignored("it is the home folder or an ancestor")
     } else if canonical_config.starts_with(&path) {
         RootState::Ignored("it contains the Agent MCR config directory")
@@ -114,15 +118,48 @@ pub(crate) fn root_state(home: &Path, canonical_home: &Path, canonical_config: &
         RootState::Ignored("it is inside the Agent MCR config directory")
     } else {
         RootState::Used(path)
-    })
+    }
 }
 
-#[derive(Default)]
+/// Whether `root`, which leads nowhere now, will lead to `new` once that folder is made: by its own name, or as a link
+/// to it. Where the file system may ignore case so does this: better a check that says too much than a launch that
+/// gets more than the check said
+fn will_be(root: PathBuf, new: &Path) -> bool {
+    let mut root = root;
+    for _ in 0..16 {
+        let (Some(name), Some(Ok(parent))) = (root.file_name(), root.parent().map(dunce::canonicalize)) else { return false };
+        let same = new.file_name().is_some_and(|new| if cfg!(target_os = "linux") { new == name } else { new.eq_ignore_ascii_case(name) });
+        if same && new.parent() == Some(&parent) {
+            return true;
+        }
+        let Ok(target) = fs::read_link(parent.join(name)) else { return false };
+        root = parent.join(target);
+    }
+    false
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RootMatch {
     pub root: Option<String>,
+    /// The matched root's own folder, resolved
+    pub folder: Option<PathBuf>,
     pub rejected: Vec<String>,
     /// The operator's `allowedMcpServers`, only with a matched root
     pub allowed_servers: Vec<String>,
+}
+
+impl RootMatch {
+    /// This match held to what a check found before: another root, or a server it did not name, is not used
+    pub fn within(mut self, shown: &RootMatch) -> Self {
+        if self.root.is_some() && (&self.root, &self.folder) != (&shown.root, &shown.folder) {
+            let note = format!("auto-mode root {:?} not used: the check before this launch did not show it", self.root.take().unwrap_or_default());
+            eprintln!("harness: {note}");
+            self.rejected.push(note);
+            (self.folder, self.allowed_servers) = (None, Vec::new());
+        }
+        self.allowed_servers.retain(|name| shown.allowed_servers.contains(name));
+        self
+    }
 }
 
 /// `cwd` is the canonical path given to the runner. Keep the operator's
@@ -136,6 +173,17 @@ pub fn matching_root(
     adapter: &str,
     supervisor: bool,
 ) -> Result<RootMatch, String> {
+    matching(config_dir, home, cwd, adapter, supervisor, None)
+}
+
+/// What `matching_root` finds for a Claude session in or below `folder` once that is made, asked before it is: a root
+/// that names a folder still missing is skipped otherwise, and counts at the launch that makes it (MCR-669). `folder`
+/// is the canonical path it will have. It makes nothing
+pub fn prospective_root(config_dir: &Path, home: &Path, folder: &Path) -> Result<RootMatch, String> {
+    matching(config_dir, home, folder, "claude", false, Some(folder))
+}
+
+fn matching(config_dir: &Path, home: &Path, cwd: &Path, adapter: &str, supervisor: bool, new: Option<&Path>) -> Result<RootMatch, String> {
     let mut matched = RootMatch::default();
     // Only an agent whose envelope says what a root does to it (MCR-405):
     // a rung it promotes (MCR-407) or its sandbox
@@ -157,8 +205,16 @@ pub fn matching_root(
     let canonical_home = dunce::canonicalize(home).map_err(|e| format!("Cannot resolve home for auto-mode roots: {e}"))?;
     let canonical_config = dunce::canonicalize(config_dir).map_err(|e| format!("Cannot resolve Agent MCR config directory for auto-mode roots: {e}"))?;
     for root in settings.roots {
-        match root_state(home, &canonical_home, &canonical_config, &root)? {
-            RootState::Used(path) if matched.root.is_none() && cwd.starts_with(&path) => matched.root = Some(root),
+        let mut state = root_state(home, &canonical_home, &canonical_config, &root)?;
+        if let Some(new) = new.filter(|_| state == RootState::Missing) {
+            if will_be(expand(home, &root)?, new) {
+                state = judged(new.to_path_buf(), &canonical_home, &canonical_config);
+            }
+        }
+        match state {
+            RootState::Used(path) if matched.root.is_none() && cwd.starts_with(&path) => {
+                (matched.root, matched.folder) = (Some(root), Some(path));
+            }
             RootState::Used(_) | RootState::Missing | RootState::NotAFolder => {}
             RootState::Ignored(reason) => {
                 let note = format!("ignored auto-mode root {root:?} because {reason}");
@@ -420,6 +476,58 @@ mod tests {
             assert_eq!(root(&cwd).as_deref(), Some("~/root-link"));
             assert_eq!(root(&dunce::canonicalize(home.join("work/escape")).unwrap()), None);
         }
+    }
+
+    /// MCR-669: a unit's check comes before the folder of its checkouts is there, and says what a launch finds after
+    #[test]
+    fn a_root_that_will_be_the_new_folder_counts_before_it_is_made() {
+        let home = tempfile::tempdir().unwrap();
+        let home = dunce::canonicalize(home.path()).unwrap();
+        let config = home.join("config");
+        fs::create_dir_all(&config).unwrap();
+        fs::create_dir_all(home.join("track/repo")).unwrap();
+        let wt = home.join("track/wt");
+        #[allow(unused_mut)]
+        let mut cases = vec![("~/track/wt", true), ("~/track/wt/", true), ("~/track", true), ("~/track/w", false), ("~/track/wt/one", false), ("~/gone/wt", false), ("~/track/repo", false)];
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(home.join("track"), home.join("by-parent")).unwrap();
+            symlink("track/wt", home.join("by-link")).unwrap();
+            symlink("by-link", home.join("by-two")).unwrap();
+            symlink("loop", home.join("loop")).unwrap();
+            cases.extend([("~/by-parent/wt", true), ("~/by-link", true), ("~/by-two", true)]);
+        }
+        let set = |root: &str| fs::write(config.join(CONFIG), serde_json::json!({"roots":[root],"allowedMcpServers":["atlassian"]}).to_string()).unwrap();
+        let before: Vec<_> = cases.iter().map(|(root, covers)| {
+            set(root);
+            let found = prospective_root(&config, &home, &wt).unwrap();
+            assert_eq!((found.root.as_deref(), found.allowed_servers.len()), (covers.then_some(*root), *covers as usize), "{root}");
+            // Only this question looks ahead
+            assert_eq!(matching_root(&config, &home, &wt, "claude", false).unwrap().root.is_some(), *root == "~/track", "{root}");
+            found
+        }).collect();
+        assert!(!wt.exists(), "it makes nothing");
+        fs::create_dir(&wt).unwrap();
+        for ((root, _), before) in cases.iter().zip(before) {
+            set(root);
+            assert_eq!(prospective_root(&config, &home, &wt).unwrap(), before, "{root}");
+            assert_eq!(matching_root(&config, &home, &wt.join("new"), "claude", false).unwrap(), before, "{root}");
+        }
+        // A launch gets no more than a check before it showed
+        let found = |root: &str, servers: &[&str]| RootMatch {
+            root: Some(root.into()), folder: Some(wt.clone()), allowed_servers: servers.iter().map(|s| s.to_string()).collect(), ..Default::default()
+        };
+        let (one, two) = (found("~/track/wt", &["a"]), found("~/track/wt", &["a", "b"]));
+        assert_eq!((two.clone().within(&one), one.clone().within(&two)), (one.clone(), one.clone()));
+        for shown in [RootMatch::default(), found("~/by-link", &["a"]), RootMatch { folder: Some(home.join("track")), ..one.clone() }] {
+            let left = one.clone().within(&shown);
+            assert!(left.root.is_none() && left.folder.is_none() && left.allowed_servers.is_empty() && left.rejected.len() == 1, "{left:?}");
+        }
+        // The normal checks hold for it too
+        fs::write(config.join(CONFIG), br#"{"roots":["~/config/wt"]}"#).unwrap();
+        let found = prospective_root(&config, &home, &config.join("wt")).unwrap();
+        assert!(found.root.is_none() && found.rejected[0].contains("inside the Agent MCR config directory"), "{found:?}");
     }
 
     #[test]

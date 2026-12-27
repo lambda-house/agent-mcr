@@ -455,14 +455,20 @@ fn unit_question(
         return if checked.unasked_start() { ground.clone().map(|_| None) } else { Ok(None) };
     };
     ground.as_ref().map_err(String::clone)?;
-    if checked.approving() || checked.work_start() {
+    if checked.approving() || checked.starts_member() {
         let mut preview = request.clone();
         preview["action"] = json!("status");
+        if !checked.approving() && !checked.work_start() {
+            // The check is of the folder and the charter. The run's own item would only ask memory again
+            for part in ["issue", "issueKey", "runId", "target", "head"] {
+                preview.as_object_mut().ok_or("Expected a Units request")?.remove(part);
+            }
+        }
         let status = ask(json!({"op":"unit_runtime","request":preview}))?;
         if checked.approving() {
             message.push_str("\n\n");
             message.push_str(&checked.approval_details(&status)?);
-        } else {
+        } else if checked.work_start() {
             checked.may_start(&status)?;
         }
         // Whether an auto-mode root covers the members' folder now, as the check says it (MCR-669)
@@ -2821,12 +2827,20 @@ mod tests {
         let repo = dunce::canonicalize(tmp.path()).unwrap();
         let digest = "a".repeat(64);
         let request = |action: &str| json!({"action":action,"project":"sample","repository":repo,"base":"main","localBuild":"local","ciEnvironment":"test","revision":"shipped","digest":digest,"issue":"w-3"});
+        let of_a_run = |mut request: Value| {
+            if !matches!(request["action"].as_str(), Some("optIn" | "approve" | "start")) {
+                (request["runId"], request["target"], request["head"]) = (json!("c".repeat(32)), json!("d".repeat(12)), json!("e".repeat(40)));
+            }
+            request
+        };
         let good = json!({"digest":digest,"optedIn":true,"approved":true,"blockers":[],"roles":"The roles","autoMode":"Whether a root covers the folder","start":{}});
         let asked = std::cell::RefCell::new(Vec::new());
         let question = |action: &str, ground: Result<Option<String>, String>, status: &Value| {
-            let request = request(action);
+            let request = of_a_run(request(action));
             let checked = harness::unit_runtime::Request::parse(request.clone()).unwrap();
             unit_question(&checked, &request, &ground, |sent| {
+                // A preview is of the folder: a run's own parts stay out of it
+                assert!(["runId", "target", "head"].iter().all(|part| sent["request"][part].is_null()));
                 asked.borrow_mut().push(sent["request"]["action"].clone());
                 Ok(status.clone())
             })
@@ -2834,9 +2848,12 @@ mod tests {
         let remote = || Ok(Some("https://github.com/acme/app".to_string()));
         assert!(question("start", remote(), &good).unwrap().unwrap().contains("sample/w-3"));
         assert_eq!(*asked.borrow(), [json!("status")], "the service checks a start before the question");
-        // The questions that let members start say whether a root covers them (MCR-669)
-        for (action, says) in [("optIn", false), ("approve", true), ("start", true)] {
+        // The questions that let members start say whether a root covers them, and those that start none ask nobody (MCR-669)
+        for (action, says) in [("optIn", false), ("approve", true), ("start", true), ("engineer", true), ("validate", true), ("replaceLead", true), ("replaceValidator", true),
+            ("recover", false), ("reconcile", false), ("closeMissing", false), ("revoke", false)] {
+            asked.borrow_mut().clear();
             assert_eq!(question(action, remote(), &good).unwrap().unwrap().contains("Whether a root covers the folder"), says, "{action}");
+            assert_eq!(asked.borrow().len(), says as usize, "{action}");
         }
         for action in ["optIn", "approve", "start"] {
             asked.borrow_mut().clear();
