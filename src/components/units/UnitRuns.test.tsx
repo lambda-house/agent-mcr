@@ -21,6 +21,7 @@ const onOpenSession = vi.fn();
 const onLaunched = vi.fn();
 const onUnconfirmed = vi.fn();
 const status: Status = { revision: 'r', digest: 'abc', charter: 'stable', optedIn: false, approved: false, blockers: [], limitations: ['Local only'], autoMode: 'Whether a root covers the folder', runs: [] };
+let remoteBase: string | null;
 const work: Binding = { local: false, project: 'demo', repository: '/repo', base: 'main', localBuild: 'build', ciEnvironment: 'test' };
 const lead: Run = { confirmed: true, runId: 'old', digest: 'before', issue: 'w-2', member: 'supervisor', session: 'previous', head: null };
 
@@ -41,7 +42,7 @@ const show = (props: Partial<Parameters<typeof UnitRuns>[0]> = {}) => act(async 
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   host = document.createElement('div'); document.body.append(host); root = createRoot(host);
-  result = status; revision = 'r'; live = [];
+  result = status; revision = 'r'; live = []; remoteBase = 'trunk';
   onOpenSession.mockReset(); onLaunched.mockReset(); onUnconfirmed.mockReset();
   vi.mocked(pickDirectory).mockReset().mockResolvedValue('/repo');
   vi.mocked(invoke).mockReset().mockImplementation(async command => {
@@ -49,6 +50,7 @@ beforeEach(() => {
       case 'units_load': return { shipped, yaml: shipped, revision, runtime: true };
       case 'units_preview': return { definition, gaps: [] };
       case 'unit_runtime': return result;
+      case 'unit_default_base': return remoteBase;
       default: throw new Error(command);
     }
   });
@@ -341,6 +343,125 @@ it('asks for a Work project explicitly when a folder alone is known', async () =
   expect(button('Check project')!.disabled).toBe(true);
   const fields = [...host.querySelectorAll('label')].map(l => l.textContent);
   expect(fields).toEqual(['Work project', 'Base branch', 'Local build', 'CI environment']);
+});
+
+// MCR-794
+it('offers a Work project the remote’s own branch, never the one the folder is on, which Local has again', async () => {
+  await show({ binding: localBinding('/repo', 'feature/x') });
+  await click('Work project'); await settle();
+  expect(field('Base branch')!.value).toBe('trunk');
+  await click('Local');
+  expect(field('Base')!.value).toBe('feature/x');
+});
+
+it('says to write the base where the checkout does not name the remote’s own', async () => {
+  remoteBase = null;
+  await show({ binding: localBinding('/repo', 'feature/x') });
+  await click('Work project'); await settle();
+  expect(field('Base branch')!.value).toBe('');
+  expect(host.textContent).toContain('This checkout does not say which branch its remote calls its own.');
+});
+
+it('shows the commit a Work project’s check fetched, and names none in a request', async () => {
+  const base = { commit: 'a1b2c3d4e5f6'.padEnd(40, '0'), date: '2026-12-27T10:00:00+01:00', subject: '<b>Merge</b> one', behind: 3 };
+  await show();
+  result = { ...status, base };
+  await click('Check project');
+  expect(host.textContent).toContain('A new run starts froma1b2c3d4e5f6 of 2026-12-27T10:00:00+01:00: <b>Merge</b> one. This checkout’s own main is 3 commits behind it.');
+  result = { ...status, optedIn: true };
+  await click('Opt in…');
+  expect(host.textContent).toContain('a1b2c3d4e5f6');
+  expect(JSON.stringify(asked())).not.toContain('a1b2c3d4e5f6');
+});
+
+it('fetches only for the button: not when it opens, and not when it reads the runs again (MCR-794)', async () => {
+  const base = { commit: 'a1b2c3d4e5f6'.padEnd(40, '0'), date: '2026-12-27T10:00:00+01:00', subject: 'One', behind: 0 };
+  const unchecked = 'A new run starts fromNot checked yet. Check project asks the remote for main.';
+  await show(); await settle();
+  await show({ fresh: 1 }); await settle();
+  expect(asked().map(r => [r.action, r.fetch])).toEqual([['status', undefined], ['status', undefined]]);
+  expect(host.textContent).toContain(unchecked);
+  result = { ...status, base };
+  await click('Check project');
+  expect(last()).toEqual(expect.objectContaining({ action: 'status', fetch: true }));
+  expect(host.textContent).not.toContain('Not checked yet');
+  // The runs read again keep what the check said
+  result = status;
+  await show({ fresh: 2 }); await settle();
+  expect(last().fetch).toBeUndefined();
+  expect(host.textContent).toContain('a1b2c3d4e5f6');
+  // A check that could not fetch leaves no commit of an earlier one
+  result = { ...status, blockers: ['The remote did not answer'] };
+  await click('Check project');
+  expect(host.textContent).toContain('The remote did not answer');
+  expect(host.textContent).not.toContain('starts from');
+  expect(asked().filter(r => r.fetch)).toHaveLength(2);
+});
+
+it('asks for no fetch in a Local project (MCR-794)', async () => {
+  await show({ binding: localBinding('/repo', 'main') });
+  await click('Check project');
+  expect(asked().map(r => [r.action, 'fetch' in r])).toEqual([['status', false], ['status', false]]);
+  expect(host.textContent).not.toContain('starts from');
+});
+
+it('names the branch the remote calls its own now only where it is another one (MCR-794)', async () => {
+  const base = { commit: 'a1b2c3d4e5f6'.padEnd(40, '0'), date: '2026-12-27T10:00:00+01:00', subject: 'One', behind: 0 };
+  await show();
+  for (const own of ['main', null]) {
+    result = { ...status, base: { ...base, own } };
+    await click('Check project');
+    expect(host.textContent).not.toContain('its own branch now');
+  }
+  result = { ...status, base: { ...base, own: 'trunk' } };
+  await click('Check project');
+  expect(host.textContent).toContain('The remote calls trunk its own branch now, not main.');
+  expect(field('Base branch')!.value).toBe('main');
+});
+
+it('takes no late answer for the base after Work, Local and Work again (MCR-794)', async () => {
+  const answers: ((base: string) => void)[] = [];
+  const usual = vi.mocked(invoke).getMockImplementation()!;
+  vi.mocked(invoke).mockImplementation((command, args) => command === 'unit_default_base'
+    ? new Promise(give => answers.push(give as (base: string) => void)) : usual(command, args));
+  await show({ binding: localBinding('/repo', 'feature/x') });
+  await click('Work project'); await click('Local'); await click('Work project');
+  await act(async () => answers[0]('stale')); await settle();
+  expect(field('Base branch')!.value).toBe('');
+  await act(async () => answers[1]('trunk')); await settle();
+  expect(field('Base branch')!.value).toBe('trunk');
+});
+
+it('gives Local no branch of a repository chosen before (MCR-794)', async () => {
+  await show({ binding: localBinding('/repo', 'feature/x') });
+  await click('Work project'); await settle();
+  vi.mocked(pickDirectory).mockResolvedValueOnce('/other');
+  await click('Change…'); await settle();
+  await click('Local');
+  expect(field('Base')!.value).toBe('');
+});
+
+it('lists a run of an earlier build’s base name to read only (MCR-794)', async () => {
+  result = { ...status, optedIn: true, approved: true, runs: [{ ...lead, past: true }, { ...lead, runId: 'new', session: 'now', digest: status.charter }] };
+  await show();
+  const [now, past] = [...host.querySelectorAll('.units-run')];
+  expect(past.textContent).toContain('It is here to read: nothing starts in it.');
+  expect(past.textContent).not.toContain('unconfirmed');
+  expect(past.querySelector('details')).toBeNull();
+  expect(now.querySelector('details')).not.toBeNull();
+  expect(now.textContent).not.toContain('here to read');
+});
+
+it('offers only the close of an unconfirmed launch in a run of an earlier build’s base name (MCR-794)', async () => {
+  result = { ...status, optedIn: true, approved: true, runs: [{ ...lead, past: true, confirmed: false }] };
+  await show();
+  const run = host.querySelector('.units-run')!;
+  expect(run.textContent).toContain('Its unconfirmed launch holds the task until you close it under Recovery.');
+  expect(run.textContent).toContain('close it in Live or choose Settings → Harnesses → Forget ended sessions first.');
+  expect(run.querySelector('details')!.open).toBe(true);
+  expect([...run.querySelectorAll('details button')].map(b => b.textContent)).toEqual(['Close missing launch…']);
+  await click('Close missing launch…');
+  expect(asked().slice(-1)[0]).toMatchObject({ action: 'closeMissing', runId: lead.runId, target: lead.session });
 });
 
 it('reads the saved unit again after a refusal, so the next check names the revision saved now', async () => {

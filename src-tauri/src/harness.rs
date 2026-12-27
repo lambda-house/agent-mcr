@@ -9688,7 +9688,7 @@ impl Harness {
             }
             // The checkout as it was made: Git may name another repository by now than at the run's start (MCR-669)
             if unit.members.is_some() && unit.members.as_deref() != pending.as_ref().and_then(|tree| tree.worktree().path.parent()) {
-                return Err(unit_runtime::MOVED.into());
+                return Err(unit_runtime::ELSEWHERE.into());
             }
         }
         let dir = match &pending {
@@ -9968,6 +9968,11 @@ impl Harness {
             spawn_env.extend(agent.supervised_env().into_iter().map(|(name, value)| (name.to_string(), value)));
         }
         spawn_env.extend(own_env);
+        if matches!(origin, Origin::Unit(_)) {
+            // A member's own Git reads the commits its checkout was made from and not a replacement (MCR-794)
+            let (name, value) = crate::git::NO_REPLACE;
+            spawn_env.insert(name.into(), value.into());
+        }
         let name: String = req["name"].as_str().unwrap_or("").trim().chars().filter(|c| !c.is_control()).take(80).collect();
         let mut meta = json!({ "profile": profile, "label": label });
         if !name.is_empty() {
@@ -9988,6 +9993,14 @@ impl Harness {
         if let Origin::Unit(_) = origin {
             self.reserve_unit_conversation(agent_session.as_deref())?;
         }
+        // All that can refuse a unit's member, asked before the trust below and once more right before the spawn. Every
+        // question to Git comes before what the operator can withdraw, as Git can wait (MCR-669, MCR-794)
+        let may_spawn = || {
+            #[cfg(test)]
+            self.pause("may spawn");
+            pending.as_ref().map_or(Ok(()), |tree| tree.still_at_head())?;
+            self.check_unit_spawn(req, &declared.under)
+        };
         // Folder trust goes into the person's own Claude Code config only for
         // a launch that reads it: an endpoint session's config is its own
         // home's, where nothing is written (owner, 10 Dec 2026; review of f45eabb)
@@ -10019,8 +10032,7 @@ impl Harness {
                         trust_failed = true;
                     }
                 }
-                // After Git, which can take seconds. It is asked again after the write, which can wait too
-                self.check_unit_spawn(req, &declared.under)?;
+                may_spawn()?;
                 #[cfg(test)]
                 self.pause("trusting");
             }
@@ -10068,9 +10080,7 @@ impl Harness {
             made.still_named().map_err(|e| format!("Codex's temporary folder changed before its launch: {e}"))?;
         }
         if let Origin::Unit(unit) = origin {
-            // The last word before the spawn: nobody who withdrew meanwhile gets a member
-            self.check_unit_spawn(req, &declared.under)
-                .map_err(|e| if trusts { format!("{}. {}", e.trim_end_matches('.'), unit_runtime::TRUST_LEFT) } else { e })?;
+            may_spawn().map_err(|e| if trusts { format!("{}. {}", e.trim_end_matches('.'), unit_runtime::TRUST_LEFT) } else { e })?;
             meta["unitRun"] = req["unitRun"].clone();
             meta["unitMember"] = req["role"].clone();
             unit.sent.set(true);

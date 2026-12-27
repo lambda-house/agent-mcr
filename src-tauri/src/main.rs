@@ -1442,6 +1442,7 @@ fn main() {
             units::units_export,
             harness_commands::unit_runtime,
             harness_commands::unit_context,
+            harness_commands::unit_default_base,
             harness_commands::harness_inference,
             harness_commands::harness_reference_links,
             harness_commands::harness_reference_links_suggest,
@@ -1578,7 +1579,11 @@ fn main() {
     let app = app.expect("error while building tauri application");
     app
         // Files handed over by the system ("Open with") are not opened: the app shows agent documents only
-        .run(|_app, _event| {});
+        .run(|_app, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                git::stop_fetches();
+            }
+        });
 }
 
 #[cfg(test)]

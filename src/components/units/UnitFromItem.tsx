@@ -9,6 +9,7 @@ import { JIRA_KEY, jiraKey } from '../../utils/work';
 import { useSessionsView } from '../../sessionsView';
 import { WORK_FIELDS, bound, cancelled, loadSavedUnit, roleGaps, unitRuntime, type Binding, type Recovery, type SavedUnit, type Started, type Status } from './runtime';
 import UnitRuns from './UnitRuns';
+import { BaseCommit, useRemoteBase } from './WorkBase';
 import './units.css';
 
 /** A Work item as the pane read it from memory: all of it is text to show, and nothing here is proof to the service */
@@ -70,7 +71,8 @@ export default function UnitFromItem({ item, onStarted }: UnitFromItemProps) {
 function Form({ at, item, onDone, onStarted }: { at: string; item: WorkSource; onDone: () => void; onStarted: () => void }) {
   const id = useId();
   const own = jiraKey(item.labels);
-  const [binding, setBinding] = useState<Binding>(() => typed.get(item.project) ?? { local: false, project: item.project, repository: '', base: 'main', localBuild: '', ciEnvironment: '' });
+  const [binding, setBinding] = useState<Binding>(() => typed.get(item.project) ?? { local: false, project: item.project, repository: '', base: '', localBuild: '', ciEnvironment: '' });
+  const { offer, gap: baseGap } = useRemoteBase(binding, setBinding);
   const [key, setKey] = useState(own ?? '');
   const [saved, setSaved] = useState<SavedUnit>();
   const [status, setStatus] = useState<Status>();
@@ -120,6 +122,7 @@ function Form({ at, item, onDone, onStarted }: { at: string; item: WorkSource; o
         action, binding, revision: saved.revision, digest: status?.digest, covered: status?.covered,
         ...(names ? { issue: item.id, issueKey: issueKey || undefined } : {}),
         earlier: action === 'start' ? start?.earlier : undefined,
+        fetch: action === 'status',
       });
       if (action === 'start') {
         // Said whatever became of the row meanwhile
@@ -135,13 +138,16 @@ function Form({ at, item, onDone, onStarted }: { at: string; item: WorkSource; o
         load();
         setNotice('The saved unit changed. Check the project again: a changed charter needs a new approval.');
       } else if ('recovery' in next) setRecovery(next.recovery);
-      // Only a check says whether a run can start for the item: the steps after it keep its answer
-      else if ('digest' in next) setStatus({ ...next, start: next.start ?? start, remote: next.remote ?? status?.remote });
+      // Only a check says whether a run can start for the item, and from which commit: the steps after it keep its answer
+      else if ('digest' in next) setStatus({ ...next, start: next.start ?? start, remote: next.remote ?? status?.remote, base: action === 'status' ? next.base : next.base ?? status?.base });
     } catch (reason) {
       if (cancelled(reason)) {
-        // A no in the app's dialog changes nothing: what was checked stays
+        // A no in the app's dialog starts nothing: what was checked stays. The start's question came after a fetch,
+        // which may have brought another commit than the check named, and may have named other rights
         if (action === 'start') note();
-        if (mounted.current) setNotice('Cancelled. Nothing was changed.');
+        if (!mounted.current) return;
+        if (action === 'start') setStatus(checked => checked && { ...checked, base: undefined, autoMode: undefined, covered: undefined });
+        setNotice(action === 'start' ? `Cancelled. No unit was started. origin/${binding.base} in the checkout is as the app fetched it for the question.` : 'Cancelled. Nothing was changed.');
         return;
       }
       const why = reason instanceof Error ? reason.message : String(reason);
@@ -160,7 +166,12 @@ function Form({ at, item, onDone, onStarted }: { at: string; item: WorkSource; o
     sending.current = true;
     try {
       const repository = await pickDirectory();
-      if (repository && mounted.current) rebind({ repository });
+      if (repository && mounted.current) {
+        // A base named for another checkout is not this one's
+        const base = !binding.repository || binding.repository === repository ? binding.base : '';
+        rebind({ repository, base });
+        if (!base) void offer(repository);
+      }
     } catch (reason) { if (mounted.current) setError(String(reason)); }
     finally { sending.current = false; }
   };
@@ -182,6 +193,7 @@ function Form({ at, item, onDone, onStarted }: { at: string; item: WorkSource; o
       <span className="units-launch-value"><code title={binding.repository}>{binding.repository || 'None chosen'}</code>
         <Button size="xs" disabled={pending} onClick={() => void choose()}>{binding.repository ? 'Change…' : 'Choose…'}</Button></span>
       {status?.remote && <><span>Remote</span><span className="units-wrap">{status.remote}</span></>}
+      {status?.base && <><span>Starts from</span><BaseCommit base={status.base} name={binding.base}/></>}
       {FIELDS.map(field => [
         <label key={`${field}-label`} htmlFor={`${id}-${field}`}>{WORK_FIELDS[field]}</label>,
         <input key={field} id={`${id}-${field}`} value={binding[field]} disabled={pending} spellCheck={false} onChange={e => rebind({ [field]: e.target.value })}/>,
@@ -195,6 +207,7 @@ function Form({ at, item, onDone, onStarted }: { at: string; item: WorkSource; o
       : `The item’s label names ${own}. The unit gets no Jira issue.`}</p>}
     <p className="units-hint">The title comes from memory and is not checked. The app asks you before the opt-in, the charter approval and the start. After that the lead may push unit branches, open one pull request and merge it, and the app asks nothing more. Claude Code’s own prompts are apart from that: outside your auto-mode roots only the lead’s push and merge are allowed beforehand, so opening the pull request and other steps can still ask you in its session. Under a root its auto mode decides, and can still stop a command.</p>
     {!binding.repository && <p className="units-gap" role="status">Choose the top folder of the checkout the unit works in. It needs a remote named origin.</p>}
+    {baseGap && <p className="units-gap" role="status">{baseGap}</p>}
     {gaps.length > 0 && <p className="units-gap">This installation lacks roles the unit needs: {gaps.join('; ')}</p>}
     {status && <>
       <p className="units-launch-state">{status.optedIn ? 'Project opted in' : 'Opt-in required'} · {status.approved ? 'Charter approved' : 'Approval required'} · charter <code>{status.digest.slice(0, 12)}</code></p>

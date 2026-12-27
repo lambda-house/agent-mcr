@@ -235,7 +235,8 @@ mod tests {
             let temp = tempfile::tempdir_in(base).unwrap();
             let dir = dunce::canonicalize(temp.path()).unwrap();
             let repo = dir.join("track/repo");
-            crate::worktrees::tests::init(&repo);
+            let commit = crate::worktrees::tests::init(&repo);
+            super::super::tests::fetched(&repo, &commit);
             crate::runner::set_consent(&dir, true).unwrap();
             std::fs::write(dir.join("features.json"), r#"{"preset":"alpha"}"#).unwrap();
             let (_, server) = recording_runner(&dir, Arc::new(Mutex::new(Vec::new())), Duration::ZERO, false);
@@ -264,7 +265,7 @@ mod tests {
 
         fn operator(&mut self, action: &str) -> Value {
             self.request["action"] = json!(action);
-            self.h.control(&json!({"op":"unit_runtime","request":self.request})).unwrap()
+            self.h.control(&json!({"op":"unit_runtime","request":super::super::tests::shown(&self.request)})).unwrap()
         }
 
         fn unit(&self, who: &str, args: Value) -> Result<Value, String> {
