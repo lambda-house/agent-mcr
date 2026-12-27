@@ -165,7 +165,7 @@ impl Ground {
         if date.is_empty() || date.len() > 40 || !date.bytes().all(|b| b.is_ascii_digit() || b"T:+-Z".contains(&b)) {
             return Err("The date of the base commit could not be read".into());
         }
-        let ci = PullRequestCi::read(&git, repository, &commit);
+        let ci = PullRequestCi::read(&git, repository, &commit)?;
         Ok(Self { commit, date, ci, item: None })
     }
 }
@@ -175,12 +175,17 @@ impl PullRequestCi {
     const FILES: usize = 40;
     const BYTES: usize = 256 * 1024;
 
-    /// From the commit and never from the work tree, whose files are not what a pull request gets
-    fn read(git: &dyn Git, repository: &Path, commit: &str) -> Self {
+    /// From the commit and never from the work tree, whose files are not what a pull request gets. An error is a Git that ran
+    /// out of time or did not run: taken for "unread" it would be another manifest, and a start would blame a change
+    fn read(git: &dyn Git, repository: &Path, commit: &str) -> Result<Self, String> {
+        let ask = |args: &[String]| {
+            git.run(repository, args, Self::BYTES)
+                .map_err(|why| format!("Git gave no answer on the workflows at the base commit, so nothing says what a pull request would start. Check again. ({why})"))
+        };
         let args = ["ls-tree", "--full-tree", "-z", commit, Self::FOLDER].map(str::to_owned);
-        let listed = match git.run(repository, &args, 256 * 1024) {
-            Ok(Some(out)) if !out.truncated => out.stdout,
-            _ => return Self::Unread {},
+        let listed = match ask(&args)? {
+            Some(out) if !out.truncated => out.stdout,
+            _ => return Ok(Self::Unread {}),
         };
         let (mut files, mut unread, mut looked) = (Vec::new(), false, 0);
         for entry in listed.split(|b| *b == 0).filter(|entry| !entry.is_empty()) {
@@ -197,21 +202,22 @@ impl PullRequestCi {
             // The name stands in the native question
             let plain = path.len() <= 200 && path.bytes().all(|b| (33..127).contains(&b)) && !looks_secret(path);
             looked += 1;
-            let runs = id.filter(|_| plain && looked <= Self::FILES).and_then(|id| {
-                let out = git.run(repository, &["show".to_owned(), id.to_string()], Self::BYTES).ok()??;
-                (!out.truncated).then(|| triggers(&out.stdout)).flatten()
-            });
+            let shown = match id.filter(|_| plain && looked <= Self::FILES) {
+                Some(id) => ask(&["show".to_owned(), id.to_string()])?,
+                None => None,
+            };
+            let runs = shown.filter(|out| !out.truncated).and_then(|out| triggers(&out.stdout));
             match runs {
                 Some(true) => files.push(path.to_owned()),
                 Some(false) => {}
                 None => unread = true,
             }
         }
-        match (files.is_empty(), unread) {
+        Ok(match (files.is_empty(), unread) {
             (false, _) => Self::Named { files, complete: !unread },
             (true, true) => Self::Unread {},
             (true, false) => Self::None {},
-        }
+        })
     }
 
     /// For the native question: what was found and no more
@@ -483,6 +489,7 @@ pub(super) fn sample(source: &RunSource, commit: &str, remote: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::changes::Out;
 
     fn jira() -> RunSource {
         serde_json::from_value(json!({"kind":"jira","key":"MCR-1"})).unwrap()
@@ -565,6 +572,31 @@ mod tests {
         std::fs::write(folder.join("odd.yaml"), "on: [").unwrap();
         assert_eq!(read(), named(&["a0.yml"], false));
         assert!(Ground::read(&repo, "0".repeat(40)).unwrap_err().contains("date of the base commit"));
+    }
+
+    /// A Git that ran out of time gives no manifest and says so. One that read less would be another manifest
+    #[test]
+    fn a_git_that_gives_no_answer_is_told_from_a_workflow_that_cannot_be_read() {
+        /// Lists two workflows, and answers for the first
+        struct Late(fn() -> Result<Option<Out>, String>);
+        impl Git for Late {
+            fn run(&self, _: &Path, args: &[String], _: usize) -> Result<Option<Out>, String> {
+                let (first, second) = ("a".repeat(40), "b".repeat(40));
+                let folder = PullRequestCi::FOLDER;
+                let stdout = match args {
+                    [list, ..] if list == "ls-tree" => format!("100644 blob {first}\t{folder}a.yml\0100644 blob {second}\t{folder}b.yml\0"),
+                    [_, id] if *id == first => "on: pull_request".into(),
+                    _ => return (self.0)(),
+                };
+                Ok(Some(Out { stdout: stdout.into_bytes(), truncated: false }))
+            }
+        }
+        let read = |answer| PullRequestCi::read(&Late(answer), Path::new("/repo"), "main");
+        let why = read(|| Err("Too long.".into())).unwrap_err();
+        assert!(why.contains("Git gave no answer") && why.contains("Too long."), "{why}");
+        // It answered, and has no such object here
+        let files = vec![format!("{}a.yml", PullRequestCi::FOLDER)];
+        assert_eq!(read(|| Ok(None)), Ok(PullRequestCi::Named { files, complete: false }));
     }
 
     /// The question says what was found, and "no CI" never as a fact
