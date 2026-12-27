@@ -45,7 +45,7 @@ scripts/release-version.sh 202612.12.1  # set versions
 - `terminal_write` is never pre-approved (MCR-76): only a hosted Supervisor whose agent asks the operator at each call may use it, over MCP, never through the CLI or as an outside agent. Keep any tool that can run a command out of the pre-approved list.
 - Keep any mark that may hold a command line `unsaved`; its text never goes into a store, message, report or log (owner, 18 Nov).
 - Tokens live in the vault only: never in a state file, status, tool result, log, audit, or a session's config or environment. Where a token is sent comes from the vault, never from a state file (any process can write it). The app may unlock the vault but never reads a secret; the service never unlocks or raises a prompt.
-- The updater (MCR-401) only asks Homebrew, from the app, and updates only on the person's click; no other network request but images the user allowed; no network client for ticket keys (MCR-24).
+- The app's only network use: the updater (Homebrew only, updates only on a click, MCR-401), images the user allowed, a Git fetch of a Work unit's base (MCR-794); no client for ticket keys (MCR-24).
 - Never grant general document reads for transcripts; never show status inferred from files as verified liveness.
 - Ask `adapter(profile)`, never compare profile names; load a profile by id only, from `roles.yaml` (MCR-400).
 - Never loosen a cockpit click rule (MCR-97) or `banner::gate` (MCR-180) without a security review; the service never types, runs or opens cockpit text; keep what may leave in the gate, not in page guards.

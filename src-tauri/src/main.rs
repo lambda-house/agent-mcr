@@ -1442,6 +1442,7 @@ fn main() {
             units::units_export,
             harness_commands::unit_runtime,
             harness_commands::unit_context,
+            harness_commands::unit_default_base,
             harness_commands::harness_inference,
             harness_commands::harness_reference_links,
             harness_commands::harness_reference_links_suggest,

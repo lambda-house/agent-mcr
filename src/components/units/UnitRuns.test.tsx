@@ -21,6 +21,7 @@ const onOpenSession = vi.fn();
 const onLaunched = vi.fn();
 const onUnconfirmed = vi.fn();
 const status: Status = { revision: 'r', digest: 'abc', charter: 'stable', optedIn: false, approved: false, blockers: [], limitations: ['Local only'], runs: [] };
+let remoteBase: string | null;
 const work: Binding = { local: false, project: 'demo', repository: '/repo', base: 'main', localBuild: 'build', ciEnvironment: 'test' };
 const lead: Run = { confirmed: true, runId: 'old', digest: 'before', issue: 'w-2', member: 'supervisor', session: 'previous', head: null };
 
@@ -41,7 +42,7 @@ const show = (props: Partial<Parameters<typeof UnitRuns>[0]> = {}) => act(async 
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   host = document.createElement('div'); document.body.append(host); root = createRoot(host);
-  result = status; revision = 'r'; live = [];
+  result = status; revision = 'r'; live = []; remoteBase = 'trunk';
   onOpenSession.mockReset(); onLaunched.mockReset(); onUnconfirmed.mockReset();
   vi.mocked(pickDirectory).mockReset().mockResolvedValue('/repo');
   vi.mocked(invoke).mockReset().mockImplementation(async command => {
@@ -49,6 +50,7 @@ beforeEach(() => {
       case 'units_load': return { shipped, yaml: shipped, revision, runtime: true };
       case 'units_preview': return { definition, gaps: [] };
       case 'unit_runtime': return result;
+      case 'unit_default_base': return remoteBase;
       default: throw new Error(command);
     }
   });
@@ -339,6 +341,34 @@ it('asks for a Work project explicitly when a folder alone is known', async () =
   expect(button('Check project')!.disabled).toBe(true);
   const fields = [...host.querySelectorAll('label')].map(l => l.textContent);
   expect(fields).toEqual(['Work project', 'Base branch', 'Local build', 'CI environment']);
+});
+
+// MCR-794
+it('offers a Work project the remote’s own branch, never the one the folder is on, which Local has again', async () => {
+  await show({ binding: localBinding('/repo', 'feature/x') });
+  await click('Work project'); await settle();
+  expect(field('Base branch')!.value).toBe('trunk');
+  await click('Local');
+  expect(field('Base')!.value).toBe('feature/x');
+});
+
+it('says to write the base where the checkout does not name the remote’s own', async () => {
+  remoteBase = null;
+  await show({ binding: localBinding('/repo', 'feature/x') });
+  await click('Work project'); await settle();
+  expect(field('Base branch')!.value).toBe('');
+  expect(host.textContent).toContain('This checkout does not say which branch its remote calls its own.');
+});
+
+it('shows the commit a Work project’s check fetched, and names none in a request', async () => {
+  const base = { commit: 'a1b2c3d4e5f6'.padEnd(40, '0'), date: '2026-12-27T10:00:00+01:00', subject: '<b>Merge</b> one', behind: 3 };
+  result = { ...status, base };
+  await show();
+  expect(host.textContent).toContain('Starts froma1b2c3d4e5f6 of 2026-12-27T10:00:00+01:00: <b>Merge</b> one. This checkout’s own main is 3 commits behind it.');
+  result = { ...status, optedIn: true };
+  await click('Opt in…');
+  expect(host.textContent).toContain('a1b2c3d4e5f6');
+  expect(JSON.stringify(asked())).not.toContain('a1b2c3d4e5f6');
 });
 
 it('reads the saved unit again after a refusal, so the next check names the revision saved now', async () => {

@@ -4,6 +4,7 @@ import { incident, useIncidentState } from '../../utils/incidents';
 import { pickDirectory } from '../../utils/tauri';
 import { tildePath } from '../../utils/paths';
 import { FULL_COMMIT, WORK_FIELDS, bound, cancelled, loadSavedUnit, shared, unitRuntime, type Action, type Binding, type Delivery, type Recovery, type Run, type SavedUnit, type Status, type Unavailable } from './runtime';
+import { BaseCommit, useRemoteBase } from './WorkBase';
 import './units.css';
 
 export interface UnitRunsProps {
@@ -53,6 +54,9 @@ const UNREAD_BASE = 'Not read: check the project';
 export default function UnitRuns({ binding: given, run: asked, bases = [], fresh = 0, unread = '', onReread, home = '', unavailable: why, isLive, onOpenSession, onLaunched, onUnconfirmed }: UnitRunsProps) {
   const id = useId();
   const [binding, setBinding] = useState(given);
+  const { offer, gap: baseGap } = useRemoteBase(binding, setBinding);
+  // The folder's own base, kept while the mode is Work: that one names the remote's branch
+  const ownBase = useRef(given.base);
   const [saved, setSaved] = useState<SavedUnit>();
   const unavailable = why?.(saved?.agent) ?? '';
   const [status, setStatus] = useState<Status>();
@@ -77,6 +81,12 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
 
   const forget = () => { epoch.current++; setStatus(undefined); setRecovery(undefined); setNotice(''); setError(''); };
   const rebind = (patch: Partial<Binding>) => { forget(); setBinding(b => ({ ...b, ...patch })); };
+  const rework = (repository: string) => { rebind({ local: false, repository, base: '' }); if (repository) void offer(repository); };
+  const setMode = (local: boolean) => {
+    if (local === binding.local) return;
+    if (local) rebind({ local, base: ownBase.current });
+    else { ownBase.current = binding.base; rework(binding.repository); }
+  };
   const perform = async (action: Action, run?: Run, unit = saved, on = binding) => {
     // Withdrawal and the restore after it need no saved unit, as in the service: an unreadable preset keeps no project
     // opted in, and no history from its backup
@@ -102,7 +112,8 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
       else if ('restored' in next) setNotice(on.local ? 'History restored. Check the project again.' : 'History restored. Check the project and opt in again before approving the charter.');
       else if (action === 'revoke') setNotice('Project opt-in revoked.');
       else {
-        setStatus(next);
+        // A step after a check keeps the commit the check named
+        setStatus({ ...next, base: next.base ?? status?.base });
         if (next.started) setNotice(`Started the ${seat(next.started.member)} as ${next.started.session}.`);
       }
     } catch (reason) {
@@ -182,6 +193,7 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
     // A run's repository is the service's record: the picker only gives the app that folder again
     if (fixed && repository !== binding.repository) { setError(`This run belongs to ${binding.repository}. Choose that folder.`); return; }
     if (fixed) { forget(); await check(); }
+    else if (!binding.local && repository !== binding.repository) rework(repository);
     else rebind({ repository });
   };
 
@@ -220,7 +232,7 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
         <span>Mode</span>
         <span role="group" aria-label="Run mode" className="units-launch-mode">
           {[true, false].map(mode => <Button key={String(mode)} size="xs" variant={binding.local === mode ? 'primary' : undefined} aria-pressed={binding.local === mode}
-            onClick={() => { if (mode !== binding.local) rebind({ local: mode }); }}>{mode ? 'Local' : 'Work project'}</Button>)}
+            onClick={() => setMode(mode)}>{mode ? 'Local' : 'Work project'}</Button>)}
         </span>
       </>}
       {(Object.keys(WORK_FIELDS) as (keyof typeof WORK_FIELDS)[]).filter(field => !binding.local || field === 'base').map(field => [
@@ -228,7 +240,9 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
         fixed ? <code key={field} id={`${id}-${field}`}>{field === 'base' && inFolder ? NO_BASE : binding[field]}</code>
           : <input key={field} id={`${id}-${field}`} value={binding[field]} spellCheck={false} placeholder={field === 'base' && binding.local ? unknown ? UNREAD_BASE : NO_BASE : undefined} onChange={e => rebind({ [field]: e.target.value })}/>,
       ])}
+      {!binding.local && status?.base && <><span>Starts from</span><BaseCommit base={status.base} name={binding.base}/></>}
     </fieldset>
+    {baseGap && <p className="units-gap" role="status">{baseGap}</p>}
     {elsewhere.length > 0 && <p className="units-hint units-runs-bases">Runs from another base: {elsewhere.map(base =>
       <Button key={base} size="xs" disabled={pending} title={base ? `Show the runs started from ${base}` : 'Show the runs started with no base, in the folder itself'} onClick={() => rebase(base)}>{base || 'none (the folder itself)'}</Button>)}</p>}
     <div className="units-launch-actions units-runs-actions">

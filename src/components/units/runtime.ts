@@ -26,9 +26,13 @@ export interface Status {
   started?: Started;
   /** Where a Work unit's lead pushes, as the app read it from Git: the project page of `origin` */
   remote?: string;
+  /** Only in the answer to a Work unit's check: the commit its members start from. The app fetched it (MCR-794) */
+  base?: Base;
   /** Only in the answer to a check that names an issue (MCR-677) */
   start?: StartCheck;
 }
+/** A commit of the remote's base branch, and how many commits this checkout's own branch of that name is behind it: null for none */
+export interface Base { commit: string; date: string; subject: string; behind: number | null }
 /** Whether a run can start for a Work item now: why not, with the run that holds it, or the ended run a further attempt follows */
 export interface StartCheck { refused?: string; held?: { runId: string; session: string } | null; earlier?: string }
 export interface Recovery { digest: string; backup: string }
@@ -116,6 +120,9 @@ export const sessionContext = async (session: string): Promise<Context | undefin
  * `unread` says Git gave no answer, which is not "no branch". The app reads all of it: the page names no base of its own.
  */
 export const repositoryContexts = (repository: string) => invoke<{ contexts: Context[]; branch?: string; unread?: string }>('unit_context', { repository });
+
+/** The branch a checkout's remote calls its own, as the checkout last heard: null when it does not say. Asks no network */
+export const remoteBase = (repository: string) => invoke<string | null>('unit_default_base', { repository });
 
 /** The person said no in the app's own dialog: nothing changed and nothing failed. */
 export const cancelled = (reason: unknown) => String(reason) === 'Cancelled';

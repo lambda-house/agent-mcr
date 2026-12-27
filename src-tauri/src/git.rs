@@ -41,6 +41,9 @@
 //! 4,000 index entries or more, Git builds its name hash with worker threads,
 //! which the process limit refuses, and a confined `status` fails (the
 //! worktree is kept, the pane shows an error). Tracked on MCR-191.
+//!
+//! No Git here has the network but one: `fetch_branch` (`git/fetch.rs`),
+//! which runs in a repository of its own and never through `run` (MCR-794).
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
@@ -50,6 +53,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
+
+mod fetch;
+#[cfg(all(test, unix))]
+pub use fetch::testing;
+pub use fetch::{fetch_branch, tracking, Base};
 
 #[derive(Debug)]
 pub enum Error {

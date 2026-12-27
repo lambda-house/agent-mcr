@@ -74,6 +74,7 @@ const FINDINGS: usize = 40;
 /// Records one run may leave in the project's history
 const FACTS: usize = 400;
 const STALE: &str = "The project, preset, sign-in or roles changed. Review the current charter again.";
+const MOVED: &str = "The base branch moved since it was shown, or the checkout no longer has it. Check the project again.";
 const MAX_BYTES: u64 = 8 * 1024 * 1024;
 /// Nothing prunes a history (MCR-678), so the way on is another one: a Local unit's belongs to its folder, a Work unit's to its project.
 /// A text no charter held yet takes the most room by far, so a run under way can often go on (MCR-753)
@@ -118,6 +119,9 @@ pub(crate) struct Request {
     run_id: Option<String>,
     target: Option<String>,
     head: Option<String>,
+    /// The commit of the base the app fetched and showed for a Work start (MCR-794). The app overwrites what a page sends
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    base_commit: Option<String>,
 }
 
 impl Request {
@@ -159,7 +163,15 @@ impl Request {
             );
         }
         if !shared {
+            // The name as written: behind the remote's prefix a leading dash would pass
             crate::worktrees::operator_request(Path::new(&r.repository), "unit-check", Some(&r.base))?;
+        }
+        // A check shows it among its blockers, and a history with such a base still opens
+        if !matches!(r.action, Action::Status | Action::Revoke | Action::Recover | Action::Reconcile | Action::CloseMissing) {
+            r.base_name()?;
+        }
+        if r.base_commit.as_deref().is_some_and(|s| !r.work_start() || !(hex(s, 40) || hex(s, 64))) {
+            return Err("Invalid Units request".into());
         }
         if !matches!(r.action, Action::Status | Action::Revoke) && !r.digest.as_deref().is_some_and(|s| hex(s, 64)) {
             return Err(STALE.into());
@@ -223,6 +235,38 @@ impl Request {
         self.local && self.base.is_empty()
     }
 
+    /// What a member's checkout is made from. A Work unit starts from its base as the remote has it, which the app
+    /// fetched (owner, 27 Dec 2026, MCR-794); a Local one from the folder's own branch. `base` stays the plain name: the
+    /// pull request and the delivery evidence need that one
+    fn starts_from(&self) -> String {
+        if self.local { self.base.clone() } else { crate::git::tracking(&self.base) }
+    }
+
+    /// The base's plain name
+    pub(crate) fn base(&self) -> &str {
+        &self.base
+    }
+
+    /// Refuses a Work base that is not written as the remote names it
+    pub(crate) fn base_name(&self) -> Result<(), String> {
+        if !self.local && (self.base.starts_with("refs/") || self.base.starts_with("origin/")) {
+            return Err("Write the base branch as the remote names it, without refs/ or origin/ before it: main, not origin/main".into());
+        }
+        Ok(())
+    }
+
+    /// The checkout still has the commit the operator was shown. Read by the service, which never fetches
+    fn base_unmoved(&self) -> Result<(), String> {
+        let name = format!("{}^{{commit}}", self.starts_from());
+        let out = crate::git::run(Path::new(&self.repository), &["rev-parse", "--verify", "--quiet", &name], std::time::Duration::from_secs(8), 4096)
+            .map_err(|e| format!("Git did not answer for {}: {e}", self.repository))?;
+        let now = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if !out.status.success() || self.base_commit.as_ref() != Some(&now) {
+            return Err(MOVED.into());
+        }
+        Ok(())
+    }
+
     fn reference(&self, issue: &str) -> Result<String, String> {
         if self.local {
             // The description is available as data in status, never a link or terminal input.
@@ -273,6 +317,11 @@ impl Request {
     /// A Work unit's start: the service says before the question whether it can follow (MCR-677)
     pub(crate) fn work_start(&self) -> bool {
         !self.local && self.action == Action::Start
+    }
+
+    /// The app fetches the base only for these two (MCR-794)
+    pub(crate) fn needs_fetched_base(&self) -> bool {
+        !self.local && matches!(self.action, Action::Status | Action::Start)
     }
 
     /// What a check of this same start said: nothing is asked for one the service would refuse now
@@ -1581,7 +1630,7 @@ impl Book {
             }
             json!({"repo":r.repository,"commit":commit})
         } else {
-            crate::worktrees::operator_request(Path::new(&r.repository), &format!("unit-{session}"), Some(&r.base))?
+            crate::worktrees::operator_request(Path::new(&r.repository), &format!("unit-{session}"), Some(&r.starts_from()))?
         };
         super::plain_prompt(&task)?;
         let links = if r.local { Vec::new() } else { vec![reference] };
@@ -1984,6 +2033,7 @@ impl Harness {
             run_id: Some(run.clone()),
             target: None,
             head: None,
+            base_commit: None,
         };
         let binding = digest(&serde_json::to_vec(&(&sign_in, r.binding())).map_err(|e| e.to_string())?);
         let (yaml, revision) = units::load_revision(&self.dir)?;
@@ -2255,6 +2305,10 @@ impl Harness {
             }
             None => None,
         };
+        // Before the lock too: Git can wait
+        if r.work_start() {
+            r.base_unmoved()?;
+        }
         let _guard = SERIAL.lock().map_err(|_| "Units state unavailable")?;
         let journal = self.unit_journal(&r.project)?;
         self.check_unit_identity(&sign_in)?;
@@ -2444,6 +2498,23 @@ mod tests {
     fn request(dir: &Path) -> Value {
         json!({"action":"status","project":"sample","repository":dir,"base":"main","localBuild":"local","ciEnvironment":"test","revision":"shipped"})
     }
+    /// The remote's `main` as the app fetched it: `commit`, whatever the checkout's own `main` has (MCR-794)
+    #[cfg(unix)]
+    pub(in crate::harness::unit_runtime) fn fetched(repo: &Path, commit: &str) {
+        crate::worktrees::tests::git(repo, &["update-ref", "refs/remotes/origin/main", commit]);
+    }
+
+    /// The request as the app sends it: a Work start with the commit the operator was shown
+    #[cfg(unix)]
+    pub(in crate::harness::unit_runtime) fn shown(req: &Value) -> Value {
+        let mut req = req.clone();
+        if req["action"] == "start" && req["local"] != true {
+            let repo = Path::new(req["repository"].as_str().unwrap());
+            req["baseCommit"] = json!(crate::worktrees::tests::git(repo, &["rev-parse", "refs/remotes/origin/main"]).trim());
+        }
+        req
+    }
+
     fn prepare(dir: &Path, r: &Request, identity: &str) -> Plan {
         plan(dir, r, units::parse_pilot(&with_backlog()).unwrap(), identity).unwrap()
     }
@@ -2477,6 +2548,49 @@ mod tests {
         value["runId"] = json!("1".repeat(32));
         value["head"] = json!("HEAD");
         assert!(Request::parse(value).is_err());
+    }
+
+    /// MCR-794: members start from the remote's branch; what the pull request and the evidence are read by stays the
+    /// plain name, as the operator writes it
+    #[test]
+    fn a_work_unit_starts_from_the_remotes_branch_and_keeps_the_plain_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut work = request(dir.path());
+        let r = Request::parse(work.clone()).unwrap();
+        assert_eq!((r.starts_from().as_str(), r.base(), r.binding().base.as_deref()), ("refs/remotes/origin/main", "main", Some("main")));
+        let mut local = work.clone();
+        (local["local"], local["project"]) = (json!(true), json!(""));
+        let r = Request::parse(local.clone()).unwrap();
+        assert_eq!((r.starts_from().as_str(), r.base(), r.needs_fetched_base()), ("main", "main", false));
+
+        // The commit is the app's word, for a Work start only
+        (work["digest"], work["issue"], work["baseCommit"]) = (json!("a".repeat(64)), json!("w-3"), json!("c".repeat(40)));
+        for action in ["status", "optIn", "approve", "revoke", "recover"] {
+            work["action"] = json!(action);
+            assert!(Request::parse(work.clone()).is_err(), "{action}");
+        }
+        work["action"] = json!("start");
+        assert!(Request::parse(work.clone()).is_ok());
+        for bad in ["main", "", "C".repeat(40).as_str()] {
+            work["baseCommit"] = json!(bad);
+            assert!(Request::parse(work.clone()).is_err(), "{bad}");
+        }
+        work.as_object_mut().unwrap().remove("baseCommit");
+        (local["action"], local["digest"], local["baseCommit"]) = (json!("start"), json!("a".repeat(64)), json!("c".repeat(40)));
+        assert!(Request::parse(local).is_err());
+
+        // Written as this checkout names it: said what to write, and a history that has it still opens
+        for wrong in ["origin/main", "refs/heads/main", "refs/remotes/origin/main"] {
+            work["base"] = json!(wrong);
+            for (action, opens) in [("status", true), ("revoke", true), ("recover", true), ("optIn", false), ("approve", false), ("start", false)] {
+                work["action"] = json!(action);
+                let parsed = Request::parse(work.clone());
+                assert_eq!(parsed.is_ok(), opens, "{wrong} {action}");
+                if let Err(why) = parsed {
+                    assert!(why.contains("main, not origin/main"), "{why}");
+                }
+            }
+        }
     }
 
     /// MCR-677: what the start's native question names, and that the page's own words cannot shape it
@@ -2526,7 +2640,11 @@ mod tests {
         let temp = tempfile::tempdir_in(base).unwrap();
         let dir = dunce::canonicalize(temp.path()).unwrap();
         let repo = dir.join("track/repo");
-        crate::worktrees::tests::init(&repo);
+        let behind = crate::worktrees::tests::init(&repo);
+        let git = |args: &[&str]| crate::worktrees::tests::git(&repo, args).trim().to_owned();
+        // The remote is one commit ahead of the checkout's own main (MCR-794)
+        let ahead = git(&["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit-tree", "-p", &behind, "-m", "ahead", &format!("{behind}^{{tree}}")]);
+        fetched(&repo, &ahead);
         runner::set_consent(&dir, true).unwrap();
         std::fs::write(dir.join("features.json"), r#"{"preset":"alpha"}"#).unwrap();
         let (spawned, server) = super::super::tests::recording_runner(&dir, Arc::new(Mutex::new(Vec::new())), std::time::Duration::ZERO, false);
@@ -2540,7 +2658,7 @@ mod tests {
             rig.answer("work_show", json!({"content":[],"structuredContent":{"item":item,"links":[],"comments":[],"waitingFor":[],"claim":null}}));
         };
         let mut req = request(&repo);
-        let call = |req: &Value| h.control(&json!({"op":"unit_runtime","request":req}));
+        let call = |req: &Value| h.control(&json!({"op":"unit_runtime","request":shown(req)}));
         req["digest"] = call(&req).unwrap()["digest"].clone();
         for action in ["optIn", "approve"] {
             req["action"] = json!(action);
@@ -2562,6 +2680,18 @@ mod tests {
         assert!(before["start"]["refused"].as_str().unwrap().contains("sample/w-3 is closed"), "{before}");
         show("open");
         assert_eq!(call(&ask("status")).unwrap()["start"], json!({}));
+        // The page's check is old: the ref moved, or nobody showed a commit. Nothing is reserved
+        let raw = |req: &Value| h.control(&json!({"op":"unit_runtime","request":req}));
+        let mut stale = shown(&req);
+        stale["baseCommit"] = json!(behind);
+        for stale in [&stale, &req] {
+            assert_eq!(raw(stale).unwrap_err(), MOVED);
+        }
+        git(&["update-ref", "-d", "refs/remotes/origin/main"]);
+        stale["baseCommit"] = json!(ahead);
+        assert_eq!(raw(&stale).unwrap_err(), MOVED);
+        fetched(&repo, &ahead);
+        assert_eq!((&call(&ask("status")).unwrap()["runs"], lock(&spawned).len()), (&json!([]), 0));
         let started = call(&req).unwrap();
         let lead = started["started"]["session"].as_str().unwrap().to_owned();
         let run = started["started"]["runId"].clone();
@@ -2579,6 +2709,12 @@ mod tests {
         show("closed");
         call(&engineer).unwrap();
         assert_eq!(lock(&spawned).len(), 3);
+        // Every member's checkout has the remote's commit, and the checkout's own main stays where it was
+        for row in lock(&spawned).iter() {
+            let cwd = std::path::PathBuf::from(row["cwd"].as_str().unwrap());
+            assert_eq!(crate::worktrees::tests::git(&cwd, &["rev-parse", "HEAD"]).trim(), ahead);
+        }
+        assert_eq!(git(&["rev-parse", "refs/heads/main"]), behind);
         for row in lock(&spawned).iter() {
             assert_eq!(lock(&h.store).sessions[row["id"].as_str().unwrap()].refs, ["sample/w-3", "jira:MCR-1"]);
             let argv = row["argv"].to_string();
@@ -4261,6 +4397,7 @@ mod tests {
         let dir = dunce::canonicalize(temp.path()).unwrap();
         let repo = dir.join("track/repo");
         let commit = crate::worktrees::tests::init(&repo);
+        fetched(&repo, &commit);
         runner::set_consent(&dir, true).unwrap();
         std::fs::write(dir.join("features.json"), r#"{"preset":"alpha"}"#).unwrap();
         let (spawned, server) = super::super::tests::recording_runner(
@@ -4274,7 +4411,7 @@ mod tests {
         let rig = crate::memory::tests::Rig::signed_in();
         h.memory = rig.memory.clone();
         let mut req = request(&repo);
-        let call = |req: &Value| h.control(&json!({"op":"unit_runtime","request":req}));
+        let call = |req: &Value| h.control(&json!({"op":"unit_runtime","request":shown(req)}));
         // The shipped preset as it is: the evaluator's missing role blocks nothing
         let status = call(&req).unwrap();
         assert_eq!(status["blockers"], json!([]));
@@ -5248,12 +5385,13 @@ mod tests {
         let dir = dunce::canonicalize(temp.path()).unwrap();
         let repo = dir.join("track/repo");
         let commit = crate::worktrees::tests::init(&repo);
+        fetched(&repo, &commit);
         runner::set_consent(&dir, true).unwrap();
         let (spawned, server) = super::super::tests::recording_runner(&dir, Arc::new(Mutex::new(Vec::new())), std::time::Duration::ZERO, lose_spawn);
         let mut h = Harness::open(&dir);
         h.launch_home = Some(dir.join("home"));
         let mut req = request(&repo);
-        let call = |h: &Harness, req: &Value| h.control(&json!({"op":"unit_runtime","request":req}));
+        let call = |h: &Harness, req: &Value| h.control(&json!({"op":"unit_runtime","request":shown(req)}));
         assert!(call(&h, &req).is_err());
         let rig = crate::memory::tests::Rig::signed_in();
         h.memory = rig.memory.clone();

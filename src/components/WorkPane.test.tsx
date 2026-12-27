@@ -212,6 +212,7 @@ describe('Work pane', () => {
       vi.mocked(invoke).mockImplementation(async (command, args) => {
         if (command === 'units_load') return { yaml: shipped, revision: 'saved1' };
         if (command === 'units_preview') return { definition, gaps: [] };
+        if (command === 'unit_default_base') return 'main';
         if (command === 'unit_runtime') return answers[(args as { request: { action: string } }).request.action]();
         throw new Error(command);
       });
@@ -243,7 +244,7 @@ describe('Work pane', () => {
       await poll(claimed);
       expect(group()).toBe('In work');
       await press('Start unit…');
-      expect([field('Local build').value, field('CI environment').value]).toEqual(['npm test', 'test']);
+      expect([field('Base branch').value, field('Local build').value, field('CI environment').value]).toEqual(['main', 'npm test', 'test']);
       await type(field('Local build'), 'npm run all');
       vi.mocked(harnessApi.work).mockRejectedValueOnce(new Error('timed out'));
       await act(async () => { await refreshWork(); }); await flush();

@@ -15,10 +15,10 @@ The lead starts engineers and requests a fresh validator for work reported teste
 
 Members attest Git and CI. Work's `check` compares the approved head with the last recorded PR head. It stops no command: branch protection matters. Work ends at the recorded merge.
 
-Revoking damaged history blocks the project. Restore only a receipt-matching backup; Work then asks again. Builds before MCR-666 refuse histories with delivery records; before MCR-678, all newer. Only the checkout a run started in lists it; pull request numbers compare project-wide. Replacement leads inherit engineers of their charter; others and unjudged validators end; unfinished checkouts stay. Missing launches are verified or closed. A full history (8 MB, some 5,000 charters) needs another folder or project. Final done closes idle members, lead last, even after opt-out.
+Revoking damaged history blocks the project. Restore only a receipt-matching backup; Work then asks again. Builds before MCR-678 refuse newer histories. Only the checkout a run started in lists it; pull request numbers compare project-wide. Replacement leads inherit engineers of their charter; others and unjudged validators end; unfinished checkouts stay. Missing launches are verified or closed. A full history (8 MB) needs another folder or project. Final done closes idle members, lead last, even after opt-out.
 
 ## Launch from Live
 
 A click on Live's + starts the saved revision's Local lead wherever a session may start. At a checkout's top on a branch the app reads, members get worktrees. Elsewhere all share the folder: one engineer at a time, no commits, a manual-mode validator; overlapping units and edits under review are not held (MCR-682). Git missing or silent starts nothing. No start is sent twice.
 
-A Work unit starts from an opened [Work pane](work.md) item, at a granted checkout's top with an `origin`. An item's next run needs the last one ended with no recorded merge.
+A Work unit starts from an opened [Work pane](work.md) item, at a granted checkout's top. Members start from `origin`'s base branch, [fetched by the app](backend.md). An item's next run needs the last one ended with no recorded merge.
