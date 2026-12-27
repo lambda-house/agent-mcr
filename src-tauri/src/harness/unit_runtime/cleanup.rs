@@ -222,6 +222,7 @@ impl Harness {
             {
                 continue;
             }
+            let mut keep = false;
             {
                 let writer = self.writer(&id);
                 let Ok(_typing) = writer.try_lock() else { continue };
@@ -239,13 +240,13 @@ impl Harness {
                     if crate::harness::held(t, now_ms()) || now.saturating_sub(t.turn_ended) < 5000 {
                         return Err("The member is no longer idle".into());
                     }
+                    keep = store.keeps_for_handover(&id);
                     Ok(())
                 });
                 if closed.is_err() {
                     continue;
                 }
             }
-            let keep = lock(&self.store).sessions.get(&id).is_some_and(|t| t.handover_keeps_tree);
             let cleanup = if keep {
                 "Worktree kept for handover.".to_string()
             } else {

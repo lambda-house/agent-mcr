@@ -2130,7 +2130,7 @@ pub struct Tracked {
     pub supervisor: Option<String>,
     /// The session that started it with `executor_create`. Supervision can change.
     pub created_by: Option<String>,
-    /// An executor_end retry must preserve a checkout handed over for unfinished work.
+    /// Its supervisor took over its unfinished work: an end keeps the checkout while any is left (`keeps_for_handover`)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     handover_keeps_tree: bool,
     /// Only a worktree this harness created and marked as its own.
@@ -12851,17 +12851,21 @@ impl Harness {
         let retain = if exited {
             let store = lock(&self.store);
             store.check_supervision(me, &id, args)?;
-            store.sessions[&id].handover_keeps_tree
+            store.keeps_for_handover(&id)
         } else {
             lock(&self.store).may_end(me, &id)?;
             let writer = self.writer(&id);
             let _typing = lock(&writer);
+            let mut retain = false;
             // A draft, assignment or change of supervisor invalidates the review.
             self.hang_up_checked(&id, |store| {
                 store.may_end(me, &id)?;
-                store.check_supervision(me, &id, args)
+                store.check_supervision(me, &id, args)?;
+                // As reviewed: the exit itself closes its waits
+                retain = store.keeps_for_handover(&id);
+                Ok(())
             })?;
-            lock(&self.store).sessions.get(&id).is_some_and(|t| t.handover_keeps_tree)
+            retain
         };
         let cleanup = if retain {
             Some((json!({"status":"kept","bytesFreed":0,"reason":"Unfinished work handed over"}), "Worktree kept for handover.".to_string()))
@@ -24589,6 +24593,60 @@ mod tests {
         // An ended session without a managed worktree is refused as before
         exit(other);
         assert_eq!(h.tool("session_end", &json!({"session": other})).unwrap_err(), "The session has ended");
+        stop_test_runner(&dir, server);
+    }
+
+    /// A handover keeps the checkout for the work it took over, not for good:
+    /// once nothing is unfinished the next end checks it as any other. What is
+    /// unread in an ended session is no work, and a dirty checkout still stays.
+    #[test]
+    #[cfg(unix)]
+    fn a_checkout_handed_over_is_checked_again_once_nothing_is_unfinished() {
+        let base = crate::ipc::test_socket_dir("mcr807");
+        std::fs::create_dir_all(&base).unwrap();
+        let fixture = tempfile::tempdir_in(base).unwrap();
+        let dir = dunce::canonicalize(fixture.path()).unwrap();
+        let track = dir.join("track");
+        let checkout = track.join("repo");
+        crate::worktrees::tests::init(&checkout);
+        let (_, server) = codex_root_runner(&dir, Arc::new(Mutex::new(Vec::new())));
+        let mut h = Harness::open(&dir);
+        h.launch_home = Some(dir.join("home"));
+        let lead = h.tool("session_create", &json!({"profile": "claude", "cwd": track})).unwrap();
+        let lead = lead["id"].as_str().unwrap();
+        let review = |id: &str| h.agent_tool(lead, "supervision_status", &json!({"session": id})).unwrap();
+        for (branch, dirty) in [("clean", false), ("dirty", true)] {
+            let ex = h.agent_tool(lead, "executor_create", &json!({
+                "profile": "implementer@claude-opus", "worktree": {"repo": checkout, "branch": branch, "base": "main"}
+            })).unwrap();
+            let ex = ex["id"].as_str().unwrap();
+            let tree = track.join("wt").join(branch);
+            if dirty {
+                std::fs::write(tree.join("untracked"), "my work").unwrap();
+            }
+            // It never reads its introduction, and it waits for something
+            h.update(|s| {
+                s.set_state(ex, "idle");
+                s.waits.insert("w".into(), Wait { id: "w".into(), session: ex.into(), created: now_ms(), ..Wait::default() });
+            });
+            let mut status = review(ex);
+            assert_eq!(status["handoverRequired"], true);
+            status["text"] = json!("Follow up on the build");
+            let handed = h.agent_tool(lead, "session_handover", &status).unwrap();
+            assert_eq!(handed["keepWorktree"], true);
+            let ended = h.agent_tool(lead, "executor_end", &handed).unwrap();
+            assert_eq!(ended["worktree"]["reason"], "Unfinished work handed over", "{ended}");
+            assert!(tree.is_dir());
+            h.runner_event(&json!({"event": "exited", "id": ex}));
+
+            let status = review(ex);
+            assert!(status["unreadMessages"].as_u64().unwrap() > 0, "still shown");
+            assert_eq!((&status["unfinished"], &status["handoverRequired"], &status["keepWorktree"]), (&json!(false), &json!(false), &json!(false)), "{status}");
+            let ended = h.agent_tool(lead, "executor_end", &status).unwrap();
+            assert_eq!(ended["worktree"]["status"], if dirty { "kept" } else { "removed" }, "{ended}");
+            assert_eq!(tree.exists(), dirty);
+            assert_eq!(dirty, ended["worktree"]["reason"].as_str().is_some_and(|why| why.contains("untracked")), "{ended}");
+        }
         stop_test_runner(&dir, server);
     }
 

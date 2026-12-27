@@ -5439,6 +5439,8 @@ mod tests {
         };
         subagent(json!("tool_use"));
         h.update(|s| s.sessions.get_mut(&first).unwrap().transcript = Some(transcript.display().to_string()));
+        // An earlier handover keeps no checkout once its work is finished
+        h.update(|s| s.sessions.get_mut(&first).unwrap().handover_keeps_tree = true);
         let finish = |id: &str| {
             h.agent_tool(id, "set_status", &json!({"role":"member"})).unwrap();
             h.agent_tool(id, "read_inbox", &json!({})).unwrap();

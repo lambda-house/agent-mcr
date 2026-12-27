@@ -34,7 +34,7 @@ impl Store {
     }
 
     /// Also while it restarts: its messages go over to its new id.
-    fn lives(&self, id: &str) -> bool {
+    pub(super) fn lives(&self, id: &str) -> bool {
         self.restarting.contains(id) || self.sessions.get(id).is_some_and(|t| t.state != ENDED)
     }
 
