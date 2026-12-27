@@ -1,9 +1,9 @@
-//! The Work pane's reads (MCR-426): one work-graph project of teob memory,
+//! The Work pane reads one work graph and connected delivery records (MCR-798),
 //! read for the app through the service's own sign-in (`Memory::read_for_app_under`).
 //! Read only: no tool that writes is ever called from here.
 //!
 //! The memory is the service's own choice, `DEFAULT_MEMORY`: the page names
-//! only a project, so it cannot point the service's grant at another memory.
+//! a board project or an allowed delivery class or entity within that memory.
 //! `read` asks `work_list` (every item, open and closed), then `work_blocked`
 //! (each open item that is not ready, with what it waits for and who holds
 //! it), both within one wait inside the control client's ten seconds. The
@@ -499,32 +499,184 @@ pub fn item(memory: &Memory, req: &Value) -> Result<Value, String> {
     if !id_ok(id) {
         return Err("An item's id has letters, digits and . _ - only, such as w-12".into());
     }
+    let args = json!({"memory": DEFAULT_MEMORY, "project": project, "id": id});
+    read_detail(memory, req, &project, TOOL, args, |result, sign_in| show_item(&project, id, structured(result, TOOL)?, sign_in))
+}
+
+/// Both detail views share the same deadline, serialisation and sign-in checks.
+/// `render` gets the tool's result as it came, an `isError` answer included.
+fn read_detail(memory: &Memory, req: &Value, project: &str, tool: &str, args: Value, render: impl FnOnce(Value, u64) -> Result<Value, String>) -> Result<Value, String> {
     // A memory that is off or not connected says so, whatever the row was read under
     if let Err(fail) = memory.app_connected() {
-        return away(&fail, &project).ok_or_else(|| failed("The item could not be read", fail));
+        return away(&fail, project).ok_or_else(|| failed("The record could not be read", fail));
     }
     // The sign-in the row was read under (`signIn` of its project): asked under
     // that one only, and nothing memory says, answer or error, is given under another
     let rows_under = req["signIn"].as_str().unwrap_or("");
     let until = Instant::now() + WAIT;
     let Some(_one) = memory.work.one_read(until) else {
-        return Err("Memory is still answering an earlier read: open the item again".into());
+        return Err("Memory is still answering an earlier read: try again".into());
     };
     // Looked at after the wait for the turn, and the call is made under that
     // sign-in only, to its credentials, a renewal's included: one that comes
     // since gets nothing, not even the item's id (`read_for_app_under`)
     let sign_in = memory.sign_in_number();
     if identity(sign_in) != rows_under {
-        return Ok(rows_changed(&project));
+        return Ok(rows_changed(project));
     }
-    let answer = within(until, || memory.read_for_app_under(TOOL, json!({"memory": DEFAULT_MEMORY, "project": project, "id": id}), until.saturating_duration_since(Instant::now()), sign_in));
+    let answer = within(until, || memory.read_for_app_under(tool, args, until.saturating_duration_since(Instant::now()), sign_in));
     if memory.sign_in_number() != sign_in {
-        return Ok(rows_changed(&project));
+        return Ok(rows_changed(project));
     }
-    let shown = match answer {
-        Err(fail) => return away(&fail, &project).ok_or_else(|| failed("The item could not be read", fail)),
-        Ok(result) => structured(result, TOOL)?,
-    };
+    match answer {
+        Err(fail) => away(&fail, project).ok_or_else(|| failed("The record could not be read", fail)),
+        Ok(result) => render(result, sign_in),
+    }
+}
+
+/// MCR-798. The board is per project. A delivery record need not name a
+/// project at all, so the four delivery views explicitly span DEFAULT_MEMORY.
+fn delivery_fields(class: &str) -> Option<&'static [&'static str]> {
+    Some(match class {
+        "pull_request" => &["repository", "number", "title", "status", "ci_run", "merge_commit"],
+        "commit" => &["sha", "subject", "repository", "branch"],
+        "release" => &["version", "environment", "status", "commit", "image", "run", "at"],
+        "environment" => &["name", "software", "running", "release", "version"],
+        "pipeline" => &["name", "status", "run", "commit", "at"],
+        _ => return None,
+    })
+}
+
+fn delivery_id(id: &str) -> bool {
+    id.len() <= 512 && !id.chars().any(char::is_control)
+        && id.split_once(':').is_some_and(|(class, key)| delivery_fields(class).is_some() && !key.trim().is_empty())
+}
+
+pub fn entries(memory: &Memory, req: &Value) -> Result<Value, String> {
+    let project = project_of(req)?;
+    let scope = req["scope"].as_str().unwrap_or("");
+    if delivery_fields(scope).is_some() {
+        let args = json!({"memory": DEFAULT_MEMORY, "class": scope, "limit": 500});
+        return read_detail(memory, req, &project, "memory_entities", args, |result, sign_in| {
+            let shown = structured(result, "memory_entities")?;
+            let bad = || malformed("memory_entities", "an invalid delivery list");
+            let list = shown["entities"].as_array().filter(|l| l.len() <= 500).ok_or_else(bad)?;
+            let prefix = format!("{scope}:");
+            let mut ids = Vec::new();
+            for entry in list {
+                let id = entry["id"].as_str().filter(|id| id.starts_with(&prefix) && delivery_id(id)).ok_or_else(bad)?;
+                if entry["class"] != scope || ids.contains(&id) {
+                    return Err(bad());
+                }
+                ids.push(id);
+            }
+            Ok(json!({"state": "ok", "project": project, "signIn": identity(sign_in), "scope": scope, "ids": ids}))
+        });
+    }
+    // A board item can ask for its typed co-mentions only within this project.
+    let board_item = scope.strip_prefix(&format!("work_item:project={project}|id=")).is_some_and(id_ok);
+    if !board_item && !delivery_id(scope) {
+        return Err("Invalid delivery record".into());
+    }
+    let args = json!({"memory": DEFAULT_MEMORY, "entity": scope});
+    read_detail(memory, req, &project, "memory_entity", args, |result, sign_in| {
+        // `record: null`: memory answered, and has nothing under this ID
+        let record = if no_entity(&result, scope) { Value::Null } else { delivery_record(&structured(result, "memory_entity")?, scope, &project)? };
+        Ok(json!({"state": "ok", "project": project, "signIn": identity(sign_in), "scope": scope, "record": record}))
+    })
+}
+
+/// Whether memory answered that it has no such entity, which its tool says as
+/// an error. Its exact words for the ID asked for: any other refusal stays one
+fn no_entity(result: &Value, id: &str) -> bool {
+    result["isError"] == true
+        && result["content"].as_array().is_some_and(|c| matches!(c.as_slice(), [part] if part["text"].as_str().is_some_and(|t| t.trim() == format!("no entity {id} in this memory"))))
+}
+
+/// State is taken solely from typed attributes. Never forward evidence, URLs,
+/// arbitrary fact bodies or unrelated classes to the page.
+fn delivery_record(shown: &Value, id: &str, project: &str) -> Result<Value, String> {
+    let bad = || malformed("memory_entity", "an incomplete or unrelated delivery record");
+    let (class, _) = id.split_once(':').ok_or_else(bad)?;
+    if shown["entity"]["id"] != id || shown["entity"]["class"] != class || shown["complete"] == false {
+        return Err(bad());
+    }
+    let mut fields = Map::new();
+    let attrs = &shown["attributes"];
+    if !attrs.is_null() && !attrs.is_object() {
+        return Err(bad());
+    }
+    let allowed = if class == "work_item" { &[][..] } else { delivery_fields(class).ok_or_else(bad)? };
+    for &key in allowed {
+        let value = &attrs[key];
+        if let Some(t) = value.as_str() {
+            fields.insert(key.into(), json!(cut(t, TEXT_MAX)));
+        } else if value.is_number() {
+            fields.insert(key.into(), json!(value.to_string()));
+        }
+    }
+    let mut related = std::collections::BTreeSet::new();
+    let mut items = std::collections::BTreeSet::new();
+    let prefix = format!("work_item:project={project}|id=");
+    let mut last = None;
+    let facts = shown["facts"].as_array().ok_or_else(bad)?;
+    // Memory lists a part of the entries of a record that many name
+    let unlisted = shown["facts_naming"].as_u64().is_some_and(|n| n > facts.len() as u64);
+    let mut more = unlisted;
+    // `attributes` keep the last value also once its statement ended, and no
+    // entry says which attribute it states. So: the ends of the lasting
+    // statements about the record itself, and whether one may still hold
+    let (mut ended, mut open) = (None, unlisted);
+    let subject = format!("{id} (subject)");
+    for fact in facts {
+        let named: Vec<_> = fact["mentions"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        let mentions: Vec<_> = named.iter().map(|m| m.rsplit_once(" (").map_or(*m, |(name, _)| name)).collect();
+        if !mentions.contains(&id) {
+            continue;
+        }
+        last = last.max(ms(&fact["valid_from"]).as_u64());
+        // One that names a work item says what the record delivers, not its state
+        if fact["nature"] == "state" && named.contains(&subject.as_str()) && !mentions.iter().any(|m| m.starts_with("work_item:")) {
+            match ms(&fact["ended"]).as_u64() {
+                Some(at) => ended = ended.max(Some(at)),
+                None => open = true,
+            }
+        }
+        for name in mentions {
+            if name != id && delivery_id(name) {
+                more |= !add(&mut related, name.to_owned());
+            }
+            if let Some(item) = name.strip_prefix(&prefix).filter(|key| id_ok(key) && class != "work_item") {
+                more |= !add(&mut items, item);
+            }
+        }
+    }
+    // Observed refs can be present without co-mentions. Preserve their keys
+    // exactly, including compound release keys. Never infer a pipeline from a run.
+    for (field, target, key) in [
+        ("running", "commit", "sha="), ("commit", "commit", "sha="),
+        ("merge_commit", "commit", "sha="), ("environment", "environment", "name="),
+        ("release", "release", ""),
+    ] {
+        if let Some(value) = attrs[field].as_str().filter(|v| allowed.contains(&field) && !v.is_empty() && v.len() <= 512) {
+            let value = value.strip_prefix(&format!("{target}:")).unwrap_or(value);
+            let value = value.strip_prefix(key).unwrap_or(value);
+            let link = format!("{target}:{key}{value}");
+            if delivery_id(&link) && link != id {
+                related.insert(link);
+            }
+        }
+    }
+    Ok(json!({"fields": fields, "last": last, "ended": ended, "endedPartly": ended.is_some() && open, "related": related, "items": items, "more": more}))
+}
+
+/// Add to a list of links that takes `LINKS_MAX`; false when it has no room for this one
+fn add<T: Ord>(links: &mut std::collections::BTreeSet<T>, link: T) -> bool {
+    links.contains(&link) || (links.len() < LINKS_MAX && links.insert(link))
+}
+
+fn show_item(project: &str, id: &str, shown: Value, sign_in: u64) -> Result<Value, String> {
+    const TOOL: &str = "work_show";
     let raw = &shown["item"];
     item_checked(raw, TOOL)?;
     if raw["id"] != id {
@@ -865,6 +1017,136 @@ mod tests {
         rig.answer("work_show", ok(json!({"item": item_ok})));
         let shown = item(&rig.memory, &opened(&rig, "w-12")).unwrap();
         assert_eq!((shown["comments"].clone(), shown["links"].clone()), (json!([]), json!([])));
+    }
+
+    #[test]
+    fn delivery_reads_are_scoped_to_the_sign_in_and_allowed_classes() {
+        let rig = connected();
+        let mut req = opened(&rig, "unused");
+        req["scope"] = json!("environment");
+        rig.answer("memory_entities", ok(json!({"entities":[{"class":"environment","id":"environment:name=test"}]})));
+        let index = entries(&rig.memory, &req).unwrap();
+        assert_eq!(rig.calls("memory_entities")[0], json!({"memory":"mcr-agents","class":"environment","limit":500}));
+        req["scope"] = index["ids"][0].clone();
+        rig.answer("memory_entity", ok(json!({"entity":{"class":"environment","id":"environment:name=test"},
+            "attributes":{"running":"abc","release":"commit=abc|environment=test","url":"private"},
+            "facts":[{"mentions":["environment:name=test (subject)"],"valid_from":"2026-01-01T00:00:00Z","content":"private"}]})));
+        let record = entries(&rig.memory, &req).unwrap();
+        assert_eq!(record["record"]["related"], json!(["commit:sha=abc","release:commit=abc|environment=test"]));
+        assert!(record["record"]["last"].is_number());
+        assert!(!record.to_string().contains("private"));
+        req["scope"] = json!("environment:name=other");
+        assert!(entries(&rig.memory, &req).is_err());
+        for scope in ["", "work_item", "work_item:project=other|id=w-1", "person", "person:name=x", "commit:", "release:x\n"] {
+            req["scope"] = json!(scope);
+            assert!(entries(&rig.memory, &req).is_err());
+        }
+        req["signIn"] = json!("old");
+        req["scope"] = json!("pipeline");
+        assert_eq!(entries(&rig.memory, &req).unwrap()["state"], "changed");
+        assert_eq!(rig.calls("memory_entities").len(), 1);
+    }
+
+    #[test]
+    fn board_items_expose_only_delivery_links_in_their_mentions() {
+        let rig = connected();
+        let mut req = opened(&rig, "w-1");
+        let id = "work_item:project=main|id=w-1";
+        req["scope"] = json!(id);
+        rig.answer("memory_entity", ok(json!({"entity":{"class":"work_item","id":id},
+            "attributes":{"title":"private","release":"bad"},
+            "facts":[{"mentions":[id,"commit:sha=abc (object)","person:name=private (about)"]}]})));
+        let record = entries(&rig.memory, &req).unwrap();
+        assert_eq!(record["record"]["related"], json!(["commit:sha=abc"]));
+        assert_eq!(record["record"]["items"], json!([]));
+        assert!(!record.to_string().contains("private"));
+    }
+
+    #[test]
+    fn only_typed_delivery_state_and_links_are_shown() {
+        let id = "pull_request:repository=example|number=1";
+        let shown = json!({"entity":{"class":"pull_request","id":id},
+            "attributes":{"status":"open","ci_run":"1234","merge_commit":"abc"},
+            "facts":[{"content":"merged and deployed", "mentions":[id,"work_item:project=main|id=w-1 (object)","work_item:project=other|id=w-2 (object)"]}]});
+        let record = delivery_record(&shown, id, "main").unwrap();
+        assert_eq!(record["fields"]["status"], "open");
+        assert_eq!(record["related"], json!(["commit:sha=abc"]));
+        assert_eq!(record["items"], json!(["w-1"]));
+        assert_eq!(record["last"], Value::Null);
+    }
+
+    #[test]
+    fn only_the_answer_that_memory_has_no_such_entity_is_an_empty_record() {
+        let rig = connected();
+        let mut req = opened(&rig, "w-1");
+        let says = |text: &str| json!({"content": [{"type": "text", "text": text}], "isError": true});
+        for id in ["work_item:project=main|id=w-1", "commit:sha=abc"] {
+            req["scope"] = json!(id);
+            let missing = format!("no entity {id} in this memory");
+            rig.answer("memory_entity", says(&missing));
+            let answer = entries(&rig.memory, &req).unwrap();
+            assert_eq!((&answer["state"], &answer["scope"]), (&json!("ok"), &json!(id)));
+            assert_eq!(answer.get("record"), Some(&Value::Null));
+            // Another ID, other words around it, no error, or a second part: a refusal as any other
+            for refused in [says("no entity commit:sha=other in this memory"), says(&format!("not allowed: {missing}")), says("no such memory"),
+                json!({"content": [{"type": "text", "text": missing}], "isError": false}),
+                json!({"content": [{"type": "text", "text": missing}, {"type": "text", "text": "timed out"}], "isError": true})] {
+                rig.answer("memory_entity", refused.clone());
+                assert!(entries(&rig.memory, &req).is_err(), "{refused}");
+            }
+        }
+        // An index that is refused is never an empty list
+        req["scope"] = json!("release");
+        rig.answer("memory_entities", says("no entity release in this memory"));
+        assert!(entries(&rig.memory, &req).is_err());
+    }
+
+    #[test]
+    fn a_state_whose_statement_ended_says_when() {
+        // The shape memory answers for a release that another one replaced
+        let id = "release:commit=abc|environment=test";
+        let fact = |ended: Value, nature: &str, other: &str| json!({"content": "private", "ended": ended, "nature": nature, "status": "active",
+            "happened": "2026-01-01T00:00:00Z", "valid_from": "2026-01-02T00:00:00Z", "mentions": [format!("{id} (subject)"), other]});
+        let read = |facts: Vec<Value>, naming: usize| {
+            let shown = json!({"entity": {"class": "release", "id": id}, "attributes": {"commit": "abc", "status": "live"}, "facts": facts, "facts_listed": facts.len(), "facts_naming": naming});
+            let record = delivery_record(&shown, id, "main").unwrap();
+            assert_eq!(record["fields"]["status"], "live");
+            assert!(!record.to_string().contains("private"));
+            (record["ended"].clone(), record["endedPartly"].clone())
+        };
+        let end = json!("2026-01-03T00:00:00Z");
+        let at = ms(&end);
+        let delivers = fact(Value::Null, "state", "work_item:project=main|id=w-1 (object)");
+        let deploys = |ended: &Value| fact(ended.clone(), "state", "commit:sha=abc (object)");
+        assert_eq!(read(vec![delivers.clone(), deploys(&end)], 2), (at.clone(), json!(false)));
+        assert_eq!(read(vec![delivers.clone(), deploys(&Value::Null)], 2), (Value::Null, json!(false)));
+        // What it delivered, or an event, neither ends its state nor keeps it
+        assert_eq!(read(vec![fact(end.clone(), "state", "work_item:project=main|id=w-1 (object)"), deploys(&Value::Null)], 2), (Value::Null, json!(false)));
+        assert_eq!(read(vec![fact(Value::Null, "event", "commit:sha=abc (object)"), deploys(&end)], 2), (at.clone(), json!(false)));
+        // One of two ended, or some entries not listed: which one states the status is not known
+        assert_eq!(read(vec![deploys(&end), deploys(&Value::Null)], 2), (at.clone(), json!(true)));
+        assert_eq!(read(vec![deploys(&end)], 2), (at, json!(true)));
+        // A statement about something else that names the release
+        let mut other = deploys(&end);
+        other["mentions"] = json!(["environment:name=test (subject)", format!("{id} (object)")]);
+        assert_eq!(read(vec![other], 1), (Value::Null, json!(false)));
+    }
+
+    #[test]
+    fn a_record_says_when_more_names_it_than_is_shown() {
+        let id = "release:commit=abc|environment=test";
+        let read = |links: usize, unlisted: usize, class: &str| {
+            let facts: Vec<Value> = (0..links).map(|n| json!({"mentions": [id, format!("{class}{n}")]})).collect();
+            let shown = json!({"entity": {"class": "release", "id": id}, "attributes": {}, "facts": facts, "facts_naming": links + unlisted});
+            delivery_record(&shown, id, "main").unwrap()
+        };
+        for (class, field) in [("commit:sha=", "related"), ("work_item:project=main|id=w-", "items")] {
+            let full = read(LINKS_MAX, 0, class);
+            assert_eq!((full[field].as_array().unwrap().len(), &full["more"]), (LINKS_MAX, &json!(false)));
+            let cut = read(LINKS_MAX + 1, 0, class);
+            assert_eq!((cut[field].as_array().unwrap().len(), &cut["more"]), (LINKS_MAX, &json!(true)));
+        }
+        assert_eq!(read(1, 1, "commit:sha=")["more"], true);
     }
 
     #[test]

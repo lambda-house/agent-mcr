@@ -1520,6 +1520,12 @@ pub async fn harness_work_sign_in() -> Result<Value, String> {
     blocking(|| service(json!({"op": "work_sign_in"}))).await
 }
 
+/// Delivery records across the selected account, under the board’s sign-in.
+#[tauri::command]
+pub async fn harness_work_memory(project: String, sign_in: String, scope: String) -> Result<Value, String> {
+    blocking(move || service(json!({"op": "work_memory", "scope": scope, "project": project, "signIn": sign_in}))).await
+}
+
 /// One item of the Work pane, when the person opens its row (`work_show`).
 #[tauri::command]
 pub async fn harness_work_item(project: String, id: String, sign_in: String) -> Result<Value, String> {
