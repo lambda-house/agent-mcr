@@ -32,7 +32,8 @@ impl Book {
     /// neither goes with it.
     fn shown(&self, run: &str) -> Record {
         let (shared, pin) = (self.shared(run), self.records.iter().find(|e| e.run_id == run).and_then(|e| self.pins.get(&e.digest)));
-        let local = pin.is_some_and(|pin| pin["project"].as_str().is_some_and(|p| p.starts_with("local:")));
+        // Not known is taken as Local: its task's words stay out
+        let local = pin.is_none_or(|pin| pin["project"].as_str().is_some_and(|p| p.starts_with("local:")));
         let commit = |head: &String| (!shared).then(|| head.clone());
         let launches = self.records.iter().filter(|e| e.run_id == run && e.confirmed).map(|e| Launch {
             at: e.at,
@@ -415,6 +416,12 @@ mod tests {
         assert_eq!(rig.h.track_stats(&json!({"track":track})).unwrap()["runs"][0]["outcome"], "approved");
         let journal = rig.h.track_history(&json!({"track":track})).unwrap().to_string();
         assert!(!journal.contains("words of the operator"), "{journal}");
+        // Nor do they go when the pin that says it is Local is gone
+        let project = lock(&rig.h.store).sessions[&rig.lead].unit_project.clone().unwrap();
+        let Ok(Opened::Ready(mut book)) = rig.h.unit_journal(&project).unwrap().open_for(Action::Status, None, "") else { panic!("no history") };
+        book.pins.clear();
+        let shown = book.shown(&rig.run);
+        assert_eq!((shown.issue, shown.launches.is_empty()), (None, false));
         rig.stop();
     }
 

@@ -135,7 +135,7 @@ function item(who: string, i: Record<string, unknown>): TimelineLine | null {
 }
 
 const OUTCOMES: Record<string, string> = {
-  merged: 'merged', approved: 'approved', roundLimit: 'its review rounds were used up', abandoned: 'ended without a merge', elsewhere: 'went on in another timeline',
+  merged: 'merged', approved: 'approved', roundLimit: 'its review rounds were used up', abandoned: 'ended with no merge recorded', elsewhere: 'went on in another timeline',
 };
 const outcomeName = (outcome: string) => OUTCOMES[outcome] ?? outcome;
 const SEATS: Record<string, string> = { supervisor: 'lead' };

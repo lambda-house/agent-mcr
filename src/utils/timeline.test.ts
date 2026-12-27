@@ -63,7 +63,7 @@ describe('the lines of a timeline', () => {
     expect(step('checkRefused', { head: 'a', pr: 7, blockers: 1 })).toEqual({ who: 'b', what: 'Merge check refused: 1 reason', tone: 'warn' });
     expect(step('memberEnded', { seat: 'validator', lost: true })).toEqual({ who: 'b', what: 'Ended as validator without a verdict', tone: 'warn' });
     expect(step('ended', { outcome: 'merged' })).toEqual({ who: 'b', what: 'Unit run ended: merged' });
-    expect(step('ended', { outcome: 'abandoned' })?.what).toBe('Unit run ended: ended without a merge');
+    expect(step('ended', { outcome: 'abandoned' })?.what).toBe('Unit run ended: ended with no merge recorded');
     expect(step('fromLater')?.what).toBe('Unit run: fromLater');
   });
 

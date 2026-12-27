@@ -193,14 +193,20 @@ fn waited(state: &State, run: &str, now: u64) -> BTreeMap<String, Waited> {
 }
 
 /// The validators of a run that ended without a verdict, before its merge if
-/// it has one. None when one that left no verdict was not in this track.
+/// it has one. None when one that left no verdict was not in this track, or
+/// went on in another before that.
 fn lost(state: &State, run: &Run) -> Option<u64> {
     let mut lost = 0;
     for (session, _) in run.launched.iter().filter(|(_, seat)| *seat == "validator") {
         let key = member(state, session);
         if !run.verdicts.iter().any(|v| v.member == key) {
-            let left = state.members.get(&key)?.left;
-            lost += u64::from(left.is_some_and(|left| run.merged.is_none_or(|merged| left <= merged)));
+            let m = state.members.get(&key)?;
+            if m.left.is_some_and(|left| run.merged.is_none_or(|merged| left <= merged)) {
+                if m.moved_to.is_some() {
+                    return None;
+                }
+                lost += 1;
+            }
         }
     }
     Some(lost)
@@ -359,7 +365,9 @@ impl Turn {
             Outcome::Abandoned
         };
         if run.outcome != Some(outcome) {
-            let when = run.merged.unwrap_or(self.at);
+            // A run can be told first long after it ended
+            let left = self.state.members.values().filter(|m| m.run.as_deref() == Some(id)).filter_map(|m| m.left).max();
+            let when = run.merged.or(left).unwrap_or(self.at);
             self.step(id, self.state.root.clone(), when, Step::Ended { outcome });
         }
     }
@@ -373,8 +381,8 @@ pub(super) fn joined(state: &mut State, run: Option<&String>) {
 }
 
 /// Makes a step true of the state.
-pub(super) fn apply(state: &mut State, at: u64, id: &str, member: &str, when: u64, step: &Step) {
-    let ended = matches!(step, Step::Ended { .. }).then(|| waited(state, id, at));
+pub(super) fn apply(state: &mut State, id: &str, member: &str, when: u64, step: &Step) {
+    let ended = matches!(step, Step::Ended { .. }).then(|| waited(state, id, when));
     let gapped = state.gapped;
     let run = state.runs.entry(id.to_owned()).or_default();
     run.noted += u64::from(step.noted());
@@ -606,12 +614,56 @@ pub mod tests {
     }
 
     #[test]
+    fn a_run_told_first_after_its_members_left_ended_when_the_last_of_them_did() {
+        let mut tour = Tour::new();
+        tour.join(20, "m2", "engineer");
+        tour.leave(40, "m2");
+        tour.leave(50, "m1");
+        let now = record(vec![launch(10, "a", "supervisor"), launch(20, "m2", "engineer")], vec![]);
+        assert_eq!(tour.tell(900, told(now)).pop(), Some(ended(Outcome::Abandoned)));
+        let run = tour.run(1000);
+        assert_eq!((&run["ended"], &run["took"]), (&json!(50), &json!(40)));
+    }
+
+    #[test]
+    fn a_merge_told_late_ends_the_wait_that_stands_at_the_merge() {
+        let mut tour = Tour::new();
+        let mut now = record(vec![launch(10, "a", "supervisor")], vec![]);
+        tour.tell(10, told(now.clone()));
+        tour.tell(30, Fact::Prompt { member: "m1".into(), prompt: Some(Prompt { kind: "permission".into(), since: 30 }) });
+        now.facts.push(noted(60, "a", Step::Merged { head: "h1".into(), pr: 7, commit: "c".into() }));
+        tour.tell(500, told(now));
+        let run = tour.run(1000);
+        assert_eq!((&run["took"], &run["waited"]), (&json!(50), &json!(30)));
+    }
+
+    #[test]
     fn a_run_whose_members_go_to_another_track_ends_here_as_that() {
         let mut tour = Tour::new();
         tour.tell(12, told(record(vec![launch(10, "a", "supervisor")], vec![])));
         let steps = tour.tell(20, Fact::Left { member: "m1".into(), leaving: Leaving::Moved { to: "trk-2".into() } });
         assert_eq!(steps, [ended(Outcome::Elsewhere)]);
         assert!(tour.state.ended.is_some());
+    }
+
+    #[test]
+    fn a_validator_that_went_to_another_track_is_not_known_as_lost() {
+        let lost = |moved: u64, merged: Option<u64>| {
+            let mut tour = Tour::new();
+            tour.join(20, "v1", "validator");
+            let mut now = record(vec![launch(10, "a", "supervisor"), launch(20, "v1", "validator")], vec![]);
+            tour.tell(20, told(now.clone()));
+            if let Some(at) = merged {
+                now.facts.push(noted(at, "a", Step::Merged { head: "h1".into(), pr: 7, commit: "c".into() }));
+                tour.tell(at, told(now));
+            }
+            tour.tell(moved, Fact::Left { member: "v1".into(), leaving: Leaving::Moved { to: "trk-2".into() } });
+            let run = tour.run(90);
+            (run["lost"].clone(), run["unknown"]["lost"].clone())
+        };
+        assert_eq!(lost(30, None), (Value::Null, json!(APART)));
+        // It was here to the end of the run
+        assert_eq!(lost(50, Some(40)), (json!(0), Value::Null));
     }
 
     /// A measure that is not known is null with the reason, and none is 0.

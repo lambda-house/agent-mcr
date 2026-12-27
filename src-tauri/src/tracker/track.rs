@@ -534,7 +534,7 @@ fn apply(state: &mut State, event: &Event) {
             }
         }
         What::Item { author, item } => state.items.apply(author, item, at),
-        What::Run { run, member, when, step } => runs::apply(state, at, run, member, *when, step),
+        What::Run { run, member, when, step } => runs::apply(state, run, member, *when, step),
     }
     tally::count(state, event);
 }
