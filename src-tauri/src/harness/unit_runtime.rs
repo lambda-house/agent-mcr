@@ -3890,6 +3890,8 @@ mod tests {
         let (_spawned, server) = super::super::tests::recording_runner(&dir, Arc::new(Mutex::new(Vec::new())), std::time::Duration::ZERO, false);
         let mut h = Harness::open(&dir);
         h.launch_home = Some(dir.join("home"));
+        let rig = crate::memory::tests::Rig::signed_in();
+        h.memory = rig.memory.clone();
         // One launch: the lead in the clone, with the commit an engineer recorded
         crate::worktrees::tests::git(&clone, &["config", "remote.origin.url", "git@github.com:Acme/App.git"]);
         let call = |req: &Value| h.control(&json!({"op":"unit_runtime","request":shown(req)})).unwrap();
@@ -3900,7 +3902,11 @@ mod tests {
             call(&req);
         }
         (req["action"], req["source"]) = (json!("start"), jira("MCR-2"));
+        // A run from a Jira issue starts also when the sign-in goes before the spawn
+        let memory = rig.memory.clone();
+        crate::runner::lock(&h.pauses).insert("may spawn", Box::new(move || drop(memory.disconnect())));
         let started = call(&req)["started"].clone();
+        rig.sign_in();
         let (lead, run) = (started["session"].as_str().unwrap(), started["runId"].as_str().unwrap());
         let head = crate::worktrees::tests::git(&clone, &["rev-parse", "HEAD"]).trim().to_owned();
         let own = h.unit_journal(&work_history(clone.to_str().unwrap())).unwrap();
@@ -3931,6 +3937,8 @@ mod tests {
         // Its `origin` named another repository, which has a #1 of its own
         elsewhere("https://github.com/acme/other");
         review().unwrap();
+        // Neither the lead's start nor the validator's asked memory for anything of the issue
+        assert_eq!(rig.sent("work_show"), 0);
         // An earlier run of the same folder, before `origin` was pointed at this repository. The remote that an earlier
         // build did not keep may be the same
         let ways = ["", " (SSH port 2222)", " (SSH user me)", " (SSH port 2222 for the fetch)"].map(|ssh| (json!(format!("https://github.com/acme/app{ssh}")), true));
