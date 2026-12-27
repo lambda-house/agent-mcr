@@ -578,7 +578,7 @@ Slice 1: one remote memory, the same for every session.
 | Onboarding (MCR-196): a client name per person, the organisation and the person of the sign-in, the missing default memory, the connect card in the Live list | Built, tested against the fake memory service and in Vitest. Not run against the memory service of MEM-735 (not deployed: MEM-740) |
 | A live run with the operator's sign-in | Not done: it needs a build that runs as the service |
 | A preview (MCR-246): off on a fresh install, "Use memory" in Settings, the address entered by the person, no `mcr-memory` server while off, an earlier sign-in kept as on at its address | Built, tested against the fake memory service and in Vitest. The owner's install's migration is not run live |
-| The working rules for agents in the server's instructions and the launch note, and the agents' own notes off while memory is on (MCR-783, `docs/architecture/memory.md`) | Built. Not run live: `docs/TESTING_PLAN.md` F20 |
+| The working rules for agents in the server's instructions and the launch note, and the agents' own notes off while memory is on (MCR-783, `docs/architecture/memory-guide.md`) | Built. Not run live: `docs/TESTING_PLAN.md` F20 |
 | Several memories, the local backend, allow-list and pins, per-session identity, the command form for sessions without MCP | Not built |
 
 How it holds together:

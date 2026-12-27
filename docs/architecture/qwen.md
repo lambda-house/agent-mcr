@@ -2,7 +2,7 @@
 
 ## What it does
 
-Qwen Code (MCR-285) is an agent adapter (`Qwen`, `QWEN_ENVELOPE` in `agents.rs`). It takes Claude Code's hooks under the same names, an MCP file and a conversation id, so it reports from its first moment. This file holds what differs.
+Qwen Code (MCR-285) is an agent adapter (`Qwen`, `QWEN_ENVELOPE` in `agents.rs`). It takes Claude Code's hooks under the same names, an MCP file and a conversation id, so it reports from its first moment.
 
 Read from the bundle and `--help` of 0.29.2, its real screens and real transcripts; the deny rules from 0.29.4. A full live run with the real `qwen` is owed (MCR-286): do that before you rely on a fact here.
 
@@ -11,7 +11,7 @@ Related: [agent-contract.md](agent-contract.md), [harness-service.md](harness-se
 ## The launch
 
 **Rules**
-- The hooks come by environment: there is no flag for a settings file, so `QWEN_CODE_SYSTEM_DEFAULTS_PATH` names `qwen-hooks.json`, the lowest settings layer. That file holds only `hooks`, so it sets nothing else of the person's. With shared memory it is `qwen-hooks-memory.json`, which also turns Qwen Code's own notes off (MCR-783, [memory.md](memory.md)); a value the person set wins.
+- The hooks come by environment, as there is no flag for a settings file: `QWEN_CODE_SYSTEM_DEFAULTS_PATH` names `qwen-hooks.json`, the lowest settings layer, which holds only `hooks`. With shared memory it is `qwen-hooks-memory.json`, which also pauses Qwen Code's own notes ([memory-guide.md](memory-guide.md)).
 - On Unix both variables stand in the session's own line, after the login shell's startup files, whose `export` could otherwise replace the hooks file. On Windows there is no shell line: they come with the spawn (`Adapter::env`).
 - The first task is one word with its flag (`--prompt-interactive=…`). A positional prompt would run and exit, and a task that starts with `-` would be an option.
 - A bare session starts in `auto-edit` (owner, 3 Dec 2026): edits pass, shell commands ask. Never `yolo`; `auto`, where a classifier approves commands, is its Auto rung and is refused (D18a).
@@ -39,7 +39,7 @@ A subagent runs inside the agent's process and reports under the session's id, w
 - It ends with a later hook of that subagent (a tool, a failed tool, its end), never another's, or with a `SessionStart` of a new process (`source: startup`).
 - Whether the session's own next turn ends it too is the adapter's (`child_dialogs_outlive_turn`; owner, 5 Dec 2026: per agent, fail closed). Qwen Code says yes, it outlives the turn: the approval waits in the subagent's own view while the operator submits in the main one. Every other agent says no.
 - All three fields are in the state file, because a restart of the service ends neither the agent nor its dialog. An earlier build would drop them (`STORE_SCHEMA` 2). Accepted by the owner (5 Dec 2026): v0.2.3 keeps the file aside once and then writes it without these fields and MCR-292's stall marks; sessions and history stay.
-- The dialog isn't in the foreground's box: a key typed while only a subagent's mark stands starts a line, and the subagent going on doesn't take that line for its answer. Before, the operator's line lost its hold (MCR-85).
+- The dialog isn't in the foreground's box: a key typed while only a subagent's mark stands starts a line, and the subagent going on doesn't take that line for its answer.
 - A refused dialog sends no hook. So `QWEN_HOOKS` also asks for `PostToolUseFailure` and `SubagentStop` (`CHILD_HOOKS`, MCR-310), which carry the same `agent_id`. The foreground's own change nothing: one under the old id after a foreign `/resume` would take the session back. Claude Code isn't asked for them.
 
 **Known limits**

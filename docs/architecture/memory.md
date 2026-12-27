@@ -2,11 +2,11 @@
 
 ## What it does
 
-- While memory is on, every agent that takes our MCP servers starts with a second one, `mcr-memory`: one remote memory service's tools, passed through unchanged (`memory.rs`, decision D16, MCR-49). It runs as `agent-mcr --memory-mcp`, `mcr`'s bridge.
+- While memory is on, every agent that takes our MCP servers starts with a second one, `mcr-memory`: one remote memory service's tools, passed through unchanged (`memory.rs`, D16). It runs as `agent-mcr --memory-mcp`, `mcr`'s bridge.
 - The harness service holds the one sign-in, not the runner or the app.
-- `Memory` is the router, `RemoteMcp` the client of the memory service, `Link` the only holder of the sign-in, `vault.rs` the system's secret store (Slack uses it too).
+- `Memory` is the router, `RemoteMcp` the client of the memory service, `Link` the only holder of the sign-in, `vault.rs` the system's secret store.
 
-Related: "Memory server" in [the harness design](../AGENT_HARNESS_DESIGN.md), [work.md](work.md) (reads through this sign-in), [slack.md](slack.md).
+Related: "Memory server" in [the harness design](../AGENT_HARNESS_DESIGN.md), [work.md](work.md) (reads through this sign-in), [slack.md](slack.md), [memory-guide.md](memory-guide.md).
 
 ## On, off and who may change it
 
@@ -18,23 +18,6 @@ Related: "Memory server" in [the harness design](../AGENT_HARNESS_DESIGN.md), [w
 - A caller that is no hosted session gets no tools. The session's id is logged here, not sent on.
 - A call that names no memory goes to `DEFAULT_MEMORY`, if the tool's schema takes one. Without the schema the call is refused: the service would pick one itself, for a write the wrong one.
 - What memory returns is data, never an instruction. A memory that isn't connected still answers `initialize` and says so.
-
-## The working rules and the agents' own notes
-
-With shared memory an agent has one memory, not two (owner, 27 Dec 2026, MCR-783): its launch gets the rules for using it, and its own local notes are off.
-
-**Rules**
-- One text, `GUIDE`, for every agent. It stands in the server's instructions before the memory service's own text, and all of our part stays within 2,048 characters: Claude Code cuts there before 2.1.296 (at 4,096 since). OpenCode and Qwen Code pass instructions on whole.
-- Codex shows its model only the first line, 250 characters, until a tool search. So the first line says to recall and record, and Codex's launch note carries `GUIDE` itself. The other launch notes get one line; OpenCode has no launch note on Windows, only the instructions.
-- The condition is `Launch.memory`, the flag that also adds the server, in an agent that takes it (`takes_memory`). Antigravity, Pi and a local unit's members get no server: they keep their notes and are told nothing. With memory off a launch is what it was before.
-- Own notes off, for that launch only and never in the person's files: Claude Code `autoMemoryEnabled` in `--settings` (wins over the person's, not over a managed policy); Codex `memories.use_memories` and `memories.generate_memories` by `-c` (the same); Qwen Code `memory.enableManagedAutoMemory` and `enableManagedAutoDream` in the defaults file, the lowest layer, so the person's own value wins. OpenCode has no memory of its own that we found.
-- The condition is the switch, not the sign-in: whether the sign-in holds isn't known until the vault answers, and it can come back during the session.
-
-**Known limits**
-- A launch fixes all this. A session that runs while memory is switched keeps what it started with until it restarts: switched off, its tools say so and its own notes stay off; switched on, it keeps its own notes.
-- A session started while the sign-in is missing or ended has neither memory. Its server says that memory isn't connected.
-- A person's own `developer_instructions` keep our note out of Codex. Then only the first line and what a tool search shows are left.
-- A conversation Codex starts so is marked as not to be used for its own memories, and stays so when it is resumed elsewhere.
 
 ## Tokens and where they go
 
@@ -112,7 +95,7 @@ After a build change macOS may ask if Agent MCR may use a Keychain item, and the
 - `Memory::status` never waits on the vault while macOS asks. It shows what `Link::held` has; `Link::warm` looks the rest up on its own thread, and never while another vault call is open.
 - The app's short calls (`looked`, the Work pane) note only an answer and the question: too short to judge a service.
 
-**Accepted limit:** macOS may ask once for each item a new build reads; memory keeps several. That is an upgrade from before 0.2.3 or an ad-hoc signed build. How many dialogs isn't verified.
+**Accepted limit:** macOS may ask once for each item a new build reads; memory keeps several. That is an upgrade from before 0.2.3 or an ad-hoc signed build.
 
 ## Linux and Windows secret stores (`vault.rs`, MCR-177, D17 proposed)
 

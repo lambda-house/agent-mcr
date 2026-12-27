@@ -44,6 +44,7 @@ How to use it: read the index, then only the file for the code you touch. A chan
 - [supervisors.md](architecture/supervisors.md): Supervisors, executors and managed worktrees (D15, MCR-41, MCR-174)
 - [slack.md](architecture/slack.md): Slack connector (`slack.rs`, D14)
 - [memory.md](architecture/memory.md): Memory server (`memory.rs`, D16)
+- [memory-guide.md](architecture/memory-guide.md): What agents are told about shared memory, and their own notes off (MCR-783)
 - [work.md](architecture/work.md): Work pane (`work.rs`, MCR-426); Refs and recorded work calls (`refs.rs`, `observed.rs`, MCR-427)
 - [banner-hold.md](architecture/banner-hold.md): Banner hold (MCR-180): what ends the hold after a click on a macOS banner
 
