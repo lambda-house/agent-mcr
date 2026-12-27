@@ -4495,7 +4495,7 @@ mod tests {
     }
 
     /// MCR-794: a run saved with the base `origin/main` stays readable after memory was connected again, which clears the
-    /// opt-in: the old name cannot be opted in to, the plain one lists it, and nothing starts or changes in it
+    /// opt-in: the old name cannot be opted in to, the plain one lists it, and nothing starts in it
     #[cfg(unix)]
     #[test]
     fn a_run_saved_with_the_checkouts_name_of_its_base_is_read_only_but_for_a_missing_launch() {
