@@ -2,10 +2,11 @@
 //! members cannot do more work. Save the evidence before exit clears it.
 use super::{held, now_ms, Harness, Message, Store, ENDED, HELD_LINE};
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 
 /// The track keeps this part of the inbox message even when the harness's
 /// prose is withheld. No terminal text, task bodies, folders or account ids.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Handover {
     run: String,
@@ -21,18 +22,54 @@ pub(crate) struct Handover {
     last_task: Option<(String, String)>,
 }
 
+/// What is known of a member's launch.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Launch {
+    Confirmed,
+    /// Never confirmed, and the runner lists it as this member of the run.
+    Listed,
+    /// Never confirmed, and the runner does not say that.
+    Unknown,
+}
+
 impl Store {
-    fn retirement(&self, lead: &str, run: &str, id: &str, seat: &str) -> Result<Handover, String> {
+    /// `launch`: only a confirmed engineer was attached to `lead`.
+    fn retirement(
+        &self,
+        lead: &str,
+        run: &str,
+        id: &str,
+        seat: &str,
+        launch: Launch,
+    ) -> Result<Handover, String> {
         let missing = "Cannot confirm both members of this unit run";
         let incoming = self.sessions.get(lead).ok_or(missing)?;
-        let member = self.sessions.get(id).ok_or(missing)?;
         if incoming.state == ENDED
             || incoming.unit_run.as_deref() != Some(run)
             || incoming.unit_member.as_deref() != Some("supervisor")
-            || member.unit_run.as_deref() != Some(run)
+        {
+            return Err(missing.into());
+        }
+        let Some(member) = self.sessions.get(id) else {
+            // Its launch ended before the store had a record: nothing was
+            // assigned, and the runner's list says whose it is
+            return match launch {
+                Launch::Listed => Ok(Handover {
+                    run: run.into(),
+                    session: id.into(),
+                    seat: seat.into(),
+                    state: "unconfirmed".into(),
+                    ..Handover::default()
+                }),
+                _ => Err(missing.into()),
+            };
+        };
+        if member.unit_run.as_deref() != Some(run)
             || member.unit_member.as_deref() != Some(seat)
             || !matches!(seat, "engineer" | "validator")
-            || (seat == "engineer" && member.supervisor.as_deref() != Some(lead))
+            || (seat == "engineer"
+                && launch == Launch::Confirmed
+                && member.supervisor.as_deref() != Some(lead))
         {
             return Err(missing.into());
         }
@@ -93,19 +130,36 @@ impl Store {
 impl Harness {
     /// The caller holds the unit, lifecycle and member writer locks. An
     /// unsuccessful write or a changed snapshot leaves the member running.
+    /// `confirmed`: whether the run's history confirms the member's launch.
     pub(super) fn retire_member(
         &self,
         lead: &str,
         run: &str,
         id: &str,
         seat: &str,
+        confirmed: bool,
     ) -> Result<serde_json::Value, String> {
         // A key the app has not told of yet may begin the operator's next line
         self.keys_so_far(id)?;
-        let message = self.record_retirement(lead, run, id, seat)?;
+        let launch = if confirmed {
+            Launch::Confirmed
+        } else if self
+            .runner_list_for_worktree(Duration::from_secs(1))?
+            .iter()
+            .any(|row| {
+                row["id"] == id
+                    && row["meta"]["unitRun"] == run
+                    && row["meta"]["unitMember"] == seat
+            })
+        {
+            Launch::Listed
+        } else {
+            Launch::Unknown
+        };
+        let message = self.record_retirement(lead, run, id, seat, launch)?;
         self.hang_up_checked(id, |store| {
             if !store.messages.contains_key(&message.id)
-                || Some(store.retirement(lead, run, id, seat)?) != message.unit_handover
+                || Some(store.retirement(lead, run, id, seat, launch)?) != message.unit_handover
             {
                 return Err("The member changed after its handover".into());
             }
@@ -119,9 +173,10 @@ impl Harness {
         run: &str,
         id: &str,
         seat: &str,
+        launch: Launch,
     ) -> Result<Message, String> {
         let message = self.update(|store| {
-            let handover = store.retirement(lead, run, id, seat)?;
+            let handover = store.retirement(lead, run, id, seat, launch)?;
             Ok::<_, String>(store.post(Message {
                 to: lead.into(),
                 text: format!("Unit {run} handover from {seat} mcr:{id} before shutdown. Check unitHandover and track_read for outstanding work. Wait for exit confirmation. Only the current charter applies."),
@@ -187,18 +242,18 @@ mod tests {
                 },
             );
         });
-        let capture = || h.record_retirement("lead", &run, "worker", "engineer");
+        let capture = || h.record_retirement("lead", &run, "worker", "engineer", Launch::Confirmed);
         assert!(h
-            .record_retirement("lead", "other", "worker", "engineer")
+            .record_retirement("lead", "other", "worker", "engineer", Launch::Confirmed)
             .is_err());
         assert!(h
-            .record_retirement("lead", &run, "worker", "validator")
+            .record_retirement("lead", &run, "worker", "validator", Launch::Confirmed)
             .is_err());
         h.update(|s| s.sessions.get_mut("worker").unwrap().draft = true);
         assert!(capture().is_err());
         h.update(|s| s.sessions.get_mut("worker").unwrap().draft = false);
         capture().unwrap();
-        h.record_retirement("lead", &run, "review", "validator")
+        h.record_retirement("lead", &run, "review", "validator", Launch::Confirmed)
             .unwrap();
         let inbox = h.agent_tool("lead", "read_inbox", &json!({})).unwrap();
         let messages = inbox["messages"].as_array().unwrap();
@@ -257,7 +312,7 @@ mod tests {
                 .insert("worker".into(), member(&run, "engineer", Some("lead")));
         });
         h.runner(json!({"op":"spawn","id":"worker"})).unwrap();
-        let retire = || h.retire_member("lead", &run, "worker", "engineer");
+        let retire = || h.retire_member("lead", &run, "worker", "engineer", true);
         let keys = |set| {
             h.runner(json!({"op":"test-set","id":"worker","set":set}))
                 .unwrap()

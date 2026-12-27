@@ -1797,7 +1797,7 @@ impl Harness {
                 }
                 let writer = self.writer(&e.session);
                 let _typing = super::lock(&writer);
-                (e, self.retire_member(&lead.session, &lead.run_id, &e.session, &e.member))
+                (e, self.retire_member(&lead.session, &lead.run_id, &e.session, &e.member, e.confirmed))
             })
             .collect();
         // One wait for all, with no lock of the store. A refused hangup is not waited for, but looked at: it may have exited itself
@@ -5071,6 +5071,26 @@ mod tests {
         assert!(live(&fresh));
         let fourth = replace(&third).unwrap()["started"]["session"].as_str().unwrap().to_owned();
         assert!(!live(&fresh) && inbox(&fourth).contains(&format!("engineer {fresh} worked under an earlier charter and was ended")));
+
+        // Engineers whose launch nobody confirmed were never attached to the new lead. They end as well: one the store
+        // knows, and one whose spawn reply was lost, which only the runner's list shows
+        let known = engineer(&fourth);
+        h.runner(json!({"op":"test-lose-spawn","hide":true})).unwrap();
+        assert!(h.agent_tool(&fourth, "unit", &json!({"action":"engineer"})).unwrap_err().contains("Unit launch unconfirmed"));
+        h.runner(json!({"op":"test-show"})).unwrap();
+        let mut book = ready(&journal);
+        let unseen = book.records.last().unwrap().session.clone();
+        for e in book.records.iter_mut().filter(|e| e.session == known || e.session == unseen) {
+            (e.digest, e.confirmed) = (earlier.clone(), false);
+        }
+        journal.save(&book).unwrap();
+        assert!(live(&known) && live(&unseen) && !lock(&h.store).sessions.contains_key(&unseen));
+        end(&fourth);
+        let fifth = replace(&fourth).unwrap()["started"]["session"].as_str().unwrap().to_owned();
+        let told = inbox(&fifth);
+        for id in [&known, &unseen] {
+            assert!(!live(id) && told.contains(&format!("engineer {id} worked under an earlier charter and was ended")), "{told}");
+        }
         super::super::tests::stop_test_runner(&dir, server);
     }
 
