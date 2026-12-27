@@ -11,7 +11,7 @@ Related: [memory.md](memory.md) (the Memory server: sign-ins, deadlines, locks),
 ## The Work pane (`work.rs`, MCR-426)
 
 **What it may do**
-- It never writes to memory: no work tool that writes is called from here.
+- It never writes to memory: no work tool that writes is called from here. An opened item can start a unit ([units.md](units.md)).
 - The service asks with its own sign-in, never through an agent's bridge. The memory is the service's choice, `DEFAULT_MEMORY`: the page names only a project, so it can't point the service's grant at another memory.
 - What memory returns is data: plain text, never a command or a click. Bodies and close reasons never reach the app with the list, only the fields of `ROW`.
 - The one link is a row's Jira issue (owner, 10 Dec 2026: "keep both"). `jiraUrl` takes only a key that matches `JIRA_KEY` from a label, and the site from Settings → Links ([reference-links.md](reference-links.md)). Without a site for its project the key is text: the app knows no site of its own (MCR-25). A click follows the Board's rule.

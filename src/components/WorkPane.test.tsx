@@ -5,13 +5,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WorkPanel, initialWork, refreshWork, useWork } from './WorkPane';
 import { harnessApi } from '../utils/harness';
 import { useReferenceLinks } from '../utils/referenceLinks';
-import { openExternal } from '../utils/tauri';
+import { openExternal, pickDirectory } from '../utils/tauri';
 import { invoke } from '@tauri-apps/api/core';
 import { useFeatures, type FeaturesStatus } from '../utils/features';
 import type { WorkItem, WorkProject } from '../utils/work';
+import { forgetItemStarts } from './units/UnitFromItem';
+import { definition, shipped } from './units/fixture';
 
-vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<object>(), harnessApi: { work: vi.fn(), workItem: vi.fn(), workSignIn: vi.fn() } }));
-vi.mock('../utils/tauri', () => ({ isTauri: () => true, openExternal: vi.fn() }));
+vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<object>(), harnessApi: { work: vi.fn(), workItem: vi.fn(), workSignIn: vi.fn(), list: vi.fn() } }));
+vi.mock('../utils/tauri', () => ({ isTauri: () => true, openExternal: vi.fn(), pickDirectory: vi.fn() }));
 // The setting as the service would answer it, read when the pane first shows
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async () => { throw new Error('not read here'); }) }));
 vi.mock('../utils/agent', () => ({ formatAge: () => 'just now' }));
@@ -54,6 +56,7 @@ beforeEach(() => {
   host = document.createElement('div'); document.body.appendChild(host); root = createRoot(host);
   localStorage.removeItem('hs-work-choice');
   localStorage.removeItem('hs-work-dropped');
+  forgetItemStarts();
   vi.mocked(harnessApi.work).mockResolvedValue(project);
   signedIn('run-a:1');
   useWork.setState(initialWork());
@@ -165,6 +168,112 @@ describe('Work pane', () => {
     expect(opened.querySelector('a')).toBeNull();
     await act(async () => toggle.click());
     expect(rowOf('w-3').querySelector('.hs-work-opened')).toBeNull();
+  });
+
+  // MCR-677
+  it('offers a unit on an opened item only, with that item as memory gives it now, and only while the feature is on', async () => {
+    vi.mocked(harnessApi.workItem).mockResolvedValue({ state: 'ok', signIn: 'run-a:1', claim: null, waitingFor: [], item: { id: 'w-1', status: 'closed' }, links: [], comments: [], commentsEarlier: 0 });
+    const starts = () => [...host.querySelectorAll('button')].filter(b => b.textContent === 'Start unit…');
+    const units = async (on: boolean) => { await act(async () => useFeatures.setState({ status: { preset: 'alpha', chosen: true, features: [{ id: 'work-units', on }] } as unknown as FeaturesStatus })); await flush(); };
+    await units(true);
+    await act(async () => root.render(<WorkPanel/>)); await flush();
+    expect(starts()).toHaveLength(0);
+    await act(async () => rowOf('w-1').querySelector<HTMLButtonElement>('.hs-work-toggle')!.click()); await flush();
+    expect(starts()).toHaveLength(1);
+    expect(rowOf('w-1').contains(starts()[0])).toBe(true);
+    // The row still says open; the opened item was read later and is closed
+    await act(async () => starts()[0].click()); await flush();
+    expect(rowOf('w-1').textContent).toContain('main/w-1 is closed. Reopen it, or start from an open item.');
+    await units(false);
+    expect(rowOf('w-1').querySelector('.hs-work-opened')).not.toBeNull();
+    expect(starts()).toHaveLength(0);
+  });
+
+  // MCR-677 with MCR-777: the rows are filtered and read again around a form that is open
+  describe('with a start form open on a row', () => {
+    const RUN = 'c'.repeat(32);
+    const checked = { revision: 'saved1', digest: 'abc', charter: 'abc', optedIn: true, approved: true, blockers: [], limitations: [], runs: [], remote: 'https://github.com/acme/app', start: {} };
+    const claimed: WorkProject = { ...project, blocked: [...project.blocked, { id: 'w-1', parked: false, waitingFor: [], claim: { holder: 'Claude Code (lead)', since: 1, until: Date.now() + 20 * 60_000 }, gates: [], failed: [] }] };
+    const button = (label: string) => [...rowOf('w-1').querySelectorAll('button')].find(b => b.textContent === label);
+    const press = async (label: string) => { await act(async () => button(label)!.click()); await flush(); };
+    const field = (label: string) => document.getElementById([...rowOf('w-1').querySelectorAll('label')].find(l => l.textContent === label)!.htmlFor) as HTMLInputElement;
+    const filter = async (text: string) => { await type(host.querySelector('input[aria-label="Filter items"]') as HTMLInputElement, text); await flush(); };
+    const poll = async (answer: WorkProject) => { vi.mocked(harnessApi.work).mockResolvedValue(answer); await act(async () => { await refreshWork(); }); await flush(); };
+    const group = () => rowOf('w-1').closest('[role="group"]')!.getAttribute('aria-label');
+    const asked = () => vi.mocked(invoke).mock.calls.filter(([command]) => command === 'unit_runtime').map(([, args]) => (args as { request: { action: string } }).request.action);
+    let answers: Record<string, () => unknown>;
+
+    beforeEach(async () => {
+      useFeatures.setState({ status: { preset: 'alpha', chosen: true, features: [{ id: 'work-units', on: true }] } as unknown as FeaturesStatus });
+      answers = { status: () => checked };
+      vi.mocked(harnessApi.list).mockResolvedValue([]);
+      vi.mocked(pickDirectory).mockResolvedValue('/repo');
+      vi.mocked(harnessApi.workItem).mockResolvedValue({ state: 'ok', signIn: 'run-a:1', claim: null, waitingFor: [], item: { id: 'w-1', status: 'open' }, links: [], comments: [], commentsEarlier: 0 });
+      vi.mocked(invoke).mockImplementation(async (command, args) => {
+        if (command === 'units_load') return { yaml: shipped, revision: 'saved1' };
+        if (command === 'units_preview') return { definition, gaps: [] };
+        if (command === 'unit_runtime') return answers[(args as { request: { action: string } }).request.action]();
+        throw new Error(command);
+      });
+      await act(async () => root.render(<WorkPanel/>)); await flush();
+      await act(async () => rowOf('w-1').querySelector<HTMLButtonElement>('.hs-work-toggle')!.click()); await flush();
+      await press('Start unit…');
+      await press('Choose…');
+      await type(field('Local build'), 'npm test');
+      await type(field('CI environment'), 'test');
+    });
+
+    it('keeps what was typed and checked while the filter hides the row and a poll reads the rows again', async () => {
+      await press('Check project');
+      expect(rowOf('w-1').querySelector('button[type=submit]')!.textContent).toBe('Start unit…');
+      await filter('Taken');
+      expect(rowOf('w-1').hidden).toBe(true);
+      // The same item, with another title and Jira label
+      await poll({ ...project, items: project.items.map(i => i.id === 'w-1' ? { ...i, title: 'Renamed one', labels: ['jira:MCR-9'] } : { ...i }) });
+      await filter('');
+      expect(rowOf('w-1').hidden).toBe(false);
+      expect([field('Local build').value, field('CI environment').value, field('Jira issue').value]).toEqual(['npm test', 'test', 'MCR-426']);
+      expect(rowOf('w-1').querySelector('button[type=submit]')!.textContent).toBe('Start unit…');
+      expect(rowOf('w-1').querySelector('form')!.textContent).toContain('Renamed one');
+      expect(rowOf('w-1').textContent).toContain('MCR-426 differs from the item, whose label names MCR-9. The unit gets MCR-426.');
+      expect(asked()).toEqual(['status']);
+    });
+
+    it('has what was typed again after a poll moved the row to another group, or failed', async () => {
+      await poll(claimed);
+      expect(group()).toBe('In work');
+      await press('Start unit…');
+      expect([field('Local build').value, field('CI environment').value]).toEqual(['npm test', 'test']);
+      await type(field('Local build'), 'npm run all');
+      vi.mocked(harnessApi.work).mockRejectedValueOnce(new Error('timed out'));
+      await act(async () => { await refreshWork(); }); await flush();
+      expect(host.querySelector('form[aria-label^="Start a unit"]')).toBeNull();
+      await poll(claimed);
+      await act(async () => rowOf('w-1').querySelector<HTMLButtonElement>('.hs-work-toggle')!.click()); await flush();
+      await press('Start unit…');
+      expect([field('Local build').value, field('CI environment').value]).toEqual(['npm run all', 'test']);
+      expect(rowOf('w-1').textContent).toContain('/repo');
+      expect(asked()).toEqual([]);
+    });
+
+    it('says what a start came to on a row that the filter hid and a poll moved meanwhile, and starts once', async () => {
+      let give!: (value: unknown) => void;
+      answers.start = () => new Promise(done => { give = done; });
+      await press('Check project');
+      await press('Start unit…'); // The entry reads Close now: this is the form's step
+      await filter('Taken');
+      await poll(claimed);
+      await filter('');
+      expect(group()).toBe('In work');
+      // The row was drawn anew: its entry waits for the start that is on its way
+      expect(button('Start unit…')!.disabled).toBe(true);
+      expect(rowOf('w-1').textContent).toContain('A start for this item is on its way');
+      await filter('Taken');
+      await act(async () => give({ ...checked, start: undefined, started: { runId: RUN, member: 'supervisor', session: '0123456789ab' } })); await flush();
+      await filter('');
+      expect(rowOf('w-1').textContent).toContain('Run cccccccc works on this item. Its lead is session 0123456789ab.');
+      expect(asked()).toEqual(['status', 'start']);
+    });
   });
 
   it('reads a typed project and keeps it; a name that is not one is refused before asking', async () => {
