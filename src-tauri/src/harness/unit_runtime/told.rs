@@ -525,6 +525,8 @@ mod tests {
         assert_eq!(ends(&before), [(old, false)]);
         let last = before.as_array().unwrap().iter().map(|e| &e["what"]).rfind(|w| w["kind"] == "run").unwrap();
         assert_eq!((&last["step"], &last["outcome"]), (&json!("ended"), &json!("elsewhere")));
+        // Whether its validator was lost, that track cannot know
+        assert_eq!(rig.h.track_stats(&json!({"track":first})).unwrap()["runs"][0]["lost"], Value::Null);
 
         let closed = rig.review(&head);
         rig.h.runner(json!({"op":"signal","id":closed,"signal":"HUP"})).unwrap();
