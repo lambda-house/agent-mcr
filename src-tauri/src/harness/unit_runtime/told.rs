@@ -253,10 +253,6 @@ mod tests {
             }
             let mut rig = Rig { h, dir, repo, request, run: String::new(), lead: String::new(), server, _temp: temp, _memory: memory };
             super::super::tests::checked(&rig.operator("status"), &mut rig.request);
-            if !local {
-                rig.operator("optIn");
-                rig.operator("approve");
-            }
             if local {
                 rig.request["task"] = json!("Correct the words of the operator");
             } else {
@@ -506,8 +502,6 @@ mod tests {
         rig.request["revision"] = json!(crate::units::save(&rig.dir, charter, "shipped").unwrap());
         rig.request.as_object_mut().unwrap().remove("digest");
         super::super::tests::checked(&rig.operator("status"), &mut rig.request);
-        rig.operator("optIn");
-        rig.operator("approve");
         (rig.request["target"], rig.request["runId"]) = (json!(old), json!(rig.run));
         rig.lead = rig.operator("replaceLead")["started"]["session"].as_str().unwrap().into();
         rig.h.runner_sessions().unwrap();

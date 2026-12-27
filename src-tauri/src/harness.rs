@@ -7916,7 +7916,7 @@ fn waits_its_turn(req: &Value) -> bool {
 fn starts_a_session(req: &Value) -> bool {
     launch_gate::launch_of(Channel::Control, req)
         && (req["op"] != "unit_runtime"
-            || !matches!(req["request"]["action"].as_str(), Some("status" | "optIn" | "approve" | "revoke" | "recover" | "reconcile" | "closeMissing")))
+            || !matches!(req["request"]["action"].as_str(), Some("status" | "revoke" | "recover" | "reconcile" | "closeMissing")))
 }
 
 /// One control request to the service at `path`. A launch is admitted by
