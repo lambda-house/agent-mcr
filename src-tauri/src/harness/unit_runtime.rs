@@ -2132,12 +2132,8 @@ impl Harness {
         }
     }
 
-    fn check_unit_identity(&self, sign_in: &str) -> Result<(), String> {
-        // Work identities always contain a service nonce and a colon. Local
-        // approval is bound to the repository and charter, independent of login.
-        if sign_in != LOCAL_SCOPE && (self.memory.app_connected().is_err() || self.sign_in() != sign_in) {
-            return Err("Connect Work memory and refresh Units under the current sign-in".into());
-        }
+    /// What the operator can withdraw at any time, asked at every step. Memory is no part of it (MCR-797)
+    fn check_units_on(&self) -> Result<(), String> {
         if runner::consent(&self.dir) != Some(true) || !features::on(&self.dir, None, features::WORK_UNITS) {
             return Err("Enable background processes and the Agent Units experiment".into());
         }
@@ -2206,11 +2202,15 @@ impl Harness {
         if revision != r.revision || !current.blockers.is_empty() || r.digest.as_ref() != Some(&current.digest) {
             return Err(STALE.into());
         }
-        self.check_unit_identity(sign_in)
+        self.check_units_on()
     }
 
-    /// Whether the item is open, as memory has it now under the unit's sign-in
+    /// Whether the item is open, as memory has it now under the sign-in the request came in with. The one place where a
+    /// unit needs memory: a run that started goes on without it
     fn unit_item(&self, project: &str, id: &str, sign_in: &str) -> Result<bool, String> {
+        if self.memory.app_connected().is_err() {
+            return Err(format!("Memory is not connected, so nobody can read {project}/{id}. Connect it in Settings, or start from the Jira issue"));
+        }
         let item = crate::work::item(&self.memory, &json!({"project":project,"id":id,"signIn":sign_in}))?;
         if item["state"] != "ok" || item["signIn"] != *sign_in || item["item"]["id"] != *id {
             return Err("Work could not verify this item".into());
@@ -2229,7 +2229,6 @@ impl Harness {
         p: &Plan,
         book: &mut Book,
         journal: &Journal,
-        sign_in: &str,
         under: &refs::Entered,
     ) -> Result<String, String> {
         let repo = Path::new(&r.repository);
@@ -2265,13 +2264,7 @@ impl Harness {
         req["unitRequest"] = value;
         req["unitHistory"] = json!(r.history);
         let declared = refs::Declared::of(&req, under)?;
-        if let Some((project, id)) = declared.refs.first().and_then(|key| refs::work_item(key)) {
-            // A run that goes on may outlive its item, which its lead can close
-            if !self.unit_item(project, id, sign_in)? && r.action == Action::Start {
-                return Err(closed(project, id));
-            }
-        }
-        self.check_unit_identity(sign_in)?;
+        self.check_units_on()?;
         // Commit the attempt first. A lost spawn reply never frees a
         // slot, manufactures a successful start or permits a retry.
         journal.save(book)?;
@@ -2384,7 +2377,7 @@ impl Harness {
         }
         let act = args["action"].as_str().ok_or("action is required")?;
         let sign_in = if local { LOCAL_SCOPE.to_owned() } else { refs::Declared::of(&json!({}), under)?.under };
-        self.check_unit_identity(&sign_in)?;
+        self.check_units_on()?;
         // Told to the lead with the verdict and not kept in the run's journal, whose
         // unknown fields an earlier build refuses (MCR-702). Asked before the lock: it can wait
         let mode = if (member.as_str(), act) == ("validator", "verdict") { self.mode_at_report(me) } else { None };
@@ -2435,7 +2428,7 @@ impl Harness {
             return Err(GONE.into());
         }
         r.digest = Some(p.digest.clone());
-        self.check_unit_identity(&sign_in)?;
+        self.check_units_on()?;
         let commit = |key: &str| {
             args[key]
                 .as_str()
@@ -2464,7 +2457,7 @@ impl Harness {
             let value = serde_json::to_value(&*r).map_err(|e| e.to_string())?;
             let remote = r.remote.take();
             *r = Request { remote, ..Request::parse(value.clone())? };
-            self.unit_launch(By::Lead, r, value, &p, book, &journal, &sign_in, under)
+            self.unit_launch(By::Lead, r, value, &p, book, &journal, under)
         };
         if local && (matches!(act, "followup" | "check" | "merged") || args.get("pr").is_some()) {
             return Err("Local runs stop at review. No pull request or merge is permitted.".into());
@@ -2718,17 +2711,8 @@ impl Harness {
         let mut r = Request::parse(value.clone())?;
         let local = r.local;
         let sign_in = if local { LOCAL_SCOPE.to_owned() } else { refs::Declared::of(&json!({}), under)?.under };
-        self.check_unit_identity(&sign_in)?;
-        // A check that names an issue asks whether a run can start for it (MCR-677). Memory is asked before the lock:
-        // it can wait
-        let asked = r.source.as_ref().filter(|_| r.action == Action::Status).map(|source| match source {
-            RunSource::WorkItem { project, id, .. } => match self.unit_item(project, id, &sign_in) {
-                Ok(open) => (Some(open), (!open).then(|| closed(project, id))),
-                Err(why) => (None, Some(why)),
-            },
-            RunSource::Jira { .. } => (None, None),
-        });
-        // So is Git, for where the lead pushes. Withdrawing and recovering need no remote
+        self.check_units_on()?;
+        // Before the lock, as Git can wait: where the lead pushes. Withdrawing and recovering need no remote
         let no_remote = match r.action {
             Action::Revoke | Action::Recover => None,
             Action::Status => r.read_remote().err(),
@@ -2743,9 +2727,22 @@ impl Harness {
         if r.work_start() {
             r.base_unmoved()?;
         }
+        // And memory, for the item a run starts from (MCR-677): a check says what a start would be refused for. A run that
+        // goes on may outlive its item, which its lead can close
+        let asked = match r.source.as_ref() {
+            Some(RunSource::WorkItem { project, id, .. }) => match self.unit_item(project, id, &sign_in) {
+                Ok(open) => Some((Some(open), (!open).then(|| closed(project, id)))),
+                Err(why) => Some((None, Some(why))),
+            },
+            Some(RunSource::Jira { .. }) => Some((None, None)),
+            None => None,
+        };
+        if let Some((_, Some(why))) = asked.as_ref().filter(|_| r.action == Action::Start) {
+            return Err(why.clone());
+        }
         let _guard = SERIAL.lock().map_err(|_| "Units state unavailable")?;
         let journal = self.unit_journal(&r.history)?;
-        self.check_unit_identity(&sign_in)?;
+        self.check_units_on()?;
         let mut book = match journal.open(&r)? {
             Opened::Ready(book) => book,
             Opened::Recovery(response) => return Ok(response),
@@ -2757,7 +2754,7 @@ impl Harness {
         let binding = digest(&serde_json::to_vec(&(&sign_in, r.binding())).map_err(|e| e.to_string())?);
         // A Local project has no opt-in: its runs are its history, whatever was opted before (MCR-676)
         let opted = local || book.binding.as_ref() == Some(&binding);
-        self.check_unit_identity(&sign_in)?;
+        self.check_units_on()?;
         // Withdrawal needs no valid preset, roles, approval or fresh preview.
         if r.action == Action::Revoke {
             if local {
@@ -2792,7 +2789,7 @@ impl Harness {
         if r.action != Action::Status && r.digest.as_ref() != Some(&p.digest) {
             return Err(STALE.into());
         }
-        self.check_unit_identity(&sign_in)?;
+        self.check_units_on()?;
         let mut started = None;
         match r.action {
             Action::Status => {}
@@ -2831,7 +2828,7 @@ impl Harness {
                     self.attach_unit_lead(record, &book);
                     self.end_earlier_members(record, &book);
                 }
-                self.check_unit_identity(&sign_in)?;
+                self.check_units_on()?;
                 journal.save(&book)?;
             }
             _ => {
@@ -2841,7 +2838,7 @@ impl Harness {
                 if !opted || !book.approved(&p) {
                     return Err("Approve this repository and charter first".into());
                 }
-                let session = self.unit_launch(By::Operator, &r, value, &p, &mut book, &journal, &sign_in, under)?;
+                let session = self.unit_launch(By::Operator, &r, value, &p, &mut book, &journal, under)?;
                 // The launch's own word for what it started: the page selects this session and guesses none
                 started = book
                     .records
@@ -2851,7 +2848,7 @@ impl Harness {
             }
         }
         self.tell_runs(&book);
-        self.check_unit_identity(&sign_in)?;
+        self.check_units_on()?;
         let opted = local || book.binding.as_ref() == Some(&binding);
         let runs: Vec<_> = book.records.iter().filter(|e| opted && (book.in_scope(e, &r) || book.past(e, &r))).collect();
         let mut blockers = p.blockers.clone();
@@ -2901,7 +2898,7 @@ impl Harness {
     /// request that follows is checked as any other, the folder's access included.
     pub(super) fn unit_context(&self, req: &Value) -> Result<Value, String> {
         const NOT_A_MEMBER: &str = "No Units run is recorded for this session";
-        self.check_unit_identity(LOCAL_SCOPE)?;
+        self.check_units_on()?;
         let context = |pin: &Value, project: &str| {
             let word = |v: &Value| v.as_str().map(str::to_owned);
             let local = project.starts_with(LOCAL);
@@ -4596,12 +4593,8 @@ mod tests {
         let next = call(&req).unwrap();
         assert_eq!(next["approved"], false);
         assert_eq!(next["optedIn"], true);
-        let under = h.enter();
         h.memory.disconnect();
         rig.sign_in();
-        assert!(h
-            .control_at(&json!({"op":"unit_runtime","request":shown(&req)}), &under)
-            .is_err());
         let signed = call(&req).unwrap();
         assert_eq!(signed["optedIn"], false);
         assert_ne!(next["digest"], signed["digest"]);
@@ -4632,7 +4625,6 @@ mod tests {
 
         let mut req = request(&repo);
         let call = |req: &Value| h.control(&json!({"op":"unit_runtime","request":shown(req)}));
-        assert!(call(&req).is_err());
         req["local"] = json!(true);
         let status = call(&req).unwrap();
         assert_eq!(status["blockers"], json!([]));
@@ -5650,8 +5642,8 @@ mod tests {
         );
         let mut h = Harness::open(&dir);
         h.launch_home = Some(home.clone());
-        let rig = crate::memory::tests::Rig::signed_in();
-        h.memory = rig.memory.clone();
+        // Memory was never connected: the whole run, from the opt-in to its merge record, needs none (MCR-797)
+        assert!(h.memory.app_connected().is_err());
         let mut req = request(&repo);
         let call = |req: &Value| h.control(&json!({"op":"unit_runtime","request":shown(req)}));
         // The shipped preset as it is: the evaluator's missing role blocks nothing
@@ -5664,8 +5656,14 @@ mod tests {
             req["action"] = json!(action);
             call(&req).unwrap();
         }
-        req["source"] = jira("MCR-666");
+        // Only a workgraph item has to be read there: the check says it, and a start leaves nothing
+        (req["source"], req["action"]) = (item("w-3", Some("MCR-666")), json!("status"));
+        let start = call(&req).unwrap()["start"].clone();
+        assert!(start["refused"].as_str().unwrap().contains("nobody can read sample/w-3"), "{start}");
         req["action"] = json!("start");
+        assert!(call(&req).unwrap_err().contains("Memory is not connected"));
+        assert!(lock(&spawned).is_empty());
+        req["source"] = jira("MCR-666");
         let started = call(&req).unwrap();
         let run = started["runs"][0]["runId"].clone();
         let lead = started["runs"][0]["session"].as_str().unwrap();
@@ -5908,7 +5906,7 @@ mod tests {
         for who in [lead, engineer, last] {
             assert!(unit(who, json!({"action":"status"})).unwrap_err().contains("approval changed"));
         }
-        // MCR-669: who disconnects while a launch waits for Claude's config, here held by another program, gets no member.
+        // MCR-669: who withdraws the consent while a launch waits for Claude's config, here held by another program, gets no member.
         // The lead of this start could push and merge
         req["action"] = json!("status");
         let state = call(&req).unwrap();
@@ -5919,11 +5917,11 @@ mod tests {
         }
         req["action"] = json!("start");
         let count = crate::runner::lock(&spawned).len();
-        let (memory, busy) = (h.memory.clone(), home.join(".claude.json.lock"));
+        let (place, busy) = (dir.clone(), home.join(".claude.json.lock"));
         std::fs::create_dir(&busy).unwrap();
-        crate::runner::lock(&h.pauses).insert("trusting", Box::new(move || drop(memory.disconnect())));
+        crate::runner::lock(&h.pauses).insert("trusting", Box::new(move || runner::set_consent(&place, false).unwrap()));
         let refused = call(&req).unwrap_err();
-        assert!(refused.contains(&format!("under the current sign-in. {TRUST_LEFT}. The branch")), "{refused}");
+        assert!(refused.contains(&format!("Agent Units experiment. {TRUST_LEFT}. The branch")), "{refused}");
         assert!(crate::runner::lock(&h.pauses).is_empty() && busy.is_dir());
         assert_eq!(crate::runner::lock(&spawned).len(), count);
         super::super::tests::stop_test_runner(&dir, server);
@@ -6121,10 +6119,10 @@ mod tests {
         assert!(refused.contains("no longer at the commit") && !refused.contains(TRUST_LEFT), "{refused}");
         assert_eq!((lock(&spawned).len(), std::fs::read(home.join(".claude.json")).unwrap()), (2, trusted.clone()));
         // Nor does who withdraws while Git compares the base
-        let memory = h.memory.clone();
-        lock(&h.pauses).insert("base compared", Box::new(move || drop(memory.disconnect())));
+        let place = dir.clone();
+        lock(&h.pauses).insert("base compared", Box::new(move || runner::set_consent(&place, false).unwrap()));
         let refused = call(&next).unwrap_err();
-        assert!(refused.contains("Connect Work memory") && !refused.contains(TRUST_LEFT), "{refused}");
+        assert!(refused.contains("Enable background processes") && !refused.contains(TRUST_LEFT), "{refused}");
         assert_eq!((lock(&spawned).len(), std::fs::read(home.join(".claude.json")).unwrap()), (2, trusted));
         super::super::tests::stop_test_runner(&dir, server);
     }
