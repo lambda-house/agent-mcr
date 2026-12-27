@@ -250,6 +250,7 @@ impl Private {
         self.alone(command)
     }
 
+    #[cfg_attr(not(unix), allow(unused_mut))] // confined on Unix only
     fn alone(&self, mut command: Command) -> Result<String, String> {
         #[cfg(unix)]
         {
