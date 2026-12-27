@@ -10,7 +10,7 @@ vi.mock('../utils/timeline', async importOriginal => ({ ...await importOriginal<
 
 const hosted = (id = 'h1', name = 'Lead'): Hosted => ({ id, pid: 1, argv: [], cwd: '/work', started: 1, cols: 80, rows: 24, title: '', exit: null, meta: { profile: 'claude' }, harness: { name } } as unknown as Hosted);
 const tally = (over: Partial<Tally> = {}): Tally => ({ turns: 0, prompts: 0, reports: {}, messages: 0, tasks: 0, failed: 0, waits: 0, flags: {}, told: 0, asking: 0, ...over });
-const timeline = (over: Partial<Timeline['stats']> = {}): Timeline => ({
+const timeline = (over: Partial<NonNullable<Timeline['stats']>> = {}): Timeline => ({
   track: 'trk-1', head: 9, prev: 8,
   events: [
     { seq: 8, at: 1000, what: { kind: 'joined', member: 'm2', state: 'starting' } },
@@ -56,7 +56,7 @@ describe('Timeline pane', () => {
 
   it('names the session a message came from, also by an id it had before a restart', async () => {
     const from = (seq: number, id: string) => ({ seq, at: seq, what: { kind: 'item', author: 'm1', item: { change: 'messagePosted', message: { from: id, text: '' } } } });
-    vi.mocked(timelineApi.read).mockResolvedValue({ ...timeline({ members: timeline().stats.members.map(m => m.member === 'm1' ? { ...m, sessions: ['h0', 'h1'] } : m) }), events: [from(1, 'h0'), from(2, 'abcdef123456'), from(3, 'elsewhere')] });
+    vi.mocked(timelineApi.read).mockResolvedValue({ ...timeline({ members: timeline().stats!.members.map(m => m.member === 'm1' ? { ...m, sessions: ['h0', 'h1'] } : m) }), events: [from(1, 'h0'), from(2, 'abcdef123456'), from(3, 'elsewhere')] });
     await show();
     expect([...host.querySelectorAll('.hs-timeline-events li div')].map(l => l.textContent)).toEqual(['Lead Message from session elsewh', 'Lead Message from codex abcdef', 'Lead Message from Lead']);
   });
@@ -66,6 +66,22 @@ describe('Timeline pane', () => {
     await show();
     expect(host.textContent).toContain('Counted since');
     expect(host.textContent).toContain('2 events were lost');
+  });
+
+  it('shows the events with a note in place of numbers that fail, and the numbers again later', async () => {
+    const { stats: _, ...page } = timeline();
+    vi.mocked(timelineApi.read).mockResolvedValueOnce({ ...page, statsNote: 'The journal could not be read' }).mockResolvedValueOnce(timeline()).mockResolvedValueOnce({ ...page, statsNote: 'Again' });
+    await show();
+    expect(host.textContent).toContain('No numbers now: The journal could not be read');
+    expect(host.querySelector('dl')).toBeNull();
+    expect([...host.querySelectorAll('.hs-timeline-events li div')].map(l => l.textContent)[1]).toBe('m2 Joined, starting');
+    await click('Refresh timeline');
+    expect(host.textContent).not.toContain('No numbers now');
+    expect(host.querySelector('dl')).not.toBeNull();
+    // Numbers of an earlier read are not shown as those of now; the names they gave stay
+    await click('Refresh timeline');
+    expect(host.querySelector('dl')).toBeNull();
+    expect([...host.querySelectorAll('.hs-timeline-events li div')].map(l => l.textContent)[1]).toBe('codex abcdef Joined, starting');
   });
 
   it('reads the earlier events on a press, and takes the button away at the first one', async () => {

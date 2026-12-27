@@ -29,7 +29,8 @@ export interface TrackStats {
   members: TrackMember[]; time: Record<string, number>; counts: Tally;
 }
 export interface TimelinePage { track: string; events: TrackEvent[]; head: number; prev: number | null }
-export type Timeline = TimelinePage & { stats: TrackStats };
+/** With the numbers, or `statsNote`: why there are none now */
+export type Timeline = TimelinePage & { stats?: TrackStats; statsNote?: string };
 
 export const timelineApi = {
   /** The newest events and the numbers; nothing polls it (MCR-139) */

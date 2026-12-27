@@ -45,6 +45,7 @@ mod prompts;
 mod items;
 #[path = "harness_tracks.rs"]
 mod tracks;
+pub(crate) use tracks::with_numbers;
 #[path = "harness_watch.rs"]
 mod watch;
 #[cfg(test)]

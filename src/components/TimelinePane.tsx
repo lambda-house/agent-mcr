@@ -35,8 +35,8 @@ export default function TimelinePane({ session, hosted, active }: { session: Hos
     const current = () => request.current === mine;
     setBusy(true);
     const asked = !older
-      ? timelineApi.read(id).then(page => { if (current()) setData(held => keepSame(held, { ...newest(held, page), stats: page.stats })); })
-      : timelineApi.older(id, older.track, older.before).then(page => { if (current()) setData(held => held && { ...withOlder(held, page), stats: held.stats }); });
+      ? timelineApi.read(id).then(page => { if (current()) setData(held => keepSame(held, { ...newest(held, page), stats: page.stats ?? (held?.track === page.track ? held.stats : undefined), statsNote: page.statsNote })); })
+      : timelineApi.older(id, older.track, older.before).then(page => { if (current()) setData(held => held && { ...withOlder(held, page), stats: held.stats, statsNote: held.statsNote }); });
     asked
       .then(() => { if (current()) setError(''); })
       .catch(e => { if (current()) setError(err(e)); })
@@ -54,13 +54,13 @@ export default function TimelinePane({ session, hosted, active }: { session: Hos
 
   const [names, sessions] = useMemo(() => {
     const live = new Map(hosted.map(h => [h.id, h.harness?.name || `${h.meta.profile} ${h.id.slice(0, 6)}`]));
-    const members = (data?.stats.members ?? []).map(m => ({ ...m, name: live.get(m.session ?? '') ?? `${m.profile} ${(m.session ?? m.member).slice(0, 6)}` }));
+    const members = (data?.stats?.members ?? []).map(m => ({ ...m, name: live.get(m.session ?? '') ?? `${m.profile} ${(m.session ?? m.member).slice(0, 6)}` }));
     // A member's earlier ids are its own: a restart gives a session a new one
     return [new Map(members.map(m => [m.member, m.name])), new Map([...live, ...members.flatMap(m => m.sessions.map(id => [id, m.name] as const))])];
   }, [data, hosted]);
-  const name = (member: string) => names.get(member) ?? (member === 'supervisor' ? 'Supervisor' : member.slice(0, 6));
+  const name = (member: string) => names.get(member) ?? sessions.get(member) ?? (!member ? 'All' : member === 'supervisor' ? 'Supervisor' : member.slice(0, 6));
   const lines = useMemo(() => {
-    const root = data?.stats.root ?? '';
+    const root = data?.stats?.root ?? '';
     return (data?.events ?? []).flatMap(e => { const l = line(e, root); return l ? [{ ...l, seq: e.seq, at: e.at, swept: e.swept }] : []; }).reverse();
   }, [data]);
 
@@ -72,7 +72,8 @@ export default function TimelinePane({ session, hosted, active }: { session: Hos
     {error && <p className="hs-stats-note hs-changes-error">{error}</p>}
     {!data && !error && <p className="hs-stats-note">Reading the timeline…</p>}
     {data && <>
-      <Numbers stats={data.stats} name={name}/>
+      {/* The numbers of an earlier read still give the names, and are not shown as those of now */}
+      {data.stats && !data.statsNote ? <Numbers stats={data.stats} name={name}/> : <p className="hs-stats-note">No numbers now: {data.statsNote}</p>}
       <section>
         <h4>Events · {data.head}</h4>
         <ol className="hs-timeline-events">

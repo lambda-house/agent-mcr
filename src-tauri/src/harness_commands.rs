@@ -1493,7 +1493,8 @@ pub async fn harness_timeline(id: String, track: Option<String>, before: Option<
         // By the track once it is known: the session can go on in another one
         let mut page = service(json!({"op": "track_history", "session": id, "track": track, "before": before, "limit": 100}))?;
         if before.is_none() {
-            page["stats"] = service(json!({"op": "track_stats", "track": page["track"]}))?;
+            let numbers = service(json!({"op": "track_stats", "track": page["track"]}));
+            page = crate::harness::with_numbers(page, numbers);
         }
         Ok(page)
     })
