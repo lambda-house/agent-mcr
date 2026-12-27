@@ -3437,7 +3437,7 @@ describe('a unit from + (MCR-670, MCR-676)', () => {
   });
 
   it('starts from the branch the folder is on, as the app read it, and never from a base it guessed', async () => {
-    const earlier = { local: true, project: '', repository: '/work/repo', base: 'develop', localBuild: 'local', ciEnvironment: 'none' };
+    const earlier = { local: true, repository: '/work/repo', base: 'develop', localBuild: 'local', ciEnvironment: 'none' };
     context = () => ({ contexts: [earlier], branch: 'feature/x' });
     await show();
     await startUnit();
@@ -3488,7 +3488,7 @@ describe('a unit from + (MCR-670, MCR-676)', () => {
   });
 
   it('starts in any folder, as a session does (owner, 20 Dec 2026): with no branch to start from, with no base, and the members work in the folder itself', async () => {
-    const earlier = { local: true, project: '', repository: '/work/repo', base: 'develop', localBuild: 'local', ciEnvironment: 'none' };
+    const earlier = { local: true, repository: '/work/repo', base: 'develop', localBuild: 'local', ciEnvironment: 'none' };
     vi.mocked(harnessApi.list).mockResolvedValue([ended, running, lead]);
     // Outside Git, below a checkout's top folder, on a detached head: the app names no branch. Neither the base of
     // an earlier run nor `main` is taken in its place, and nothing is asked or refused
@@ -3704,7 +3704,7 @@ describe('a unit from + (MCR-670, MCR-676)', () => {
     expect(button('Start a session in /work/repo').disabled).toBe(false);
     await plus();
     expect(menu().map(b => b.textContent?.trim())).toEqual(['Units', 'Feature deliveryClaude lead, engineers and independent review', 'Unit runs…']);
-    contexts = [{ local: true, project: '', repository: '/work/repo', base: 'develop', localBuild: 'local', ciEnvironment: 'none' }];
+    contexts = [{ local: true, repository: '/work/repo', base: 'develop', localBuild: 'local', ciEnvironment: 'none' }];
     await act(async () => item('Unit runs…')!.click()); await flush();
     // The folder's runs for the branch it is on, where a start from here goes, read without a task
     expect(document.querySelector('.units-runs')).not.toBeNull();
@@ -3764,7 +3764,7 @@ describe('a unit from + (MCR-670, MCR-676)', () => {
   });
 
   it('on no branch opens the runs started with no base, and offers the bases it has runs from; a start that is answered leaves them open', async () => {
-    const at = (base: string) => ({ local: true, project: '', repository: '/work/repo', base, localBuild: 'local', ciEnvironment: 'none' });
+    const at = (base: string) => ({ local: true, repository: '/work/repo', base, localBuild: 'local', ciEnvironment: 'none' });
     context = () => ({ contexts: [at('develop'), at('main'), at('main'), at('develop')] });
     await show();
     await plus();
@@ -3899,7 +3899,7 @@ describe('a unit from + (MCR-670, MCR-676)', () => {
   it('marks a unit\'s member in its row and opens its run with the binding the service holds, never the row\'s folder', async () => {
     const validator: Hosted = { ...lead, id: 'val-1', title: 'Checking the commit', cwd: '/elsewhere/scratch', meta: { label: 'Claude Code', profile: 'claude', unitRun: 'run-abcdef-1', unitMember: 'validator' } };
     vi.mocked(harnessApi.list).mockResolvedValue([running, lead, validator]);
-    contexts = [{ local: true, project: '', repository: '/work/repo', base: 'main', localBuild: 'local', ciEnvironment: 'none', runId: 'run-abcdef-1', member: 'validator' }];
+    contexts = [{ local: true, repository: '/work/repo', base: 'main', localBuild: 'local', ciEnvironment: 'none', runId: 'run-abcdef-1', member: 'validator' }];
     answer = () => ({ ...ready, runs: [{ confirmed: true, runId: 'run-abcdef-1', member: 'supervisor', session: 'lead-1', issue: 'Add the export button', branch: 'unit/run-abcdef-1' }, { confirmed: true, runId: 'run-abcdef-1', member: 'validator', session: 'val-1', issue: 'Add the export button' }] });
     await show();
     const mark = (title: string) => rows().find(r => r.textContent?.includes(title))!.querySelector('.hs-rel.unit');
@@ -3926,7 +3926,7 @@ describe('a unit from + (MCR-670, MCR-676)', () => {
   });
 
   const close = () => act(async () => [...document.querySelectorAll('button')].find(b => b.textContent === 'Close')!.click());
-  const here = { local: true, project: '', repository: '/work/repo', base: 'main', localBuild: 'local', ciEnvironment: 'none' };
+  const here = { local: true, repository: '/work/repo', base: 'main', localBuild: 'local', ciEnvironment: 'none' };
 
   it('a late answer for a folder\'s runs opens nothing after the dialog was closed, and one in time opens the runs', async () => {
     const wait = held<unknown>();

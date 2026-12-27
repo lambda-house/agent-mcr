@@ -71,7 +71,7 @@ export default function UnitFromItem({ item, onStarted }: UnitFromItemProps) {
 function Form({ at, item, onDone, onStarted }: { at: string; item: WorkSource; onDone: () => void; onStarted: () => void }) {
   const id = useId();
   const own = jiraKey(item.labels);
-  const [binding, setBinding] = useState<Binding>(() => typed.get(item.project) ?? { local: false, project: item.project, repository: '', base: '', localBuild: '', ciEnvironment: '' });
+  const [binding, setBinding] = useState<Binding>(() => typed.get(item.project) ?? { local: false, repository: '', base: '', localBuild: '', ciEnvironment: '' });
   const { offer, gap: baseGap } = useRemoteBase(binding, setBinding);
   const [key, setKey] = useState(own ?? '');
   const [saved, setSaved] = useState<SavedUnit>();
@@ -120,7 +120,7 @@ function Form({ at, item, onDone, onStarted }: { at: string; item: WorkSource; o
     try {
       const next = await unitRuntime({
         action, binding, revision: saved.revision, digest: status?.digest, covered: status?.covered,
-        ...(names ? { issue: item.id, issueKey: issueKey || undefined } : {}),
+        ...(names ? { source: { kind: 'workItem', project: item.project, id: item.id, jiraKey: issueKey || undefined } } : {}),
         earlier: action === 'start' ? start?.earlier : undefined,
         fetch: action === 'status',
       });

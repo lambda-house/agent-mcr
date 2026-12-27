@@ -22,8 +22,8 @@ const onLaunched = vi.fn();
 const onUnconfirmed = vi.fn();
 const status: Status = { revision: 'r', digest: 'abc', charter: 'stable', optedIn: false, approved: false, blockers: [], limitations: ['Local only'], autoMode: 'Whether a root covers the folder', runs: [] };
 let remoteBase: string | null;
-const work: Binding = { local: false, project: 'demo', repository: '/repo', base: 'main', localBuild: 'build', ciEnvironment: 'test' };
-const lead: Run = { confirmed: true, runId: 'old', digest: 'before', issue: 'w-2', member: 'supervisor', session: 'previous', head: null };
+const work: Binding = { local: false, repository: '/repo', base: 'main', localBuild: 'build', ciEnvironment: 'test' };
+const lead: Run = { confirmed: true, runId: 'old', digest: 'before', issue: 'demo/w-2', member: 'supervisor', session: 'previous', head: null };
 
 const button = (label: string) => [...host.querySelectorAll('button')].find(b => b.textContent === label);
 const click = (label: string) => act(async () => button(label)!.click());
@@ -60,7 +60,7 @@ afterEach(async () => { await act(async () => root.unmount()); host.remove(); })
 it('reads a project without a task, and offers each recovery only where the records allow it', async () => {
   await show();
   // Opening is the request to see the runs: one check, which asks the person nothing
-  expect(asked()).toEqual([expect.objectContaining({ action: 'status', project: 'demo', repository: '/repo', base: 'main', localBuild: 'build', ciEnvironment: 'test', revision: 'r', digest: undefined, issue: undefined })]);
+  expect(asked()).toEqual([expect.objectContaining({ action: 'status', repository: '/repo', base: 'main', localBuild: 'build', ciEnvironment: 'test', revision: 'r', digest: undefined, source: undefined })]);
   expect(host.textContent).toContain("A project's runs are listed while it is opted in.");
   // Said, and nothing is held back for it (MCR-669)
   expect(host.textContent).toContain('For a new run: Whether a root covers the folder');
@@ -78,7 +78,7 @@ it('reads a project without a task, and offers each recovery only where the reco
   expect(button('Replace ended lead…')).toBeUndefined();
   result = { ...status, optedIn: true, approved: true, runs: [lead] };
   await click('Check project');
-  expect(host.querySelector('.units-run h4')!.textContent).toBe('Run old · w-2');
+  expect(host.querySelector('.units-run h4')!.textContent).toBe('Run old · demo/w-2');
   expect(host.textContent).toContain('Earlier charter');
   // A lead of an earlier charter is replaced, and starts no one under it
   expect(button('Start engineer…')).toBeUndefined();
@@ -187,7 +187,7 @@ it('shows a local run\'s tested branch and commit after its sessions are gone', 
     rounds: [{ round: 1, validator: 'v1', head: 'a'.repeat(40), verdict: 'approve', resolved: [], findings: [] }],
   }] };
   await show({ binding: localBinding('/repo', 'main') });
-  expect(asked()[0]).toEqual(expect.objectContaining({ action: 'status', local: true, project: '', repository: '/repo', base: 'main' }));
+  expect(asked()[0]).toEqual(expect.objectContaining({ action: 'status', local: true, repository: '/repo', base: 'main' }));
   const text = host.querySelector('.units-run')!.textContent!;
   expect(text).toContain('Run local-ru · Fix addition');
   expect(text).toContain('Run local-ru · Local review · as the members recorded it');
@@ -222,7 +222,7 @@ it('keeps launches unavailable across revocation, failed recovery and verified r
   // The receipt stays: the restore is offered again
   vi.mocked(invoke).mockResolvedValueOnce({ revision: 'r', restored: true });
   await click('Restore verified history…');
-  expect(last()).toEqual(expect.objectContaining({ action: 'recover', digest: 'receipt', project: 'demo' }));
+  expect(last()).toEqual(expect.objectContaining({ action: 'recover', digest: 'receipt', repository: '/repo' }));
   expect(host.textContent).toContain('History restored. Check the project and opt in again before approving the charter.');
   expect(button('Review charter…')).toBeUndefined();
   vi.mocked(invoke).mockImplementation(async command => command === 'unit_runtime' ? status : { shipped, yaml: shipped, revision, runtime: true });
@@ -249,7 +249,6 @@ describe('a recovery offer (MCR-663)', () => {
   });
 
   it.each([
-    ['the Work project', () => type(field('Work project')!, 'other')],
     ['the base branch', () => type(field('Base branch')!, 'release')],
     ['the local build', () => type(field('Local build')!, 'make')],
     ['the CI environment', () => type(field('CI environment')!, 'staging')],
@@ -285,7 +284,7 @@ it('revokes a project\'s opt-in with no live member and no task', async () => {
   await show();
   result = status;
   await click('Revoke opt-in…');
-  expect(last()).toEqual(expect.objectContaining({ action: 'revoke', project: 'demo', repository: '/repo', digest: undefined }));
+  expect(last()).toEqual(expect.objectContaining({ action: 'revoke', repository: '/repo', digest: undefined }));
   expect(host.textContent).toContain('Project opt-in revoked.');
   expect(host.querySelector('.units-run')).toBeNull();
   // A no changes nothing
@@ -319,7 +318,7 @@ it('shows a member\'s run with the binding the service recorded, and takes the p
   // The binding is read, not edited
   expect(host.querySelector('input:not([aria-label^="Commit"])')).toBeNull();
   expect(host.querySelector('[aria-label="Run mode"]')).toBeNull();
-  expect(host.textContent).toContain('demo');
+  expect(host.textContent).toContain('demo/w-2');
   // Its own run alone, until the rest is asked for
   expect([...host.querySelectorAll('.units-run')].map(run => run.getAttribute('aria-label'))).toEqual(['Run old']);
   await click('All runs of this project (2)');
@@ -332,7 +331,7 @@ it('shows a member\'s run with the binding the service recorded, and takes the p
   const before = asked().length;
   await click('Change…');
   expect(asked().length).toBe(before + 1);
-  expect(last()).toEqual(expect.objectContaining({ action: 'status', project: 'demo', repository: '/repo' }));
+  expect(last()).toEqual(expect.objectContaining({ action: 'status', repository: '/repo' }));
 });
 
 it('asks for a Work project explicitly when a folder alone is known', async () => {
@@ -342,7 +341,7 @@ it('asks for a Work project explicitly when a folder alone is known', async () =
   // Nothing is asked with half a binding
   expect(button('Check project')!.disabled).toBe(true);
   const fields = [...host.querySelectorAll('label')].map(l => l.textContent);
-  expect(fields).toEqual(['Work project', 'Base branch', 'Local build', 'CI environment']);
+  expect(fields).toEqual(['Base branch', 'Local build', 'CI environment']);
 });
 
 // MCR-794
@@ -577,7 +576,7 @@ it.each([
   // The service decides whether there is an opt-in to withdraw, and its refusal is said
   result = 'No matching opt-in under this sign-in';
   await click('Revoke opt-in…');
-  expect(asked()).toEqual([expect.objectContaining({ action: 'revoke', project: 'demo', repository: '/repo', revision: '', digest: undefined })]);
+  expect(asked()).toEqual([expect.objectContaining({ action: 'revoke', repository: '/repo', revision: '', digest: undefined })]);
   expect(alerts()).toEqual(['No matching opt-in under this sign-in']);
   // As the service answers a withdrawal: under the revision the request named
   result = { revision: '', optedIn: false, approved: false, runs: [] };

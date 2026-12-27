@@ -496,8 +496,8 @@ fn unit_question(
         let mut preview = request.clone();
         preview["action"] = json!("status");
         if !checked.approving() && !checked.work_start() {
-            // The check is of the folder, the charter and what the run's start showed. Its item would only ask memory again
-            for part in ["issue", "issueKey", "target", "head"] {
+            // The check is of the folder, the charter and what the run's start showed
+            for part in ["target", "head"] {
                 preview.as_object_mut().ok_or("Expected a Units request")?.remove(part);
             }
         }
@@ -2893,10 +2893,13 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let repo = dunce::canonicalize(tmp.path()).unwrap();
         let digest = "a".repeat(64);
-        let request = |action: &str| json!({"action":action,"project":"sample","repository":repo,"base":"main","localBuild":"local","ciEnvironment":"test","revision":"shipped","digest":digest,"issue":"w-3"});
+        let request = |action: &str| json!({"action":action,"repository":repo,"base":"main","localBuild":"local","ciEnvironment":"test","revision":"shipped","digest":digest});
         let of_a_run = |mut request: Value| {
             if !matches!(request["action"].as_str(), Some("optIn" | "approve" | "start")) {
                 (request["runId"], request["target"], request["head"]) = (json!("c".repeat(32)), json!("d".repeat(12)), json!("e".repeat(40)));
+            }
+            if request["action"] == "start" {
+                request["source"] = json!({"kind":"workItem","project":"sample","id":"w-3"});
             }
             request
         };
@@ -2911,7 +2914,7 @@ mod tests {
             let message = unit_question(&checked, &mut request, &ground, |sent| {
                 // A preview is of the folder and of what the run's start showed: the run's other parts stay out of it
                 assert!(["target", "head"].iter().all(|part| sent["request"][part].is_null()) && sent["request"]["runId"] == run);
-                assert_eq!(sent["request"]["issue"].is_null(), !matches!(action, "approve" | "start"));
+                assert_eq!(sent["request"]["source"].is_null(), action != "start");
                 asked.borrow_mut().push(sent["request"]["action"].clone());
                 Ok(status.clone())
             })?;
@@ -2980,7 +2983,7 @@ mod tests {
     #[cfg(unix)]
     fn step_in(remote: &crate::git::testing::Remote, change: Value, folder: Result<String, String>) -> Step {
         let digest = "a".repeat(64);
-        let mut request = json!({"action":"status","fetch":true,"project":"sample","repository":remote.checkout,"base":"main","localBuild":"local","ciEnvironment":"test","revision":"shipped","digest":digest});
+        let mut request = json!({"action":"status","fetch":true,"repository":remote.checkout,"base":"main","localBuild":"local","ciEnvironment":"test","revision":"shipped","digest":digest});
         request.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
         let sent = std::cell::RefCell::new(Vec::new());
         let asked = std::cell::RefCell::new(None);
@@ -3019,7 +3022,7 @@ mod tests {
 
         // Between the check and the start the remote moved again: the question and the request have that one
         let newer = remote.commits("main", "third");
-        let start = step(&remote, json!({"action":"start","issue":"w-3","baseCommit":old}));
+        let start = step(&remote, json!({"action":"start","source":{"kind":"workItem","project":"sample","id":"w-3"},"baseCommit":old}));
         let asked = start.asked.unwrap();
         assert!(asked.contains(&newer) && asked.contains("\u{201c}third\u{201d}") && !asked.contains(&old), "{asked}");
         assert!(asked.contains("\nBase main \u{00b7}"), "{asked}");
@@ -3039,7 +3042,7 @@ mod tests {
         remote.commits("main", "second");
         let refused = |change: Value, why: &str| {
             let mut start = change.clone();
-            start.as_object_mut().unwrap().extend(json!({"action":"start","issue":"w-3"}).as_object().unwrap().clone());
+            start.as_object_mut().unwrap().extend(json!({"action":"start","source":{"kind":"workItem","project":"sample","id":"w-3"}}).as_object().unwrap().clone());
             let start = step(&remote, start);
             let said = start.answer.unwrap_err();
             assert!(said.contains(why) && !said.contains("hunter2"), "{said}");
@@ -3090,7 +3093,7 @@ mod tests {
         assert!(answer["blockers"][0].as_str().unwrap().contains("main, not origin/main"), "{answer}");
         assert_eq!((remote.asked(), remote.tracked("main")), (0, old));
         // The start asks for itself, whatever the page sends
-        assert!(step(&remote, json!({"action":"start","issue":"w-3","fetch":false})).answer.is_ok());
+        assert!(step(&remote, json!({"action":"start","source":{"kind":"workItem","project":"sample","id":"w-3"},"fetch":false})).answer.is_ok());
         assert_eq!(remote.asked(), 1);
     }
 
@@ -3117,18 +3120,18 @@ mod tests {
             assert!(step(&remote, json!({"action":action})).answer.is_ok(), "{action}");
         }
         for action in ["status", "start"] {
-            let local = step(&remote, json!({"action":action,"local":true,"project":"","baseCommit":old}));
+            let local = step(&remote, json!({"action":action,"local":true,"baseCommit":old}));
             assert_eq!(local.sent[0].get("baseCommit"), None);
             assert!(local.answer.unwrap().get("base").is_none(), "{action}");
         }
         // Nor do they need the folder of a fetch: only what fetches is refused without it
         let lost = || Err("the cache folder is unknown".to_owned());
-        for change in [json!({"action":"revoke"}), json!({"action":"recover"}), json!({"fetch":false}), json!({"action":"start","local":true,"project":""})] {
+        for change in [json!({"action":"revoke"}), json!({"action":"recover"}), json!({"fetch":false}), json!({"action":"start","local":true})] {
             assert!(step_in(&remote, change.clone(), lost()).answer.is_ok(), "{change}");
         }
         let check = step_in(&remote, json!({}), lost()).answer.unwrap();
         assert!(check["blockers"][0].as_str().unwrap().contains("the cache folder is unknown"), "{check}");
-        let start = step_in(&remote, json!({"action":"start","issue":"w-3"}), lost());
+        let start = step_in(&remote, json!({"action":"start","source":{"kind":"workItem","project":"sample","id":"w-3"}}), lost());
         assert!(start.answer.is_err() && start.sent.is_empty() && start.asked.is_none());
         assert_eq!(remote.asked(), 0);
         assert_eq!(remote.tracked("main"), old);
@@ -3145,7 +3148,7 @@ mod tests {
         let global = remote.root().join("global");
         let own = std::fs::read_to_string(&global).unwrap();
         std::fs::write(&global, own.replace("variant = simple", "variant = ssh")).unwrap();
-        let start = step(&remote, json!({"action":"start","issue":"w-3"}));
+        let start = step(&remote, json!({"action":"start","source":{"kind":"workItem","project":"sample","id":"w-3"}}));
         assert!(start.asked.unwrap().contains("Remote origin https://github.com/acme/app (SSH user me, port 2222)\n"));
         git(&["remote", "set-url", "--push", "origin", "git@github.com:acme/app"]);
         let check = step(&remote, json!({})).answer.unwrap();
@@ -3154,7 +3157,7 @@ mod tests {
         let check = step(&remote, json!({})).answer.unwrap();
         assert_eq!(check["remote"], "https://github.com/acme/app (SSH port 2200 for the push; SSH user me, port 2222 for the fetch)");
         git(&["remote", "set-url", "origin", "git@github.com:acme/app"]);
-        let start = step(&remote, json!({"action":"start","issue":"w-3"}));
+        let start = step(&remote, json!({"action":"start","source":{"kind":"workItem","project":"sample","id":"w-3"}}));
         assert!(start.asked.unwrap().contains("Remote origin https://github.com/acme/app (SSH port 2200 for the push)\n"));
         // The usual port of https is no other project
         git(&["remote", "set-url", "origin", "https://github.com:443/acme/app"]);

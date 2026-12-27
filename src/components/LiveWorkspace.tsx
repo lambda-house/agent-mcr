@@ -1904,7 +1904,7 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
     {unitsOn && unit && <Dialog open onClose={() => showUnit(null)} title="Unit runs" size="lg"
       footer={<Button variant="ghost" size="sm" onClick={() => showUnit(null)}>Close</Button>}>
       {unit.view === 'wait' ? <p role="status">Asking the service for these runs…</p>
-        : <UnitRuns key={`${unit.binding.project}\n${unit.binding.repository}\n${unit.run ?? ''}`} binding={unit.binding} run={unit.run} bases={unit.bases} fresh={unit.fresh} unread={unit.unread} onReread={() => void openUnitRuns(unit.binding.repository)} home={home} unavailable={unitUnavailable} isLive={listsSession} onOpenSession={openUnitSession} onLaunched={() => void refresh()} onUnconfirmed={unitUnconfirmed}/>}
+        : <UnitRuns key={`${unit.binding.local}\n${unit.binding.repository}\n${unit.run ?? ''}`} binding={unit.binding} run={unit.run} bases={unit.bases} fresh={unit.fresh} unread={unit.unread} onReread={() => void openUnitRuns(unit.binding.repository)} home={home} unavailable={unitUnavailable} isLive={listsSession} onOpenSession={openUnitSession} onLaunched={() => void refresh()} onUnconfirmed={unitUnconfirmed}/>}
     </Dialog>}
     {tools}
     <main className="hs-live-layout">
