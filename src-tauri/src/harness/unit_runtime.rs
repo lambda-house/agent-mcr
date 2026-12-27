@@ -1686,9 +1686,17 @@ impl Book {
     /// Whether an issue may get a run now, and the ended run a further attempt has to name (MCR-677). A run
     /// that is open, uncertain or merged holds its issue, in another history of the repository too
     fn attempt(&self, source: &RunSource, live: &[Value]) -> Result<Option<String>, String> {
-        const HELD: &str = "There is already a run for this issue in this repository";
         let (reference, jira_key) = (source.reference(), source.jira_key());
-        let of_issue: std::collections::BTreeSet<&String> = self.records.iter().filter(|e| e.is_for(&reference, jira_key)).map(|e| &e.run_id).collect();
+        self.held(&reference, jira_key, live, None)?;
+        Ok(self.latest(&reference, jira_key).map(|e| e.run_id.clone()))
+    }
+
+    /// Refuses while a run of the issue is open, uncertain or merged, here or in another history of the repository.
+    /// `but` is the run that asks: whether it goes on is for its other rules
+    fn held(&self, reference: &str, jira_key: Option<&String>, live: &[Value], but: Option<&String>) -> Result<(), String> {
+        const HELD: &str = "There is already a run for this issue in this repository";
+        let asks = |e: &&Record| e.is_for(reference, jira_key) && Some(&e.run_id) != but;
+        let of_issue: std::collections::BTreeSet<&String> = self.records.iter().filter(asks).map(|e| &e.run_id).collect();
         let members = || self.records.iter().filter(|e| of_issue.contains(&e.run_id));
         if let Some(e) = members().find(|e| !e.confirmed && !e.closed) {
             return Err(format!("{HELD}: resolve the uncertain launch of {} in run {} first", e.session, e.run_id));
@@ -1699,7 +1707,7 @@ impl Book {
         if let Some(e) = members().find(|e| active(live, &e.session)) {
             return Err(format!("{HELD}: run {} is open. Go on in it, or end its sessions in Live first", e.run_id));
         }
-        for Other { record: e, merged, repository, .. } in self.others.iter().filter(|o| o.record.is_for(&reference, jira_key)) {
+        for Other { record: e, merged, repository, .. } in self.others.iter().filter(|o| asks(&&o.record)) {
             if *merged {
                 return Err(format!("{HELD}, and its merge is recorded: run {}, started from {repository}. Make a new issue for further work", e.run_id));
             }
@@ -1708,7 +1716,7 @@ impl Book {
                 return Err(format!("{HELD}: run {}, started from {repository}, still has session {} in Live. End its sessions and close them there first", e.run_id, e.session));
             }
         }
-        Ok(self.latest(&reference, jira_key).map(|e| e.run_id.clone()))
+        Ok(())
     }
 
     fn reserve(&mut self, r: &Request, p: &Plan, live: &[Value]) -> Result<Value, String> {
@@ -1758,6 +1766,10 @@ impl Book {
                 // The issue's work goes on in one run: an ended one is not revived beside a further attempt (MCR-677)
                 if !r.local && self.latest(&lead.issue, lead.jira_key.as_ref()).is_some_and(|e| e.run_id != *id) {
                     return Err("This issue has a later run. Go on in that one".into());
+                }
+                // Later is by the clock, and a clock can be set back: a new lead waits for what any other run holds
+                if !r.local && r.action == Action::ReplaceLead {
+                    self.held(&lead.issue, lead.jira_key.as_ref(), live, Some(id))?;
                 }
                 let active = |e: &Record| active(live, &e.session);
                 if r.action != Action::ReplaceLead && self.merged(id) {
@@ -3599,6 +3611,59 @@ mod tests {
         // Another item is free
         (r.action, r.run_id, r.source) = (Action::Start, None, of(item("w-4", None)));
         book.reserve(&r, &p, &[]).unwrap();
+    }
+
+    /// MCR-797: which of two runs is the later one is read from the clock, which can be set back. So a run gets a new lead
+    /// only while no other run of its issue is open, uncertain or merged, in this history or in another one
+    #[test]
+    fn a_lead_is_replaced_only_while_no_other_run_holds_the_issue() {
+        let temp = tempfile::tempdir().unwrap();
+        let asked = || Request::parse(request(temp.path())).unwrap();
+        let p = prepare(temp.path(), &asked());
+        // A run that ended, the request for its new lead, and another run that the clock calls the earlier one
+        let with = |elsewhere: bool| {
+            let mut r = asked();
+            (r.action, r.source, r.digest, r.base_commit) = (Action::Start, of(jira("MCR-1")), Some(p.digest.clone()), Some("c".repeat(40)));
+            let mut book = Book { binding: Some("bound".into()), approved: r.digest.clone(), ..Book::default() };
+            book.reserve(&r, &p, &[]).unwrap();
+            book.records[0].confirmed = true;
+            let (run, lead, at) = (book.records[0].run_id.clone(), book.records[0].session.clone(), book.records[0].at);
+            r.run_id = Some(run);
+            book.reserve(&r, &p, &[]).unwrap();
+            let mut other = book.records.remove(1);
+            (other.confirmed, other.at) = (true, at - 60_000);
+            let named = (other.run_id.clone(), other.session.clone());
+            if elsewhere {
+                book.others.push(Other { record: other, merged: false, repository: "/elsewhere".into() });
+            } else {
+                book.records.insert(0, other);
+            }
+            (r.action, r.source, r.target) = (Action::ReplaceLead, None, Some(lead));
+            (book, r, named)
+        };
+        for elsewhere in [false, true] {
+            let (mut book, r, (run, session)) = with(elsewhere);
+            let row = |exit: Value| [json!({"id":session,"exit":exit,"meta":{"unitRun":run}})];
+            let refused = book.reserve(&r, &p, &row(Value::Null)).unwrap_err();
+            assert!(refused.contains("already a run for this issue") && refused.contains(&run), "{refused}");
+            // Ended with no merge recorded: it holds nothing
+            book.reserve(&r, &p, &row(json!({"code":0,"signal":null,"at":1}))).unwrap();
+            // Uncertain, under a charter of before: under this one every launch waits for it
+            let (mut book, r, (run, session)) = with(elsewhere);
+            let other = if elsewhere { &mut book.others[0].record } else { &mut book.records[0] };
+            (other.confirmed, other.digest) = (false, "a".repeat(64));
+            let listed = json!({"id":session,"exit":{"code":0,"signal":null,"at":1},"meta":{"unitRun":run}});
+            let refused = book.reserve(&r, &p, &[listed]).unwrap_err();
+            assert!(refused.contains("already a run for this issue") && refused.contains(&session), "{refused}");
+            let (mut book, r, (run, session)) = with(elsewhere);
+            if elsewhere {
+                book.others[0].merged = true;
+            } else {
+                book.facts.push(Fact { run_id: run, session, at: 1, what: What::Merged { head: "a".repeat(40), pr: 1, commit: "b".repeat(40) } });
+            }
+            let refused = book.reserve(&r, &p, &[]).unwrap_err();
+            assert!(refused.contains("its merge is recorded"), "{refused}");
+        }
     }
 
     /// MCR-797: one repository, one run for an issue, also from another checkout of it and beside what an earlier build
