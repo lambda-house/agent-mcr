@@ -675,6 +675,22 @@ fn add<T: Ord>(links: &mut std::collections::BTreeSet<T>, link: T) -> bool {
     links.contains(&link) || (links.len() < LINKS_MAX && links.insert(link))
 }
 
+/// Which text an item has, for a unit's manifest (MCR-796): over its whole title and body, not the cut ones. The length
+/// stands before each, so text that moves from one to the other is another text. None is an empty one
+fn text_digest(raw: &Value) -> Result<String, String> {
+    let mut bytes = Vec::new();
+    for field in ["title", "body"] {
+        let text = match &raw[field] {
+            Value::Null => "",
+            Value::String(text) => text,
+            _ => return Err(malformed("work_show", &format!("a {field} that is no text"))),
+        };
+        bytes.extend((text.len() as u64).to_be_bytes());
+        bytes.extend(text.as_bytes());
+    }
+    Ok(crate::profiles::digest(&bytes))
+}
+
 fn show_item(project: &str, id: &str, shown: Value, sign_in: u64) -> Result<Value, String> {
     const TOOL: &str = "work_show";
     let raw = &shown["item"];
@@ -685,7 +701,7 @@ fn show_item(project: &str, id: &str, shown: Value, sign_in: u64) -> Result<Valu
     // The row already shows the rest; the issue's "opening a row reads work_show
     // (body, comments, links)": the body, never the close reason. Its status, as
     // the item may be closed since the row was read (MCR-677)
-    let item = json!({"id": raw["id"], "status": raw["status"], "body": raw["body"].as_str().map(|t| cut_bytes(t, BODY_MAX))});
+    let item = json!({"id": raw["id"], "status": raw["status"], "body": raw["body"].as_str().map(|t| cut_bytes(t, BODY_MAX)), "textDigest": text_digest(raw)?});
     // The work graph writes both as lists: one that is not there is none; one
     // that is there and is no list, `null` included, is refused, never read as
     // empty (review 19220 P3)
@@ -1165,7 +1181,7 @@ mod tests {
         assert_eq!(rig.calls("work_show"), vec![json!({"memory": "mcr-agents", "project": "main", "id": "w-12"})]);
         assert_eq!(shown["item"]["body"].as_str().unwrap().chars().count(), BODY_MAX + 1);
         // The body, the id and whether it is open (MCR-677): the close reason and the rest stay with memory
-        assert_eq!(shown["item"].as_object().unwrap().keys().collect::<Vec<_>>(), ["body", "id", "status"]);
+        assert_eq!(shown["item"].as_object().unwrap().keys().collect::<Vec<_>>(), ["body", "id", "status", "textDigest"]);
         assert_eq!(shown["item"]["status"], "open");
         assert_eq!((shown["comments"].as_array().unwrap().len(), shown["commentsEarlier"].as_u64()), (COMMENTS_MAX, Some(20)));
         assert!(shown["comments"][0]["text"].as_str().unwrap().starts_with("comment 20 "));
@@ -1190,6 +1206,35 @@ mod tests {
         // An item memory does not know
         rig.answer("work_show", json!({"content": [{"type": "text", "text": "no item w-99"}], "isError": true}));
         assert!(item(&rig.memory, &opened(&rig, "w-99")).unwrap_err().contains("no item w-99"));
+    }
+
+    /// MCR-796: a unit's approval is held to the item's text by this digest
+    #[test]
+    fn an_items_text_digest_is_of_the_whole_title_and_body() {
+        let rig = connected();
+        let of = |item: Value| {
+            let mut whole = json!({"id": "w-12", "status": "open"});
+            whole.as_object_mut().unwrap().extend(item.as_object().unwrap().clone());
+            rig.answer("work_show", ok(json!({"item": whole})));
+            item_digest(&rig)
+        };
+        fn item_digest(rig: &Rig) -> Result<Value, String> {
+            item(&rig.memory, &opened(rig, "w-12")).map(|shown| shown["item"]["textDigest"].clone())
+        }
+        let plain = of(json!({"title": "Re-entry", "body": "read"})).unwrap();
+        assert_eq!(plain.as_str().unwrap().len(), 64);
+        // What else changes on an item is no change of its text
+        assert_eq!(of(json!({"title": "Re-entry", "body": "read", "status": "closed", "labels": ["x"], "priority": 1})).unwrap(), plain);
+        for other in [json!({"title": "Re-entry", "body": "Read"}), json!({"title": "Re-entryr", "body": "ead"}), json!({"title": "Re-entryread"})] {
+            assert_ne!(of(other.clone()).unwrap(), plain, "{other}");
+        }
+        assert_eq!(of(json!({"title": "t"})).unwrap(), of(json!({"title": "t", "body": ""})).unwrap());
+        // A change past what the pane shows is a change
+        let long = |end: &str| json!({"title": "t", "body": format!("{}{end}", "x".repeat(BODY_MAX + 10))});
+        assert_ne!(of(long("a")).unwrap(), of(long("b")).unwrap());
+        for bad in [json!({"title": "t", "body": ["x"]}), json!({"title": 7, "body": "x"})] {
+            assert!(of(bad.clone()).unwrap_err().contains("no text"), "{bad}");
+        }
     }
 
     #[test]
