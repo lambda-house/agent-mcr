@@ -193,14 +193,20 @@ fn waited(state: &State, run: &str, now: u64) -> BTreeMap<String, Waited> {
 }
 
 /// The validators of a run that ended without a verdict, before its merge if
-/// it has one. None when one that left no verdict was not in this track.
+/// it has one. None when one that left no verdict was not in this track, or
+/// went on in another before that.
 fn lost(state: &State, run: &Run) -> Option<u64> {
     let mut lost = 0;
     for (session, _) in run.launched.iter().filter(|(_, seat)| *seat == "validator") {
         let key = member(state, session);
         if !run.verdicts.iter().any(|v| v.member == key) {
-            let left = state.members.get(&key)?.left;
-            lost += u64::from(left.is_some_and(|left| run.merged.is_none_or(|merged| left <= merged)));
+            let m = state.members.get(&key)?;
+            if m.left.is_some_and(|left| run.merged.is_none_or(|merged| left <= merged)) {
+                if m.moved_to.is_some() {
+                    return None;
+                }
+                lost += 1;
+            }
         }
     }
     Some(lost)
@@ -638,6 +644,26 @@ pub mod tests {
         let steps = tour.tell(20, Fact::Left { member: "m1".into(), leaving: Leaving::Moved { to: "trk-2".into() } });
         assert_eq!(steps, [ended(Outcome::Elsewhere)]);
         assert!(tour.state.ended.is_some());
+    }
+
+    #[test]
+    fn a_validator_that_went_to_another_track_is_not_known_as_lost() {
+        let lost = |moved: u64, merged: Option<u64>| {
+            let mut tour = Tour::new();
+            tour.join(20, "v1", "validator");
+            let mut now = record(vec![launch(10, "a", "supervisor"), launch(20, "v1", "validator")], vec![]);
+            tour.tell(20, told(now.clone()));
+            if let Some(at) = merged {
+                now.facts.push(noted(at, "a", Step::Merged { head: "h1".into(), pr: 7, commit: "c".into() }));
+                tour.tell(at, told(now));
+            }
+            tour.tell(moved, Fact::Left { member: "v1".into(), leaving: Leaving::Moved { to: "trk-2".into() } });
+            let run = tour.run(90);
+            (run["lost"].clone(), run["unknown"]["lost"].clone())
+        };
+        assert_eq!(lost(30, None), (Value::Null, json!(APART)));
+        // It was here to the end of the run
+        assert_eq!(lost(50, Some(40)), (json!(0), Value::Null));
     }
 
     /// A measure that is not known is null with the reason, and none is 0.
