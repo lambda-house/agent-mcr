@@ -27,6 +27,7 @@ const LIMITS: Record<string, number> = {
   'frontend.md': 12_032,
   'harness-service.md': 8_960,
   'inference.md': 11_776,
+  'memory-guide.md': 2_560,
   'memory.md': 12_032,
   'opencode.md': 3_840,
   'plan-first.md': 7_424,

@@ -237,6 +237,8 @@ it('shows only the switch on a fresh install, where memory is a preview that is 
   vi.mocked(memoryApi.switch).mockResolvedValue({ ...fresh, on: true });
   await act(async () => root.render(<MemoryConnection/>)); await flush();
   expect(host.textContent).toContain('One shared memory for every agent session Agent MCR starts, kept by a memory service you choose. While this is off, sessions get no memory server and Agent MCR connects to nothing.');
+  // What happens to the agents' own notes (MCR-783)
+  expect(host.textContent).toContain('sessions that get the memory server use the shared memory, and the notes Claude Code, Codex and Qwen Code keep for themselves are paused in them. If you set Qwen Code’s own memory settings yourself, yours win.');
   expect(host.querySelector('.hs-preview')?.textContent).toBe('Experimental');
   expect(toggle().checked).toBe(false);
   expect(addressField()).toBeNull();

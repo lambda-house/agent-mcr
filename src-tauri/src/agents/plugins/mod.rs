@@ -10,7 +10,7 @@ use super::Adapter;
 #[cfg(any(unix, test))]
 use super::Launch;
 #[cfg(any(unix, test))]
-use super::{sh, PEER_NOTE};
+use super::sh;
 
 /// OpenCode's permission block of a launch (MCR-407)
 #[cfg(test)]
@@ -25,7 +25,7 @@ fn cli_note(l: &Launch) -> String {
     // An adapter started with the `mcr` server has the tools over MCP; the
     // shell form stays its fallback
     let how = if super::adapter(l.profile).takes_mcp() { "If the mcr MCP tools are not loaded, use the shell to call them" } else { "Use the shell to call Agent MCR tools" };
-    let mut note = format!("{PEER_NOTE}\n{how}: {exe} --harness-tool <name> '<JSON object>'. Read {exe} --harness-tool guide and {exe} --harness-tool tools_list for instructions and schemas.");
+    let mut note = format!("{}\n{how}: {exe} --harness-tool <name> '<JSON object>'. Read {exe} --harness-tool guide and {exe} --harness-tool tools_list for instructions and schemas.", l.told());
     if l.supervisor {
         note += &format!("\nYou are the Supervisor. Read {exe} --supervisor-tool tools_list for your management tools. Call them with {exe} --supervisor-tool <name> '<JSON object>'. Raw terminal_write is unavailable through this CLI: ask the operator to use the terminal. Never answer another session's permission prompts; only the operator may do that.");
     }

@@ -441,6 +441,8 @@ pub trait Facts {
     fn hook_adds_context(&self) -> bool;
     fn asks_before_terminal_write(&self) -> bool;
     fn takes_mcp(&self) -> bool;
+    /// A launch with `Launch::memory` really gets the `mcr-memory` server
+    fn takes_memory(&self) -> bool;
     fn private_tmpdir(&self) -> bool;
     fn nested_marker(&self) -> Option<&'static str>;
     fn conversation_hook(&self) -> Option<&'static str>;
@@ -510,6 +512,11 @@ impl<T: Adapter + ?Sized> Facts for T {
     }
     fn takes_mcp(&self) -> bool {
         self.envelope().intake.mcp != Mcp::None
+    }
+    // Not through an installed plugin: a file installed once cannot follow
+    // the memory switch (MCR-246)
+    fn takes_memory(&self) -> bool {
+        !matches!(self.envelope().intake.mcp, Mcp::Plugin | Mcp::None)
     }
     fn private_tmpdir(&self) -> bool {
         self.envelope().surface.private_tmp

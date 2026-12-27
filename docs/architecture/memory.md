@@ -2,11 +2,11 @@
 
 ## What it does
 
-- While memory is on, every agent that takes our MCP servers starts with a second one, `mcr-memory`: one remote memory service's tools, passed through unchanged (`memory.rs`, decision D16, MCR-49). It runs as `agent-mcr --memory-mcp`, `mcr`'s bridge.
+- While memory is on, every agent that takes our MCP servers starts with a second one, `mcr-memory`: one remote memory service's tools, passed through unchanged (`memory.rs`, D16). It runs as `agent-mcr --memory-mcp`, `mcr`'s bridge.
 - The harness service holds the one sign-in, not the runner or the app.
-- `Memory` is the router, `RemoteMcp` the client of the memory service, `Link` the only holder of the sign-in, `vault.rs` the system's secret store (Slack uses it too).
+- `Memory` is the router, `RemoteMcp` the client of the memory service, `Link` the only holder of the sign-in, `vault.rs` the system's secret store.
 
-Related: "Memory server" in [the harness design](../AGENT_HARNESS_DESIGN.md), [work.md](work.md) (reads through this sign-in), [slack.md](slack.md).
+Related: "Memory server" in [the harness design](../AGENT_HARNESS_DESIGN.md), [work.md](work.md) (reads through this sign-in), [slack.md](slack.md), [memory-guide.md](memory-guide.md).
 
 ## On, off and who may change it
 
@@ -95,7 +95,7 @@ After a build change macOS may ask if Agent MCR may use a Keychain item, and the
 - `Memory::status` never waits on the vault while macOS asks. It shows what `Link::held` has; `Link::warm` looks the rest up on its own thread, and never while another vault call is open.
 - The app's short calls (`looked`, the Work pane) note only an answer and the question: too short to judge a service.
 
-**Accepted limit:** macOS may ask once for each item a new build reads; memory keeps several. That is an upgrade from before 0.2.3 or an ad-hoc signed build. How many dialogs isn't verified.
+**Accepted limit:** macOS may ask once for each item a new build reads; memory keeps several. That is an upgrade from before 0.2.3 or an ad-hoc signed build.
 
 ## Linux and Windows secret stores (`vault.rs`, MCR-177, D17 proposed)
 

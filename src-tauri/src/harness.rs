@@ -804,7 +804,14 @@ pub fn claude_settings(exe: &str, supervisor: bool, memory: bool) -> Value {
         let names = tools["tools"].as_array().into_iter().flatten().filter_map(|t| t["name"].as_str());
         allow.extend(names.filter(|n| *n != "terminal_write").map(|n| format!("mcp__{SUPERVISOR_SERVER}__{n}")));
     }
-    json!({ "hooks": hooks, "permissions": { "allow": allow } })
+    let mut settings = json!({ "hooks": hooks, "permissions": { "allow": allow } });
+    if memory {
+        // Its own notes off while the launch has shared memory (MCR-783): it
+        // neither reads nor writes them. Above the person's settings, below a
+        // managed policy
+        settings["autoMemoryEnabled"] = json!(false);
+    }
+    settings
 }
 
 /// Claude Code MCP config for one launch (`--mcp-config`): the harness tools
@@ -19155,6 +19162,9 @@ mod tests {
         let (claude, codex) = (line(0), line(1));
         assert!(claude.contains("/claude-mcp-no-memory.json") && claude.contains("/claude-hooks-no-memory.json"), "{claude}");
         assert!(!file("claude-mcp-no-memory.json").contains("mcr-memory") && !file("claude-hooks-no-memory.json").contains("mcr-memory"));
+        // Its own notes stay on without shared memory, and are off with it (MCR-783)
+        assert!(!file("claude-hooks-no-memory.json").contains("autoMemoryEnabled") && !claude.contains(memory::LAUNCH_NOTE));
+        assert!(!codex.contains(memory::LAUNCH_NOTE) && !codex.contains("memories."), "{codex}");
         assert!(codex.contains("mcp_servers.mcr.command") && !codex.contains("mcr-memory"), "{codex}");
         // Turned on: the server and its allow rule come with every launch
         h.memory.switch(true);
@@ -19163,6 +19173,8 @@ mod tests {
         let (claude, codex) = (line(2), line(3));
         assert!(claude.contains("/claude-mcp.json") && claude.contains("/claude-hooks.json"), "{claude}");
         assert!(file("claude-mcp.json").contains("\"mcr-memory\"") && file("claude-hooks.json").contains("mcp__mcr-memory"));
+        assert!(file("claude-hooks.json").contains("\"autoMemoryEnabled\": false") && claude.contains(memory::LAUNCH_NOTE), "{claude}");
+        assert!(codex.contains(memory::LAUNCH_NOTE) && codex.contains("memories.use_memories=false"), "{codex}");
         assert!(codex.contains("mcp_servers.mcr-memory.args=[\"--memory-mcp\"]"), "{codex}");
         let mut stream = Stream::connect(dir.join("runner.sock")).unwrap();
         writeln!(stream, "{}", json!({"op": "stop-test"})).unwrap();
