@@ -492,28 +492,32 @@ fn unit_question(
         let base = ground.as_ref().and_then(|ground| ground.base.as_ref()).ok_or("The base branch was not fetched. Check the project again")?;
         message.push_str(&format!("\n\nThe lead and every engineer start from this commit of the remote's branch:\n{}\n{}\n{}", base.commit, base.date, quoted_text(&base.subject)));
     }
-    if checked.approving() || checked.starts_member() {
+    if checked.prepares() || checked.starts_member() {
         let mut preview = request.clone();
         preview["action"] = json!("status");
-        if !checked.approving() && !checked.work_start() {
+        if !checked.prepares() {
             // The check is of the folder, the charter and what the run's start showed
             for part in ["target", "head"] {
                 preview.as_object_mut().ok_or("Expected a Units request")?.remove(part);
             }
         }
         let status = ask(json!({"op":"unit_runtime","request":preview}))?;
+        if checked.work_start() {
+            checked.may_start(&status)?;
+        }
+        if let Some(ground) = ground {
+            checked.same_remote(&status, &ground.remote)?;
+        }
         if checked.approving() {
             message.push_str("\n\n");
             message.push_str(&checked.approval_details(&status)?);
-        } else if checked.work_start() {
-            checked.may_start(&status)?;
         }
         if checked.starts_member() {
             // The launch is held to what this question shows, not to an earlier check of the page
             request["covered"] = checked.shown(&status)?;
         }
         // Whether an auto-mode root covers the members' folder now, as the check says it (MCR-669)
-        if let Some(line) = status["autoMode"].as_str() {
+        if let Some(line) = status["autoMode"].as_str().filter(|_| checked.approving() || checked.starts_member()) {
             message.push_str("\n\n");
             message.push_str(line);
         }
@@ -2903,7 +2907,7 @@ mod tests {
             }
             request
         };
-        let good = json!({"digest":digest,"optedIn":true,"approved":true,"blockers":[],"roles":"The roles","autoMode":"Whether a root covers the folder","covered":"f".repeat(64),"start":{}});
+        let good = json!({"digest":digest,"optedIn":true,"approved":true,"blockers":[],"roles":"The roles","autoMode":"Whether a root covers the folder","covered":"f".repeat(64),"start":{},"remote":"https://github.com/acme/app"});
         let asked = std::cell::RefCell::new(Vec::new());
         let question = |action: &str, ground: Result<Option<UnitGround>, String>, status: &Value| {
             let mut request = of_a_run(request(action));
@@ -2932,7 +2936,8 @@ mod tests {
             ("recover", false), ("reconcile", false), ("closeMissing", false), ("revoke", false)] {
             asked.borrow_mut().clear();
             assert_eq!(question(action, remote(), &good).unwrap().unwrap().contains("Whether a root covers the folder"), says, "{action}");
-            assert_eq!(asked.borrow().len(), says as usize, "{action}");
+            // The opt-in asks for the remote it names (MCR-797)
+            assert_eq!(asked.borrow().len(), (says || action == "optIn") as usize, "{action}");
         }
         for action in ["optIn", "approve", "start"] {
             asked.borrow_mut().clear();
@@ -2964,6 +2969,14 @@ mod tests {
         other["digest"] = json!("b".repeat(64));
         for action in ["start", "engineer", "validate", "replaceLead", "replaceValidator"] {
             assert!(question(action, remote(), &other).unwrap_err().contains("changed"), "{action}");
+        }
+        // The service read another remote than the question would show, at the page's check or now (MCR-797)
+        let mut elsewhere = good.clone();
+        elsewhere["remote"] = json!("https://github.com/acme/other");
+        for action in ["optIn", "approve", "start"] {
+            for status in [&elsewhere, &other] {
+                assert!(question(action, remote(), status).unwrap_err().contains("changed"), "{action}");
+            }
         }
         // An approval starts nobody, and shows that reason
         assert!(question("approve", remote(), &unread).unwrap().unwrap().contains("The file cannot be used"));

@@ -468,9 +468,9 @@ it('reads the saved unit again after a refusal, so the next check names the revi
   await show();
   // Saved again elsewhere: the service refuses the old revision, and never answers under the new one
   revision = 'newer';
-  vi.mocked(invoke).mockImplementationOnce(async () => { throw 'The project, preset, sign-in or roles changed. Review the current charter again.'; });
+  vi.mocked(invoke).mockImplementationOnce(async () => { throw 'The repository, its remote, the preset or the roles changed. Review the current charter again.'; });
   await click('Start engineer…');
-  expect(host.querySelector('[role=alert]')!.textContent).toContain('The project, preset, sign-in or roles changed.');
+  expect(host.querySelector('[role=alert]')!.textContent).toContain('The repository, its remote, the preset or the roles changed.');
   expect(host.querySelector('.units-run')).toBeNull();
   expect(onLaunched).not.toHaveBeenCalled();
   result = { ...status, revision: 'newer', optedIn: true, approved: true, runs: [{ ...lead, digest: status.charter }] };
@@ -574,10 +574,10 @@ it.each([
   expect([...host.querySelectorAll('button')].map(b => b.textContent)).toEqual(['Change…', 'Local', 'Work unit', 'Check project', 'Revoke opt-in…']);
   expect(button('Revoke opt-in…')!.disabled).toBe(false);
   // The service decides whether there is an opt-in to withdraw, and its refusal is said
-  result = 'No matching opt-in under this sign-in';
+  result = 'Units state unavailable';
   await click('Revoke opt-in…');
   expect(asked()).toEqual([expect.objectContaining({ action: 'revoke', repository: '/repo', revision: '', digest: undefined })]);
-  expect(alerts()).toEqual(['No matching opt-in under this sign-in']);
+  expect(alerts()).toEqual(['Units state unavailable']);
   // As the service answers a withdrawal: under the revision the request named
   result = { revision: '', optedIn: false, approved: false, runs: [] };
   await click('Revoke opt-in…');

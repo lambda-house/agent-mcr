@@ -9999,7 +9999,7 @@ impl Harness {
             #[cfg(test)]
             self.pause("may spawn");
             pending.as_ref().map_or(Ok(()), |tree| tree.still_at_head())?;
-            self.check_unit_spawn(req, &declared.under)
+            self.check_unit_spawn(req)
         };
         // Folder trust goes into the person's own Claude Code config only for
         // a launch that reads it: an endpoint session's config is its own
