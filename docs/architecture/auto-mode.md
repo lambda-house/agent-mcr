@@ -32,7 +32,7 @@ Related: [agent-contract.md](agent-contract.md) (rungs), [profiles.md](profiles.
 **Accepted:** an SRE session under a root runs `kubectl` without asking. Besides the denies the role itself names (best-effort), only Kubernetes RBAC and Claude's classifier limit it.
 
 **The trust record** (`trust_cwd`): `projects.<canonical folder>.hasTrustDialogAccepted` in `~/.claude.json`, or `.claude.json` below an absolute `CLAUDE_CONFIG_DIR` the service sees.
-- Only for a session the root promotes, never on an inference endpoint (owner, 10 Dec 2026). A unit member's launch also records the main checkout, where Claude looks for a worktree's, if the root covers it.
+- Only for a session the root promotes, never on an inference endpoint (owner, 10 Dec 2026). A unit member's launch also records the main checkout, where Claude looks for a worktree's, if the run's start showed it.
 - Write Claude's file only under its lock (`<config>.lock`, up to 2 s, never stolen), re-read there, installed atomically.
 - A restart records trust before it ends the old process, or keeps it. A new launch goes on; Claude may ask.
 - The record outlives the root.

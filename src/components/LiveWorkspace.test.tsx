@@ -3350,7 +3350,7 @@ describe('a unit from + (MCR-670, MCR-676)', () => {
   const units = (on: boolean) => useFeatures.setState({ status: { preset: 'stable', chosen: true, features: [{ id: 'work-units', label: 'Agent Units', summary: '', channel: 'alpha', on, own: on, inUse: false }] } });
   const lead: Hosted = { ...running, id: 'lead-1', started: 9, title: 'Unit lead', meta: { label: 'Claude Code', profile: 'claude', unitRun: 'run-abcdef-1', unitMember: 'supervisor' } };
   // What the service says of a Local project: it has no opt-in and no approval to give
-  const ready = { revision: 'r', digest: 'd'.repeat(64), charter: 'c', optedIn: true, approved: true, blockers: [] as string[], limitations: ['Local only'], runs: [] as unknown[] };
+  const ready = { revision: 'r', digest: 'd'.repeat(64), covered: 'shown', charter: 'c', optedIn: true, approved: true, blockers: [] as string[], limitations: ['Local only'], runs: [] as unknown[] };
   const started = { ...ready, started: { runId: 'run-abcdef-1', member: 'supervisor', session: 'lead-1' } };
   /** Every command the page sent to Rust, in order */
   let sent: [string, Record<string, unknown>][];
@@ -3424,7 +3424,7 @@ describe('a unit from + (MCR-670, MCR-676)', () => {
     await act(async () => item('Feature delivery')!.click()); await flush(); await flush();
     // One check and one start for that folder, with the saved revision and no task: nothing else was asked of the runtime
     expect(requests().map(r => r.action)).toEqual(['status', 'start']);
-    expect(requests()[1]).toMatchObject({ repository: '/work/repo', local: true, base: 'main', revision: 'r', digest: 'd'.repeat(64) });
+    expect(requests()[1]).toMatchObject({ repository: '/work/repo', local: true, base: 'main', revision: 'r', digest: 'd'.repeat(64), covered: 'shown' });
     expect(requests().map(r => r.issue)).toEqual([undefined, undefined]);
     // No dialog was shown, and the lead the service named is in the pane
     expect(document.querySelector('[role="dialog"]')).toBeNull();

@@ -89,7 +89,7 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
     const here = () => at === epoch.current;
     setPending(true); setNotice(''); setError('');
     try {
-      const next = await unitRuntime({ action, binding: on, revision, digest: action === 'recover' ? recovery?.digest : status?.digest, run, head: run ? heads[run.runId] : undefined });
+      const next = await unitRuntime({ action, binding: on, revision, digest: action === 'recover' ? recovery?.digest : status?.digest, covered: status?.covered, run, head: run ? heads[run.runId] : undefined });
       if ('started' in next && next.started) onLaunched();
       if (!here()) return;
       if (next.revision !== revision) {

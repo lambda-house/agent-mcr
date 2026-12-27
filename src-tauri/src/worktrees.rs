@@ -323,15 +323,37 @@ pub fn checkouts(repo: &Path) -> Result<PathBuf, String> {
     Ok(beside(&repo, &common)?.join("wt"))
 }
 
+/// What Git says of the main checkout around a folder
+#[derive(Debug, PartialEq, Eq)]
+pub enum MainCheckout {
+    /// Its top folder
+    At(PathBuf),
+    /// A bare repository, a submodule or metadata kept elsewhere
+    Without,
+    /// No repository holds the folder
+    NoRepository,
+}
+
 /// The main checkout's top folder of the repository around `dir`, where Claude Code keeps the trust of each of its
-/// worktrees (MCR-669). None for a bare repository, a submodule or metadata kept elsewhere; an error where Git finds no
-/// repository. It asks Git, so never with the store locked
-pub fn main_checkout(dir: &Path) -> Result<Option<PathBuf>, String> {
+/// worktrees (MCR-669). Any answer of Git but a path or its plain "not a repository" is an error: a repository it
+/// refuses to read is still one. It asks Git, so never with the store locked
+pub fn main_checkout(dir: &Path) -> Result<MainCheckout, String> {
     let deadline = Instant::now() + Duration::from_secs(8);
-    let common = git_path(dir, "--git-common-dir", deadline)?;
-    let Some(main) = common.parent().filter(|_| common.file_name() == Some(OsStr::new(".git"))) else { return Ok(None) };
+    let common = match git_path(dir, "--git-common-dir", deadline) {
+        Ok(common) => common,
+        // A `.git` that leads nowhere has other words after the colon. One that Git skips as damaged is looked for here
+        Err(fault) => {
+            let none = |up: &Path| fs::symlink_metadata(up.join(".git")).is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
+            let outside = fault.why.contains("not a git repository (or any") && dir.ancestors().all(none);
+            return if outside { Ok(MainCheckout::NoRepository) } else { Err(fault.why) };
+        }
+    };
+    let Some(main) = common.parent().filter(|_| common.file_name() == Some(OsStr::new(".git"))) else { return Ok(MainCheckout::Without) };
     // Git's own word that it is one: a bare repository may be named .git too, and settings may name another folder
-    Ok(git_path(main, "--show-toplevel", deadline).ok().filter(|top| top == main))
+    Ok(match git_path(main, "--show-toplevel", deadline) {
+        Ok(top) if top == main => MainCheckout::At(top),
+        _ => MainCheckout::Without,
+    })
 }
 
 pub fn create(
@@ -1071,21 +1093,32 @@ pub mod tests {
         let tree = top.join("tree");
         git(&repo, &["worktree", "add", "-q", "--no-checkout", "--detach", tree.to_str().unwrap()]);
         for dir in [&repo, &repo.join("inside"), &tree] {
-            assert_eq!(main_checkout(dir).unwrap().as_ref(), Some(&repo), "{}", dir.display());
+            assert_eq!(main_checkout(dir).unwrap(), MainCheckout::At(repo.clone()), "{}", dir.display());
         }
         // Bare, also under the name of a checkout's own metadata
         for name in ["bare.git", "bare/.git"] {
             let bare = top.join(name);
             fs::create_dir_all(&bare).unwrap();
             git(&bare, &["init", "--bare", "-q"]);
-            assert_eq!(main_checkout(&bare).unwrap(), None, "{name}");
+            assert_eq!(main_checkout(&bare).unwrap(), MainCheckout::Without, "{name}");
         }
         // A submodule's metadata lies in its superproject's: as Git leaves it, without its network rules
         let module = repo.join("module");
         fs::create_dir_all(repo.join(".git/modules")).unwrap();
         git(&top, &["init", "-q", "--separate-git-dir", repo.join(".git/modules/module").to_str().unwrap(), module.to_str().unwrap()]);
-        assert_eq!(main_checkout(&module).unwrap(), None);
-        assert!(main_checkout(&top).is_err());
+        assert_eq!(main_checkout(&module).unwrap(), MainCheckout::Without);
+        // Only a folder that no repository holds is outside Git: one Git cannot read is not
+        assert_eq!(main_checkout(&top).unwrap(), MainCheckout::NoRepository);
+        assert!(main_checkout(&top.join("gone")).is_err());
+        for (name, file) in [("lost", Some("gitdir: /nowhere/at/all")), ("damaged", None)] {
+            let dir = top.join(name);
+            fs::create_dir_all(dir.join("inside")).unwrap();
+            match file {
+                Some(text) => fs::write(dir.join(".git"), text).unwrap(),
+                None => fs::create_dir(dir.join(".git")).unwrap(),
+            }
+            assert!(main_checkout(&dir).is_err() && main_checkout(&dir.join("inside")).is_err(), "{name}");
+        }
     }
 
     pub fn init(repo: &Path) -> String {

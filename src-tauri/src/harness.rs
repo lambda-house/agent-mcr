@@ -9994,24 +9994,29 @@ impl Harness {
                 }
                 None
             };
-            let trust = auto_mode::claude_config(&home, config_dir.as_deref())
-                .and_then(|config| {
-                    auto_mode::trust_cwd(&config, &dir)?;
-                    // Claude Code looks a worktree's trust up at the main checkout, so a unit's member gets that too,
-                    // under the same root only and if the check named it (MCR-669). Others keep to their own folder
-                    let Origin::Unit(unit) = origin else { return Ok(()) };
-                    match crate::worktrees::main_checkout(&dir) {
-                        Ok(Some(main)) if Some(&main) == unit.main.as_ref() && root_folder.as_ref().is_some_and(|root| main.starts_with(root)) => {
-                            if main == dir { Ok(()) } else { auto_mode::trust_cwd(&config, &main) }
-                        }
-                        // Outside Git the folder's own record is the one Claude Code looks up
-                        Err(_) if req["worktree"].is_null() => Ok(()),
-                        _ => {
-                            rejected.push("no Claude folder trust recorded for the repository's main checkout: Claude Code may ask".into());
-                            Ok(())
+            let mut folders = vec![dir.clone()];
+            // Claude Code looks a worktree's trust up at the main checkout, so a unit's member gets that too, under the
+            // same root only and if the unit's start showed it (MCR-669). Others keep to their own folder
+            if let Origin::Unit(unit) = origin {
+                // A launch the charter refuses by now records nothing. It is asked again just before the spawn
+                self.check_unit_spawn(req, &declared.under)?;
+                use crate::worktrees::MainCheckout;
+                match crate::worktrees::main_checkout(&dir) {
+                    Ok(MainCheckout::At(main)) if Some(&main) == unit.main.as_ref() && root_folder.as_ref().is_some_and(|root| main.starts_with(root)) => {
+                        if main != dir {
+                            folders.push(main);
                         }
                     }
-                });
+                    // Outside Git the folder's own record is the one Claude Code looks up
+                    Ok(MainCheckout::NoRepository) if req["worktree"].is_null() => {}
+                    _ => {
+                        rejected.push("no Claude folder trust recorded for the repository's main checkout: Claude Code may ask".into());
+                        trust_failed = true;
+                    }
+                }
+            }
+            let folders: Vec<&Path> = folders.iter().map(PathBuf::as_path).collect();
+            let trust = auto_mode::claude_config(&home, config_dir.as_deref()).and_then(|config| auto_mode::trust_cwd(&config, &folders));
             if let Err(reason) = trust {
                 if replacing.is_some() {
                     return Err(format!("Restart refused before ending the session: {reason}"));
@@ -15169,9 +15174,9 @@ struct UnitLaunch {
     /// Set only once the runner might have received a spawn. A refusal
     /// before this point can safely release the journal reservation.
     sent: std::cell::Cell<bool>,
-    /// The operator's root as the check finds it just before: the member gets no more (MCR-669)
+    /// The operator's root as it is now, held to what the run's start showed: the member gets no more (MCR-669)
     shown: auto_mode::RootMatch,
-    /// The main checkout whose trust the same check said a launch records
+    /// The main checkout whose trust the launch records, held to the same
     main: Option<PathBuf>,
 }
 

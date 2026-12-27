@@ -18,7 +18,7 @@ vi.mock('../../utils/harness', async importOriginal => ({ ...await importOrigina
 const RUN = 'c'.repeat(32);
 const EARLIER = 'd'.repeat(32);
 const item: WorkSource = { memory: 'mcr-agents', project: 'main', id: 'w-1', title: '<b>Ready</b> one', labels: ['jira:MCR-426'], status: 'open', signIn: 'run-a:1' };
-const checked: Status = { revision: 'saved1', digest: 'abc', charter: 'abc', optedIn: false, approved: false, blockers: [], limitations: ['A named limit'], autoMode: 'Whether a root covers the folder', runs: [], remote: 'https://github.com/acme/app', start: {} };
+const checked: Status = { revision: 'saved1', digest: 'abc', covered: 'shown', charter: 'abc', optedIn: false, approved: false, blockers: [], limitations: ['A named limit'], autoMode: 'Whether a root covers the folder', runs: [], remote: 'https://github.com/acme/app', start: {} };
 const ready: Status = { ...checked, optedIn: true, approved: true };
 const started: Status = { ...ready, start: undefined, started: { runId: RUN, member: 'supervisor', session: '0123456789ab' } };
 
@@ -141,12 +141,12 @@ it('goes one step at a click: check, opt in, charter, start', async () => {
   result = { ...ready, start: undefined, remote: undefined };
   await click('Review charter…');
   expect(asked().map(r => r.action)).toEqual(['status', 'optIn', 'approve']);
-  expect(asked().slice(1).map(r => [r.digest, r.issue, r.issueKey])).toEqual([['abc', undefined, undefined], ['abc', undefined, undefined]]);
+  expect(asked().slice(1).map(r => [r.digest, r.issue, r.issueKey, r.covered])).toEqual([['abc', undefined, undefined, undefined], ['abc', undefined, undefined, undefined]]);
   expect(text()).toContain('https://github.com/acme/app');
   expect(onStarted).not.toHaveBeenCalled();
   result = started;
   await act(async () => primary().click());
-  expect(asked()[3]).toEqual(expect.objectContaining({ action: 'start', digest: 'abc', issue: 'w-1', issueKey: 'MCR-426', runId: undefined }));
+  expect(asked()[3]).toEqual(expect.objectContaining({ action: 'start', digest: 'abc', covered: 'shown', issue: 'w-1', issueKey: 'MCR-426', runId: undefined }));
 });
 
 it('shows the run and its lead after the start, opens the lead, and has the pane read again', async () => {

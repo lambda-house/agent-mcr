@@ -152,7 +152,7 @@ impl RootMatch {
     /// This match held to what a check found before: another root, or a server it did not name, is not used
     pub fn within(mut self, shown: &RootMatch) -> Self {
         if self.root.is_some() && (&self.root, &self.folder) != (&shown.root, &shown.folder) {
-            let note = format!("auto-mode root {:?} not used: the check before this launch did not show it", self.root.take().unwrap_or_default());
+            let note = format!("auto-mode root {:?} not used: the start of this unit did not show it. A new run can use it", self.root.take().unwrap_or_default());
             eprintln!("harness: {note}");
             self.rejected.push(note);
             (self.folder, self.allowed_servers) = (None, Vec::new());
@@ -248,11 +248,15 @@ pub fn claude_config(home: &Path, config_dir: Option<&Path>) -> Result<PathBuf, 
     }
 }
 
-pub fn trust_cwd(config: &Path, cwd: &Path) -> Result<(), String> {
-    let key = cwd.to_str().ok_or("Claude workspace path is not UTF-8")?;
-    // Claude uses slash-separated project keys on Windows.
-    let key = if cfg!(windows) { key.replace('\\', "/") } else { key.to_owned() };
-    update_trust(config, &key).map_err(|e| format!("Cannot record Claude folder trust in {}: {e}", config.display()))
+/// Every folder in one write: all of them are recorded, or none
+pub fn trust_cwd(config: &Path, folders: &[&Path]) -> Result<(), String> {
+    let mut keys = Vec::new();
+    for folder in folders {
+        let key = folder.to_str().ok_or("Claude workspace path is not UTF-8")?;
+        // Claude uses slash-separated project keys on Windows.
+        keys.push(if cfg!(windows) { key.replace('\\', "/") } else { key.to_owned() });
+    }
+    update_trust(config, &keys).map_err(|e| format!("Cannot record Claude folder trust in {}: {e}", config.display()))
 }
 
 // Windows refuses a file or folder for a moment while another handle holds it
@@ -379,23 +383,15 @@ pub(crate) fn read_config(config: &Path) -> io::Result<Option<Vec<u8>>> {
     })
 }
 
-fn update_trust(config: &Path, key: &str) -> io::Result<()> {
-    // An atomic read is enough when the exact cwd is already trusted.
+fn update_trust(config: &Path, keys: &[String]) -> io::Result<()> {
+    // An atomic read is enough when each exact folder is already trusted.
     // A new entry still requires a fresh read under Claude's lock.
-    if read_config(config).is_ok_and(|bytes| {
-        trust_fields(bytes.as_deref(), key).is_ok_and(|(_, _, project)| trust_is_set(&project))
-    }) {
+    if read_config(config).is_ok_and(|bytes| with_trust(bytes.as_deref(), keys).is_ok_and(|new| new.is_none())) {
         return Ok(());
     }
     let lock = ConfigLock::acquire(config)?;
     let before = read_config(config)?;
-    let (mut all, mut projects, mut project) = trust_fields(before.as_deref(), key)?;
-    if trust_is_set(&project) {
-        return Ok(());
-    }
-    project.insert(ACCEPTED.into(), to_raw_value(&true)?);
-    projects.insert(key.into(), to_raw_value(&project)?);
-    all.insert("projects".into(), to_raw_value(&projects)?);
+    let Some(all) = with_trust(before.as_deref(), keys)? else { return Ok(()) };
 
     let parent = config.parent().ok_or_else(|| io::Error::other("missing config directory"))?;
     let mut tmp = tempfile::Builder::new().prefix(".claude-trust-").tempfile_in(parent)?;
@@ -423,12 +419,22 @@ fn update_trust(config: &Path, key: &str) -> io::Result<()> {
 
 type Fields = BTreeMap<String, Box<RawValue>>;
 
-fn trust_fields(bytes: Option<&[u8]>, key: &str) -> serde_json::Result<(Fields, Fields, Fields)> {
+/// The config with each of `keys` trusted. None when it says so already
+fn with_trust(bytes: Option<&[u8]>, keys: &[String]) -> serde_json::Result<Option<Fields>> {
     // Raw values preserve unknown fields and large numbers from Claude.
-    let all = serde_json::from_slice(bytes.unwrap_or(b"{}"))?;
-    let projects = fields(&all, "projects")?;
-    let project = fields(&projects, key)?;
-    Ok((all, projects, project))
+    let mut all: Fields = serde_json::from_slice(bytes.unwrap_or(b"{}"))?;
+    let mut projects = fields(&all, "projects")?;
+    let mut changed = false;
+    for key in keys {
+        let mut project = fields(&projects, key)?;
+        if !trust_is_set(&project) {
+            project.insert(ACCEPTED.into(), to_raw_value(&true)?);
+            projects.insert(key.clone(), to_raw_value(&project)?);
+            changed = true;
+        }
+    }
+    all.insert("projects".into(), to_raw_value(&projects)?);
+    Ok(changed.then_some(all))
 }
 
 fn trust_is_set(project: &Fields) -> bool {
@@ -807,8 +813,8 @@ mod tests {
         let config = home.path().join(".claude.json");
         let lock = ConfigLock::acquire(&config).unwrap();
         std::thread::scope(|scope| {
-            let first = scope.spawn(|| update_trust(&config, "/work/lead").unwrap());
-            let second = scope.spawn(|| update_trust(&config, "/work/executor").unwrap());
+            let first = scope.spawn(|| update_trust(&config, &["/work/lead".into()]).unwrap());
+            let second = scope.spawn(|| update_trust(&config, &["/work/executor".into()]).unwrap());
             fs::write(&config, br#"{"other":123456789012345678901234567890,"projects":{"/work/executor":{"hasTrustDialogAccepted":false,"someFutureField":[1,2]},"/other":{"existing":true}}}"#).unwrap();
             drop(lock);
             first.join().unwrap();
@@ -824,9 +830,16 @@ mod tests {
         assert_eq!(executor[ACCEPTED].get(), "true");
         assert_eq!(fields(&projects, "/work/lead").unwrap()[ACCEPTED].get(), "true");
         let lock = ConfigLock::acquire(&config).unwrap();
-        update_trust(&config, "/work/executor").unwrap();
+        update_trust(&config, &["/work/executor".into()]).unwrap();
         assert_eq!(fs::read(&config).unwrap(), bytes);
         drop(lock);
+        // Two folders are one write: with either unreadable, neither is recorded
+        update_trust(&config, &["/work/one".into(), "/work/two".into()]).unwrap();
+        let read = |name: &str| fields(&fields(&serde_json::from_slice(&fs::read(&config).unwrap()).unwrap(), "projects").unwrap(), name).unwrap();
+        assert!(trust_is_set(&read("/work/one")) && trust_is_set(&read("/work/two")));
+        fs::write(&config, r#"{"projects":{"/work/two":false}}"#).unwrap();
+        assert!(update_trust(&config, &["/work/one".into(), "/work/two".into()]).is_err());
+        assert_eq!(fs::read_to_string(&config).unwrap(), r#"{"projects":{"/work/two":false}}"#);
         assert_eq!(fs::read_dir(home.path()).unwrap().count(), 1);
     }
 
@@ -861,12 +874,12 @@ mod tests {
     fn trust_leaves_an_unreadable_shape_in_place_and_creates_a_missing_config() {
         let home = tempfile::tempdir().unwrap();
         let config = claude_config(home.path(), None).unwrap();
-        update_trust(&config, "/work").unwrap();
+        update_trust(&config, &["/work".into()]).unwrap();
         let contents: serde_json::Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
         assert_eq!(contents, serde_json::json!({"projects":{"/work":{ACCEPTED:true}}}));
         for damaged in [r#"{"projects":["new-format"]}"#, r#"{"projects":{"/work":false}}"#, "{truncated", "[]"] {
             fs::write(&config, damaged).unwrap();
-            assert!(update_trust(&config, "/work").is_err(), "{damaged}");
+            assert!(update_trust(&config, &["/work".into()]).is_err(), "{damaged}");
             assert_eq!(fs::read_to_string(&config).unwrap(), damaged);
             assert_eq!(fs::read_dir(home.path()).unwrap().count(), 1);
         }

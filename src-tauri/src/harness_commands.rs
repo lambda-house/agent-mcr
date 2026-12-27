@@ -443,10 +443,10 @@ fn unit_remote(repository: &str) -> Result<String, String> {
 
 /// What the app asks for a unit's step, or why it asks nothing: a confirmation is never asked for a
 /// step that cannot follow. `ground` is the repository as Git answered for it, with a Work unit's remote.
-/// A Work start is checked by the service first, its item included (MCR-677)
+/// A Work start is checked by the service first, its item included (MCR-677), and `request` then carries that check
 fn unit_question(
     checked: &harness::unit_runtime::Request,
-    request: &Value,
+    request: &mut Value,
     ground: &Result<Option<String>, String>,
     ask: impl Fn(Value) -> Result<Value, String>,
 ) -> Result<Option<String>, String> {
@@ -459,8 +459,8 @@ fn unit_question(
         let mut preview = request.clone();
         preview["action"] = json!("status");
         if !checked.approving() && !checked.work_start() {
-            // The check is of the folder and the charter. The run's own item would only ask memory again
-            for part in ["issue", "issueKey", "runId", "target", "head"] {
+            // The check is of the folder, the charter and what the run's start showed. Its item would only ask memory again
+            for part in ["issue", "issueKey", "target", "head"] {
                 preview.as_object_mut().ok_or("Expected a Units request")?.remove(part);
             }
         }
@@ -470,6 +470,8 @@ fn unit_question(
             message.push_str(&checked.approval_details(&status)?);
         } else if checked.work_start() {
             checked.may_start(&status)?;
+            // The start is held to what this question shows, not to an earlier check of the page
+            request["covered"] = status["covered"].clone();
         }
         // Whether an auto-mode root covers the members' folder now, as the check says it (MCR-669)
         if let Some(line) = status["autoMode"].as_str() {
@@ -517,7 +519,7 @@ fn unit_base(git: &dyn crate::changes::Git, repository: &str) -> Result<Option<S
 /// No general create fields cross this boundary. The service builds the
 /// launch from its own role selection, run record and checked definition.
 #[tauri::command]
-pub async fn unit_runtime(app: tauri::AppHandle, request: Value, access: State<'_, AccessState>, sessions: State<'_, SessionState>) -> Result<Value, String> {
+pub async fn unit_runtime(app: tauri::AppHandle, mut request: Value, access: State<'_, AccessState>, sessions: State<'_, SessionState>) -> Result<Value, String> {
     let checked = harness::unit_runtime::Request::parse(request.clone())?;
     let as_session = |dir: &std::path::Path| starts_sessions(&access, &sessions, dir);
     unit_repository(&access, &checked.repository, checked.local.then_some(&as_session))?;
@@ -535,7 +537,7 @@ pub async fn unit_runtime(app: tauri::AppHandle, request: Value, access: State<'
             },
             false => Ok(None),
         };
-        if let Some(message) = unit_question(&checked, &request, &ground, service)? {
+        if let Some(message) = unit_question(&checked, &mut request, &ground, service)? {
             if !confirmed(&app, "Experimental Agent Units", message, "Confirm", true) {
                 return Err("Cancelled".into());
             }
@@ -2833,17 +2835,24 @@ mod tests {
             }
             request
         };
-        let good = json!({"digest":digest,"optedIn":true,"approved":true,"blockers":[],"roles":"The roles","autoMode":"Whether a root covers the folder","start":{}});
+        let good = json!({"digest":digest,"optedIn":true,"approved":true,"blockers":[],"roles":"The roles","autoMode":"Whether a root covers the folder","covered":"f".repeat(64),"start":{}});
         let asked = std::cell::RefCell::new(Vec::new());
         let question = |action: &str, ground: Result<Option<String>, String>, status: &Value| {
-            let request = of_a_run(request(action));
+            let mut request = of_a_run(request(action));
+            // What an earlier check of the page showed
+            request["covered"] = json!("0".repeat(64));
             let checked = harness::unit_runtime::Request::parse(request.clone()).unwrap();
-            unit_question(&checked, &request, &ground, |sent| {
-                // A preview is of the folder: a run's own parts stay out of it
-                assert!(["runId", "target", "head"].iter().all(|part| sent["request"][part].is_null()));
+            let run = request["runId"].clone();
+            let message = unit_question(&checked, &mut request, &ground, |sent| {
+                // A preview is of the folder and of what the run's start showed: the run's other parts stay out of it
+                assert!(["target", "head"].iter().all(|part| sent["request"][part].is_null()) && sent["request"]["runId"] == run);
+                assert_eq!(sent["request"]["issue"].is_null(), !matches!(action, "approve" | "start"));
                 asked.borrow_mut().push(sent["request"]["action"].clone());
                 Ok(status.clone())
-            })
+            })?;
+            // The start is held to what its own question showed
+            assert_eq!(request["covered"], if action == "start" { status["covered"].clone() } else { json!("0".repeat(64)) });
+            Ok::<_, String>(message)
         };
         let remote = || Ok(Some("https://github.com/acme/app".to_string()));
         assert!(question("start", remote(), &good).unwrap().unwrap().contains("sample/w-3"));

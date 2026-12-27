@@ -862,7 +862,7 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
       if (checked.blockers.length) { stopped(checked.blockers.join(' ')); return; }
       if (unitsLive.current) setUnitAuto(checked.autoMode ? `Unit in ${where}: ${checked.autoMode}` : '');
       let started;
-      try { started = await unitRuntime({ action: 'start', binding, revision: saved.revision, digest: checked.digest }); }
+      try { started = await unitRuntime({ action: 'start', binding, revision: saved.revision, digest: checked.digest, covered: checked.covered }); }
       // A start that failed may have left a launch to check: nothing here sends it again
       catch (reason) { unitUnconfirmed(incident('units.project.failed', `Starting the unit in ${where} failed. ${err(reason)} Nothing is started twice: open Unit runs from this folder's + to check for a launch.`)); return; }
       const lead = 'started' in started ? started.started : undefined;

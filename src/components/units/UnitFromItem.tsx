@@ -117,7 +117,7 @@ function Form({ at, item, onDone, onStarted }: { at: string; item: WorkSource; o
     setPending(true); setNotice(''); setError('');
     try {
       const next = await unitRuntime({
-        action, binding, revision: saved.revision, digest: status?.digest,
+        action, binding, revision: saved.revision, digest: status?.digest, covered: status?.covered,
         ...(names ? { issue: item.id, issueKey: issueKey || undefined } : {}),
         earlier: action === 'start' ? start?.earlier : undefined,
       });

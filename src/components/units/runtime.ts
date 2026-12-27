@@ -23,6 +23,8 @@ export interface Status {
   limitations: string[];
   /** Whether an auto-mode root of the operator covers the members' folder now, and what follows (MCR-669). It blocks nothing */
   autoMode?: string | null;
+  /** The digest of what a start then gets of that. The start sends it back, and is refused if it would get something else */
+  covered?: string | null;
   runs: Run[];
   delivery?: Delivery[];
   started?: Started;
@@ -86,11 +88,13 @@ export const roleGaps = (unit: SavedUnit) => (unit.gaps ?? []).filter(g => !unit
 export interface Ask { action: Action; binding: Binding; revision: string; digest?: string; run?: Run; issue?: string; head?: string;
   /** A Work item's Jira issue, beside `issue` */
   issueKey?: string;
+  /** From the check that was shown before a start */
+  covered?: string | null;
   /** The ended run of this item, as the check named it, that a start is a further attempt after */
   earlier?: string }
 
 /** One request to the runtime. The app checks the folder and asks the person; the service checks the rest. */
-export function unitRuntime({ action, binding, revision, digest, run, issue, head, issueKey, earlier }: Ask): Promise<Answer> {
+export function unitRuntime({ action, binding, revision, digest, run, issue, head, issueKey, earlier, covered }: Ask): Promise<Answer> {
   const { local, ...work } = binding;
   const request = {
     ...work,
@@ -102,6 +106,7 @@ export function unitRuntime({ action, binding, revision, digest, run, issue, hea
     // A check that names an issue is told whether a run can start for it
     issue: action === 'start' || action === 'status' ? issue?.trim() : undefined,
     issueKey: action === 'start' || action === 'status' ? issueKey : undefined,
+    covered: action === 'start' ? covered ?? undefined : undefined,
     // Where the members share the folder nobody names a commit: the service names the review
     head: shared(binding) ? undefined : action === 'validate' ? head : action === 'replaceValidator' ? run?.head ?? undefined : undefined,
   };
