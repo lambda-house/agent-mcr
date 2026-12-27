@@ -55,9 +55,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 mod fetch;
+mod remote;
 #[cfg(all(test, unix))]
 pub use fetch::testing;
 pub use fetch::{fetch_branch, stop_fetches, tracking, Base};
+pub use remote::origin;
 
 #[derive(Debug)]
 pub enum Error {
