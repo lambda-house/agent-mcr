@@ -369,17 +369,22 @@ impl Request {
         if let Some(why) = status["start"]["refused"].as_str() {
             return Err(why.into());
         }
-        if status["digest"] != json!(self.digest) || status["approved"] != true || status["blockers"] != json!([])
-            || !status["start"].is_object() || status["start"]["earlier"] != json!(self.run_id)
+        if status["approved"] != true || status["blockers"] != json!([]) || !status["start"].is_object()
+            || status["start"]["earlier"] != json!(self.run_id)
         {
             return Err(STALE.into());
         }
         Ok(())
     }
 
-    /// The digest of what this check says the member gets. The service would refuse the step without one, so the check's
-    /// own reason is given in place of a question
+    /// The digest of what this check says the member gets, for the question of every launch. The check has to be of the
+    /// charter the page sent: its roles decide what the question says of the servers, and the launch compares the page's
+    /// digest alone, so roles put back before the click would give what nobody was shown. The service would refuse the
+    /// step without a digest, so the check's own reason is given in place of a question
     pub(crate) fn shown(&self, status: &Value) -> Result<Value, String> {
+        if status["digest"] != json!(self.digest) {
+            return Err(STALE.into());
+        }
         match &status["covered"] {
             Value::String(digest) => Ok(json!(digest)),
             _ => Err(status["autoMode"].as_str().unwrap_or(STALE).into()),
