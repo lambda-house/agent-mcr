@@ -257,6 +257,23 @@ it('leads through no step while something stands in the way, and says what', asy
   expect(host.querySelector('[role=alert]')!.textContent).toContain('Memory is not connected');
 });
 
+it('leads through no step while no manifest can be made, and says why once', async () => {
+  const why = 'Git gave no answer on the workflows at the base commit. Check again.';
+  result = { ...ready, manifest: { refused: why } };
+  await filled();
+  await click('Check project');
+  expect(text()).toContain(why);
+  expect(primary().textContent).toBe('Check project');
+  // The form has the reason already: from the settings, which it shows for every check
+  result = { ...ready, autoMode: why, manifest: { refused: why } };
+  await click('Check project');
+  expect(text().split(why)).toHaveLength(2);
+  result = { ...ready, manifest: {} };
+  await click('Check project');
+  expect(text()).not.toContain(why);
+  expect(primary().textContent).not.toBe('Check project');
+});
+
 it('says what to do for a closed item, and for no checkout, before anything is asked', async () => {
   await show({ status: 'closed' });
   await click('Start unit…');
