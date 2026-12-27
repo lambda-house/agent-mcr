@@ -500,10 +500,11 @@ pub fn item(memory: &Memory, req: &Value) -> Result<Value, String> {
         return Err("An item's id has letters, digits and . _ - only, such as w-12".into());
     }
     let args = json!({"memory": DEFAULT_MEMORY, "project": project, "id": id});
-    read_detail(memory, req, &project, TOOL, args, |shown, sign_in| show_item(&project, id, shown, sign_in))
+    read_detail(memory, req, &project, TOOL, args, |result, sign_in| show_item(&project, id, structured(result, TOOL)?, sign_in))
 }
 
 /// Both detail views share the same deadline, serialisation and sign-in checks.
+/// `render` gets the tool's result as it came, an `isError` answer included.
 fn read_detail(memory: &Memory, req: &Value, project: &str, tool: &str, args: Value, render: impl FnOnce(Value, u64) -> Result<Value, String>) -> Result<Value, String> {
     // A memory that is off or not connected says so, whatever the row was read under
     if let Err(fail) = memory.app_connected() {
@@ -527,11 +528,10 @@ fn read_detail(memory: &Memory, req: &Value, project: &str, tool: &str, args: Va
     if memory.sign_in_number() != sign_in {
         return Ok(rows_changed(project));
     }
-    let shown = match answer {
-        Err(fail) => return away(&fail, project).ok_or_else(|| failed("The record could not be read", fail)),
-        Ok(result) => structured(result, tool)?,
-    };
-    render(shown, sign_in)
+    match answer {
+        Err(fail) => away(&fail, project).ok_or_else(|| failed("The record could not be read", fail)),
+        Ok(result) => render(result, sign_in),
+    }
 }
 
 /// MCR-798. The board is per project. A delivery record need not name a
@@ -557,7 +557,8 @@ pub fn entries(memory: &Memory, req: &Value) -> Result<Value, String> {
     let scope = req["scope"].as_str().unwrap_or("");
     if delivery_fields(scope).is_some() {
         let args = json!({"memory": DEFAULT_MEMORY, "class": scope, "limit": 500});
-        return read_detail(memory, req, &project, "memory_entities", args, |shown, sign_in| {
+        return read_detail(memory, req, &project, "memory_entities", args, |result, sign_in| {
+            let shown = structured(result, "memory_entities")?;
             let bad = || malformed("memory_entities", "an invalid delivery list");
             let list = shown["entities"].as_array().filter(|l| l.len() <= 500).ok_or_else(bad)?;
             let prefix = format!("{scope}:");
@@ -578,10 +579,18 @@ pub fn entries(memory: &Memory, req: &Value) -> Result<Value, String> {
         return Err("Invalid delivery record".into());
     }
     let args = json!({"memory": DEFAULT_MEMORY, "entity": scope});
-    read_detail(memory, req, &project, "memory_entity", args, |shown, sign_in| {
-        let record = delivery_record(&shown, scope, &project)?;
+    read_detail(memory, req, &project, "memory_entity", args, |result, sign_in| {
+        // `record: null`: memory answered, and has nothing under this ID
+        let record = if no_entity(&result, scope) { Value::Null } else { delivery_record(&structured(result, "memory_entity")?, scope, &project)? };
         Ok(json!({"state": "ok", "project": project, "signIn": identity(sign_in), "scope": scope, "record": record}))
     })
+}
+
+/// Whether memory answered that it has no such entity, which its tool says as
+/// an error. Its exact words for the ID asked for: any other refusal stays one
+fn no_entity(result: &Value, id: &str) -> bool {
+    result["isError"] == true
+        && result["content"].as_array().is_some_and(|c| matches!(c.as_slice(), [part] if part["text"].as_str().is_some_and(|t| t.trim() == format!("no entity {id} in this memory"))))
 }
 
 /// State is taken solely from typed attributes. Never forward evidence, URLs,
@@ -610,19 +619,35 @@ fn delivery_record(shown: &Value, id: &str, project: &str) -> Result<Value, Stri
     let mut items = std::collections::BTreeSet::new();
     let prefix = format!("work_item:project={project}|id=");
     let mut last = None;
-    for fact in shown["facts"].as_array().ok_or_else(bad)? {
-        let mentions: Vec<_> = fact["mentions"].as_array().into_iter().flatten().filter_map(Value::as_str)
-            .map(|m| m.rsplit_once(" (").map_or(m, |(name, _)| name)).collect();
+    let facts = shown["facts"].as_array().ok_or_else(bad)?;
+    // Memory lists a part of the entries of a record that many name
+    let unlisted = shown["facts_naming"].as_u64().is_some_and(|n| n > facts.len() as u64);
+    let mut more = unlisted;
+    // `attributes` keep the last value also once its statement ended, and no
+    // entry says which attribute it states. So: the ends of the lasting
+    // statements about the record itself, and whether one may still hold
+    let (mut ended, mut open) = (None, unlisted);
+    let subject = format!("{id} (subject)");
+    for fact in facts {
+        let named: Vec<_> = fact["mentions"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        let mentions: Vec<_> = named.iter().map(|m| m.rsplit_once(" (").map_or(*m, |(name, _)| name)).collect();
         if !mentions.contains(&id) {
             continue;
         }
         last = last.max(ms(&fact["valid_from"]).as_u64());
-        for name in mentions {
-            if name != id && delivery_id(name) && related.len() < LINKS_MAX {
-                related.insert(name.to_owned());
+        // One that names a work item says what the record delivers, not its state
+        if fact["nature"] == "state" && named.contains(&subject.as_str()) && !mentions.iter().any(|m| m.starts_with("work_item:")) {
+            match ms(&fact["ended"]).as_u64() {
+                Some(at) => ended = ended.max(Some(at)),
+                None => open = true,
             }
-            if let Some(item) = name.strip_prefix(&prefix).filter(|key| id_ok(key) && items.len() < LINKS_MAX && class != "work_item") {
-                items.insert(item);
+        }
+        for name in mentions {
+            if name != id && delivery_id(name) {
+                more |= !add(&mut related, name.to_owned());
+            }
+            if let Some(item) = name.strip_prefix(&prefix).filter(|key| id_ok(key) && class != "work_item") {
+                more |= !add(&mut items, item);
             }
         }
     }
@@ -642,7 +667,12 @@ fn delivery_record(shown: &Value, id: &str, project: &str) -> Result<Value, Stri
             }
         }
     }
-    Ok(json!({"fields": fields, "last": last, "related": related, "items": items}))
+    Ok(json!({"fields": fields, "last": last, "ended": ended, "endedPartly": ended.is_some() && open, "related": related, "items": items, "more": more}))
+}
+
+/// Add to a list of links that takes `LINKS_MAX`; false when it has no room for this one
+fn add<T: Ord>(links: &mut std::collections::BTreeSet<T>, link: T) -> bool {
+    links.contains(&link) || (links.len() < LINKS_MAX && links.insert(link))
 }
 
 fn show_item(project: &str, id: &str, shown: Value, sign_in: u64) -> Result<Value, String> {
@@ -1043,6 +1073,80 @@ mod tests {
         assert_eq!(record["related"], json!(["commit:sha=abc"]));
         assert_eq!(record["items"], json!(["w-1"]));
         assert_eq!(record["last"], Value::Null);
+    }
+
+    #[test]
+    fn only_the_answer_that_memory_has_no_such_entity_is_an_empty_record() {
+        let rig = connected();
+        let mut req = opened(&rig, "w-1");
+        let says = |text: &str| json!({"content": [{"type": "text", "text": text}], "isError": true});
+        for id in ["work_item:project=main|id=w-1", "commit:sha=abc"] {
+            req["scope"] = json!(id);
+            let missing = format!("no entity {id} in this memory");
+            rig.answer("memory_entity", says(&missing));
+            let answer = entries(&rig.memory, &req).unwrap();
+            assert_eq!((&answer["state"], &answer["scope"]), (&json!("ok"), &json!(id)));
+            assert_eq!(answer.get("record"), Some(&Value::Null));
+            // Another ID, other words around it, no error, or a second part: a refusal as any other
+            for refused in [says("no entity commit:sha=other in this memory"), says(&format!("not allowed: {missing}")), says("no such memory"),
+                json!({"content": [{"type": "text", "text": missing}], "isError": false}),
+                json!({"content": [{"type": "text", "text": missing}, {"type": "text", "text": "timed out"}], "isError": true})] {
+                rig.answer("memory_entity", refused.clone());
+                assert!(entries(&rig.memory, &req).is_err(), "{refused}");
+            }
+        }
+        // An index that is refused is never an empty list
+        req["scope"] = json!("release");
+        rig.answer("memory_entities", says("no entity release in this memory"));
+        assert!(entries(&rig.memory, &req).is_err());
+    }
+
+    #[test]
+    fn a_state_whose_statement_ended_says_when() {
+        // The shape memory answers for a release that another one replaced
+        let id = "release:commit=abc|environment=test";
+        let fact = |ended: Value, nature: &str, other: &str| json!({"content": "private", "ended": ended, "nature": nature, "status": "active",
+            "happened": "2026-01-01T00:00:00Z", "valid_from": "2026-01-02T00:00:00Z", "mentions": [format!("{id} (subject)"), other]});
+        let read = |facts: Vec<Value>, naming: usize| {
+            let shown = json!({"entity": {"class": "release", "id": id}, "attributes": {"commit": "abc", "status": "live"}, "facts": facts, "facts_listed": facts.len(), "facts_naming": naming});
+            let record = delivery_record(&shown, id, "main").unwrap();
+            assert_eq!(record["fields"]["status"], "live");
+            assert!(!record.to_string().contains("private"));
+            (record["ended"].clone(), record["endedPartly"].clone())
+        };
+        let end = json!("2026-01-03T00:00:00Z");
+        let at = ms(&end);
+        let delivers = fact(Value::Null, "state", "work_item:project=main|id=w-1 (object)");
+        let deploys = |ended: &Value| fact(ended.clone(), "state", "commit:sha=abc (object)");
+        assert_eq!(read(vec![delivers.clone(), deploys(&end)], 2), (at.clone(), json!(false)));
+        assert_eq!(read(vec![delivers.clone(), deploys(&Value::Null)], 2), (Value::Null, json!(false)));
+        // What it delivered, or an event, neither ends its state nor keeps it
+        assert_eq!(read(vec![fact(end.clone(), "state", "work_item:project=main|id=w-1 (object)"), deploys(&Value::Null)], 2), (Value::Null, json!(false)));
+        assert_eq!(read(vec![fact(Value::Null, "event", "commit:sha=abc (object)"), deploys(&end)], 2), (at.clone(), json!(false)));
+        // One of two ended, or some entries not listed: which one states the status is not known
+        assert_eq!(read(vec![deploys(&end), deploys(&Value::Null)], 2), (at.clone(), json!(true)));
+        assert_eq!(read(vec![deploys(&end)], 2), (at, json!(true)));
+        // A statement about something else that names the release
+        let mut other = deploys(&end);
+        other["mentions"] = json!(["environment:name=test (subject)", format!("{id} (object)")]);
+        assert_eq!(read(vec![other], 1), (Value::Null, json!(false)));
+    }
+
+    #[test]
+    fn a_record_says_when_more_names_it_than_is_shown() {
+        let id = "release:commit=abc|environment=test";
+        let read = |links: usize, unlisted: usize, class: &str| {
+            let facts: Vec<Value> = (0..links).map(|n| json!({"mentions": [id, format!("{class}{n}")]})).collect();
+            let shown = json!({"entity": {"class": "release", "id": id}, "attributes": {}, "facts": facts, "facts_naming": links + unlisted});
+            delivery_record(&shown, id, "main").unwrap()
+        };
+        for (class, field) in [("commit:sha=", "related"), ("work_item:project=main|id=w-", "items")] {
+            let full = read(LINKS_MAX, 0, class);
+            assert_eq!((full[field].as_array().unwrap().len(), &full["more"]), (LINKS_MAX, &json!(false)));
+            let cut = read(LINKS_MAX + 1, 0, class);
+            assert_eq!((cut[field].as_array().unwrap().len(), &cut["more"]), (LINKS_MAX, &json!(true)));
+        }
+        assert_eq!(read(1, 1, "commit:sha=")["more"], true);
     }
 
     #[test]

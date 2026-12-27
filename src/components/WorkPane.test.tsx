@@ -81,7 +81,7 @@ describe('Work pane', () => {
   const release = 'release:commit=abc|environment=test';
   const commit = 'commit:sha=abc';
   const pr = 'pull_request:repository=example|number=1';
-  const record = { last: Date.now(), items: ['w-2'], related: [release], fields: { name: 'Test', running: 'abc' } };
+  const record = { last: Date.now(), ended: null, endedPartly: false, more: false, items: ['w-2'], related: [release], fields: { name: 'Test', running: 'abc' } };
 
   it('shows typed delivery records, follows refs and never derives pipeline state from a run', async () => {
     vi.mocked(harnessApi.workMemory)
@@ -128,6 +128,133 @@ describe('Work pane', () => {
     await click('Related records');
     expect(harnessApi.workMemory).toHaveBeenCalledWith('main', 'run-a:1', scope);
     expect(host.textContent).toContain('Release · commit=abc|environment=test');
+  });
+
+  // The review of MCR-798
+  describe('delivery records', () => {
+    const buttons = () => [...host.querySelectorAll<HTMLButtonElement>('button')];
+    const button = (label: string) => buttons().find(b => b.textContent === label)!;
+    const shas = (n: number) => Array.from({ length: n }, (_, i) => `commit:sha=c${i}`);
+    const cards = () => [...host.querySelectorAll('.hs-work-records > li h3')].map(h => h.textContent);
+    const count = () => host.querySelector('.hs-work-filter [role="status"]')?.textContent;
+    const indexReads = () => vi.mocked(harnessApi.workMemory).mock.calls.filter(([, , scope]) => scope === 'commit').length;
+    /** Memory with these commits; `fail` names the ones that can't be read */
+    const memory = (ids: string[], fail: string[] = []) => vi.mocked(harnessApi.workMemory).mockImplementation(async (_project, _signIn, scope) => {
+      if (fail.includes(scope)) throw new Error('refused ' + scope);
+      return scope === 'commit' ? { ...account, scope, ids } : { ...account, scope, record: { ...record, fields: {}, related: [], items: [] } };
+    });
+    const commits = async () => { await act(async () => root.render(<WorkPanel/>)); await flush(); await click('Changes'); await click('Commits'); };
+    beforeEach(() => { vi.mocked(harnessApi.workMemory).mockReset(); });
+
+    it('says that memory has no record of an item or of a followed link, and shows another refusal as an error', async () => {
+      vi.mocked(harnessApi.workItem).mockResolvedValue({ ...account, item: { id: 'w-2' }, claim: null, waitingFor: [], links: [], comments: [], commentsEarlier: 0 });
+      vi.mocked(harnessApi.workMemory).mockImplementation(async (_project, _signIn, scope) => ({ ...account, scope, record: scope.startsWith('release') ? { ...record, related: [commit] } : null }));
+      await act(async () => root.render(<WorkPanel/>)); await flush();
+      await act(async () => rowOf('w-2').querySelector('button')!.click()); await flush();
+      await click('Related records');
+      expect(host.textContent).toContain('No related delivery records found.');
+      expect(host.querySelector('[role="alert"]')).toBeNull();
+      vi.mocked(harnessApi.workMemory).mockResolvedValueOnce({ ...account, scope: 'release', ids: [release] });
+      await click('Releases');
+      await click('Commit · sha=abc');
+      expect(host.textContent).toContain('Not recorded in memory.');
+      expect(host.querySelector('[role="alert"]')).toBeNull();
+      vi.mocked(harnessApi.workMemory).mockRejectedValue(new Error('Memory refused memory_entity: not allowed'));
+      await click('Refresh');
+      expect(host.querySelector('[role="alert"]')?.textContent).toBe('Memory refused memory_entity: not allowed');
+      expect(host.textContent).not.toContain('Not recorded in memory.');
+    });
+
+    it('shows the end that memory recorded beside the state', async () => {
+      const at = Date.UTC(2026, 0, 3);
+      // The day as memory wrote it, wherever the reader is
+      const on = new Date(at).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' });
+      const shown = async (part: object) => {
+        vi.mocked(harnessApi.workMemory).mockImplementation(async (_project, _signIn, scope) => scope === 'release' ? { ...account, scope, ids: [release] } : { ...account, scope, record: { ...record, fields: { status: 'live' }, ...part } });
+        await click('Board'); await click('Releases');
+        return host.querySelector('.hs-work-status')?.textContent;
+      };
+      await act(async () => root.render(<WorkPanel/>)); await flush();
+      expect(await shown({})).toBe('live');
+      expect(await shown({ ended: at })).toBe(`live, ended ${on}`);
+      expect(await shown({ ended: at, endedPartly: true })).toBe(`live, one entry ended ${on}`);
+      expect(await shown({ ended: at, fields: {} })).toBe(`State ended ${on}`);
+    });
+
+    it('says when memory has more than a record shows', async () => {
+      const says = 'Memory has more entries or links for this record than are shown here.';
+      memory(shas(1));
+      await commits();
+      expect(host.textContent).not.toContain(says);
+      vi.mocked(harnessApi.workMemory).mockImplementation(async (_project, _signIn, scope) => scope === 'commit' ? { ...account, scope, ids: shas(1) } : { ...account, scope, record: { ...record, more: true } });
+      await click('Refresh');
+      expect(host.textContent).toContain(says);
+    });
+
+    it('keeps the records it read beside one that failed, and stops after two failures in a row', async () => {
+      memory(shas(4), ['commit:sha=c1']);
+      await commits();
+      expect(cards()).toEqual(['sha=c0', 'sha=c1', 'sha=c2', 'sha=c3']);
+      expect([...host.querySelectorAll('[role="alert"]')].map(a => a.textContent)).toEqual(['refused commit:sha=c1']);
+      expect(host.textContent).not.toContain('Reading commit records');
+      memory(shas(5), ['commit:sha=c1', 'commit:sha=c2']);
+      await click('Refresh');
+      expect(cards()).toEqual(['sha=c0', 'sha=c1', 'sha=c2']);
+      expect(host.textContent).toContain('The rest of this page was not read.');
+      expect(harnessApi.workMemory).toHaveBeenLastCalledWith('main', 'run-a:1', 'commit:sha=c2');
+    });
+
+    it('takes every record away when memory is no longer connected', async () => {
+      memory(shas(2));
+      await commits();
+      vi.mocked(harnessApi.workMemory).mockImplementation(async (_project, _signIn, scope) => scope === 'commit' ? { ...account, scope, ids: shas(2) } : { state: 'not_connected', memory: 'mcr-agents', project: 'main' });
+      await click('Refresh');
+      expect(cards()).toEqual([]);
+      expect(host.querySelector('[role="alert"]')?.textContent).toContain('Memory is not connected.');
+    });
+
+    it('turns pages without reading the list again, keeps the filter and the focus, and stays inside a list that got shorter', async () => {
+      memory(shas(17));
+      await commits();
+      const filter = host.querySelector<HTMLInputElement>('[aria-label="Filter records"]')!;
+      await type(filter, 'sha');
+      const press = async (label: string) => { button(label).focus(); await click(label); };
+      await press('Next');
+      expect([count(), cards()[0], indexReads()]).toEqual(['9–16 of 17', 'sha=c8', 1]);
+      expect(document.activeElement).toBe(button('Next'));
+      // The last page turns Next off: Previous takes the focus
+      await press('Next');
+      expect([count(), cards(), indexReads()]).toEqual(['17–17 of 17', ['sha=c16'], 1]);
+      expect(document.activeElement).toBe(button('Previous'));
+      expect(host.querySelector('[aria-label="Filter records"]')).toBe(filter);
+      expect(filter.value).toBe('sha');
+      memory(shas(10));
+      await press('Refresh');
+      expect([count(), cards(), indexReads()]).toEqual(['9–10 of 10', ['sha=c8', 'sha=c9'], 2]);
+      expect(document.activeElement).toBe(button('Refresh'));
+      memory(shas(5));
+      await press('Refresh');
+      expect([count(), cards().length]).toEqual(['1–5 of 5', 5]);
+    });
+
+    it('moves the focus into the view that a link opens, and leaves it on the view buttons', async () => {
+      vi.mocked(harnessApi.workMemory).mockImplementation(async (_project, _signIn, scope) => scope === 'release' ? { ...account, scope, ids: [release] } : { ...account, scope, record: { ...record, related: [commit] } });
+      await act(async () => root.render(<WorkPanel/>)); await flush();
+      const press = async (label: string) => { button(label).focus(); await click(label); };
+      await press('Releases');
+      expect(document.activeElement).toBe(button('Releases'));
+      await press('Commit · sha=abc');
+      expect(document.activeElement?.getAttribute('aria-label')).toBe('Changes view');
+      expect(document.activeElement!.textContent).toContain('sha=abc');
+      await press('Board · w-2');
+      expect(document.activeElement?.getAttribute('aria-label')).toBe('Board view');
+    });
+  });
+
+  it('asks to check the name of a project without any item', async () => {
+    vi.mocked(harnessApi.work).mockResolvedValue({ ...project, items: [], blocked: [], omitted: 0, closedEarlier: 0 });
+    await act(async () => root.render(<WorkPanel/>)); await flush();
+    expect(host.querySelector('.hs-empty')?.textContent).toBe('Project main of mcr-agents has no work items. Check the name, or select another view to see delivery records.');
   });
 
   it('drops the project when memory answers under a different account', async () => {

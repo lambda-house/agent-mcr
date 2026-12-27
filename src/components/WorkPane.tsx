@@ -1,5 +1,5 @@
 import { incident, useIncidentState } from '../utils/incidents';
-import { createContext, useContext, useEffect, useMemo, useState } from 'react';
+import { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, ChevronRight } from 'lucide-react';
 import { create } from 'zustand';
 import { Pane, usePane, useSurfaceShown } from '@lambda-house/workbench';
@@ -21,9 +21,11 @@ import '../styles/work.css';
 // Work (MCR-426): one work-graph project of teob memory, read only, in Live
 // beside Reports and Bulletin. The service reads it with its own sign-in and
 // keeps each answer 30 s (`work.rs`); the pane reads it every 30 s while it is
-// on screen. What memory returns is data: plain text. An opened
-// item has one action, a unit that works on it (`UnitFromItem`, MCR-677). The one
-// link is a row's Jira issue (owner's decision on the review of PR #95: "keep
+// on screen. What memory returns is data: plain text. An opened item can start
+// a unit that works on it (`UnitFromItem`, MCR-677) and ask for its related
+// delivery records (`WorkDelivery.tsx`, MCR-798: four more views, read when the
+// person selects one, and their links inside the pane). The one link out of the
+// pane is a row's Jira issue (owner's decision on the review of PR #95: "keep
 // both"): `jiraUrl` builds it from a key that passes `JIRA_KEY` and the site
 // Settings → Links names for it (MCR-25). It is the Board's `ReferenceLink`: the
 // click goes through `webTarget` and `openExternal` (http, https, mailto only).
@@ -240,7 +242,7 @@ function Project({ answer, filter, exact, onFilter }: { answer: WorkProject; fil
   return <>
     {!total && <p className="hs-empty">{answer.closedEarlier
       ? `Project ${answer.project} has no open items and none closed in the last 7 days.`
-      : `Project ${answer.project} of ${answer.memory} has no work items. Select another view to see delivery records.`}</p>}
+      : `Project ${answer.project} of ${answer.memory} has no work items. Check the name, or select another view to see delivery records.`}</p>}
     {total > 0 && <div className="hs-work-filter">
       <input value={filter} maxLength={200} spellCheck={false} aria-label="Filter items" placeholder="Filter by id, Jira key, title or label" onChange={e => onFilter(e.target.value)}/>
       <small className="hs-work-count" role="status">{words.length ? `${matched} of ${total} items` : `${total} items`}</small>
@@ -282,6 +284,11 @@ export function WorkPanel() {
   const scope = selection && selection.project === project && selection.signIn === chosenUnder ? selection.scope : '';
   const setScope = (next: string) => setSelection(project && chosenUnder && next ? { project, signIn: chosenUnder, scope: next } : undefined);
   const view = activeView(scope);
+  // A link inside a view goes away with the view it opens: the new view takes the focus
+  const viewRef = useRef<HTMLDivElement>(null);
+  const [followed, setFollowed] = useState(0);
+  const follow = (next: string) => { setScope(next); setFollowed(n => n + 1); };
+  useEffect(() => { if (followed) viewRef.current?.focus(); }, [followed]);
   const [draft, setDraft] = useState(project ?? '');
   const [typo, setTypo] = useState('');
   // Held here: a failed read takes the rows away, not what the person typed
@@ -319,20 +326,22 @@ export function WorkPanel() {
           {workViews.map(([name, target]) => <Button key={name} size="xs" aria-pressed={name === view}
             variant={name === view ? 'primary' : 'ghost'} onClick={() => setScope(target)}>{name}</Button>)}
         </nav>}
+        <div ref={viewRef} tabIndex={-1} role="region" aria-label={view ? view + ' view' : 'View'}>
         {scope && project && chosenUnder && (!answer || answer.state === 'ok')
           ? shown && isTauri() && <Delivery key={JSON.stringify([project, chosenUnder, scope])} project={project}
-              signIn={chosenUnder} scope={scope} select={setScope} away={AWAY} changed={dropProject}
-              openItem={id => { setFilter(id); setExact(true); setScope(''); }}/>
+              signIn={chosenUnder} scope={scope} select={follow} away={AWAY} changed={dropProject}
+              openItem={id => { setFilter(id); setExact(true); follow(''); }}/>
           : <>
         {error && <div className="hs-error" role="alert">{error}</div>}
         {/* Keyed by its sign-in: rows opened under another sign-in close */}
-        {answer?.state === 'ok' ? <SelectRecord.Provider value={setScope}>
+        {answer?.state === 'ok' ? <SelectRecord.Provider value={follow}>
             <Project key={answer.signIn ?? ''} answer={answer} filter={filter} exact={exact} onFilter={value => { setFilter(value); setExact(false); }}/>
           </SelectRecord.Provider>
           : answer ? <p className="hs-empty">{AWAY[answer.state]}</p>
           : !project ? <p className="hs-empty">{dropped ? `The harness service was started again, or memory was connected again, since the project was chosen. The account may be another one, so the project is no longer read. ${offered && draft.trim() === offered ? 'Its name is still in the box: press Show to read it.' : 'Type it again to read it.'}` : 'Type a project to read.'}</p>
           : !error && <p className="hs-empty">Reading {project}…</p>}
         </>}
+        </div>
       </>}
     </div>
   </Pane>;

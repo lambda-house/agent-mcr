@@ -46,8 +46,14 @@ export type WorkChanged = { state: 'changed'; memory: string; project: string };
 export interface DeliveryRecord {
   fields: Record<string, string>;
   last: number | null;
+  /** When the last of the statements about the record itself ended; `fields` keep their values after that */
+  ended: number | null;
+  /** Another such statement may still hold: memory does not say which one gives the status */
+  endedPartly: boolean;
   related: string[];
   items: string[];
+  /** Memory has more entries or links for it than these */
+  more: boolean;
 }
 
 export type WorkMemory = {
@@ -55,7 +61,7 @@ export type WorkMemory = {
   project: string;
   signIn: string;
   scope: string;
-} & ({ ids: string[] } | { record: DeliveryRecord });
+} & ({ ids: string[] } | { /** null: memory has nothing under this ID */ record: DeliveryRecord | null });
 
 export interface WorkProject {
   state: 'ok';
