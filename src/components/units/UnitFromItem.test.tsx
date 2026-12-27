@@ -19,11 +19,12 @@ const RUN = 'c'.repeat(32);
 const EARLIER = 'd'.repeat(32);
 const item: WorkSource = { memory: 'mcr-agents', project: 'main', id: 'w-1', title: '<b>Ready</b> one', labels: ['jira:MCR-426'], status: 'open', signIn: 'run-a:1' };
 const checked: Status = { revision: 'saved1', digest: 'abc', charter: 'abc', optedIn: false, approved: false, blockers: [], limitations: ['A named limit'], runs: [], remote: 'https://github.com/acme/app', start: {} };
+const BASE = { commit: 'a1b2c3d4e5f6'.padEnd(40, '0'), date: '2026-12-27T10:00:00+01:00', subject: '<b>Merge</b> one', behind: 3 };
 const ready: Status = { ...checked, optedIn: true, approved: true };
 const started: Status = { ...ready, start: undefined, started: { runId: RUN, member: 'supervisor', session: '0123456789ab' } };
 
 let root: Root; let host: HTMLDivElement;
-let result: unknown; let revision: string; let gaps: string[];
+let result: unknown; let revision: string; let gaps: string[]; let remotes: Record<string, string | null>;
 const onStarted = vi.fn();
 const button = (label: string) => [...host.querySelectorAll('button')].find(b => b.textContent === label);
 const click = (label: string) => act(async () => button(label)!.click());
@@ -55,16 +56,17 @@ beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   useFeatures.setState({ status: { preset: 'alpha', chosen: true, features: [{ id: 'work-units', on: true }] } as never });
   host = document.createElement('div'); document.body.append(host); root = createRoot(host);
-  result = checked; revision = 'saved1'; gaps = [];
+  result = checked; revision = 'saved1'; gaps = []; remotes = { '/repo': 'main' };
   onStarted.mockReset(); forgetItemStarts();
   // Live's list, for which session can be opened
   vi.mocked(harnessApi.list).mockReset().mockResolvedValue([{ id: '0123456789ab' }] as never);
   vi.mocked(pickDirectory).mockReset().mockResolvedValue('/repo');
-  vi.mocked(invoke).mockReset().mockImplementation(async command => {
+  vi.mocked(invoke).mockReset().mockImplementation(async (command, args) => {
     switch (command) {
       case 'units_load': return { yaml: shipped, revision };
       case 'units_preview': return { definition, gaps };
       case 'unit_runtime': return result;
+      case 'unit_default_base': return remotes[(args as { repository: string }).repository];
       default: throw new Error(command);
     }
   });
@@ -209,12 +211,15 @@ it('asks for a check after a start whose answer was lost, also when the row went
 });
 
 it('keeps what was checked after a no in the app’s dialog', async () => {
-  result = ready;
+  result = { ...ready, base: BASE };
   await filled();
   await click('Check project');
+  expect(text()).toContain('Starts from');
   vi.mocked(invoke).mockImplementationOnce(async () => { throw 'Cancelled'; });
   await act(async () => primary().click());
-  expect(text()).toContain('Cancelled. Nothing was changed.');
+  expect(text()).toContain('Cancelled. No unit was started. origin/main in the checkout is as the app fetched it for the question.');
+  // The question named the commit of its own fetch
+  expect(text()).not.toContain('Starts from');
   expect(host.querySelector('[role=alert]')).toBeNull();
   expect(primary().textContent).toBe('Start unit…');
   expect(primary().disabled).toBe(false);
@@ -302,4 +307,111 @@ it('reaches the project’s runs from the form, and asks for a fresh check after
   expect(field('Local build').value).toBe('npm test');
   expect(primary().textContent).toBe('Check project');
   expect(text()).not.toContain('resolve the uncertain launch');
+});
+
+// MCR-794: a unit starts from the remote's branch, whatever the checkout has of it
+it('offers the branch the remote calls its own, sends the one written, and names no commit to the app', async () => {
+  remotes = { '/repo': 'develop', '/other': 'trunk' };
+  await show();
+  await click('Start unit…');
+  expect(field('Base branch').value).toBe('');
+  await click('Choose…');
+  expect(field('Base branch').value).toBe('develop');
+  await type('Local build', 'npm test');
+  await type('CI environment', 'test');
+  await type('Base branch', 'release/2');
+  // The same folder again keeps it; another folder has its own
+  await click('Change…');
+  expect(field('Base branch').value).toBe('release/2');
+  result = { ...ready, base: BASE };
+  await click('Check project');
+  await act(async () => primary().click());
+  expect(asked().map(r => [r.action, r.base])).toEqual([['status', 'release/2'], ['start', 'release/2']]);
+  for (const request of asked()) expect(JSON.stringify(request)).not.toContain('a1b2c3d4e5f6');
+});
+
+it('takes another checkout’s own base with it', async () => {
+  remotes = { '/repo': 'develop', '/other': 'trunk' };
+  await filled();
+  vi.mocked(pickDirectory).mockResolvedValueOnce('/other');
+  await click('Change…');
+  expect(field('Base branch').value).toBe('trunk');
+});
+
+it('leaves the base empty and says so where the checkout does not name the remote’s own branch', async () => {
+  remotes = { '/repo': null };
+  await filled();
+  expect(field('Base branch').value).toBe('');
+  expect(text()).toContain('This checkout does not say which branch its remote calls its own. Write the base branch as the remote names it, such as main.');
+  expect(primary().disabled).toBe(true);
+  await type('Base branch', 'main');
+  expect(text()).not.toContain('Write the base branch');
+  expect(primary().disabled).toBe(false);
+});
+
+it('says why the base could not be read, and never writes over a name typed meanwhile', async () => {
+  const answer = held<string>();
+  vi.mocked(invoke).mockImplementationOnce(async () => ({ yaml: shipped, revision })).mockImplementationOnce(async () => ({ definition, gaps })).mockImplementationOnce(() => answer.promise);
+  await show(); await click('Start unit…'); await click('Choose…');
+  await type('Base branch', 'release');
+  await act(async () => answer.give('main'));
+  expect(field('Base branch').value).toBe('release');
+  vi.mocked(pickDirectory).mockResolvedValueOnce('/other');
+  vi.mocked(invoke).mockRejectedValueOnce('Git did not answer for /other: timed out');
+  await click('Change…');
+  expect(field('Base branch').value).toBe('');
+  expect(text()).toContain('Git did not answer for /other: timed out. Write the base branch');
+});
+
+it.each([
+  [3, 'This checkout’s own main is 3 commits behind it. The unit does not start from that one.'],
+  [1, 'This checkout’s own main is 1 commit behind it.'],
+  [0, 'This checkout’s own main has it.'],
+  [null, 'This checkout has no branch main of its own.'],
+])('shows the commit the members start from, with a local branch %s behind, through the steps after the check', async (behind, said) => {
+  result = { ...checked, base: { ...BASE, behind } };
+  await filled();
+  await click('Check project');
+  const shown = () => {
+    expect(text()).toContain('a1b2c3d4e5f6 of 2026-12-27T10:00:00+01:00: <b>Merge</b> one.');
+    expect(text()).toContain(said);
+  };
+  shown();
+  expect(host.querySelector('form b')).toBeNull();
+  // Only the check fetched: the next answers do not repeat it
+  result = { ...checked, optedIn: true };
+  await click('Opt in…');
+  shown();
+  await type('Base branch', 'other');
+  expect(text()).not.toContain('Starts from');
+});
+
+it('fetches for its check alone, and a later check that could not fetch names no earlier commit', async () => {
+  result = { ...checked, base: { ...BASE, own: 'trunk' } };
+  await filled();
+  expect(asked()).toEqual([]);
+  await click('Check project');
+  expect(text()).toContain('The remote calls trunk its own branch now, not main.');
+  result = { ...checked, optedIn: true };
+  await click('Opt in…');
+  expect(asked().map(r => [r.action, r.fetch])).toEqual([['status', true], ['optIn', undefined]]);
+  expect(text()).toContain('Starts from');
+  // Something else blocks, with the commit on show: the next check is another one
+  await type('CI environment', 'other');
+  result = { ...ready, base: BASE, blockers: ['The item is taken'] };
+  await click('Check project');
+  expect(text()).toContain('Starts from');
+  result = { ...ready, blockers: ['The remote did not answer'] };
+  await click('Check project');
+  expect(text()).toContain('The remote did not answer');
+  expect(text()).not.toContain('Starts from');
+});
+
+it('starts nothing where the base could not be fetched', async () => {
+  const why = 'The remote did not answer within the time limit';
+  result = { ...ready, blockers: [why] };
+  await filled();
+  await click('Check project');
+  expect(text()).toContain(why);
+  expect(primary().textContent).toBe('Check project');
 });

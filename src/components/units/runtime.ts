@@ -6,7 +6,8 @@
 import { invoke } from '@tauri-apps/api/core';
 import type { UnitActivation, UnitRead } from './unit';
 
-export interface Run { confirmed: boolean; closed?: boolean; replaces?: string; runId: string; digest: string; issue: string; member: string; session: string; head: string | null }
+/** `past`: an earlier build saved it with another name of its base branch. It is listed to read: only a launch that never came up can be closed in it (MCR-794) */
+export interface Run { past?: boolean; confirmed: boolean; closed?: boolean; replaces?: string; runId: string; digest: string; issue: string; member: string; session: string; head: string | null }
 export interface Finding { id: string; severity: string; title: string; where: string }
 export interface Round { round: number; validator: string; head: string; verdict: string; findings: Finding[]; resolved: string[] }
 /** What a run's members recorded with the `unit` tool: their word, not checked against git or GitHub. */
@@ -26,9 +27,16 @@ export interface Status {
   started?: Started;
   /** Where a Work unit's lead pushes, as the app read it from Git: the project page of `origin` */
   remote?: string;
+  /** Only in the answer to a Work unit's check that asked for a fetch: the commit its members start from (MCR-794) */
+  base?: Base;
   /** Only in the answer to a check that names an issue (MCR-677) */
   start?: StartCheck;
 }
+/**
+ * A commit of the remote's base branch, and how many commits this checkout's own branch of that name is behind it: null
+ * for none. `own` is the branch the remote calls its own now, where it says one
+ */
+export interface Base { commit: string; date: string; subject: string; behind: number | null; own?: string | null }
 /** Whether a run can start for a Work item now: why not, with the run that holds it, or the ended run a further attempt follows */
 export interface StartCheck { refused?: string; held?: { runId: string; session: string } | null; earlier?: string }
 export interface Recovery { digest: string; backup: string }
@@ -85,14 +93,17 @@ export interface Ask { action: Action; binding: Binding; revision: string; diges
   /** A Work item's Jira issue, beside `issue` */
   issueKey?: string;
   /** The ended run of this item, as the check named it, that a start is a further attempt after */
-  earlier?: string }
+  earlier?: string;
+  /** The person asked for this check: the app fetches a Work unit's base for it. Without it a check asks no network (MCR-794) */
+  fetch?: boolean }
 
 /** One request to the runtime. The app checks the folder and asks the person; the service checks the rest. */
-export function unitRuntime({ action, binding, revision, digest, run, issue, head, issueKey, earlier }: Ask): Promise<Answer> {
+export function unitRuntime({ action, binding, revision, digest, run, issue, head, issueKey, earlier, fetch }: Ask): Promise<Answer> {
   const { local, ...work } = binding;
   const request = {
     ...work,
     ...(local ? { local: true, project: '', localBuild: 'local', ciEnvironment: 'none' } : {}),
+    ...(fetch && !local && action === 'status' ? { fetch } : {}),
     revision, action, runId: action === 'start' ? earlier : run?.runId,
     target: ['replaceLead', 'replaceValidator', 'reconcile', 'closeMissing'].includes(action) ? run?.session : undefined,
     // A check and a revocation depend on no charter: they are asked whatever was last read
@@ -116,6 +127,9 @@ export const sessionContext = async (session: string): Promise<Context | undefin
  * `unread` says Git gave no answer, which is not "no branch". The app reads all of it: the page names no base of its own.
  */
 export const repositoryContexts = (repository: string) => invoke<{ contexts: Context[]; branch?: string; unread?: string }>('unit_context', { repository });
+
+/** The branch a checkout's remote calls its own, as the checkout last heard: null when it does not say. Asks no network */
+export const remoteBase = (repository: string) => invoke<string | null>('unit_default_base', { repository });
 
 /** The person said no in the app's own dialog: nothing changed and nothing failed. */
 export const cancelled = (reason: unknown) => String(reason) === 'Cancelled';

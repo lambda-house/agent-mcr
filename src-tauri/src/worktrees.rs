@@ -28,6 +28,10 @@ pub struct Branch {
     repo: PathBuf,
     branch: String,
     base: String,
+    /// The full commit a new branch starts at, where `base` may move meanwhile (MCR-794). `base` stays the name the
+    /// clean-up asks whether the branch is merged into
+    #[serde(default)]
+    start: Option<String>,
     #[serde(default)]
     disposable: Vec<String>,
 }
@@ -170,6 +174,16 @@ impl Pending {
 
     pub fn worktree(&self) -> &Managed {
         self.managed.as_ref().expect("pending worktree")
+    }
+
+    /// The checkout is still on its branch, or detached, at the commit it was made at: asked right before a Unit's
+    /// member starts in it (MCR-794)
+    pub fn still_at_head(&self) -> Result<(), String> {
+        let head = self.worktree().check_checkout(Instant::now() + Duration::from_secs(8))?;
+        if head != self.head {
+            return Err("The new checkout is no longer at the commit it was made at".into());
+        }
+        Ok(())
     }
 
     /// What a launch that fails after `create` adds to its refusal when
@@ -353,25 +367,35 @@ pub fn create(
         return Err("The worktree folder must be outside Git metadata".into());
     }
     let (checkout, name, add, start) = match request {
-        Request::Branch(Branch { branch, base, .. }) => {
+        Request::Branch(Branch { branch, base, start, .. }) => {
             let name = branch_folder(&repo, &branch, deadline)?;
             let full = format!("refs/heads/{branch}");
-            let base_head = commit(&repo, &base, deadline)?;
-            let base_ref = checked(
-                &repo,
-                &[
-                    "rev-parse",
-                    "--symbolic-full-name",
-                    "--verify",
-                    "--end-of-options",
-                    &base,
-                ],
-                deadline,
-            )?;
-            let base = match line(&base_ref.stdout)? {
-                r if r == full => return Err("The worktree branch cannot also be its base".into()),
-                r if r.starts_with("refs/heads/") || r.starts_with("refs/remotes/") => r.to_owned(),
-                _ => base_head.clone(),
+            if let Some(start) = &start {
+                if commit(&repo, start, deadline)? != *start {
+                    return Err("worktree.start must be a full commit id".into());
+                }
+            }
+            let (base, new_head) = match start {
+                // The commit is all a named start needs: a fetch may have pruned the remote's branch since (MCR-794).
+                // The clean-up still asks for it by this name, and a missing one holds nothing
+                Some(start) if base.starts_with("refs/remotes/") => {
+                    checked(&repo, &["check-ref-format", &base], deadline)?;
+                    (base, start)
+                }
+                start => {
+                    let base_head = commit(&repo, &base, deadline)?;
+                    let base_ref = checked(
+                        &repo,
+                        &["rev-parse", "--symbolic-full-name", "--verify", "--end-of-options", &base],
+                        deadline,
+                    )?;
+                    let base = match line(&base_ref.stdout)? {
+                        r if r == full => return Err("The worktree branch cannot also be its base".into()),
+                        r if r.starts_with("refs/heads/") || r.starts_with("refs/remotes/") => r.to_owned(),
+                        _ => base_head.clone(),
+                    };
+                    (base, start.unwrap_or(base_head))
+                }
             };
             // A symbolic branch name (MCR-204 review 18097) would send the
             // checkout, or a new branch, to the ref it names. This refuses
@@ -395,7 +419,7 @@ pub fn create(
                     let version = git::version(&repo, deadline.saturating_duration_since(Instant::now()))
                         .map_err(|e| e.to_string())?;
                     may_create_branch(version)?;
-                    (Add::Branch(branch.clone()), base_head)
+                    (Add::Branch(branch.clone()), new_head)
                 }
                 _ => return Err(failure(&exists)),
             };
@@ -1129,6 +1153,48 @@ pub mod tests {
         assert_eq!(removed_from(), std::slice::from_ref(&repo));
         assert!(repo.join("tracked").exists());
         assert!(!git(&repo, &["rev-parse", "--verify", "refs/heads/feature/one"]).is_empty());
+    }
+
+    /// MCR-794: the branch starts at the named commit wherever `base` is by then, `base` stays what the clean-up asks
+    /// about, and a checkout that left its commit is said before a member starts in it
+    #[test]
+    fn a_branch_can_start_at_a_named_commit_while_its_base_moves() {
+        let (_root, repo) = fixture();
+        let first = git(&repo, &["rev-parse", "main"]);
+        fs::write(repo.join("tracked"), "later").unwrap();
+        git(&repo, &["commit", "-qam", "later"]);
+        for bad in [&first[..12], "main", ""] {
+            let request = serde_json::from_value(json!({"repo": repo, "branch": "unit", "base": "main", "start": bad})).unwrap();
+            assert!(create(request, None, None, Path::new("/none"), "test").is_err(), "{bad}");
+        }
+        let pending = make(&repo, json!({"repo": repo, "branch": "unit", "base": "main", "start": first}));
+        let path = pending.worktree().path.clone();
+        assert_eq!(git(&path, &["rev-parse", "HEAD"]), first);
+        assert!(matches!(&pending.worktree().checkout, Checkout::Branch { base, .. } if base == "refs/heads/main"));
+        pending.still_at_head().unwrap();
+        git(&path, &["reset", "-q", "--hard", "main"]);
+        assert!(pending.still_at_head().unwrap_err().contains("no longer at the commit"));
+        git(&path, &["reset", "-q", "--hard", &first]);
+        pending.still_at_head().unwrap();
+        // Merged into the base: the clean-up takes it
+        pending.keep().cleanup(deadline()).unwrap();
+        assert!(!path.exists());
+
+        // A remote's branch that was pruned: the commit is enough, and the clean-up keeps what it can't find merged
+        let pruned = "refs/remotes/origin/release/2";
+        for (base, start) in [(pruned, None), (pruned, Some("0".repeat(40))), ("refs/remotes/origin/a..b", Some(first.clone())), ("release/2", Some(first.clone()))] {
+            let mut request = json!({"repo": repo, "branch": "late", "base": base});
+            if let Some(start) = &start {
+                request["start"] = json!(start);
+            }
+            assert!(create(serde_json::from_value(request).unwrap(), None, None, Path::new("/none"), "test").is_err(), "{base} {start:?}");
+        }
+        let late = make(&repo, json!({"repo": repo, "branch": "late", "base": pruned, "start": first})).keep();
+        assert_eq!(git(&late.path, &["rev-parse", "HEAD"]), first);
+        assert!(matches!(&late.checkout, Checkout::Branch { base, .. } if base == pruned));
+        assert!(late.cleanup(deadline()).unwrap_err().why.contains("unpushed or unmerged"));
+        git(&repo, &["update-ref", pruned, "main"]);
+        late.cleanup(deadline()).unwrap();
     }
 
     #[test]

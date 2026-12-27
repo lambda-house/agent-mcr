@@ -421,9 +421,30 @@ fn unit_root(repository: &str) -> Option<String> {
 
 /// Where a Work unit's lead pushes, as Git resolves it now: the project page of `origin`'s push
 /// address (MCR-677). Only the page is said, never the address: a remote can hold a password.
-fn unit_remote(repository: &str) -> Result<String, String> {
+fn unit_remote(repository: &str) -> Result<UnitReach, String> {
+    unit_address(repository, true).map(|(_, reach)| reach)
+}
+
+/// Where Git connects for an address, as the operator reads it.
+#[derive(Debug, PartialEq)]
+struct UnitReach {
+    page: String,
+    /// The user and the port of an SSH address that are not the usual ones: the page does not say them
+    ssh: Option<String>,
+}
+
+impl std::fmt::Display for UnitReach {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.page)?;
+        self.ssh.iter().try_for_each(|ssh| write!(f, " (SSH {ssh})"))
+    }
+}
+
+/// `origin`'s one push or fetch address, and what it reaches. The address is for Git only.
+fn unit_address(repository: &str, push: bool) -> Result<(String, UnitReach), String> {
     use crate::changes::Git;
-    let args = ["remote", "get-url", "--push", "--all", "origin"].map(String::from);
+    let kind = if push { "push" } else { "fetch" };
+    let args: Vec<String> = ["remote", "get-url", "--push", "--all", "origin"].iter().filter(|arg| push || **arg != "--push").map(|arg| arg.to_string()).collect();
     let out = crate::changes::SharedGit::started()
         .run(std::path::Path::new(repository), &args, 4096)
         .map_err(|e| format!("Git did not answer for {repository}: {e}"))?;
@@ -431,14 +452,119 @@ fn unit_remote(repository: &str) -> Result<String, String> {
         return Err(format!("{repository} has no remote named origin, where the lead pushes. Add one with git remote add origin, then check again"));
     };
     let listed = String::from_utf8(out.stdout).unwrap_or_default();
-    let mut pushed = listed.lines();
-    let (Some(address), None, false) = (pushed.next(), pushed.next(), out.truncated) else {
-        return Err(format!("The remote origin of {repository} has more than one push address, or none that can be read. Leave it one, then check again"));
+    // The whole of it as Git has it: a line end within is no end of it
+    let Some(address) = listed.strip_suffix('\n').filter(|address| !address.contains('\n') && !out.truncated) else {
+        return Err(format!("The remote origin of {repository} has more than one {kind} address, or none that can be read. Leave it one, then check again"));
     };
-    crate::reference_links::remotes(&format!("origin\t{address} (fetch)"))
-        .first()
-        .and_then(|found| found["url"].as_str().map(str::to_owned))
-        .ok_or_else(|| format!("The remote origin of {repository} names no project page of a Git host, so no pull request can be opened there"))
+    let reach = unit_reaches(address)
+        .ok_or_else(|| format!("The {kind} address of the remote origin of {repository} names no project of a Git host, or is not written plainly as https://host/owner/name or git@host:owner/name. No pull request can be opened there. Correct it, then check again"))?;
+    Ok((address.to_owned(), reach))
+}
+
+/// What Git connects to for this address: https or SSH, and only forms with one reading. The page is
+/// made from the parts checked here, so the question shows the whole of what Git gets. Git takes a
+/// host from brackets, also before the `@`, and decodes `%2F` in an SSH address, and a host can
+/// resolve `..` in a path: what is not known to be plain is refused.
+fn unit_reaches(address: &str) -> Option<UnitReach> {
+    let word = |text: &str, more: &[u8]| !text.is_empty() && !text.starts_with('-') && text.bytes().all(|b| b.is_ascii_alphanumeric() || more.contains(&b));
+    let host = |text: &str| word(text, b".-");
+    let host_and_port = |text: &str| match text.split_once(':') {
+        Some((name, port)) => host(name) && (1..=5).contains(&port.len()) && port.bytes().all(|b| b.is_ascii_digit()),
+        None => host(text),
+    };
+    // A second `@` is then in a part that takes none
+    let signed = |text: &str, sign_in: &dyn Fn(&str) -> bool, rest: &dyn Fn(&str) -> bool| match text.split_once('@') {
+        Some((who, place)) => sign_in(who) && rest(place),
+        None => rest(text),
+    };
+    let user = |text: &str| word(text, b"._-");
+    let sign_in = |text: &str| text.bytes().all(|b| b.is_ascii_alphanumeric() || b"._~%!$&'()*+,;=:-".contains(&b));
+    let (web, place, path, plain) = match address.split_once("://") {
+        Some(("https", rest)) => rest.split_once('/').map(|(place, path)| (true, place, path, signed(place, &sign_in, &host_and_port)))?,
+        Some(("ssh", rest)) => rest.split_once('/').map(|(place, path)| (false, place, path, signed(place, &user, &host_and_port)))?,
+        Some(_) => return None,
+        // `git@host:owner/repo.git`; `::` is the name of a helper program
+        None => address.split_once(':').map(|(place, path)| (false, place, path, signed(place, &user, &host)))?,
+    };
+    let part = |text: &str| !matches!(text, "" | "." | "..") && text.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-~".contains(&b));
+    if !plain || !path.split('/').all(part) {
+        return None;
+    }
+    let (who, place) = place.split_once('@').map_or((None, place), |(who, place)| (Some(who), place));
+    if web {
+        // Who signs in is a secret here, and never said
+        let (_, page) = crate::reference_links::project_page("https", place, path)?;
+        return Some(UnitReach { page, ssh: None });
+    }
+    let (name, port) = place.split_once(':').map_or((place, None), |(name, port)| (name, Some(port)));
+    let port = port.map(str::parse::<u16>).transpose().ok()?.filter(|port| *port != 22);
+    let who = who.filter(|who| *who != "git").map(|who| format!("user {who}"));
+    let said: Vec<String> = who.into_iter().chain(port.map(|port| format!("port {port}"))).collect();
+    let (_, page) = crate::reference_links::project_page("https", name, path)?;
+    Some(UnitReach { page, ssh: (!said.is_empty()).then(|| said.join(", ")) })
+}
+
+/// Where the fetch has its temporary repository: no sandboxed session may write there. On macOS the
+/// per-user temporary folder is open to a Codex of the operator's, the cache folder is not
+/// (`session_tmp`).
+fn unit_fetch_folder() -> Result<PathBuf, String> {
+    #[cfg(target_os = "macos")]
+    return crate::session_tmp::cache().map(|cache| cache.join("agent-mcr-fetch")).map_err(|e| e.to_string());
+    #[cfg(not(target_os = "macos"))]
+    config_dir().map(|config| config.join("fetch"))
+}
+
+/// For a check or a start: the fetch and all it asks of Git.
+const UNIT_FETCH: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// A Work unit's repository as Git answers for it now.
+#[derive(Debug, Clone, PartialEq)]
+struct UnitGround {
+    /// The project page the lead pushes to, with what is not usual in an SSH address of it
+    remote: String,
+    /// What the members start from, if it was fetched just now (MCR-794). Its subject is cleaned
+    base: Option<crate::git::Base>,
+}
+
+/// What stands in the way of a unit in this repository, or what it starts from. Asked only where
+/// members get checkouts: with no base they work in the folder itself, whatever it is. A Work unit's
+/// base is fetched here, in the app, with no lock held: the service and the runner have no network.
+/// `fetch` finds the folder for that, None for a check the operator did not ask for: no network then.
+fn unit_ground(checked: &harness::unit_runtime::Request, fetch: Option<&dyn Fn() -> Result<PathBuf, String>>) -> Result<Option<UnitGround>, String> {
+    if !checked.prepares() || checked.shared() {
+        return Ok(None);
+    }
+    let repository = &checked.repository;
+    if let Some(why) = unit_root(repository) {
+        return Err(why);
+    }
+    if checked.local {
+        return Ok(None);
+    }
+    let pushed = unit_remote(repository)?;
+    let mut remote = pushed.to_string();
+    if !checked.needs_fetched_base() {
+        return Ok(Some(UnitGround { remote, base: None }));
+    }
+    checked.base_name()?;
+    let (address, fetched) = unit_address(repository, false)?;
+    if fetched.page != pushed.page {
+        return Err(format!("The remote origin of {repository} fetches from another project than it pushes to. Give it one address for both, then check again"));
+    }
+    if fetched.ssh != pushed.ssh {
+        let said: Vec<String> = [(pushed.ssh, "push"), (fetched.ssh, "fetch")].into_iter().filter_map(|(ssh, on)| Some(format!("SSH {} for the {on}", ssh?))).collect();
+        remote = format!("{} ({})", pushed.page, said.join("; "));
+    }
+    let Some(folder) = fetch else {
+        return Ok(Some(UnitGround { remote, base: None }));
+    };
+    let folder = folder().map_err(|why| format!("Base branch {}: no private folder for the fetch: {why}", checked.base()))?;
+    // A start says what it starts from; which branch the remote calls its own is for the form
+    let own = !checked.work_start();
+    let mut base = crate::git::fetch_branch(std::path::Path::new(repository), &address, checked.base(), &folder, own, UNIT_FETCH)
+        .map_err(|why| format!("Base branch {}: {why}", checked.base()))?;
+    base.subject = one_line(&base.subject, 120);
+    Ok(Some(UnitGround { remote, base: Some(base) }))
 }
 
 /// What the app asks for a unit's step, or why it asks nothing: a confirmation is never asked for a
@@ -447,14 +573,18 @@ fn unit_remote(repository: &str) -> Result<String, String> {
 fn unit_question(
     checked: &harness::unit_runtime::Request,
     request: &Value,
-    ground: &Result<Option<String>, String>,
+    ground: &Result<Option<UnitGround>, String>,
     ask: impl Fn(Value) -> Result<Value, String>,
 ) -> Result<Option<String>, String> {
-    let Some(mut message) = checked.question(ground.as_ref().ok().and_then(|remote| remote.as_deref())) else {
+    let Some(mut message) = checked.question(ground.as_ref().ok().and_then(|ground| Some(ground.as_ref()?.remote.as_str()))) else {
         // A Local start is asked nothing (MCR-676): what would refuse its question refuses the start
         return if checked.unasked_start() { ground.clone().map(|_| None) } else { Ok(None) };
     };
-    ground.as_ref().map_err(String::clone)?;
+    let ground = ground.as_ref().map_err(String::clone)?;
+    if checked.work_start() {
+        let base = ground.as_ref().and_then(|ground| ground.base.as_ref()).ok_or("The base branch was not fetched. Check the project again")?;
+        message.push_str(&format!("\n\nThe lead and every engineer start from this commit of the remote's branch:\n{}\n{}\n{}", base.commit, base.date, quoted_text(&base.subject)));
+    }
     if checked.approving() || checked.work_start() {
         let mut preview = request.clone();
         preview["action"] = json!("status");
@@ -503,11 +633,84 @@ fn unit_base(git: &dyn crate::changes::Git, repository: &str) -> Result<Option<S
     Ok(git.run(dir, &born, 512).map_err(unread)?.map(|_| branch))
 }
 
+/// The base a Work unit's form offers: the branch the remote calls its own, as the checkout last
+/// heard of it (`refs/remotes/origin/HEAD`; owner, 27 Dec 2026, MCR-794). Read locally. None when
+/// the checkout does not say, as one made with `git init` and `git remote add`.
+fn unit_default(git: &dyn crate::changes::Git, repository: &str) -> Result<Option<String>, String> {
+    let args = ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"].map(String::from);
+    let out = git.run(std::path::Path::new(repository), &args, 512).map_err(|e| format!("Git did not answer for {repository}: {e}"))?;
+    let name = out.filter(|out| !out.truncated).and_then(|out| String::from_utf8(out.stdout).ok());
+    Ok(name.and_then(|name| name.trim().strip_prefix("refs/remotes/origin/").map(str::to_owned)))
+}
+
+#[tauri::command]
+pub async fn unit_default_base(repository: String, access: State<'_, AccessState>) -> Result<Option<String>, String> {
+    unit_repository(&access, &repository, None)?;
+    blocking(move || {
+        let config = config_dir()?;
+        if !crate::features::on(&config, None, crate::features::WORK_UNITS) || runner::consent(&config) != Some(true) {
+            return Err("Enable Agent Units and background processes first".into());
+        }
+        unit_default(&crate::changes::SharedGit::started(), &repository)
+    })
+    .await
+}
+
+/// A request as the page sent it, without what only the app may say, the base commit the operator
+/// was shown, and without what is for the app alone: `fetch`, which the button of a check sends
+/// (MCR-794). Whether it was there.
+fn unit_request(mut request: Value) -> Result<(harness::unit_runtime::Request, Value, bool), String> {
+    let fetch = request.as_object_mut().is_some_and(|fields| {
+        fields.remove("baseCommit");
+        fields.remove("fetch") == Some(json!(true))
+    });
+    Ok((harness::unit_runtime::Request::parse(request.clone())?, request, fetch))
+}
+
+/// One step of a unit once the folder and the consent are checked: what Git says, the question,
+/// then the service. A start always fetches, a check only when the operator asked for it.
+fn unit_step(
+    checked: &harness::unit_runtime::Request,
+    mut request: Value,
+    fetch: bool,
+    folder: impl Fn() -> Result<PathBuf, String>,
+    service: impl Fn(Value) -> Result<Value, String>,
+    confirmed: impl FnOnce(String) -> bool,
+) -> Result<Value, String> {
+    let ground = unit_ground(checked, (fetch || checked.work_start()).then_some(&folder as &dyn Fn() -> Result<PathBuf, String>));
+    if let Some(message) = unit_question(checked, &request, &ground, &service)? {
+        if !confirmed(message) {
+            return Err("Cancelled".into());
+        }
+    }
+    let base = ground.as_ref().ok().and_then(|ground| ground.as_ref()?.base.as_ref());
+    if let Some(base) = base.filter(|_| checked.work_start()) {
+        request["baseCommit"] = json!(base.commit);
+    }
+    let mut out = service(json!({"op":"unit_runtime","request":request}))?;
+    // A check shows both with the service's own answer; a history in recovery has no blockers to add to
+    match ground {
+        Ok(Some(ground)) => {
+            out["remote"] = json!(ground.remote);
+            if let Some(base) = ground.base {
+                out["base"] = json!({"commit":base.commit,"date":base.date,"subject":base.subject,"behind":base.behind,"own":base.own});
+            }
+        }
+        Ok(None) => {}
+        Err(why) => {
+            if let Some(blockers) = out["blockers"].as_array_mut() {
+                blockers.push(json!(why));
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// No general create fields cross this boundary. The service builds the
 /// launch from its own role selection, run record and checked definition.
 #[tauri::command]
 pub async fn unit_runtime(app: tauri::AppHandle, request: Value, access: State<'_, AccessState>, sessions: State<'_, SessionState>) -> Result<Value, String> {
-    let checked = harness::unit_runtime::Request::parse(request.clone())?;
+    let (checked, request, fetch) = unit_request(request)?;
     let as_session = |dir: &std::path::Path| starts_sessions(&access, &sessions, dir);
     unit_repository(&access, &checked.repository, checked.local.then_some(&as_session))?;
     blocking(move || {
@@ -515,32 +718,7 @@ pub async fn unit_runtime(app: tauri::AppHandle, request: Value, access: State<'
         if !crate::features::on(&config, None, crate::features::WORK_UNITS) || runner::consent(&config) != Some(true) {
             return Err("Enable Agent Units and background processes first".into());
         }
-        // Asked only where members get checkouts: with no base they work in the folder itself, whatever it is
-        let ground = match checked.prepares() && !checked.shared() {
-            true => match unit_root(&checked.repository) {
-                Some(why) => Err(why),
-                None if checked.local => Ok(None),
-                None => unit_remote(&checked.repository).map(Some),
-            },
-            false => Ok(None),
-        };
-        if let Some(message) = unit_question(&checked, &request, &ground, service)? {
-            if !confirmed(&app, "Experimental Agent Units", message, "Confirm", true) {
-                return Err("Cancelled".into());
-            }
-        }
-        let mut out = service(json!({"op":"unit_runtime","request":request}))?;
-        // A check shows both with the service's own answer; a history in recovery has no blockers to add to
-        match ground {
-            Ok(Some(remote)) => out["remote"] = json!(remote),
-            Ok(None) => {}
-            Err(why) => {
-                if let Some(blockers) = out["blockers"].as_array_mut() {
-                    blockers.push(json!(why));
-                }
-            }
-        }
-        Ok(out)
+        unit_step(&checked, request, fetch, unit_fetch_folder, service, |message| confirmed(&app, "Experimental Agent Units", message, "Confirm", true))
     }).await
 }
 
@@ -1922,8 +2100,13 @@ fn one_line(text: &str, max: usize) -> String {
 
 /// A session's name in a native dialog, in quotes that it cannot close itself
 fn quoted(name: &str) -> String {
-    let name = one_line(&name.replace(['\u{201c}', '\u{201d}', '"'], "'"), 60);
-    format!("\u{201c}{}\u{201d}", if name.is_empty() { "unnamed" } else { &name })
+    let name = one_line(name, 60);
+    quoted_text(if name.is_empty() { "unnamed" } else { &name })
+}
+
+/// One clean line in quotes that it cannot close itself
+fn quoted_text(line: &str) -> String {
+    format!("\u{201c}{}\u{201d}", line.replace(['\u{201c}', '\u{201d}', '"'], "'"))
 }
 
 /// A session as a native dialog names it. Names are chosen by agents: the
@@ -2789,7 +2972,7 @@ mod tests {
         let repo = dunce::canonicalize(tmp.path()).unwrap().join("repo");
         crate::worktrees::tests::init(&repo);
         let git = |args: &[&str]| crate::worktrees::tests::git(&repo, args);
-        let remote = || unit_remote(repo.to_str().unwrap());
+        let remote = || unit_remote(repo.to_str().unwrap()).map(|reach| reach.to_string());
         let none = remote().unwrap_err();
         assert!(none.contains("has no remote named origin") && none.contains("git remote add origin"), "{none}");
         git(&["remote", "add", "fork", "https://github.com/acme/app"]);
@@ -2804,7 +2987,22 @@ mod tests {
         git(&["remote", "remove", "origin"]);
         git(&["remote", "add", "origin", "/srv/app.git"]);
         let local = remote().unwrap_err();
-        assert!(local.contains("no project page") && !local.contains("/srv/app.git"), "{local}");
+        assert!(local.contains("names no project of a Git host") && !local.contains("/srv/app.git"), "{local}");
+        // Git would push to the host in brackets, whatever the page says
+        git(&["remote", "set-url", "origin", "git@github.com:acme/app"]);
+        git(&["remote", "set-url", "--push", "origin", "[evil.example]@github.com:acme/app"]);
+        let other = remote().unwrap_err();
+        assert!(other.starts_with("The push address of the remote origin") && !other.contains("evil.example"), "{other}");
+        // The question would show the start of it, and Git gets the whole
+        for cut in ["https://github.com/acme/app\u{a0}(fetch)\u{a0}/../../../evil/app", "git@github.com:acme/app (fetch) other", "https://github.com/acme/app\n", "https://github.com/acme/app\r"] {
+            for push in [true, false] {
+                git(&["remote", "set-url", "origin", "git@github.com:acme/app"]);
+                git(&["remote", "set-url", "--push", "origin", "git@github.com:acme/app"]);
+                git(&["config", if push { "remote.origin.pushurl" } else { "remote.origin.url" }, cut]);
+                assert!(unit_address(repo.to_str().unwrap(), push).is_err(), "{cut:?}");
+                assert!(unit_address(repo.to_str().unwrap(), !push).is_ok(), "{cut:?}");
+            }
+        }
         assert!(unit_remote(tmp.path().join("gone").to_str().unwrap()).unwrap_err().starts_with("Git did not answer for "));
     }
 
@@ -2818,7 +3016,7 @@ mod tests {
         let request = |action: &str| json!({"action":action,"project":"sample","repository":repo,"base":"main","localBuild":"local","ciEnvironment":"test","revision":"shipped","digest":digest,"issue":"w-3"});
         let good = json!({"digest":digest,"optedIn":true,"approved":true,"blockers":[],"roles":"The roles","start":{}});
         let asked = std::cell::RefCell::new(Vec::new());
-        let question = |action: &str, ground: Result<Option<String>, String>, status: &Value| {
+        let question = |action: &str, ground: Result<Option<UnitGround>, String>, status: &Value| {
             let request = request(action);
             let checked = harness::unit_runtime::Request::parse(request.clone()).unwrap();
             unit_question(&checked, &request, &ground, |sent| {
@@ -2826,7 +3024,8 @@ mod tests {
                 Ok(status.clone())
             })
         };
-        let remote = || Ok(Some("https://github.com/acme/app".to_string()));
+        let base = crate::git::Base { commit: "c".repeat(40), date: "2026-12-27T10:00:00+01:00".into(), subject: "Fix".into(), behind: None, own: None };
+        let remote = || Ok(Some(UnitGround { remote: "https://github.com/acme/app".into(), base: Some(base.clone()) }));
         assert!(question("start", remote(), &good).unwrap().unwrap().contains("sample/w-3"));
         assert_eq!(*asked.borrow(), [json!("status")], "the service checks a start before the question");
         for action in ["optIn", "approve", "start"] {
@@ -2851,6 +3050,292 @@ mod tests {
         }
         // A check asks nothing, and a missing remote stands in its answer instead
         assert_eq!(question("status", Err("No remote".into()), &good).unwrap(), None);
+    }
+
+    /// A Work unit's step on a real checkout and a remote with no network (`git::testing`): what the
+    /// service was sent, what the person was asked, and the answer
+    #[cfg(unix)]
+    struct Step {
+        sent: Vec<Value>,
+        asked: Option<String>,
+        answer: Result<Value, String>,
+    }
+
+    #[cfg(unix)]
+    fn step(remote: &crate::git::testing::Remote, change: Value) -> Step {
+        step_in(remote, change, Ok("fetches".into()))
+    }
+
+    #[cfg(unix)]
+    fn step_in(remote: &crate::git::testing::Remote, change: Value, folder: Result<String, String>) -> Step {
+        let digest = "a".repeat(64);
+        let mut request = json!({"action":"status","fetch":true,"project":"sample","repository":remote.checkout,"base":"main","localBuild":"local","ciEnvironment":"test","revision":"shipped","digest":digest});
+        request.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+        let sent = std::cell::RefCell::new(Vec::new());
+        let asked = std::cell::RefCell::new(None);
+        let service = |op: Value| {
+            sent.borrow_mut().push(op["request"].clone());
+            Ok(json!({"digest":digest,"optedIn":true,"approved":true,"blockers":[],"roles":"The roles","start":{}}))
+        };
+        let answer = unit_request(request).and_then(|(checked, request, fetch)| {
+            unit_step(&checked, request, fetch, || folder.clone().map(|name| remote.root().join(name)), service, |message| {
+                *asked.borrow_mut() = Some(message);
+                true
+            })
+        });
+        Step { sent: sent.into_inner(), asked: asked.into_inner(), answer }
+    }
+
+    /// MCR-794: the checkout's own branch is behind; the unit starts from what the remote has, and the
+    /// commit in the request is the one the app fetched and showed, whatever the page says
+    #[cfg(unix)]
+    #[test]
+    fn a_work_start_names_the_commit_the_remote_has() {
+        let remote = crate::git::testing::Remote::new();
+        let old = remote.tracked("main");
+        remote.commits("main", "second");
+        let new = remote.commits("main", "Fix \u{202e}the\u{1b}[31m \u{201d}build");
+        let date = crate::git::testing::git(&remote.upstream, &["log", "-1", "--format=%cI"]);
+
+        let check = step(&remote, json!({"baseCommit":old}));
+        assert_eq!(check.asked, None);
+        assert_eq!(check.sent.len(), 1);
+        assert_eq!(check.sent[0].get("baseCommit"), None, "a check names no commit");
+        assert_eq!(check.sent[0].get("fetch"), None, "the service knows no such field");
+        let answer = check.answer.unwrap();
+        assert_eq!(answer["base"], json!({"commit":new,"date":date,"subject":"Fix the \u{201d}build","behind":2,"own":"main"}));
+        assert_eq!(answer["remote"], "https://github.com/acme/app");
+
+        // Between the check and the start the remote moved again: the question and the request have that one
+        let newer = remote.commits("main", "third");
+        let start = step(&remote, json!({"action":"start","issue":"w-3","baseCommit":old}));
+        let asked = start.asked.unwrap();
+        assert!(asked.contains(&newer) && asked.contains("\u{201c}third\u{201d}") && !asked.contains(&old), "{asked}");
+        assert!(asked.contains("\nBase main \u{00b7}"), "{asked}");
+        let actions: Vec<_> = start.sent.iter().map(|r| (r["action"].clone(), r.get("baseCommit").cloned())).collect();
+        assert_eq!(actions, [(json!("status"), None), (json!("start"), Some(json!(newer)))]);
+        assert_eq!(start.sent[1]["base"], "main");
+        assert_eq!(remote.tracked("main"), newer);
+        assert!(start.answer.is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_base_that_cannot_be_fetched_blocks_the_check_and_the_start() {
+        let remote = crate::git::testing::Remote::new();
+        let git = |args: &[&str]| crate::git::testing::git(&remote.checkout, args);
+        let old = remote.tracked("main");
+        remote.commits("main", "second");
+        let refused = |change: Value, why: &str| {
+            let mut start = change.clone();
+            start.as_object_mut().unwrap().extend(json!({"action":"start","issue":"w-3"}).as_object().unwrap().clone());
+            let start = step(&remote, start);
+            let said = start.answer.unwrap_err();
+            assert!(said.contains(why) && !said.contains("hunter2"), "{said}");
+            assert!(start.sent.is_empty() && start.asked.is_none(), "{why}");
+            let answer = step(&remote, change).answer.unwrap();
+            assert!(answer["blockers"][0].as_str().unwrap().contains(why), "{answer}");
+            assert!(answer.get("base").is_none() && !answer.to_string().contains("hunter2"), "{answer}");
+            assert_eq!(remote.tracked("main"), old);
+        };
+        refused(json!({"base":"gone"}), "Base branch gone: The remote has no branch of that name");
+        let named = step(&remote, json!({"base":"gone"})).answer.unwrap();
+        assert!(named["blockers"][0].as_str().unwrap().ends_with("The remote's own branch is main"), "{named}");
+        let before = remote.asked();
+        for wrong in ["origin/main", "refs/heads/main"] {
+            refused(json!({"base":wrong}), "main, not origin/main");
+        }
+        assert_eq!(remote.asked(), before, "a base written wrong is never asked for");
+        remote.serves("echo \"$@\" >&2; exit 128");
+        git(&["remote", "set-url", "origin", "ssh://hunter2@github.com/acme/app"]);
+        refused(json!({}), "cannot be reached");
+        // The commit shown would not be of the project the lead pushes to
+        git(&["remote", "set-url", "--push", "origin", "https://github.com/acme/other"]);
+        refused(json!({}), "fetches from another project");
+        git(&["remote", "set-url", "--add", "origin", "https://github.com/acme/third"]);
+        refused(json!({}), "more than one fetch address");
+        assert_eq!(remote.asked(), before + 2);
+        // Not `remote remove`: that takes the tracking branches with it
+        git(&["config", "--unset-all", "remote.origin.pushurl"]);
+        git(&["config", "--replace-all", "remote.origin.url", "ssh://hunter2:x@github.com/acme/app"]);
+        refused(json!({}), "is not written plainly as https://host/owner/name");
+        assert_eq!(remote.asked(), before + 2);
+    }
+
+    /// Opening the page and its later reads ask what is known here; the network is for the button and the start
+    #[cfg(unix)]
+    #[test]
+    fn a_check_nobody_asked_for_fetches_nothing() {
+        let remote = crate::git::testing::Remote::new();
+        let old = remote.tracked("main");
+        remote.commits("main", "second");
+        for fetch in [Value::Null, json!(false), json!("true")] {
+            let answer = step(&remote, json!({"fetch":fetch})).answer.unwrap();
+            assert_eq!(answer["remote"], "https://github.com/acme/app");
+            assert_eq!((answer.get("base"), &answer["blockers"]), (None, &json!([])));
+        }
+        // What needs no network is still said
+        let answer = step(&remote, json!({"fetch":false,"base":"origin/main"})).answer.unwrap();
+        assert!(answer["blockers"][0].as_str().unwrap().contains("main, not origin/main"), "{answer}");
+        assert_eq!((remote.asked(), remote.tracked("main")), (0, old));
+        // The start asks for itself, whatever the page sends
+        assert!(step(&remote, json!({"action":"start","issue":"w-3","fetch":false})).answer.is_ok());
+        assert_eq!(remote.asked(), 1);
+    }
+
+    /// The checkout heard of the remote's own branch when it was cloned
+    #[cfg(unix)]
+    #[test]
+    fn a_check_names_the_branch_the_remote_calls_its_own_now() {
+        let remote = crate::git::testing::Remote::new();
+        remote.commits("next", "second");
+        let answer = step(&remote, json!({})).answer.unwrap();
+        assert_eq!(answer["base"]["own"], "next");
+        assert_eq!(answer["blockers"], json!([]));
+        assert_eq!(remote.tracked("next"), "", "only the base is fetched");
+    }
+
+    /// Only a Work unit's check and start fetch
+    #[cfg(unix)]
+    #[test]
+    fn other_steps_and_local_units_fetch_nothing() {
+        let remote = crate::git::testing::Remote::new();
+        remote.commits("main", "second");
+        let old = remote.tracked("main");
+        for action in ["optIn", "approve", "revoke", "recover"] {
+            assert!(step(&remote, json!({"action":action})).answer.is_ok(), "{action}");
+        }
+        for action in ["status", "start"] {
+            let local = step(&remote, json!({"action":action,"local":true,"project":"","baseCommit":old}));
+            assert_eq!(local.sent[0].get("baseCommit"), None);
+            assert!(local.answer.unwrap().get("base").is_none(), "{action}");
+        }
+        // Nor do they need the folder of a fetch: only what fetches is refused without it
+        let lost = || Err("the cache folder is unknown".to_owned());
+        for change in [json!({"action":"revoke"}), json!({"action":"recover"}), json!({"fetch":false}), json!({"action":"start","local":true,"project":""})] {
+            assert!(step_in(&remote, change.clone(), lost()).answer.is_ok(), "{change}");
+        }
+        let check = step_in(&remote, json!({}), lost()).answer.unwrap();
+        assert!(check["blockers"][0].as_str().unwrap().contains("the cache folder is unknown"), "{check}");
+        let start = step_in(&remote, json!({"action":"start","issue":"w-3"}), lost());
+        assert!(start.answer.is_err() && start.sent.is_empty() && start.asked.is_none());
+        assert_eq!(remote.asked(), 0);
+        assert_eq!(remote.tracked("main"), old);
+    }
+
+    /// The page of an SSH address does not say its port and its user, so the answer and the question do
+    #[cfg(unix)]
+    #[test]
+    fn an_ssh_port_or_user_that_is_not_the_usual_one_is_shown() {
+        let remote = crate::git::testing::Remote::new();
+        let git = |args: &[&str]| crate::git::testing::git(&remote.checkout, args);
+        git(&["remote", "set-url", "origin", "ssh://me@github.com:2222/acme/app"]);
+        // Git gives a port only to a program it knows to take one
+        let global = remote.root().join("global");
+        let own = std::fs::read_to_string(&global).unwrap();
+        std::fs::write(&global, own.replace("variant = simple", "variant = ssh")).unwrap();
+        let start = step(&remote, json!({"action":"start","issue":"w-3"}));
+        assert!(start.asked.unwrap().contains("Remote origin https://github.com/acme/app (SSH user me, port 2222)\n"));
+        git(&["remote", "set-url", "--push", "origin", "git@github.com:acme/app"]);
+        let check = step(&remote, json!({})).answer.unwrap();
+        assert_eq!(check["remote"], "https://github.com/acme/app (SSH user me, port 2222 for the fetch)");
+        git(&["remote", "set-url", "--push", "origin", "ssh://git@github.com:2200/acme/app"]);
+        let check = step(&remote, json!({})).answer.unwrap();
+        assert_eq!(check["remote"], "https://github.com/acme/app (SSH port 2200 for the push; SSH user me, port 2222 for the fetch)");
+        git(&["remote", "set-url", "origin", "git@github.com:acme/app"]);
+        let start = step(&remote, json!({"action":"start","issue":"w-3"}));
+        assert!(start.asked.unwrap().contains("Remote origin https://github.com/acme/app (SSH port 2200 for the push)\n"));
+        // The usual port of https is no other project
+        git(&["remote", "set-url", "origin", "https://github.com:443/acme/app"]);
+        git(&["remote", "set-url", "--push", "origin", "https://github.com/acme/app"]);
+        assert_eq!(step(&remote, json!({"fetch":false})).answer.unwrap()["remote"], "https://github.com/acme/app");
+    }
+
+    #[test]
+    fn a_work_units_base_is_fetched_over_https_or_ssh_from_the_page_shown() {
+        for (address, page) in [
+            ("https://github.com/acme/app", "https://github.com/acme/app"),
+            ("https://me:a-word@github.com/acme/app.git", "https://github.com/acme/app"),
+            ("https://github.com:443/acme/app", "https://github.com/acme/app"),
+            ("https://git.example.com:8443/acme/app", "https://git.example.com:8443/acme/app"),
+            ("ssh://git@github.com:22/acme/app", "https://github.com/acme/app"),
+            ("git@github.com:acme/app.git", "https://github.com/acme/app"),
+            ("github.com:acme/app", "https://github.com/acme/app"),
+            ("ssh://github.com/acme/app", "https://github.com/acme/app"),
+            ("ssh://git@gitlab.example.com:2222/group/sub/app.git", "https://gitlab.example.com/group/sub/app (SSH port 2222)"),
+            ("org-1@github.com:acme/app", "https://github.com/acme/app (SSH user org-1)"),
+        ] {
+            assert_eq!(unit_reaches(address).map(|reach| reach.to_string()).as_deref(), Some(page), "{address}");
+        }
+        for address in [
+            "http://github.com/acme/app",
+            "git://github.com/acme/app",
+            "file:///srv/app",
+            "/srv/app",
+            "./x@github.com:acme/app",
+            "ext::sh -c x@github.com:acme/app",
+            // Read as github.com's page, fetched from another host
+            "https://example.com/x@github.com/acme/app",
+            "https://example.com?x@github.com/acme/app",
+            "https://example.com#x@github.com/acme/app",
+            "https://example.com\\x@github.com/acme/app",
+            "ssh://example.com/x@github.com/acme/app",
+            "me@example.com:x@github.com:acme/app",
+            // Git connects to evil.example for these
+            "a@[evil.example]@github.com:acme/app",
+            "[evil.example]@github.com:acme/app",
+            "ssh://[evil.example]@github.com/acme/app",
+            "ssh://[evil.example]:x@github.com/acme/app",
+            "ssh://evil.example%2Fx@github.com/acme/app",
+            // Options and passwords to SSH, and ports that are none
+            "-oProxyCommand=x@github.com:acme/app",
+            "git@-oProxyCommand=x:acme/app",
+            "ssh://-x@github.com/acme/app",
+            "ssh://me:a-word@github.com/acme/app",
+            "ssh://git@github.com:x/acme/app",
+            "ssh://git@github.com:/acme/app",
+            "ssh://git@github.com/acme%2Fapp",
+            "https://[evil.example]@github.com/acme/app",
+            "https://-github.com/acme/app",
+            "ssh://git@github.com:99999/acme/app",
+            // The page would show a part of the path, and Git gets the whole
+            "https://github.com/acme/app\u{a0}(fetch)\u{a0}/../../../evil/app",
+            "https://github.com/acme/app\u{2003}(fetch)\u{2003}/../../../evil/app",
+            "https://github.com/acme/app (fetch) /../../../evil/app",
+            "git@github.com:acme/app (fetch) other",
+            "ssh://git@github.com/acme/app\t(fetch)\tother",
+            "https://github.com/acme/app ",
+            " https://github.com/acme/app",
+            "https://github.com/acme/app/../../evil/app",
+            "https://github.com/acme/../evil/app",
+            "https://github.com/./acme/app",
+            "https://github.com//acme/app",
+            "https://github.com/acme/app/",
+            "git@github.com:/acme/app",
+            "git@github.com:acme/app/..",
+            "https://github.com/acme/app?x",
+            "https://github.com/acme/app#x",
+            "https://github.com/acme/%2e%2e/app",
+            "https://github.com/acme/\u{430}pp",
+            "https://github.com",
+            "github.com",
+            "",
+        ] {
+            assert_eq!(unit_reaches(address), None, "{address}");
+        }
+    }
+
+    #[test]
+    fn a_work_units_default_base_is_the_remotes_own() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = dunce::canonicalize(tmp.path()).unwrap().join("repo");
+        crate::worktrees::tests::init(&repo);
+        let default = || unit_default(&crate::changes::SharedGit::started(), repo.to_str().unwrap());
+        assert_eq!(default().unwrap(), None);
+        crate::worktrees::tests::git(&repo, &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/release/2"]);
+        assert_eq!(default().unwrap().as_deref(), Some("release/2"));
+        let gone = tmp.path().join("gone");
+        assert!(unit_default(&crate::changes::SharedGit::started(), gone.to_str().unwrap()).unwrap_err().starts_with("Git did not answer for "));
     }
 
     /// MCR-670: a Work project's repository is one the person opened. A typed or suggested path grants

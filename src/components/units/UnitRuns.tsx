@@ -4,6 +4,7 @@ import { incident, useIncidentState } from '../../utils/incidents';
 import { pickDirectory } from '../../utils/tauri';
 import { tildePath } from '../../utils/paths';
 import { FULL_COMMIT, WORK_FIELDS, bound, cancelled, loadSavedUnit, shared, unitRuntime, type Action, type Binding, type Delivery, type Recovery, type Run, type SavedUnit, type Status, type Unavailable } from './runtime';
+import { BaseCommit, useRemoteBase } from './WorkBase';
 import './units.css';
 
 export interface UnitRunsProps {
@@ -53,9 +54,13 @@ const UNREAD_BASE = 'Not read: check the project';
 export default function UnitRuns({ binding: given, run: asked, bases = [], fresh = 0, unread = '', onReread, home = '', unavailable: why, isLive, onOpenSession, onLaunched, onUnconfirmed }: UnitRunsProps) {
   const id = useId();
   const [binding, setBinding] = useState(given);
+  const { offer, gap: baseGap } = useRemoteBase(binding, setBinding);
+  // The folder's own base, kept for that folder while the mode is Work: that one names the remote's branch
+  const ownBase = useRef({ repository: given.repository, base: given.base });
   const [saved, setSaved] = useState<SavedUnit>();
   const unavailable = why?.(saved?.agent) ?? '';
-  const [status, setStatus] = useState<Status>();
+  // `asked`: the person asked for the check it came from, so the base was fetched, or a blocker says why not
+  const [status, setStatus] = useState<Status & { asked?: boolean }>();
   const [recovery, setRecovery] = useState<Recovery>();
   const [pending, setPending] = useState(false);
   const [notice, setNotice] = useState('');
@@ -77,7 +82,13 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
 
   const forget = () => { epoch.current++; setStatus(undefined); setRecovery(undefined); setNotice(''); setError(''); };
   const rebind = (patch: Partial<Binding>) => { forget(); setBinding(b => ({ ...b, ...patch })); };
-  const perform = async (action: Action, run?: Run, unit = saved, on = binding) => {
+  const rework = (repository: string) => { rebind({ local: false, repository, base: '' }); if (repository) void offer(repository); };
+  const setMode = (local: boolean) => {
+    if (local === binding.local) return;
+    if (local) rebind({ local, base: ownBase.current.repository === binding.repository ? ownBase.current.base : '' });
+    else { ownBase.current = { repository: binding.repository, base: binding.base }; rework(binding.repository); }
+  };
+  const perform = async (action: Action, run?: Run, unit = saved, on = binding, fetch = false) => {
     // Withdrawal and the restore after it need no saved unit, as in the service: an unreadable preset keeps no project
     // opted in, and no history from its backup
     if (sending.current || (!unit && action !== 'revoke' && action !== 'recover')) return;
@@ -89,7 +100,7 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
     const here = () => at === epoch.current;
     setPending(true); setNotice(''); setError('');
     try {
-      const next = await unitRuntime({ action, binding: on, revision, digest: action === 'recover' ? recovery?.digest : status?.digest, run, head: run ? heads[run.runId] : undefined });
+      const next = await unitRuntime({ action, binding: on, revision, digest: action === 'recover' ? recovery?.digest : status?.digest, run, head: run ? heads[run.runId] : undefined, fetch });
       if ('started' in next && next.started) onLaunched();
       if (!here()) return;
       if (next.revision !== revision) {
@@ -102,7 +113,8 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
       else if ('restored' in next) setNotice(on.local ? 'History restored. Check the project again.' : 'History restored. Check the project and opt in again before approving the charter.');
       else if (action === 'revoke') setNotice('Project opt-in revoked.');
       else {
-        setStatus(next);
+        // A step after a check keeps the commit the check named. Another check says its own or none
+        setStatus(action === 'status' ? { ...next, asked: fetch } : { ...next, base: next.base ?? status?.base, asked: status?.asked });
         if (next.started) setNotice(`Started the ${seat(next.started.member)} as ${next.started.session}.`);
       }
     } catch (reason) {
@@ -125,8 +137,9 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
       loadSavedUnit().then(read => { if (here()) setSaved(read); }, () => { /* The next check reads it and says why */ });
     } finally { sending.current = false; setPending(false); }
   };
-  // Opening this is the request to see the runs: the check asks nothing of the person
-  const check = async (on = binding) => {
+  // Opening this is the request to see the runs: the check asks nothing of the person, and no network. Only the button's
+  // own fetches a Work unit's base (MCR-794)
+  const check = async (on = binding, fetch = false) => {
     // No base was read for this folder: nothing is asked with one that is made up. The folder is asked for again
     if (unknown && on === binding) { onReread?.(); return; }
     let unit = saved;
@@ -136,7 +149,7 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
       if (at !== epoch.current) return;
       setSaved(unit);
     }
-    if (bound(on)) await perform('status', undefined, unit, on);
+    if (bound(on)) await perform('status', undefined, unit, on, fetch);
   };
   useEffect(() => {
     mounted.current = true;
@@ -160,7 +173,7 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
       if (next.revision !== unit.revision) {
         setStatus(undefined); setSaved(undefined);
         setNotice(unitChanged(binding));
-      } else if ('runs' in next) setStatus(next);
+      } else if ('runs' in next) setStatus({ ...next, base: status?.base, asked: !!status?.base });
     } catch (reason) {
       if (!here()) return;
       setStatus(undefined);
@@ -182,6 +195,7 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
     // A run's repository is the service's record: the picker only gives the app that folder again
     if (fixed && repository !== binding.repository) { setError(`This run belongs to ${binding.repository}. Choose that folder.`); return; }
     if (fixed) { forget(); await check(); }
+    else if (!binding.local && repository !== binding.repository) rework(repository);
     else rebind({ repository });
   };
 
@@ -220,7 +234,7 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
         <span>Mode</span>
         <span role="group" aria-label="Run mode" className="units-launch-mode">
           {[true, false].map(mode => <Button key={String(mode)} size="xs" variant={binding.local === mode ? 'primary' : undefined} aria-pressed={binding.local === mode}
-            onClick={() => { if (mode !== binding.local) rebind({ local: mode }); }}>{mode ? 'Local' : 'Work project'}</Button>)}
+            onClick={() => setMode(mode)}>{mode ? 'Local' : 'Work project'}</Button>)}
         </span>
       </>}
       {(Object.keys(WORK_FIELDS) as (keyof typeof WORK_FIELDS)[]).filter(field => !binding.local || field === 'base').map(field => [
@@ -228,11 +242,14 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
         fixed ? <code key={field} id={`${id}-${field}`}>{field === 'base' && inFolder ? NO_BASE : binding[field]}</code>
           : <input key={field} id={`${id}-${field}`} value={binding[field]} spellCheck={false} placeholder={field === 'base' && binding.local ? unknown ? UNREAD_BASE : NO_BASE : undefined} onChange={e => rebind({ [field]: e.target.value })}/>,
       ])}
+      {!binding.local && status?.base && <><span>A new run starts from</span><BaseCommit base={status.base} name={binding.base}/></>}
+      {!binding.local && status && !status.asked && <><span>A new run starts from</span><span className="units-wrap">Not checked yet. Check project asks the remote for {binding.base}.</span></>}
     </fieldset>
+    {baseGap && <p className="units-gap" role="status">{baseGap}</p>}
     {elsewhere.length > 0 && <p className="units-hint units-runs-bases">Runs from another base: {elsewhere.map(base =>
       <Button key={base} size="xs" disabled={pending} title={base ? `Show the runs started from ${base}` : 'Show the runs started with no base, in the folder itself'} onClick={() => rebase(base)}>{base || 'none (the folder itself)'}</Button>)}</p>}
     <div className="units-launch-actions units-runs-actions">
-      <Button size="sm" disabled={pending || !bound(binding)} onClick={() => void check()}>Check project</Button>
+      <Button size="sm" disabled={pending || !bound(binding)} onClick={() => void check(binding, true)}>Check project</Button>
       {!binding.local && status && !status.optedIn && <Button size="sm" disabled={pending} onClick={() => void perform('optIn')}>Opt in…</Button>}
       {!binding.local && status?.optedIn && !status.approved && <Button size="sm" disabled={pending || status.blockers.length > 0} onClick={() => void perform('approve')}>Review charter…</Button>}
       {!binding.local && !recovery && (status?.optedIn || error) && <Button size="sm" disabled={pending || !bound(binding)} onClick={() => void perform('revoke')}>Revoke opt-in…</Button>}
@@ -259,20 +276,21 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
       {shown.map(({ runId, runs, delivery: d }) => {
         const lead = runs.find(r => r.member === 'supervisor');
         // A lead's launch closed as missing leaves the run without one: the way on is said, and shown open
-        const leadless = !!latest.get(runId + '/supervisor')?.closed && !d?.merged;
+        const past = runs.some(r => r.past);
+        const leadless = !past && !!latest.get(runId + '/supervisor')?.closed && !d?.merged;
         // What the engineers recorded as built and tested; nothing is said of a commit where the answer holds no such list
         const tested = status.delivery?.find(x => x.runId === runId)?.ready;
         const head = heads[runId] ?? '';
         const open = Object.entries(d?.open ?? {});
         const tools = runs.map(run => {
-          const available = ready && latest.get(run.runId + '/' + run.member) === run && !uncertain.has(run.runId);
+          const available = !past && ready && latest.get(run.runId + '/' + run.member) === run && !uncertain.has(run.runId);
           const current = run.digest === status.charter;
           const launch = pending || !!unavailable;
           // No member works on a task nobody recorded (MCR-676): the service refuses it, so it is not asked for
           const untold = run.issue ? undefined : 'The lead records the task first: it asks you for it in its session';
           return [
             ...(!run.confirmed && !run.closed ? [
-              <Button key={`check-${run.session}`} size="xs" disabled={pending} onClick={() => void perform('reconcile', run)}>Check unconfirmed launch…</Button>,
+              ...(past ? [] : [<Button key={`check-${run.session}`} size="xs" disabled={pending} onClick={() => void perform('reconcile', run)}>Check unconfirmed launch…</Button>]),
               <Button key={`close-${run.session}`} size="xs" disabled={pending} onClick={() => void perform('closeMissing', run)}>Close missing launch…</Button>] : []),
             ...(available && run.member === 'supervisor' ? [
               <Button key={`lead-${run.session}`} size="xs" disabled={launch} onClick={() => void perform('replaceLead', run)}>Replace ended lead…</Button>,
@@ -314,6 +332,7 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
               {!run.confirmed && !run.closed && <span className="units-gap"> · Launch unconfirmed</span>}
             </li>)}
           </ul>
+          {past && <p className="units-hint">This run was saved with another base branch or another name of it. It is here to read: nothing starts in it.{uncertain.has(runId) && ' Its unconfirmed launch holds the task until you close it under Recovery. While its session is listed, also after it ended, close it in Live or choose Settings → Harnesses → Forget ended sessions first.'}</p>}
           {leadless && <p className="units-gap" role="status">This run has no lead: its launch was closed as missing. {ready
             ? 'To continue its task, use Replace ended lead… under Recovery.'
             : binding.local ? 'Replace ended lead… under Recovery continues its task once nothing blocks.'

@@ -331,8 +331,12 @@ fn project(kind: Kind, url: &str) -> Result<(), String> {
 pub fn remotes(listing: &str) -> Vec<Value> {
     let mut found: Vec<Value> = Vec::new();
     for line in listing.lines() {
-        let mut words = line.split_whitespace();
-        let (Some(name), Some(remote), Some("(fetch)")) = (words.next(), words.next(), words.next()) else { continue };
+        // The last mark is Git's own, with a partial clone's filter behind it: white space or a mark within the
+        // address is a part of the address, and names no page
+        let Some((name, (remote, filter))) = line.split_once('\t').and_then(|(name, rest)| Some((name, rest.rsplit_once(" (fetch)")?))) else { continue };
+        if !(filter.is_empty() || filter.starts_with(" [") && filter.ends_with(']')) {
+            continue;
+        }
         // `web`: an http(s) remote, whose port is the page's too. An ssh one
         // is read as the https page of the same host, without ssh's port
         let (scheme, rest, web) = match remote.split_once("://") {
@@ -347,16 +351,23 @@ pub fn remotes(listing: &str) -> Vec<Value> {
         // Whoever signs in is no part of the page's address
         let rest = rest.rsplit_once('@').map_or(rest, |(_, after)| after);
         let Some((authority, path)) = rest.split_once(if scp { ':' } else { '/' }) else { continue };
-        let host = if web { authority } else { authority.split(':').next().unwrap_or(authority) }.to_ascii_lowercase();
-        let path = path.trim_matches('/');
-        let path = path.strip_suffix(".git").unwrap_or(path);
-        let kind = if host.contains("gitlab") { Kind::Gitlab } else { Kind::Github };
-        let url = format!("{scheme}://{host}/{path}");
-        if name.len() <= 64 && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-')) && project(kind, &url).is_ok() && !found.iter().any(|f| f["url"] == url.as_str()) {
+        let host = if web { authority } else { authority.split(':').next().unwrap_or(authority) };
+        let Some((kind, url)) = project_page(scheme, host, path.trim_matches('/')) else { continue };
+        if name.len() <= 64 && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-')) && !found.iter().any(|f| f["url"] == url.as_str()) {
             found.push(json!({ "name": name, "kind": kind, "url": url }));
         }
     }
     found
+}
+
+/// The page of the project a remote names by host and path, if the two name one
+pub(crate) fn project_page(scheme: &str, host: &str, path: &str) -> Option<(Kind, String)> {
+    let host = host.to_ascii_lowercase();
+    // The usual port is the page without one
+    let host = host.strip_suffix(":443").filter(|_| scheme == "https").unwrap_or(&host);
+    let kind = if host.contains("gitlab") { Kind::Gitlab } else { Kind::Github };
+    let url = format!("{scheme}://{host}/{}", path.strip_suffix(".git").unwrap_or(path));
+    project(kind, &url).is_ok().then_some((kind, url))
 }
 
 fn project_key(key: &str) -> bool {
@@ -546,7 +557,11 @@ again\thttps://github.com/lambda-house/agent-mcr.git (fetch)\n\
 local\t/srv/git/app.git (fetch)\n\
 file\tfile:///srv/git/app.git (fetch)\n\
 short\thttps://github.com/owner (fetch)\n\
-odd name\thttps://github.com/a/b (fetch)\n";
+odd name\thttps://github.com/a/b (fetch)\n\
+partial\thttps://github.com/a/partial (fetch) [blob:none]\n\
+cut\thttps://github.com/a/cut (fetch) /../../evil/app (fetch)\n\
+cut\thttps://github.com/a/cut\u{a0}(fetch)\u{a0}/../../evil/app (fetch)\n\
+cut\tgit@github.com:a/cut (fetch) other (fetch)\n";
         let found = remotes(listing);
         let rows: Vec<(&str, &str, &str)> = found.iter().map(|f| (f["name"].as_str().unwrap(), f["kind"].as_str().unwrap(), f["url"].as_str().unwrap())).collect();
         assert_eq!(
@@ -557,6 +572,7 @@ odd name\thttps://github.com/a/b (fetch)\n";
                 ("work", "gitlab", "https://gitlab.example.com/group/sub/project"),
                 ("token", "gitlab", "https://gitlab.com/group/app"),
                 ("plain", "github", "http://git.internal/team/app"),
+                ("partial", "github", "https://github.com/a/partial"),
             ]
         );
         assert!(!serde_json::to_string(&found).unwrap().contains("s3cret"));

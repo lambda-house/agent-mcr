@@ -9956,6 +9956,11 @@ impl Harness {
             spawn_env.extend(agent.supervised_env().into_iter().map(|(name, value)| (name.to_string(), value)));
         }
         spawn_env.extend(own_env);
+        if matches!(origin, Origin::Unit(_)) {
+            // A member's own Git reads the commits its checkout was made from and not a replacement (MCR-794)
+            let (name, value) = crate::git::NO_REPLACE;
+            spawn_env.insert(name.into(), value.into());
+        }
         let name: String = req["name"].as_str().unwrap_or("").trim().chars().filter(|c| !c.is_control()).take(80).collect();
         let mut meta = json!({ "profile": profile, "label": label });
         if !name.is_empty() {
@@ -10033,6 +10038,9 @@ impl Harness {
         if let Origin::Unit(sent) = origin {
             self.reserve_unit_conversation(agent_session.as_deref())?;
             self.check_unit_spawn(req, &declared.under)?;
+            if let Some(tree) = &pending {
+                tree.still_at_head()?;
+            }
             meta["unitRun"] = req["unitRun"].clone();
             meta["unitMember"] = req["role"].clone();
             sent.set(true);
