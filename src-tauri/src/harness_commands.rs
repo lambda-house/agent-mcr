@@ -590,7 +590,7 @@ pub async fn unit_default_base(repository: String, access: State<'_, AccessState
 }
 
 /// A request as the page sent it, without what only the app may say, the base commit and
-/// the manifest the operator was shown, and without what is for the app alone: `fetch`, which the button of a check sends
+/// the digest of the manifest the operator was shown, and without what is for the app alone: `fetch`, which the button of a check sends
 /// (MCR-794). Whether it was there.
 fn unit_request(mut request: Value) -> Result<(harness::unit_runtime::Request, Value, bool), String> {
     let fetch = request.as_object_mut().is_some_and(|fields| {

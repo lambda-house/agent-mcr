@@ -112,7 +112,7 @@ const STALE: &str = "The repository, its remote, the preset or the roles changed
 /// A start the check before it did not show: refused, as the operator would get more than they read
 const CHANGED: &str = "What your auto-mode roots or this repository give the unit changed since the check. Check again, then start it.";
 /// The same for all else a Work start is held to (MCR-796)
-const OTHER: &str = "What this run would be started for or held to is not what its question showed: the item's text, the repository, the base, the checks, the members or their limits changed since. Nothing started. Check again, then start it.";
+const OTHER: &str = "What this run would be started for or held to is not the manifest whose digest its question showed: the item's text, the repository, the base, the checks, the members or their limits changed since. Nothing started. Check again, then start it.";
 /// The same for a later member the operator asked for, whose question showed what is left for its run
 const NOT_SHOWN: &str = "What your auto-mode roots or this repository give this run is not what its question showed, so no member started. Choose the step again: its question shows what the member gets now.";
 /// What a run's start showed named another folder than Git gives by now: a member there would work where nobody agreed to
@@ -2315,7 +2315,7 @@ impl Harness {
         let main = if let Trust::Repository(main) = trust { Some(main) } else { None };
         let members = grant.as_ref().map(|g| g.members.clone());
         let unit = UnitLaunch { sent: std::cell::Cell::new(false), shown, main, members };
-        // Made here again, with the grant of this launch: a Work start gets all that its question showed or nothing
+        // Made here again, with the grant of this launch: a Work start gets the manifest whose digest its question showed, or nothing
         let manifest = match &grant {
             Some(grant) if r.work_start() => Some(manifest::Manifest::build(r, p, grant, &self.launch_home()?)?),
             _ => None,
@@ -3372,7 +3372,7 @@ mod tests {
         git(&["reset", "-q", "--hard"]);
         let other = git(&["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit-tree", "-p", &behind, "-m", "ahead", &tree]);
         git(&["update-ref", &format!("refs/replace/{ahead}"), &other]);
-        // Held to the manifest its question showed (MCR-796): none, another, or one of a text that changed since starts nothing
+        // Held to the manifest whose digest its question showed (MCR-796): none, another, or one of a text that changed since starts nothing
         let shown_manifest = call(&ask("status")).unwrap()["manifest"].clone();
         let mut held_to = confirmed(&h, &req);
         assert_eq!(held_to["manifest"], shown_manifest["digest"]);

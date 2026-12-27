@@ -9,7 +9,7 @@ The [service](harness-service.md) owns the Claude pilot (flag `work-units`, `har
 
 Native dialogs confirm Work's opt-in, charter, start and each recovery launch. Consent outlives restarts and sign-ins; it ends when the repository, its remote, base, build, CI or charter changes (owner, MCR-797). Launches and `check` read the remote anew. Only the vault's receipt proves a revoke: a same-user vault writer could undo one. Unit calls take member and run from their launch record. A run gets only the auto-mode root, servers and trust its start showed.
 
-A Work run's manifest records what its question showed, an item's text as a digest. The service builds it at the check and again at the start: callers name a digest only, and a difference starts nothing. Members read it (`unit`, `manifest`). It gives no rights and attests nothing. PR checks are what workflows at the base commit name: some, none found, or unread.
+A Work run's manifest records what its start is held to, an item's text as a digest. The question names its digest, no role, mode or limit. The service builds it at check and start: a difference starts nothing. Members read it (`unit`, `manifest`). It gives no rights and attests nothing. PR checks are what workflows at the base commit name: some, none found, or unread.
 
 ## Review and recovery
 
