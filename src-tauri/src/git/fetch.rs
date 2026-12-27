@@ -18,11 +18,12 @@
 //! Known limits: the address is the checkout's, so whoever can change `origin` there chooses which
 //! host is asked, before the operator sees its name in the check's answer or the start's question.
 //! That host learns that it was asked, and SSH or the credential helper signs in to it as they do
-//! for a `git fetch` in a terminal; nothing starts without the question. A condition on the folder in the global configuration (`includeIf "gitdir:…"`)
-//! sees the temporary folder, not the checkout. A fetch stopped half-way can leave a `tmp_pack_*`
-//! in the checkout's object folder, as one stopped in a terminal does; `git gc` removes it.
-//! Windows has no process group, so Git's helpers would outlive the time limit with the operator's
-//! sign-in: the fetch is refused there until a job object holds them (MCR-794).
+//! for a `git fetch` in a terminal; nothing starts without the question. A condition on the folder
+//! in the global configuration (`includeIf "gitdir:…"`) sees the temporary folder, not the
+//! checkout. A fetch stopped half-way can leave a `tmp_pack_*` in the checkout's object folder, as
+//! one stopped in a terminal does; `git gc` removes it. Windows has no process group, so Git's
+//! helpers would outlive the time limit with the operator's sign-in: the fetch is refused there
+//! until a job object holds them (MCR-794).
 
 use super::*;
 use std::sync::mpsc::Receiver;
