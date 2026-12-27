@@ -3780,6 +3780,11 @@ impl Store {
         self.under(me, target) && self.chain(target).iter().take_while(|up| *up != me).all(|up| self.lives(up))
     }
 
+    /// The direct supervisor of `id`, and the one that hears of it (`listener`).
+    fn worked_for(&self, id: &str) -> (Option<String>, Option<String>) {
+        self.sessions.get(id).map(|t| (t.supervisor.clone(), listener(t))).unwrap_or_default()
+    }
+
     /// The sessions that work for `id` and have not ended. An ended session
     /// stays tracked until it is forgotten, and keeps its relation for the
     /// record, but it is nobody's executor any more (MCR-75).
@@ -12854,17 +12859,18 @@ impl Harness {
         let _lifecycle = lock(&self.worktree_lifecycle);
         lock(&self.store).supervised_for_end(me, &id)?;
         let exited = self.exited_managed(&id);
-        let retain = if exited {
+        // Whom it worked for, read with the check: the cleanup can let go of its record
+        let (retain, (up, told)) = if exited {
             let store = lock(&self.store);
             store.check_supervision(me, &id, args)?;
-            store.keeps_for_handover(&id)
+            (store.keeps_for_handover(&id), store.worked_for(&id))
         } else {
             lock(&self.store).may_end(me, &id)?;
             let writer = self.writer(&id);
             let _typing = lock(&writer);
             // A key the app has not told of yet may begin the operator's next line
             self.keys_so_far(&id)?;
-            let mut retain = false;
+            let mut found = Default::default();
             // A draft, assignment or change of supervisor invalidates the review.
             self.hang_up_checked(&id, |store| {
                 store.may_end(me, &id)?;
@@ -12873,10 +12879,10 @@ impl Harness {
                 }
                 store.check_supervision(me, &id, args)?;
                 // As reviewed: the exit itself closes its waits
-                retain = store.keeps_for_handover(&id);
+                found = (store.keeps_for_handover(&id), store.worked_for(&id));
                 Ok(())
             })?;
-            retain
+            found
         };
         let cleanup = if retain {
             Some((json!({"status":"kept","bytesFreed":0,"reason":"Unfinished work handed over"}), "Worktree kept for handover.".to_string()))
@@ -12896,8 +12902,9 @@ impl Harness {
                 }
                 (label(t), t.cwd.clone())
             }).unwrap_or_default();
-            let what = if exited { "Its worktree was checked by its supervisor" } else { "Ended by its supervisor" };
-            s.reports.push(Report { id: format!("r{}", &runner::random_id()[..10]), session: id.clone(), name: name.clone(), cwd, kind: "done".into(), text: format!("{what} {by:?} (mcr:{me}). Its conversation is kept.{summary}"), created: now_ms(), supervisor: Some(me.to_string()), closed: Report::recorded(now_ms()), ..Report::default() });
+            let who = if up.as_deref() == Some(me) { "its supervisor" } else { "a supervisor above its own," };
+            let what = if exited { format!("Its worktree was checked by {who}") } else { format!("Ended by {who}") };
+            s.reports.push(Report { id: format!("r{}", &runner::random_id()[..10]), session: id.clone(), name: name.clone(), cwd, kind: "done".into(), text: format!("{what} {by:?} (mcr:{me}). Its conversation is kept.{summary}"), created: now_ms(), supervisor: up.clone(), closed: Report::recorded(now_ms()), ..Report::default() });
             name
         });
         let outcome = if summary.is_empty() {
@@ -12907,6 +12914,9 @@ impl Harness {
         };
         let (done, ended) = if exited { ("had already ended; its worktree was checked", "It had already ended.") } else { ("was ended", "Ended.") };
         self.notice(me, format!("Your executor {name:?} (mcr:{id}) {done} at your request. {outcome}"));
+        if let Some(up) = told.filter(|up| up != me) {
+            self.notice(&up, format!("Your executor {name:?} (mcr:{id}) {done} at the request of mcr:{me}, a supervisor above you. {outcome}"));
+        }
         let mut out = json!({ "ended": id, "note": format!("{ended} {outcome}") });
         if let Some((worktree, _)) = cleanup {
             out["worktree"] = worktree;
@@ -24604,6 +24614,45 @@ mod tests {
         // An ended session without a managed worktree is refused as before
         exit(other);
         assert_eq!(h.tool("session_end", &json!({"session": other})).unwrap_err(), "The session has ended");
+        stop_test_runner(&dir, server);
+    }
+
+    /// A session two levels up ends a worker: its own supervisor hears of it
+    /// and the report stays in that supervisor's group. A quiet worker's does not.
+    #[test]
+    #[cfg(unix)]
+    fn a_direct_supervisor_is_told_when_one_above_it_ends_its_executor() {
+        let base = crate::ipc::test_socket_dir("mcr807");
+        std::fs::create_dir_all(&base).unwrap();
+        let fixture = tempfile::tempdir_in(base).unwrap();
+        let dir = dunce::canonicalize(fixture.path()).unwrap();
+        let (_, server) = codex_root_runner(&dir, Arc::new(Mutex::new(Vec::new())));
+        let mut h = Harness::open(&dir);
+        h.launch_home = Some(dir.join("home"));
+        let top = h.tool("session_create", &json!({"profile": "claude", "cwd": dir})).unwrap();
+        let top = top["id"].as_str().unwrap();
+        let below = |up: &str| h.agent_tool(up, "executor_create", &json!({"profile": "claude"})).unwrap()["id"].as_str().unwrap().to_owned();
+        let lead = below(top);
+        let inbox = |who: &str| h.agent_tool(who, "read_inbox", &json!({})).unwrap().to_string();
+        for (by, quiet, hears) in [(top, false, true), (top, true, false), (lead.as_str(), false, false)] {
+            let ex = below(&lead);
+            inbox(&ex);
+            h.update(|s| {
+                s.set_state(&ex, "idle");
+                s.sessions.get_mut(&ex).unwrap().quiet = quiet;
+            });
+            inbox(&lead);
+            inbox(top);
+            let review = h.agent_tool(by, "supervision_status", &json!({"session": ex})).unwrap();
+            h.agent_tool(by, "executor_end", &review).unwrap();
+            assert!(inbox(by).contains(&format!("(mcr:{ex}) was ended at your request")));
+            let told = inbox(&lead);
+            assert_eq!(told.contains(&format!("(mcr:{ex}) was ended at the request of mcr:{top}")), hears, "{told}");
+            let store = lock(&h.store);
+            let report = store.reports.iter().rfind(|r| r.session == ex).unwrap();
+            assert_eq!(report.supervisor.as_deref(), Some(lead.as_str()));
+            assert!(report.text.contains(&format!("(mcr:{by})")) && report.text.starts_with(if by == top { "Ended by a supervisor above its own" } else { "Ended by its supervisor" }), "{}", report.text);
+        }
         stop_test_runner(&dir, server);
     }
 
