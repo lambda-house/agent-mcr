@@ -269,7 +269,7 @@ mod tests {
 
         fn operator(&mut self, action: &str) -> Value {
             self.request["action"] = json!(action);
-            self.h.control(&json!({"op":"unit_runtime","request":super::super::tests::shown(&self.request)})).unwrap()
+            self.h.control(&json!({"op":"unit_runtime","request":super::super::tests::confirmed(&self.h, &self.request)})).unwrap()
         }
 
         fn unit(&self, who: &str, args: Value) -> Result<Value, String> {
