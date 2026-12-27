@@ -446,8 +446,6 @@ pub const WILL_ASK: [&str; 4] = ["no_root", "trust", "operator_reviews", "sandbo
 /// What `Launch::will_ask` needs to know besides the launch itself
 pub struct AskFacts<'a> {
     pub os: &'a str,
-    /// A Unit's member
-    pub unit: bool,
     /// Its role, ceiling and record would let it have automatic review
     pub review_open: bool,
     /// The harness could not record Claude's folder trust for it
@@ -838,8 +836,8 @@ impl Launch<'_> {
     /// of `WILL_ASK` in its order. Only from what the launch decided: this
     /// asks no program and reads no file. Empty promises nothing
     pub fn will_ask(&self, known: &AskFacts) -> Vec<&'static str> {
-        // A Unit's approval never brings a root, and the root Supervisor never has one
-        let may_have_root = !known.unit && !self.supervisor;
+        // The root Supervisor never has a root
+        let may_have_root = !self.supervisor;
         let no_root = self.auto_root.is_none()
             && !known.roots_unread
             && may_have_root
@@ -4860,7 +4858,7 @@ mod tests {
     /// not change
     #[test]
     fn will_ask_names_only_what_the_launch_knows() {
-        let known = |os| AskFacts { os, unit: false, review_open: true, trust_failed: false, roots_unread: false };
+        let known = |os| AskFacts { os, review_open: true, trust_failed: false, roots_unread: false };
         let mac = known("macos");
         let none: [&str; 0] = [];
         let bare = |id: &str| crate::profiles::bare(id).unwrap().profile;
@@ -4881,7 +4879,6 @@ mod tests {
         // A root changes nothing for these
         assert_eq!(Launch { agent: Some(&with_mode("claude", "plan")), ..claude }.will_ask(&mac), none);
         assert_eq!(Launch { supervisor: true, ..claude }.will_ask(&mac), none);
-        assert_eq!(claude.will_ask(&AskFacts { unit: true, ..known("macos") }), none);
         for a in adapters().filter(|a| !a.envelope().surface.uses_auto_root()) {
             assert_eq!(Launch { profile: a.id(), ..Default::default() }.will_ask(&mac), none, "{}", a.id());
         }
@@ -4905,7 +4902,6 @@ mod tests {
         assert_eq!(Launch { below_delivering_lead: true, ..codex }.will_ask(&known("linux")), ["operator_reviews"]);
         assert_eq!(Launch { agent: Some(&with_mode("codex", "read-only")), ..codex }.will_ask(&mac), ["operator_reviews"]);
         assert_eq!(Launch { supervisor: true, ..codex }.will_ask(&mac), ["operator_reviews"]);
-        assert_eq!(codex.will_ask(&AskFacts { unit: true, ..known("macos") }), ["operator_reviews"]);
 
         // Under a root the launch's own checks decide
         let rooted = Launch { auto_root: Some("~/work"), codex_socket_granted: true, codex_review: Some(Ok(())), ..codex };

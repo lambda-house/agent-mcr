@@ -309,6 +309,20 @@ pub fn folder_text(dir: &Path) -> Result<&str, String> {
     dir.to_str().ok_or_else(|| format!("{} has a name that is not text, so no session is started there", dir.display()))
 }
 
+/// The folder whose `wt` holds a repository's worktrees where their request names no track
+fn beside(repo: &Path, common: &Path) -> Result<PathBuf, String> {
+    let main = common.parent().filter(|_| common.file_name() == Some(OsStr::new(".git"))).unwrap_or(repo);
+    Ok(main.parent().ok_or("The repository has no parent folder for worktrees")?.to_path_buf())
+}
+
+/// Where `create` puts the worktrees of `repo`, with every link resolved. It makes nothing: the
+/// folder may not be there yet. It asks Git, so never with the store locked
+pub fn checkouts(repo: &Path) -> Result<PathBuf, String> {
+    let repo = canonical(repo)?;
+    let common = git_path(&repo, "--git-common-dir", Instant::now() + Duration::from_secs(8))?;
+    Ok(beside(&repo, &common)?.join("wt"))
+}
+
 pub fn create(
     request: Request,
     track: Option<&Path>,
@@ -335,13 +349,7 @@ pub fn create(
     allowed(&common)?;
     let track = match track {
         Some(track) => canonical(track)?,
-        None => common
-            .parent()
-            .filter(|_| common.file_name() == Some(OsStr::new(".git")))
-            .unwrap_or(&repo)
-            .parent()
-            .ok_or("The repository has no parent folder for worktrees")?
-            .to_path_buf(),
+        None => beside(&repo, &common)?,
     };
     allowed(&track)?;
     // Before the branch and the checkout are made: the rollback reads Git's

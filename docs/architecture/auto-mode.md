@@ -23,7 +23,7 @@ Related: [agent-contract.md](agent-contract.md) (rungs), [profiles.md](profiles.
 ## Claude Code under a root
 
 **Rules**
-- A root promotes the rungs in `Surface::promotes_under_root`, Ask and Edit, to `auto` (MCR-407). Bare sessions too.
+- A root turns the rungs Ask and Edit (`Surface::promotes_under_root`) into `auto` (MCR-407), in units and bare sessions.
 - A `plan` profile keeps its mode. A session that plans first starts in `plan` with the allowed servers and folder trust in place, for the mode picked after the plan.
 - Profile validation, pins, tool denies, delivery rules and owner words still apply.
 - A promoted line also allows the MCP servers named in `allowedMcpServers`, none by default (MCR-25). A rule goes by name, whoever configured the server.

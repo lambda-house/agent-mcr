@@ -9790,15 +9790,11 @@ impl Harness {
                 (m.root, m.rejected, m.allowed_servers)
             }
         };
-        // A Unit approval never delegates auto-mode or an endpoint.
-        let (root, allowed_servers) = if matches!(origin, Origin::Unit(_)) {
-            if inference.is_some() {
-                return Err("Unit members require the agent's own provider".into());
-            }
-            (None, Vec::new())
-        } else {
-            (root, allowed_servers)
-        };
+        // A Unit approval never delegates an endpoint. A member's root is the operator's own, matched
+        // above as any session's (owner, 27 Dec 2026, MCR-669): the unit's request names none
+        if matches!(origin, Origin::Unit(_)) && inference.is_some() {
+            return Err("Unit members require the agent's own provider".into());
+        }
         // MCR-243: a Codex session on macOS gets a temporary folder of its
         // own as TMPDIR, so its sandbox no longer writes the per-user one
         // (xcrun's cache); made before the socket check, which runs with it.
@@ -10003,7 +9999,6 @@ impl Harness {
             Some(_) => Vec::new(),
             None => launch.will_ask(&crate::agents::AskFacts {
                 os: self.launch_os(),
-                unit: matches!(origin, Origin::Unit(_)),
                 review_open: review_closed.is_none(),
                 trust_failed,
                 roots_unread,
@@ -19408,12 +19403,14 @@ mod tests {
     /// it answers, and nothing else happens then.
     /// `test-lose-spawn` lets the next spawn run and drops the reply; with `hide` no list shows
     /// that session until `test-show`. `test-late-exit` has each later signal's exit show only
-    /// once the session was listed `lists` more times, so that no test waits on a clock for it
+    /// once the session was listed `lists` more times, so that no test waits on a clock for it.
+    /// `test-read-at-spawn` keeps what the file `path` holds at each later spawn in its record, as `held`
     #[cfg(unix)]
     pub(super) fn recording_runner(dir: &Path, events: Arc<Mutex<Vec<String>>>, late: Duration, mut lose_spawn: bool) -> (Arc<Mutex<Vec<Value>>>, std::thread::JoinHandle<()>) {
         let mut lose_list = false;
         let (mut lose_next, mut hidden, mut exit_after) = (None::<bool>, BTreeSet::<String>::new(), 0);
         let mut closing = BTreeMap::<String, u64>::new();
+        let mut read_at_spawn = None::<PathBuf>;
         let unit_exit = || json!(runner::Exit { code: 0, signal: None, at: now_ms() });
         let listener = Listener::bind(dir.join("runner.sock")).unwrap();
         let spawned = Arc::new(Mutex::new(Vec::<Value>::new()));
@@ -19455,6 +19452,10 @@ mod tests {
                         hidden.clear();
                         json!({})
                     }
+                    "test-read-at-spawn" => {
+                        read_at_spawn = Some(req["path"].as_str().unwrap().into());
+                        json!({})
+                    }
                     "test-late-exit" => {
                         exit_after = req["lists"].as_u64().unwrap();
                         json!({})
@@ -19473,7 +19474,11 @@ mod tests {
                     }
                     "spawn" => {
                         lock(&events).push(format!("spawn {}", req["id"].as_str().unwrap()));
-                        lock(&seen).push(req.clone());
+                        let mut record = req.clone();
+                        if let Some(path) = &read_at_spawn {
+                            record["held"] = json!(std::fs::read_to_string(path).unwrap_or_default());
+                        }
+                        lock(&seen).push(record);
                         let id = req["id"].as_str().unwrap().to_string();
                         sessions.insert(id.clone(), req);
                         if let Some(hide) = lose_next.take() {

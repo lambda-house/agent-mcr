@@ -7,7 +7,7 @@ The [service](harness-service.md) owns the Claude pilot (flag `work-units`, `har
 - Local (default) binds history to the folder's path and needs no Work sign-in, remote, opt-in or approval. The lead asks for the task and records it once; the harness types none. Members use local instructions and focused-work, no delivery rights.
 - Work binds history to a project and sign-in. Reconnecting clears consent. Until its session ends, even if revoked, only its lead may push unit branches, open one pull request and merge it.
 
-Native dialogs confirm Work's opt-in, charter and start and each recovery launch. Every unit call takes member and run from its launch record and rechecks identity, charter and opt-in. Members run without auto mode. Edits void Work's approval.
+Native dialogs confirm Work's opt-in, charter and start and each recovery launch. Every unit call takes member and run from its launch record and rechecks identity, charter and opt-in. Members run in auto under a root. Edits void Work's approval.
 
 ## Review and recovery
 
@@ -19,6 +19,6 @@ Revoking damaged history blocks the project. Restore only a receipt-matching bac
 
 ## Launch from Live
 
-A click on Live's + starts the saved revision's Local lead wherever a session may start. At a checkout's top on a branch the app reads, members get worktrees. Elsewhere all share the folder: one engineer at a time, no commits, a manual-mode validator; overlapping units and edits under review are not held (MCR-682). Git missing or silent starts nothing. No start is sent twice.
+A click on Live's + starts the saved revision's Local lead wherever a session may start. At a checkout's top on a branch the app reads, members get worktrees. Elsewhere all share the folder: one engineer at a time, no commits, a read-only validator; overlapping units and edits under review are not held (MCR-682). Git missing or silent starts nothing. No start is sent twice.
 
 A Work unit starts from an opened [Work pane](work.md) item, at a granted checkout's top with an `origin`. An item's next run needs the last one ended with no recorded merge.
