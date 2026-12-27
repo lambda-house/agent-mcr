@@ -53,7 +53,7 @@ impl Store {
     }
 
     fn supervised(&self, me: &str, id: &str) -> Result<&Tracked, String> {
-        if me == id || !self.sessions.contains_key(me) || !self.under(me, id) {
+        if me == id || !self.sessions.contains_key(me) || !self.supervises(me, id) {
             return Err("Refused: the session must currently work for you.".into());
         }
         self.sessions
@@ -306,6 +306,34 @@ mod tests {
         assert!(s.check_supervision("root", "ex", &status).is_err());
         s.sessions.get_mut("ex").unwrap().supervisor = None;
         assert!(s.issue_review("root", "ex", "d".into(), false).is_err());
+    }
+
+    /// D15: a worker whose direct supervisor ended is independent, though the
+    /// ended record and its relation stay until it is forgotten.
+    #[test]
+    fn an_ended_supervisor_leaves_its_worker_to_nobody_above_it() {
+        let mut s = Store::default();
+        tree(&mut s);
+        let status = s.issue_review("root", "ex", "a".into(), false).unwrap();
+        s.may_end("root", "ex").unwrap();
+        assert!(s.end("lead"));
+        assert!(
+            s.under("root", "ex"),
+            "the task tools go by the record as before"
+        );
+        for refused in [
+            s.may_end("root", "ex"),
+            s.check_supervision("root", "ex", &status),
+            s.reviewed("root", "ex", &status).map(|_| ()),
+            s.issue_review("root", "ex", "b".into(), false).map(|_| ()),
+        ] {
+            assert!(refused.unwrap_err().starts_with("Refused: "));
+        }
+        // What works for a live session stays its own, also once it ended itself
+        assert!(s.issue_review("root", "lead", "c".into(), false).is_ok());
+        // One being restarted comes back under a new id
+        s.restarting.insert("lead".into());
+        assert!(s.issue_review("root", "ex", "d".into(), false).is_ok());
     }
 
     #[test]

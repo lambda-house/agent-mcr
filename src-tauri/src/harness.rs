@@ -3774,6 +3774,12 @@ impl Store {
         self.chain(target).iter().any(|s| s == me)
     }
 
+    /// `under`, and no supervisor between the two has ended: what worked for
+    /// one that did is independent (D15), though the record keeps the relation.
+    fn supervises(&self, me: &str, target: &str) -> bool {
+        self.under(me, target) && self.chain(target).iter().take_while(|up| *up != me).all(|up| self.lives(up))
+    }
+
     /// The sessions that work for `id` and have not ended. An ended session
     /// stays tracked until it is forgotten, and keeps its relation for the
     /// record, but it is nobody's executor any more (MCR-75).
@@ -5070,7 +5076,7 @@ impl Store {
 
     /// Creation is provenance. Binding and replacement determine who is responsible now.
     fn supervised_for_end(&self, me: &str, id: &str) -> Result<(), String> {
-        if me == id || !self.under(me, id) {
+        if me == id || !self.supervises(me, id) {
             return Err("Refused: you can end only a session you currently supervise.".into());
         }
         if self.sessions[id].unit_run.is_some() {
