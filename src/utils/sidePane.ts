@@ -1,9 +1,9 @@
 /**
  * The pane beside a session's terminal (LiveWorkspace): its Profile with its
  * usage (MCR-495), its Changes (MCR-176), its Memory (the id stays
- * `documents`, MCR-462), or none. A viewer's preference, kept in localStorage.
+ * `documents`, MCR-462), its Timeline (MCR-727), or none. A viewer's preference, kept in localStorage.
  */
-export type SidePane = '' | 'profile' | 'changes' | 'documents';
+export type SidePane = '' | 'profile' | 'changes' | 'documents' | 'timeline';
 
 /** The pane that is open, or '' */
 export const SIDE_KEY = 'hs-side';
@@ -43,7 +43,7 @@ export function readSidePane(storage: Storage): SidePane {
   } catch { /* not kept */ }
   if (moved !== null) return moved;
   const kept = storage.getItem(SIDE_KEY);
-  return kept === 'profile' || kept === 'changes' || kept === 'documents' ? kept : '';
+  return kept === 'profile' || kept === 'changes' || kept === 'documents' || kept === 'timeline' ? kept : '';
 }
 
 /** Keep the open pane; a storage that refuses keeps it for this window only */

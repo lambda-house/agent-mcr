@@ -54,6 +54,7 @@
   "terminal.input.failed",
   "terminal.open.failed",
   "terminal.paste.failed",
+  "timeline.read.failed",
   "units.definition.failed",
   "units.preview.failed",
   "units.project.failed",

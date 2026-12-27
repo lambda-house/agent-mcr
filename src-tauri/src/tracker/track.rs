@@ -2,6 +2,7 @@
 //! the sessions below it, as events. Pure: no clock, file, store or screen.
 //! Every time in it comes with a command.
 use super::items::{Change, Items};
+use super::tally::{self, Tally};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use teob::runtime::{Aggregate, Effect, TurnContext};
@@ -236,6 +237,9 @@ pub struct State {
     pub lost: u64,
     pub members: BTreeMap<String, Member>,
     pub items: Items,
+    /// The numbers of each author of items (`tally.rs`), and since when they are counted
+    pub tallies: BTreeMap<String, Tally>,
+    pub counted: Option<u64>,
 }
 
 impl State {
@@ -471,6 +475,7 @@ fn apply(state: &mut State, event: &Event) {
         }
         What::Item { author, item } => state.items.apply(author, item, at),
     }
+    tally::count(state, event);
 }
 
 pub struct Track;

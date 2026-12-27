@@ -1487,6 +1487,7 @@ fn main() {
             harness_commands::harness_ask_in_session,
             harness_commands::harness_copy_text,
             harness_commands::harness_changes,
+            harness_commands::harness_timeline,
             harness_commands::harness_note_post,
             harness_commands::harness_note_remove,
             harness_commands::harness_signal,

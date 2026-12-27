@@ -8,6 +8,12 @@ const store = (values: Record<string, string> = {}) => {
 };
 
 describe('the pane beside the terminal, as kept (MCR-495)', () => {
+  it('keeps the Timeline open over a reload', () => {
+    const s = store();
+    saveSidePane(s, 'timeline');
+    expect(readSidePane(s)).toBe('timeline');
+  });
+
   it('opens Profile for a viewer who had the Usage pane open', () => {
     expect(readSidePane(store({ 'hs-side': 'usage' }))).toBe('profile');
   });

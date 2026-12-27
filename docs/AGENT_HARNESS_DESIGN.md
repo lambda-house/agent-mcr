@@ -1147,7 +1147,7 @@ E1 to E3 widen nothing a profile may hold. E1 is first so that the editor of E3 
 
 ## Session tracker (D20, MCR-721)
 
-**Status:** design of 2026-12-25, revised the same day after six reviews (MCR-722 comments 20871, 20899, 20909, 20920, 20923 and 20927). Built so far: the engine and the lifecycle (MCR-723), the reports, waits and needs (MCR-724), the messages and tasks (MCR-725), the watchdog (MCR-726), and the deletion of ended tracks (the first part of MCR-727), see `docs/architecture/tracker.md`, `docs/architecture/delivery.md` and `docs/architecture/watchdog.md`. Slices: MCR-722 (prerequisites), MCR-723 to MCR-727.
+**Status:** design of 2026-12-25, revised the same day after six reviews (MCR-722 comments 20871, 20899, 20909, 20920, 20923 and 20927). Built so far: the engine and the lifecycle (MCR-723), the reports, waits and needs (MCR-724), the messages and tasks (MCR-725), the watchdog (MCR-726), and of MCR-727 the deletion of ended tracks, the numbers, the Timeline pane and `track_read`, see `docs/architecture/tracker.md`, `docs/architecture/delivery.md` and `docs/architecture/watchdog.md`. Slices: MCR-722 (prerequisites), MCR-723 to MCR-727.
 
 **Goal.** The needs list, Reports and messaging give one answer for one situation, and that answer can be traced. Each top-level session has a tracker beside it that records its lifecycle and what it said to the owner, to other sessions and to memory, judges by rules whether the session is stuck, and holds the history of a unit's work in one ordered journal. The session log stays the source of detail.
 

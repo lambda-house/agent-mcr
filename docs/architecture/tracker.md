@@ -5,10 +5,11 @@ The session tracker (D20, MCR-721). Code: `tracker/` (`track.rs` the aggregate, 
 ## What it does
 
 - Each session with none above it has a *track*: an event-sourced entity whose journal records the lifecycle of that session and of all below it. Executors and unit members are members of their root's track.
-- It records joins, ends, restarts, states with their source, who is above whom, reports, waits, needs, messages, tasks and [flags](watchdog.md). Nothing decides by a track or shows one.
+- It records joins, ends, restarts, states with their source, who is above whom, reports, waits, needs, messages, tasks and [flags](watchdog.md). Nothing decides by a track.
 - **Names.** *Track* in code, ids `trk-…`. *Cockpit tracks* are something else. On screen: *Timeline*.
 - The journal is `tracker/journal.sqlite` in the config directory. Only the harness service opens it: one process a file.
-- The app reads it with `track_history`.
+- The Timeline pane (flag `track`) reads it, and `track_read`: for the session at its top and who has the supervisor tools.
+- The numbers (`tally.rs`) are counted in the state. A track of an earlier build says from when.
 
 ## Rules
 
@@ -19,46 +20,46 @@ The session tracker (D20, MCR-721). Code: `tracker/` (`track.rs` the aggregate, 
 **Facts and their numbers**
 - `Store::facts` is the last step of `update` before the write: it compares the live members with those of the update before.
 - Each track counts its own facts. The count is in the record of the track's root (`Tracked.track`, and `Ended.track` when the session is gone) and is raised under the store's lock, in the write that makes the change. A number the track skips becomes a `gap` event: loss is recorded, not hidden.
-- Facts are queued in memory under the lock, so the journal has the store's order, and one thread writes them. **With the store locked only `push` is called**, which waits for nothing; the journal is never waited for there, nor from `terminal_input`.
-- Joins and changes are numbered before the ends of the same update, or a track would end and open again when its last member is replaced.
+- Facts are queued in memory under the lock, so the journal has the store's order, and one thread writes them. **With the store locked only `push` is called**, which waits for nothing; nor is the journal waited for from `terminal_input`.
+- Joins and changes are numbered before the ends of an update, or a track whose last member is replaced would end and open again.
 
 **A failed append**
 - It is tried again under the same id, then counted (`failed` in `stats`) and never taken for a success. More than 10,000 waiting facts are dropped and counted.
-- A journal the engine cannot open or refuses (a later schema) is left as it is. The service runs on without it.
+- A journal the engine cannot open or refuses (a later schema) is left as it is; the service runs without it.
 
 **Items: reports, waits, needs, messages, tasks** (`harness_items.rs`)
 - The store decides, the track records: each update compares the store's items with a mirror of the track's (`Items::changes`) and sends what differs. A lost fact is a difference again once the track was read back.
-- At a start the journal and the state file repair each other: which is later is not known, so what is open in the journal comes back and what is closed in either stays closed.
-- What the Supervisor and other parts of no session ask is in the service's own track.
+- At a start the two repair each other: which is later is not known, so what is open in the journal comes back and what is closed in either stays closed.
+- What parts of no session ask (the Supervisor) is in the service's own track.
 - A track's state holds a message or a task only while it is open. Neither keeps an ended track open.
 - A message comes back from the journal as it was told and read. **A task comes back failed (`NOT_KNOWN`), never queued:** the journal cannot show that its text was not typed.
 - A plan's text, any text that looks like a token, names, and the text of the harness's own messages are taken out before a fact exists.
 
 **The start**
-- Each track gets what the store holds (`Sweep`), and each difference is an event marked `swept`. The service waits 2 s for this, then serves. The count goes on from the larger of the store's and the journal's: only the journal is synced to the disk.
+- Each track gets what the store holds (`Sweep`), and each difference is an event marked `swept`. The service waits 2 s for this, then serves. The count goes on from the larger of the two: only the journal is synced to the disk.
 - When sessions of the state file could not be read (MCR-99) the track records `unread` and takes no absent member for ended.
 
 **Members**
 - A member has a stable key; its session ids are aliases. A restart and a resume from History keep both (`Store::mark_for`); a resume opens an ended track again. A fork, and a second session on a conversation that already runs, are new members.
-- A session is a member of the lead of its unit run, else of the session its supervisor chain ends at. When its lead is removed it goes on in a track of its own, and both journals name the move.
+- A session is a member of the lead of its unit run, else of the session its supervisor chain ends at. When its lead is removed it goes on in its own track, and both journals name the move.
 
 **The end of a track**
-- Deleted 90 days after its last fact (`delete_old_tracks`). `Store::ended_tracks` dates it, as its records go earlier; the start dates the rest from now. A date never goes back. One with an open item is kept while a record names it.
+- Deleted 90 days after its last fact (`delete_old_tracks`). `Store::ended_tracks` dates it, the start dates the rest from now. A date never goes back. An open item keeps it while a record names it.
 - First no record names it, so nothing more is told to it; then the journal deletes it, at each look until done. A later resume gets a new track.
 
 **What the journal never holds:** an unsent line, plan text, terminal output, a token, a session's name, folder or status text.
 
 ## The engine
 
-- `teob` and `teob-local` come from the public mirror `teob-cc/teob-rs`, pinned by commit. An earlier build refuses a journal with a later schema.
+- `teob` and `teob-local` come from the public mirror `teob-cc/teob-rs`, pinned by commit. An earlier build refuses a later schema.
 - The journal's address is `sqlite:` with the path percent-encoded. `sqlite://` reads a Windows drive letter as a host (CORE-1038).
 - The engine keeps the last 256 answers per track. Only the feeder repeats an id, right after it failed.
 
 ## Known limits
 
 - An input that never arrives (a lost hook, a dialog only the screen shows) is not in the journal either.
-- On macOS an append outlives the service, not certainly a power cut.
+- On macOS an append may not outlive a power cut.
 - An earlier build drops the marks when it writes the state file. A session that ran through it starts a new track; the old one stays.
 - A track is swept only while a session names it, or one ended in the last seven days.
 - Never deleted: the service's own track, and one no record or date names. Freed pages keep old text until used again.
-- A clock months off can delete early or late.
+- A wrong clock can delete early or late.
