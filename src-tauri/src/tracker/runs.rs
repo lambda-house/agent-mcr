@@ -359,7 +359,9 @@ impl Turn {
             Outcome::Abandoned
         };
         if run.outcome != Some(outcome) {
-            let when = run.merged.unwrap_or(self.at);
+            // A run can be told first long after it ended
+            let left = self.state.members.values().filter(|m| m.run.as_deref() == Some(id)).filter_map(|m| m.left).max();
+            let when = run.merged.or(left).unwrap_or(self.at);
             self.step(id, self.state.root.clone(), when, Step::Ended { outcome });
         }
     }
@@ -373,8 +375,8 @@ pub(super) fn joined(state: &mut State, run: Option<&String>) {
 }
 
 /// Makes a step true of the state.
-pub(super) fn apply(state: &mut State, at: u64, id: &str, member: &str, when: u64, step: &Step) {
-    let ended = matches!(step, Step::Ended { .. }).then(|| waited(state, id, at));
+pub(super) fn apply(state: &mut State, id: &str, member: &str, when: u64, step: &Step) {
+    let ended = matches!(step, Step::Ended { .. }).then(|| waited(state, id, when));
     let gapped = state.gapped;
     let run = state.runs.entry(id.to_owned()).or_default();
     run.noted += u64::from(step.noted());
@@ -603,6 +605,30 @@ pub mod tests {
         tour.join(40, "m1", "supervisor");
         assert_eq!((&tour.run(50)["outcome"], &tour.run(50)["took"]), (&Value::Null, &json!(40)));
         assert_eq!(tour.leave(60, "m1").pop(), Some(ended(Outcome::Abandoned)));
+    }
+
+    #[test]
+    fn a_run_told_first_after_its_members_left_ended_when_the_last_of_them_did() {
+        let mut tour = Tour::new();
+        tour.join(20, "m2", "engineer");
+        tour.leave(40, "m2");
+        tour.leave(50, "m1");
+        let now = record(vec![launch(10, "a", "supervisor"), launch(20, "m2", "engineer")], vec![]);
+        assert_eq!(tour.tell(900, told(now)).pop(), Some(ended(Outcome::Abandoned)));
+        let run = tour.run(1000);
+        assert_eq!((&run["ended"], &run["took"]), (&json!(50), &json!(40)));
+    }
+
+    #[test]
+    fn a_merge_told_late_ends_the_wait_that_stands_at_the_merge() {
+        let mut tour = Tour::new();
+        let mut now = record(vec![launch(10, "a", "supervisor")], vec![]);
+        tour.tell(10, told(now.clone()));
+        tour.tell(30, Fact::Prompt { member: "m1".into(), prompt: Some(Prompt { kind: "permission".into(), since: 30 }) });
+        now.facts.push(noted(60, "a", Step::Merged { head: "h1".into(), pr: 7, commit: "c".into() }));
+        tour.tell(500, told(now));
+        let run = tour.run(1000);
+        assert_eq!((&run["took"], &run["waited"]), (&json!(50), &json!(30)));
     }
 
     #[test]

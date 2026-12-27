@@ -4,11 +4,11 @@ The session tracker (D20, MCR-721). Code: `tracker/` (`host.rs` the engine), `ha
 
 ## What it does
 
-- Each session with none above it has a *track*: an event-sourced entity whose journal records the lifecycle of that session and all below it, its members.
+- Each session with none above it has a *track*: an event-sourced record of that session and all below it, its members.
 - It records joins, ends, restarts, states with their source, who is above whom, reports, waits, needs, messages, tasks, [flags](watchdog.md), unit runs, that the owner typed (not each line) and which work item a member wrote in memory. Nothing decides by a track.
 - *Track* in code, ids `trk-…`; on screen *Timeline*. *Cockpit tracks* are something else.
 - The journal is `tracker/journal.sqlite` in the config directory. Only the harness service opens it.
-- It is read by the Timeline pane (flag `track`) and `track_read`, for the session at its top and who has the supervisor tools.
+- The Timeline pane (flag `track`) and `track_read` read it, for the session at its top and who has the supervisor tools.
 - The numbers (`tally.rs`, `runs.rs`) are counted in the state. A track of an earlier build says from when; a run's unknown measure is null with a reason, never 0.
 
 ## Rules
@@ -18,10 +18,10 @@ The session tracker (D20, MCR-721). Code: `tracker/` (`host.rs` the engine), `ha
 - Every writing command has an id the service made (`Id` in `host.rs`). A repeat gets the first answer; the id with another command is refused.
 
 **Facts and their numbers**
-- `Store::facts`, the last step of `update` before the write, compares the live members with those of the update before.
-- Each track counts its own facts, in its root's record (`Tracked.track`, `Ended.track`), raised under the store's lock in the write that makes the change. A skipped number becomes a `gap` event: loss is recorded, not hidden.
-- Facts are queued under the lock, so the journal has the store's order, and one thread writes them. **With the store locked only `push` is called**, which waits for nothing; nor is the journal waited for from `terminal_input`.
-- Joins and changes are numbered before ends, or a track whose last member is replaced would end and open again.
+- `Store::facts`, the last step of `update` before the write, compares the live members with the update before.
+- Each track counts its own facts, in its root's record (`Tracked.track`, `Ended.track`), raised under the store's lock in the write of the change. A skipped number becomes a `gap` event: loss is recorded, not hidden.
+- Facts are queued under the lock, in the store's order, and one thread writes them. **With the store locked only `push` is called**, which waits for nothing; `terminal_input` never waits for the journal.
+- Joins and changes are numbered before ends, or replacing a track's last member would end and reopen it.
 
 **A failed append**
 - It is tried again under the same id, then counted (`failed` in `stats`). Waiting facts above 10,000 are dropped and counted.
@@ -42,7 +42,7 @@ The session tracker (D20, MCR-721). Code: `tracker/` (`host.rs` the engine), `ha
 
 **The start**
 - Each track gets what the store holds (`Sweep`), and each difference is an event marked `swept`. The service waits 2 s for this, then serves. The count goes on from the larger of the two.
-- When sessions of the state file could not be read (MCR-99) the track records `unread` and ends no absent member.
+- When the state file's sessions could not be read (MCR-99) the track records `unread` and ends no absent member.
 
 **Members**
 - A member has a stable key; its session ids are aliases. A restart and a resume keep both (`Store::mark_for`); a resume opens an ended track again. A fork, and a second session on a running conversation, are new members.
@@ -57,14 +57,15 @@ The session tracker (D20, MCR-721). Code: `tracker/` (`host.rs` the engine), `ha
 ## The engine
 
 - `teob` and `teob-local` come from the mirror `teob-cc/teob-rs`, pinned by commit.
-- The journal's address is `sqlite:` with the path percent-encoded: `sqlite://` reads a Windows drive letter as a host (CORE-1038).
+- The journal's address is `sqlite:` and the percent-encoded path: `sqlite://` takes a Windows drive for a host (CORE-1038).
 - The engine keeps the last 256 answers per track. Only the feeder repeats an id, right after it failed.
 
 ## Known limits
 
-- An input that never arrives (a lost hook) is not in the journal.
-- On macOS an append may not outlive a power cut.
+- Input that never arrives (a lost hook) is not in it.
+- On macOS a power cut can undo an append.
 - A session that ran through an earlier build gets a new track; the old stays.
+- Going back to 202612.26.1, a track with newer events is refused (a gap later); a long one can lose run numbers.
 - A track is swept only while a session names it, or one ended in the last seven days.
 - Never deleted: the service's own track, and one no record or date names. Freed pages keep text until reused.
 - A wrong clock deletes early or late.
