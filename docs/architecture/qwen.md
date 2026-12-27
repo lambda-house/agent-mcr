@@ -11,7 +11,7 @@ Related: [agent-contract.md](agent-contract.md), [harness-service.md](harness-se
 ## The launch
 
 **Rules**
-- The hooks come by environment: there is no flag for a settings file, so `QWEN_CODE_SYSTEM_DEFAULTS_PATH` names `qwen-hooks.json`, the lowest settings layer. That file holds only `hooks`, so it sets nothing else of the person's.
+- The hooks come by environment: there is no flag for a settings file, so `QWEN_CODE_SYSTEM_DEFAULTS_PATH` names `qwen-hooks.json`, the lowest settings layer. That file holds only `hooks`, so it sets nothing else of the person's. With shared memory it is `qwen-hooks-memory.json`, which also turns Qwen Code's own notes off (MCR-783, [memory.md](memory.md)); a value the person set wins.
 - On Unix both variables stand in the session's own line, after the login shell's startup files, whose `export` could otherwise replace the hooks file. On Windows there is no shell line: they come with the spawn (`Adapter::env`).
 - The first task is one word with its flag (`--prompt-interactive=…`). A positional prompt would run and exit, and a task that starts with `-` would be an option.
 - A bare session starts in `auto-edit` (owner, 3 Dec 2026): edits pass, shell commands ask. Never `yolo`; `auto`, where a classifier approves commands, is its Auto rung and is refused (D18a).

@@ -71,6 +71,7 @@ export default function MemoryConnection() {
     <div className="settings-section-head">
       <h3>Memory for agents <ChannelBadge channel="alpha"/></h3>
       <p className="settings-section-description">One shared memory for every agent session Agent MCR starts, kept by a memory service you choose. While this is off, sessions get no memory server and Agent MCR connects to nothing. You sign in once; the sign-in stays in {secretStoreName(PLATFORM)} and Agent MCR gives it to no agent.</p>
+      <p className="settings-section-description">While it is on, sessions that get the memory server use the shared memory, and the notes Claude Code, Codex and Qwen Code keep for themselves are paused in them. If you set Qwen Code’s own memory settings yourself, yours win.</p>
     </div>
     {shownError && <p role="alert">{shownError}</p>}
     {earlier && <Notice tone="warn" title="Earlier background service">{EARLIER_SERVICE}</Notice>}

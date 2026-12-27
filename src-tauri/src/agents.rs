@@ -311,6 +311,32 @@ fn transcript_summary(path: &Path, records: Records) -> TranscriptSummary {
     summary
 }
 
+impl Launch<'_> {
+    /// What the agent is told at launch (`note`): its peers and, only where
+    /// the launch really gets the memory server, that shared memory is on
+    /// (MCR-783). One that gets no server keeps its own notes, so it isn't told
+    fn told(&self) -> String {
+        if self.memory && adapter(self.profile).takes_memory() {
+            format!("{PEER_NOTE} {}", crate::memory::LAUNCH_NOTE)
+        } else {
+            PEER_NOTE.to_owned()
+        }
+    }
+}
+
+/// Codex's note carries the memory rules themselves: its model sees only the
+/// first line of a server's instructions until a tool search (0.180.0). On one
+/// line, as a TOML literal and `cmd.exe` take no line break
+fn codex_told(l: &Launch) -> String {
+    let told = l.told();
+    if l.memory { format!("{told} {}", crate::memory::GUIDE.replace('\n', " ")) } else { told }
+}
+
+/// Codex's own memory off for a launch with shared memory (MCR-783). It is
+/// off unless the person turned the `memories` feature on; these win over
+/// their config.toml, not over a managed policy (0.180.0)
+const CODEX_NO_MEMORIES: [&str; 2] = ["memories.use_memories=false", "memories.generate_memories=false"];
+
 /// What a launch needs besides the profile.
 #[derive(Default)]
 pub struct Launch<'a> {
@@ -1576,7 +1602,7 @@ impl Adapter for Claude {
             args.extend(["--plugin-dir".into(), l.plugin.to_owned()]);
         }
         if l.note {
-            args.extend(["--append-system-prompt".into(), PEER_NOTE.to_owned()]);
+            args.extend(["--append-system-prompt".into(), l.told()]);
         }
         args.extend(conversation_words(l));
         Ok(args)
@@ -1623,7 +1649,7 @@ impl Adapter for Claude {
             cmd += &format!(" --plugin-dir {}", sh(l.plugin));
         }
         if l.note {
-            cmd += &format!(" --append-system-prompt {}", sh(PEER_NOTE));
+            cmd += &format!(" --append-system-prompt {}", sh(&l.told()));
         }
         // Fixed flags and ids checked as UUIDs (`command_line`, `conversation_words`): unquoted, as before
         for word in conversation_words(l) {
@@ -2035,6 +2061,7 @@ impl Adapter for Codex {
             let memory = crate::memory::SERVER;
             args.extend(["-c".into(), format!("mcp_servers.{memory}.command={exe_lit}")]);
             args.extend(["-c".into(), format!("mcp_servers.{memory}.args=['--memory-mcp']")]);
+            args.extend(CODEX_NO_MEMORIES.iter().flat_map(|word| ["-c".to_owned(), (*word).to_owned()]));
         }
         args.extend(["-c".into(), l.codex_reviewer_word().into()]);
         if l.codex_uses_auto_review() {
@@ -2045,7 +2072,7 @@ impl Adapter for Codex {
             args.extend(["-c".into(), "mcp_servers.supervisor.args=['--supervise']".into()]);
         }
         if l.note {
-            args.extend(["-c".into(), format!("developer_instructions={}", toml_literal(PEER_NOTE)?)]);
+            args.extend(["-c".into(), format!("developer_instructions={}", toml_literal(&codex_told(l))?)]);
         }
         if let Some(id) = l.resume {
             args.push(id.to_owned());
@@ -2071,6 +2098,9 @@ impl Adapter for Codex {
         let mut tools = format!("-c {} -c {}", sh(&format!("mcp_servers.{AGENT_SERVER}.command={}", json!(l.exe))), sh(&format!("mcp_servers.{AGENT_SERVER}.args=[\"--harness-mcp\"]")));
         if l.memory {
             tools += &format!(" -c {} -c {}", sh(&format!("mcp_servers.{memory}.command={}", json!(l.exe))), sh(&format!("mcp_servers.{memory}.args=[\"--memory-mcp\"]")));
+            for word in CODEX_NO_MEMORIES {
+                tools += &format!(" -c {word}");
+            }
         }
         if l.inference.is_some() {
             l.endpoint_home()?;
@@ -2101,7 +2131,7 @@ impl Adapter for Codex {
             cmd += &format!(" -c {} -c {}", sh(&format!("mcp_servers.supervisor.command={}", json!(l.exe))), sh("mcp_servers.supervisor.args=[\"--supervise\"]"));
         }
         if l.note {
-            cmd += &format!(" -c {}", sh(&format!("developer_instructions={}", json!(PEER_NOTE))));
+            cmd += &format!(" -c {}", sh(&format!("developer_instructions={}", json!(codex_told(l)))));
         }
         if let Some(id) = l.resume {
             cmd += &format!(" {id}");
@@ -2424,10 +2454,21 @@ pub const QWEN_NESTED: &str = "QWEN_CODE";
 /// end is what releases the session's mark and hold
 pub const QWEN_HOOKS: [&str; 7] = ["SessionStart", "UserPromptSubmit", "PostToolUse", "Notification", "Stop", "PostToolUseFailure", "SubagentStop"];
 
-/// Qwen Code's launch files: the hooks are the same with and without
-/// memory, the MCP servers are not (MCR-246)
+/// Qwen Code's launch files, the defaults and the MCP servers. Each differs
+/// with memory (MCR-246, MCR-783), so each has a name of its own for it
 fn qwen_file_names(memory: bool) -> (&'static str, &'static str) {
-    ("qwen-hooks.json", if memory { "qwen-mcp.json" } else { "qwen-mcp-no-memory.json" })
+    if memory { ("qwen-hooks-memory.json", "qwen-mcp.json") } else { ("qwen-hooks.json", "qwen-mcp-no-memory.json") }
+}
+
+/// The defaults file: the hooks and, with shared memory, Qwen Code's own
+/// notes off (MCR-783). It is the lowest layer, merged key by key (0.30.6), so
+/// the person's own value for either switch wins
+fn qwen_defaults(exe: &str, memory: bool) -> serde_json::Value {
+    let mut defaults = serde_json::json!({ "hooks": hooks_for(exe, &QWEN_HOOKS) });
+    if memory {
+        defaults["memory"] = serde_json::json!({ "enableManagedAutoMemory": false, "enableManagedAutoDream": false });
+    }
+    defaults
 }
 
 impl Qwen {
@@ -2462,7 +2503,7 @@ impl Qwen {
             w.push(format!("--allowed-tools=mcp__{}", crate::memory::SERVER));
         }
         if l.note {
-            w.extend(["--append-system-prompt".into(), PEER_NOTE.to_owned()]);
+            w.extend(["--append-system-prompt".into(), l.told()]);
         }
         w.extend(conversation_words(l));
         Ok(w)
@@ -2710,7 +2751,7 @@ impl Adapter for Qwen {
     fn files(&self, exe: &str, _supervisor: bool, memory: bool) -> Vec<(String, String)> {
         let pretty = |v: serde_json::Value| serde_json::to_string_pretty(&v).unwrap_or_default();
         let (hooks, mcp) = qwen_file_names(memory);
-        vec![(hooks.to_string(), pretty(serde_json::json!({ "hooks": hooks_for(exe, &QWEN_HOOKS) }))), (mcp.to_string(), pretty(claude_mcp(exe, false, memory)))]
+        vec![(hooks.to_string(), pretty(qwen_defaults(exe, memory))), (mcp.to_string(), pretty(claude_mcp(exe, false, memory)))]
     }
     fn file_names(&self, _supervisor: bool, memory: bool) -> (&'static str, &'static str) {
         qwen_file_names(memory)
@@ -4004,6 +4045,83 @@ mod tests {
         assert_eq!((off[0].0.as_str(), off[1].0.as_str()), ("claude-supervisor-hooks-no-memory.json", "claude-supervisor-mcp-no-memory.json"));
     }
 
+    /// MCR-783: a launch says that shared memory is on, and turns the agent's
+    /// own notes off, exactly when it gets the `mcr-memory` server. An agent
+    /// that gets none (Antigravity, Pi) keeps its notes and is told nothing.
+    /// Without memory nothing of it is in any launch
+    #[test]
+    fn shared_memory_is_told_and_own_notes_are_off_only_with_the_server() {
+        const SWITCHES: [&str; 4] = ["autoMemoryEnabled", "enableManagedAutoMemory", "enableManagedAutoDream", "memories."];
+        let told = crate::memory::LAUNCH_NOTE;
+        let mut with_server = Vec::new();
+        for a in adapters().filter(|a| !a.is_shell()) {
+            for (os, memory) in [("macos", false), ("macos", true), ("windows", false), ("windows", true)] {
+                with_host_os(os, || {
+                    let (settings, mcp) = a.file_names(false, memory);
+                    let (settings, mcp) = (format!("/cfg/{settings}"), format!("/cfg/{mcp}"));
+                    let l = Launch { profile: a.id(), exe: "/x/mcr", settings: &settings, mcp: &mcp, note: true, memory, ..Default::default() };
+                    let line = match os {
+                        "windows" => match windows_args(&l) {
+                            Ok(args) => {
+                                // cmd.exe takes 8,191 characters
+                                assert!(cmd_line(&args).unwrap().len() < 8191, "{}", a.id());
+                                args.join(" ")
+                            }
+                            Err(_) => return, // not started on Windows
+                        },
+                        _ => command_line(&l).unwrap(),
+                    };
+                    let files: String = a.files("/x/mcr", false, memory).into_iter().filter(|(name, _)| !name.contains("plugin")).map(|(_, text)| text).collect();
+                    let all = format!("{line} {files} {:?}", a.env(&l));
+                    let server = all.contains("--memory-mcp");
+                    assert_eq!(server, memory && a.takes_memory(), "{} {os} memory={memory}", a.id());
+                    // OpenCode has no launch note on Windows; it shows its model the server's instructions
+                    let noted = line.contains(PEER_NOTE);
+                    assert!(noted || !server || (os, a.id()) == ("windows", "opencode"), "{} {os}: {line}", a.id());
+                    assert_eq!(line.contains(told), server && noted, "{} {os} memory={memory}: {line}", a.id());
+                    if !server {
+                        assert!(SWITCHES.iter().all(|s| !all.contains(s)), "{} {os}: {all}", a.id());
+                    } else if os == "macos" {
+                        with_server.push(a.id());
+                    }
+                });
+            }
+        }
+        with_server.sort_unstable();
+        assert_eq!(with_server, ["claude", "codex", "opencode", "qwen"]);
+    }
+
+    #[test]
+    fn each_agents_own_notes_are_switched_off_with_its_own_keys() {
+        let json = |a: &dyn Adapter, supervisor, memory| -> serde_json::Value { serde_json::from_str(&a.files("/x", supervisor, memory)[0].1).unwrap() };
+        for supervisor in [false, true] {
+            assert_eq!(json(&Claude, supervisor, true)["autoMemoryEnabled"], false);
+            assert!(json(&Claude, supervisor, false).get("autoMemoryEnabled").is_none());
+            // A role's own settings file replaces that one
+            let inventory = crate::profiles::Inventory { skills_off: vec!["loop".into()], ..Default::default() };
+            assert_eq!(Claude.role_settings("/x", supervisor, true, &inventory).unwrap()["autoMemoryEnabled"], false);
+            assert!(Claude.role_settings("/x", supervisor, false, &inventory).unwrap().get("autoMemoryEnabled").is_none());
+        }
+        // Only these two: the other `memory` settings stay the person's
+        assert_eq!(json(&Qwen, false, true)["memory"], serde_json::json!({ "enableManagedAutoMemory": false, "enableManagedAutoDream": false }));
+        assert_eq!(json(&Qwen, false, false).as_object().unwrap().keys().collect::<Vec<_>>(), ["hooks"]);
+        // Codex: the switches by themselves, the rules in the note only, which the person's own `developer_instructions` keeps out
+        let rules = crate::memory::GUIDE.replace('\n', " ");
+        for note in [true, false] {
+            let l = Launch { profile: "codex", exe: "/x", note, memory: true, ..Default::default() };
+            for line in [command_line(&l).unwrap(), windows_args(&l).unwrap().join(" ")] {
+                assert!(line.contains(" -c memories.use_memories=false -c memories.generate_memories=false"), "{line}");
+                assert_eq!((line.contains(&rules), line.contains("developer_instructions")), (note, note), "{line}");
+            }
+        }
+        // The others get the rules from the server's instructions
+        for id in ["claude", "qwen", "opencode"] {
+            let settings = format!("/cfg/{}", adapter(id).file_names(false, true).0);
+            let line = command_line(&Launch { profile: id, exe: "/x", settings: &settings, mcp: "/cfg/m.json", note: true, memory: true, ..Default::default() }).unwrap();
+            assert!(!line.contains("memory_supersede"), "{line}");
+        }
+    }
+
     /// MCR-285: Qwen Code 0.29.2, as its bundle and `--help` say. The words
     /// here are the ones a live run must confirm
     const QWEN_ID: &str = "11111111-2222-4333-8444-555555555555";
@@ -4020,7 +4138,7 @@ mod tests {
             line,
             format!(
                 "unset QWEN_CODE; export QWEN_CODE_SYSTEM_DEFAULTS_PATH='/cfg dir/qwen-hooks.json'; exec qwen '--approval-mode' 'auto-edit' '--exclude-tools=Edit(//cfg dir/**)' '--mcp-config' '/cfg dir/qwen-mcp.json' '--allowed-tools=mcp__mcr' '--allowed-tools=mcp__mcr-memory' '--append-system-prompt' {} '--session-id' '{QWEN_ID}'",
-                sh(PEER_NOTE)
+                sh(&format!("{PEER_NOTE} {}", crate::memory::LAUNCH_NOTE))
             )
         );
         // The bare line is what the profile shows as its command
@@ -4074,8 +4192,10 @@ mod tests {
             let (hooks_name, mcp_name) = Qwen.file_names(false, memory);
             assert_eq!(files.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), [hooks_name, mcp_name]);
             let hooks: serde_json::Value = serde_json::from_str(&files[0].1).unwrap();
-            // Only hooks: a settings layer that sets nothing else of the person's
-            assert_eq!(hooks.as_object().unwrap().keys().collect::<Vec<_>>(), ["hooks"]);
+            // A settings layer that sets nothing else of the person's (`memory`: MCR-783)
+            let mut keys: Vec<&str> = hooks.as_object().unwrap().keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            assert_eq!(keys, if memory { vec!["hooks", "memory"] } else { vec!["hooks"] });
             for event in QWEN_HOOKS {
                 let hook = &hooks["hooks"][event][0]["hooks"][0];
                 assert_eq!(hook["type"], "command");
@@ -4100,7 +4220,8 @@ mod tests {
             assert_eq!(servers, if memory { vec!["mcr", "mcr-memory"] } else { vec!["mcr"] });
             assert_eq!(mcp["mcpServers"]["mcr"]["args"], serde_json::json!(["--harness-mcp"]));
         }
-        // With and without memory the MCP files differ, so two launches around the switch never read each other's
+        // With and without memory both files differ, so two launches around the switch never read each other's
+        assert_ne!(Qwen.file_names(false, true).0, Qwen.file_names(false, false).0);
         assert_ne!(Qwen.file_names(false, true).1, Qwen.file_names(false, false).1);
         // The files a launch names are its adapter's own
         assert_eq!(Claude.file_names(true, false), claude_file_names(true, false));

@@ -35,7 +35,10 @@ fn digest(text: &str) -> String {
 
 /// The long fixed texts every launch carries, by name
 fn short(text: String) -> String {
-    text.replace(PEER_NOTE, "<PEER_NOTE>").replace(&PEER_NOTE.replace('\'', "'\\''"), "<PEER_NOTE>")
+    text.replace(PEER_NOTE, "<PEER_NOTE>")
+        .replace(&PEER_NOTE.replace('\'', "'\\''"), "<PEER_NOTE>")
+        .replace(crate::memory::LAUNCH_NOTE, "<MEMORY_NOTE>")
+        .replace(&crate::memory::GUIDE.replace('\n', " "), "<MEMORY_GUIDE>")
 }
 
 fn interrupt(i: Interrupt) -> String {

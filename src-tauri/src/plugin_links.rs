@@ -542,7 +542,7 @@ const APP_STATE: &[&str] = &[
     "claude-plugin*",
     "claude-supervisor-*",
     "opencode-plugin",
-    "qwen-hooks.json",
+    "qwen-hooks*",
     "qwen-mcp*",
     "role-settings-*",
     // Folders
