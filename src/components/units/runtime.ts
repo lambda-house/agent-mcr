@@ -6,7 +6,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import type { UnitActivation, UnitRead } from './unit';
 
-/** `past`: an earlier build saved it with another name of its base branch. It is listed to read: only a launch that never came up can be closed in it (MCR-794) */
+/** `past`: saved with another base branch, remote, build or CI setting than asked for. It is listed to read: only a launch that never came up can be closed in it (MCR-794) */
 export interface Run { past?: boolean; confirmed: boolean; closed?: boolean; replaces?: string; runId: string; digest: string; /** `jira:MCR-1` or `demo/w-3`, or a Local run's task */ issue: string; jiraKey?: string | null; member: string; session: string; head: string | null }
 export interface Finding { id: string; severity: string; title: string; where: string }
 export interface Round { round: number; validator: string; head: string; verdict: string; findings: Finding[]; resolved: string[] }
@@ -19,6 +19,8 @@ export interface Status {
   digest: string;
   charter: string;
   optedIn: boolean;
+  /** An opt-in or approval is saved for this repository, perhaps for other settings than asked for: a revoke takes it */
+  consent?: boolean;
   approved: boolean;
   blockers: string[];
   limitations: string[];

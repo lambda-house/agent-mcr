@@ -9,7 +9,7 @@ History is bound to the folder's path.
 - Local (default) needs no remote, opt-in or approval. The lead asks for the task once. No delivery rights.
 - Work starts from a Jira issue or a workgraph item; only an item's start asks memory. Its lead reads a Jira issue with its own tools. Until its session ends, even revoked, only its lead may push unit branches, open one PR and merge it.
 
-Native dialogs confirm Work's opt-in, charter, start and each recovery launch. Consent outlives restarts and sign-ins; it ends when the repository, its remote, base, build, CI or charter changes (owner, MCR-797). Launches and `check` read the remote anew. Only the vault's receipt proves a revoke: a same-user vault writer could undo one. Unit calls take member and run from their launch record. A run gets only the auto-mode root, servers and trust its start showed.
+Native dialogs confirm Work's opt-in, charter, start and each recovery launch. Consent lasts until revoked, over restarts and sign-ins, for that repository, remote, base, build, CI and charter only (owner, MCR-797). Launches and `check` read the remote anew. Only the vault's receipt proves a revoke: a same-user vault writer could undo one. Unit calls take member and run from their launch record. A run gets only the auto-mode root, servers and trust its start showed.
 
 ## Review and recovery
 

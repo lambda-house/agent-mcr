@@ -279,6 +279,18 @@ describe('a recovery offer (MCR-663)', () => {
   });
 });
 
+it('offers to revoke a consent that was given for other settings', async () => {
+  result = { ...status, consent: true };
+  await show();
+  expect(button('Opt in…')).toBeDefined();
+  result = status;
+  await click('Revoke opt-in…');
+  expect(last()).toEqual(expect.objectContaining({ action: 'revoke', repository: '/repo' }));
+  // With nothing saved there is nothing to withdraw
+  await click('Check project');
+  expect(button('Revoke opt-in…')).toBeUndefined();
+});
+
 it('revokes a project\'s opt-in with no live member and no task', async () => {
   result = { ...status, optedIn: true, approved: true, runs: [{ ...lead, digest: status.charter }] };
   await show();

@@ -565,7 +565,7 @@ impl Request {
         let remote = remote.map(|url| format!("Remote origin {url}\n")).unwrap_or_default();
         let mut start = String::new();
         if self.action == Action::Approve {
-            start.push_str("\n\nThe approval lasts, also over a restart of the background service, until you revoke it or the repository, its remote, base, build, CI setting or charter changes.");
+            start.push_str("\n\nThe approval lasts until you revoke it, also over a restart of the background service. It holds only while the repository, its remote, base, build, CI setting and charter are as you approve them here.");
         }
         if self.action == Action::Start {
             if let Some(run) = &self.run_id {
@@ -1202,13 +1202,15 @@ impl Book {
         self.pins.get(&e.digest).is_some_and(|pin| pin["binding"] == json!(r.binding()) && pin["project"] == r.history && pin["remote"] == json!(r.remote))
     }
 
-    /// A run of this repository with a launch that never came up, under another base or remote than the one asked for
-    /// (MCR-794). That launch holds its issue whatever they are, and an opt-in may reach them no more, so it can be closed
-    /// from here. The run is listed to read, and `in_scope` decides all else
+    /// A run of this repository with a launch that never came up, under another base, remote, build or CI setting than
+    /// asked for (MCR-794). That launch holds its issue whatever they are, and an opt-in may reach them no more, so it can
+    /// be closed from here: all that `attempt` counts as uncertain in this history is listed. The run is listed to read,
+    /// and `in_scope` decides all else
     fn past(&self, e: &Record, r: &Request) -> bool {
-        let Some(pin) = self.pins.get(&e.digest).filter(|_| !r.local && !self.in_scope(e, r)) else { return false };
-        let binding = charter::Project { base: pin["binding"]["base"].as_str().map(str::to_owned), ..r.binding() };
-        pin["project"] == r.history && pin["binding"] == json!(binding) && self.records.iter().any(|x| x.run_id == e.run_id && !x.confirmed)
+        !r.local
+            && !self.in_scope(e, r)
+            && self.pins.get(&e.digest).is_some_and(|pin| pin["project"] == r.history)
+            && self.records.iter().any(|x| x.run_id == e.run_id && !x.confirmed)
     }
 
     fn facts<'a>(&'a self, run: &'a str) -> impl Iterator<Item = &'a Fact> {
@@ -2954,7 +2956,9 @@ impl Harness {
             }
             run
         }).collect();
-        let mut out = json!({"revision":revision,"digest":p.digest,"charter":p.charter,"optedIn":opted,
+        // What a revoke would take, also where it was given for other settings than asked for
+        let consent = !local && (book.binding.is_some() || book.approved.is_some());
+        let mut out = json!({"revision":revision,"digest":p.digest,"charter":p.charter,"optedIn":opted,"consent":consent,
             "approved":opted && book.approved(&p),"blockers":blockers,"limitations":p.limitations,"roles":p.details,"autoMode":auto,"covered":shown,"runs":runs,
             "delivery":delivery});
         if let Some(remote) = &r.remote {
@@ -3229,7 +3233,9 @@ mod tests {
             let asked = Request::parse(value.clone()).unwrap().question(Some(REMOTE)).unwrap();
             assert!(asked.contains("Remote origin https://github.com/acme/app"), "{action}");
             // How long it lasts is said where it is given (MCR-797)
-            assert_eq!(asked.contains("until you revoke it or the repository, its remote, base, build, CI setting or charter changes"), action == "approve", "{asked}");
+            for said in ["lasts until you revoke it", "holds only while the repository, its remote, base, build, CI setting and charter are as you approve them"] {
+                assert_eq!(asked.contains(said), action == "approve", "{asked}");
+            }
         }
     }
 
@@ -4818,9 +4824,13 @@ mod tests {
             } else {
                 pointed(dir, "other");
             }
+            // Neither holds there, and the page is told that there is something to withdraw
+            assert_eq!(given(&h, &req), (false, false));
+            assert_eq!(step(&h, &req, "status").unwrap()["consent"], true);
             step(&h, &req, "revoke").unwrap();
             pointed(dir, "app");
             assert_eq!(given(&h, &req), (false, false));
+            assert_eq!(step(&h, &req, "status").unwrap()["consent"], false);
             for (path, bytes) in &before {
                 std::fs::write(path, bytes).unwrap();
             }
@@ -5799,14 +5809,19 @@ mod tests {
             Opened::Ready(book) => book,
             Opened::Recovery(_) => panic!("no history"),
         };
-        // Its launch was never confirmed: the item is held until the operator closes it, also when its base is not the one opted in to now
+        // Its launch was never confirmed: the item is held until the operator closes it, also when its base, build, CI
+        // setting or remote is not the one opted in to now
         let mut started = started;
-        for (count, base) in ["refs/heads/main", "heads/main", "release/2"].into_iter().enumerate() {
+        let other = [("base", "refs/heads/main"), ("base", "heads/main"), ("base", "release/2"), ("local_build", "make"), ("ci_environment", "elsewhere"),
+            ("remote", "https://github.com/acme/other")];
+        for (count, (field, base)) in other.into_iter().enumerate() {
             let lead = started["session"].as_str().unwrap().to_owned();
             let mut book = saved();
             book.records.drain(..count.min(1));
             let mut pin = book.pins[&book.records[0].digest].clone();
-            pin["binding"]["base"] = json!(base);
+            let set = if field == "remote" { &mut pin[field] } else { &mut pin["binding"][field] };
+            assert!(set.is_string() && *set != json!(base), "{field}");
+            *set = json!(base);
             book.records[0].digest = digest(base.as_bytes());
             book.pins.insert(book.records[0].digest.clone(), pin);
             book.records[0].confirmed = false;
