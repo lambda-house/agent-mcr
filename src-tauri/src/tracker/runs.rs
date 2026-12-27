@@ -506,7 +506,8 @@ pub mod tests {
         assert_eq!(tour.state.rev, rev + 1, "one event keeps the number");
         let more = Record { facts: vec![noted(20, "a", Step::Ready { head: Some("h1".into()) })], ..first };
         assert!(tour.state.lacks(&more));
-        assert_eq!(tour.tell(21, told(more)), [Step::Ready { head: Some("h1".into()) }]);
+        assert_eq!(tour.tell(21, told(more.clone())), [Step::Ready { head: Some("h1".into()) }]);
+        assert_eq!(tour.tell(22, told(more)), []);
     }
 
     #[test]

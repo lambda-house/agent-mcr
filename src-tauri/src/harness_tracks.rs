@@ -551,6 +551,22 @@ mod tests {
         assert_eq!((&event["what"], event["at"].as_u64() > Some(0)), (&json!({ "kind": "typed", "member": "a" }), true));
     }
 
+    /// The line after a tool call (MCR-779) is the harness's: nobody typed, and
+    /// the message is not told of until its typed notice
+    #[test]
+    fn the_line_after_a_tool_call_is_no_event_of_the_track() {
+        let d = tempfile::tempdir().unwrap();
+        let h = harness(d.path());
+        h.update(|s| s.sessions.insert("a".into(), Tracked { hooked: true, agent_session: Some("conv".into()), ..row("working", 1) }));
+        h.update(|s| s.post(Message { from: "b".into(), to: "a".into(), text: "hello".into(), ..Message::default() }));
+        let track = track_of(&h, "a");
+        let before = kinds(&h, &track);
+        let call = json!({"hook_event_name": "PostToolUse", "session_id": "conv", "tool_name": "Bash"});
+        assert_eq!(h.hook_answer("a", "PostToolUse", &call), json!({"unread": 1}));
+        assert_eq!(kinds(&h, &track), before);
+        assert_eq!(lock(&h.store).sessions["a"].operator_sent, 0);
+    }
+
     #[test]
     fn a_unit_run_is_the_track_of_its_lead_whoever_started_its_members() {
         let d = tempfile::tempdir().unwrap();
