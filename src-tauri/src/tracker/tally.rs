@@ -118,7 +118,7 @@ pub(super) fn count(state: &mut State, event: &Event) {
 }
 
 /// The numbers as they are at `now`, with what still runs counted up to it.
-fn until(tally: &Tally, now: u64) -> Tally {
+pub(super) fn until(tally: &Tally, now: u64) -> Tally {
     let running = tally.asking_since.map_or(0, |since| now.saturating_sub(since));
     Tally { asking: tally.asking + running, ..tally.clone() }
 }
@@ -155,7 +155,7 @@ pub fn summary(state: &State, now: u64) -> Value {
         "root": state.root, "opened": state.opened, "ended": state.ended, "lost": state.lost,
         // Its earlier events were recorded by a build that did not count
         "countedFrom": state.counted.filter(|at| state.opened != Some(*at)),
-        "members": members, "time": time, "counts": total,
+        "members": members, "time": time, "counts": total, "runs": super::runs::measures(state, now),
     })
 }
 

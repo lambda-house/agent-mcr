@@ -336,15 +336,15 @@ impl Tracker {
     }
 
     /// The track in numbers. Not through `read`: only the feeder fills `fresh`.
-    /// Nor is a track that rests asked, or it would never come back.
+    /// Nor is a track that rests asked, or it would never come back; and one
+    /// that fails here is not put to rest, which would cost it facts.
     pub fn numbers(&self, track: &str, now: u64) -> Result<Value, String> {
         let engine = self.shared.engine()?;
         if self.shared.rests(track) {
             return Err("The journal failed this track a moment ago. Try again in a minute".into());
         }
         let answer = engine.wait(engine.tracks.ask(track, Command::Read, ASK)).and_then(|answer| answer.map_err(|_| "The journal could not be read".into()));
-        let answer = answer.inspect_err(|_| self.shared.rest(track))?;
-        let state = answer.reply.and_then(|ack| ack.state).ok_or("The journal gave no answer")?;
+        let state = answer?.reply.and_then(|ack| ack.state).ok_or("The journal gave no answer")?;
         if state.rev == 0 {
             return Err("There is no such track".into());
         }
@@ -365,6 +365,12 @@ impl Tracker {
             "waiting": n(&c.waiting),
             "longestQueue": n(&c.longest_queue),
         })
+    }
+
+    /// As after a write that failed.
+    #[cfg(test)]
+    pub fn rest(&self, track: &str) {
+        self.shared.rest(track);
     }
 
     #[cfg(test)]
@@ -549,6 +555,9 @@ mod tests {
     use super::super::{Change, Fact, Leaving};
     use super::*;
 
+    /// Ends only a test that hangs: each wait is over once its answer comes, which a slow disk makes late (MCR-788)
+    const ANSWERED: Duration = Duration::from_secs(900);
+
     fn seen(member: &str, state: &str) -> Seen {
         Seen { member: member.into(), session: member.into(), state: state.into(), profile: "claude".into(), under: None, seat: None, run: None, prompt: None }
     }
@@ -596,7 +605,7 @@ mod tests {
         assert_eq!((&numbers["counts"]["turns"], &numbers["time"]["working"]), (&json!(2), &json!(10 + 20)));
         assert!(tracker.numbers("other", 50).is_err() && tracker.fresh().is_empty());
         let sweep = Sweep { track: "t".into(), root: "a".into(), facts: 1, members: vec![], unread: false };
-        assert_eq!(tracker.sweep(vec![sweep], 99, Duration::from_secs(30)).iter().map(|(t, s)| (t.as_str(), s.facts)).collect::<Vec<_>>(), [("t", 3)]);
+        assert_eq!(tracker.sweep(vec![sweep], 99, ANSWERED).iter().map(|(t, s)| (t.as_str(), s.facts)).collect::<Vec<_>>(), [("t", 3)]);
         assert_eq!(tracker.state("t").ended, Some(99));
     }
 
@@ -606,7 +615,7 @@ mod tests {
         let tracker = Tracker::open(dir.path());
         // Past a snapshot, which goes too
         tracker.push(std::iter::once(joined("t")).chain((2..=1100).map(|n| state("t", n))).chain([joined("u"), filed(1101)]).collect());
-        let gone = tracker.delete(vec!["t".into(), "never".into()], Duration::from_secs(60));
+        let gone = tracker.delete(vec!["t".into(), "never".into()], ANSWERED);
         assert_eq!(gone, ["t", "never"]);
         assert!(tracker.fresh().is_empty(), "nothing of it is told back");
         drop(tracker);
@@ -614,7 +623,7 @@ mod tests {
         assert_eq!(tracker.history("t", Page::After(0), 5).unwrap()["head"], 0);
         assert_eq!((tracker.state("t").facts, tracker.state("u").facts), (0, 1));
         // To delete it again is safe, and its number 1 is a new one
-        assert_eq!(tracker.delete(vec!["t".into()], Duration::from_secs(60)), ["t"]);
+        assert_eq!(tracker.delete(vec!["t".into()], ANSWERED), ["t"]);
         tracker.push(vec![joined("t")]);
         assert_eq!((tracker.state("t").facts, &tracker.stats()["failed"]), (1, &json!(0)));
     }
@@ -644,6 +653,35 @@ mod tests {
         numbered("t", number, Fact::Item { author: "a".into(), item: Box::new(Change::ReportFiled { report: Box::new(report) }) })
     }
 
+    fn sql(dir: &Path, text: &'static str) {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            use sqlx::Connection;
+            let mut db = sqlx::SqliteConnection::connect(&url(&dir.join("tracker/journal.sqlite")).unwrap()).await.unwrap();
+            sqlx::query(text).execute(&mut db).await.unwrap();
+            db.close().await.unwrap();
+        })
+    }
+
+    #[test]
+    fn numbers_that_fail_never_put_a_track_to_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let tracker = Tracker::open(dir.path());
+        tracker.push(vec![joined("t"), joined("u")]);
+        assert!(tracker.emptied());
+        drop(tracker);
+        let tracker = Tracker::open(dir.path());
+        assert!(tracker.numbers("u", 9).is_ok());
+        sql(dir.path(), "ALTER TABLE teob_flow_batches RENAME TO away");
+        let why = tracker.numbers("t", 9).unwrap_err();
+        assert!(!why.contains("no such track"), "{why}");
+        // A rest would cost it the facts of the next minute
+        assert!(!tracker.shared.rests("t"));
+        // One the feeder started is kept
+        tracker.shared.rest("u");
+        assert!(tracker.numbers("u", 9).unwrap_err().contains("a moment ago"));
+    }
+
     #[test]
     fn a_fact_the_journal_does_not_take_is_recorded_when_it_comes_again() {
         let dir = tempfile::tempdir().unwrap();
@@ -651,15 +689,7 @@ mod tests {
         tracker.push(vec![joined("t"), joined("u")]);
         assert!(tracker.emptied());
         assert!(tracker.fresh().is_empty(), "only a change of an item is told back");
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let sql = |text: &'static str| {
-            runtime.block_on(async {
-                use sqlx::Connection;
-                let mut db = sqlx::SqliteConnection::connect(&url(&dir.path().join("tracker/journal.sqlite")).unwrap()).await.unwrap();
-                sqlx::query(text).execute(&mut db).await.unwrap();
-                db.close().await.unwrap();
-            })
-        };
+        let sql = |text| sql(dir.path(), text);
         sql("CREATE TRIGGER full BEFORE INSERT ON teob_flow_batches BEGIN SELECT RAISE(ABORT, 'the disk is full'); END");
         tracker.push(vec![filed(2)]);
         assert!(tracker.emptied());
@@ -667,14 +697,14 @@ mod tests {
         assert!(tracker.down());
         assert!(tracker.numbers("t", 9).unwrap_err().contains("a moment ago"));
         let sweep = Sweep { track: "u".into(), root: "a".into(), facts: 5, members: vec![], unread: true };
-        assert!(tracker.sweep(vec![sweep], 9, Duration::from_secs(30)).is_empty());
+        assert!(tracker.sweep(vec![sweep], 9, ANSWERED).is_empty());
         // Nor can the track be read back meanwhile: it is asked for until it can
         assert!(tracker.fresh().is_empty());
         assert!(tracker.emptied());
         sql("DROP TRIGGER full");
         // The engine answers with the failed write until it let the track go. That
         // comes about although the track is asked for all the time
-        let until = Instant::now() + Duration::from_secs(30);
+        let until = Instant::now() + ANSWERED;
         let mut back = BTreeMap::new();
         while back.len() < 2 {
             assert!(Instant::now() < until, "a track did not come back");
@@ -724,7 +754,7 @@ mod tests {
         assert_eq!((&tracker.stats()["open"], &tracker.stats()["failed"]), (&json!(0), &json!(1)));
         assert!(tracker.down());
         assert!(tracker.history("t", Page::After(0), 1).unwrap_err().contains("no journal"));
-        assert!(tracker.sweep(vec![Sweep { track: "t".into(), root: "a".into(), facts: 0, members: vec![], unread: false }], 1, Duration::from_secs(30)).is_empty());
+        assert!(tracker.sweep(vec![Sweep { track: "t".into(), root: "a".into(), facts: 0, members: vec![], unread: false }], 1, ANSWERED).is_empty());
         drop(tracker);
         assert_eq!(files(dir), before);
     }
@@ -754,7 +784,7 @@ mod tests {
         let tracker = Tracker::open(dir.path());
         let opened = began.elapsed();
         let sweep = |i: usize| Sweep { track: format!("trk-{i:032}"), root: "a".into(), facts: if i < LIVE { 200 } else { 10 }, members: if i < LIVE { vec![seen("a", "idle")] } else { vec![] }, unread: false };
-        let known = tracker.sweep((0..TRACKS).map(sweep).collect(), 9_999, Duration::from_secs(120));
+        let known = tracker.sweep((0..TRACKS).map(sweep).collect(), 9_999, ANSWERED);
         eprintln!("{facts} facts, {} bytes each on disk; {write}; open {opened:?}, open and sweep {:?}", bytes as u64 / facts, began.elapsed());
         assert_eq!((known.len(), &tracker.stats()["failed"]), (TRACKS, &json!(0)));
     }

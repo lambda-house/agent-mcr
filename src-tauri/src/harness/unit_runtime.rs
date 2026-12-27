@@ -8,6 +8,8 @@
 //! verified. The merge gate compares those records and stops no command.
 use super::{agent_found, Facts, Harness, Origin, ENDED};
 mod cleanup;
+mod told;
+pub(super) use told::Shown;
 use crate::agents::envelope::Rung;
 use crate::profiles::{self, digest, Launchable};
 use crate::units::{self, charter, definition::Definition, delivery, resolve, skills::Snapshot};
@@ -307,7 +309,7 @@ impl Request {
             ),
             Action::Engineer => format!("Start a Claude engineer for run {}", self.run_id.as_deref()?),
             Action::ReplaceLead => format!(
-                "Replace ended lead {} in run {} under the current charter, keeping all counts",
+                "Replace ended lead {} in run {} under the current charter, keeping all counts. Engineers of an earlier charter are ended: work that is not committed, or neither merged nor pushed, stays in its folder. A validator of an earlier charter without a verdict is ended too, and counts as lost",
                 self.target.as_deref()?,
                 self.run_id.as_deref()?
             ),
@@ -327,7 +329,7 @@ impl Request {
                 self.target.as_deref()?, self.run_id.as_deref()?, if self.shared() { "folder" } else { "checkout" }
             ),
             Action::Reconcile => format!(
-                "Confirm the recorded launch of {} in run {} only if the runner matches it",
+                "Confirm the recorded launch of {} in run {} only if the runner matches it. For a replacement lead, engineers of an earlier charter are ended, and a validator of one without a verdict",
                 self.target.as_deref()?,
                 self.run_id.as_deref()?
             ),
@@ -934,6 +936,14 @@ impl Book {
             .collect()
     }
 
+    /// The members of `run` that can record nothing under the charter `digest` and would hold the run up: engineers, and
+    /// a validator without a verdict. One that left its verdict holds nothing back, and may stay open (MCR-742)
+    fn earlier<'a>(&'a self, run: &'a str, digest: &'a str) -> impl Iterator<Item = &'a Record> {
+        self.records.iter().filter(move |e| {
+            e.run_id == run && e.digest != digest && (e.member == "engineer" || e.member == "validator" && !self.judged(run, &e.session))
+        })
+    }
+
     /// The validator that left no verdict on `head`: the one a review of that head replaces
     fn lost_at(&self, run: &str, head: &str) -> Option<String> {
         self.records
@@ -1532,11 +1542,20 @@ impl Book {
         if r.action == Action::ReplaceLead {
             let look = if r.shared() { "look at what the folder holds" } else { "inspect existing engineer checkouts" };
             task.push_str(&format!(" Replacing lead {}. Review the earlier handoff and {look} before assigning work.", r.target.as_deref().ok_or(STALE)?));
-            for e in self.records.iter().filter(|e| {
-                e.run_id == run_id
-                    && e.member == "engineer"
-                    && live.iter().any(|s| s["id"] == e.session && s["exit"].is_null())
-            }) {
+            let runs = |e: &&Record| live.iter().any(|s| s["id"] == e.session && s["exit"].is_null());
+            // `end_earlier_members` says in the inbox how each end went
+            for e in self.earlier(&run_id, &p.charter).filter(runs) {
+                let (place, rest) = if e.member == "validator" {
+                    (String::new(), "It left no verdict and counts as lost: once it is gone, request the review again.")
+                } else if r.shared() {
+                    (" in this folder".into(), "What it changed stays in the folder. Give no work here before your inbox says that it ended.")
+                } else {
+                    (format!(" on unit-{}", e.session), "Work that is not committed, or neither merged nor pushed, stays in its checkout: your inbox says where, and names the branch.")
+                };
+                let who = if e.member == "validator" { "Validator" } else { "Engineer" };
+                task.push_str(&format!(" {who} {}{place} worked under an earlier charter: the harness ends it as you start. {rest}", e.session));
+            }
+            for e in self.records.iter().filter(|e| e.run_id == run_id && e.member == "engineer" && e.digest == p.charter).filter(runs) {
                 if r.shared() {
                     task.push_str(&format!(" Engineer {} works in this folder.", e.session));
                 } else {
@@ -1641,6 +1660,114 @@ impl Harness {
                 }
             }
         });
+    }
+
+    /// Ends what `lead`, a confirmed replacement, finds running under an earlier charter, engineers and a validator
+    /// without a verdict: the unit tool refuses them everything, and nobody widens an old pin (MCR-667). The lead is
+    /// told of each, and that it ended only once its exit was seen. Before the confirmation is saved: a service that
+    /// stops midway ends the rest when the operator checks the launch. The caller holds `SERIAL`.
+    fn end_earlier_members(&self, lead: &Record, book: &Book) {
+        if lead.member != "supervisor" || lead.replaces.is_none() {
+            return;
+        }
+        let rows = self.runner_sessions();
+        // An ended lead reads nothing: the one that replaces it ends them, and is told
+        if rows.as_ref().is_ok_and(|rows| !active(rows, &lead.session)) {
+            return;
+        }
+        let runs = |id: &str| match &rows {
+            Ok(rows) => active(rows, id),
+            // No list: each is tried, and one that cannot be ended is said to run
+            Err(_) => super::lock(&self.store).sessions.get(id).is_some_and(|t| t.state != ENDED),
+        };
+        // One that ended with its checkout still there, which no lead was told of: the service stopped between the
+        // hangup and the notice, or it ended by itself
+        let left = |e: &Record| {
+            e.member == "engineer" && super::lock(&self.store).sessions.get(&e.session).is_some_and(|t| t.worktree.is_some() && !t.unit_end_seen)
+        };
+        let earlier: Vec<(&Record, bool)> = book
+            .earlier(&lead.run_id, &lead.digest)
+            .map(|e| (e, runs(&e.session)))
+            .filter(|(e, runs)| *runs || left(e))
+            .collect();
+        if earlier.is_empty() {
+            return;
+        }
+        let _lifecycle = super::lock(&self.worktree_lifecycle);
+        // All are asked before any is waited for
+        let asked: Vec<_> = earlier
+            .into_iter()
+            .map(|(e, runs)| {
+                if !runs {
+                    return (e, Err("The session has ended".to_string()));
+                }
+                let writer = self.writer(&e.session);
+                let _typing = super::lock(&writer);
+                (e, self.hang_up(&e.session))
+            })
+            .collect();
+        // One wait for all, with no lock of the store. A refused hangup is not waited for, but looked at: it may have exited itself
+        let deadline = std::time::Instant::now() + super::EXIT_WAIT;
+        let mut gone = std::collections::BTreeSet::new();
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            if let Ok(rows) = self.runner_list_for_worktree(left) {
+                gone.extend(rows.iter().filter(|s| !s["exit"].is_null()).filter_map(|s| s["id"].as_str().map(str::to_owned)));
+                if asked.iter().all(|(e, hung)| hung.is_err() || gone.contains(&e.session)) {
+                    break;
+                }
+            }
+            std::thread::sleep(left.min(std::time::Duration::from_millis(100)));
+        }
+        for (e, hung) in asked {
+            let id = e.session.as_str();
+            let checks = e.member == "validator";
+            let said = format!("Feature Delivery run {}: {} {id} worked under an earlier charter", lead.run_id, e.member);
+            if !gone.contains(id) {
+                let how = match hung {
+                    Err(why) => format!("could not be ended ({why}), so it may still run"),
+                    Ok(_) => "was asked to end, and may still run".into(),
+                };
+                let folder = super::lock(&self.store).sessions.get(id).and_then(|t| t.worktree.as_ref().map(|tree| tree.path.clone()));
+                let until = match folder {
+                    _ if checks => "No review starts until it is gone.".into(),
+                    Some(path) => format!("Give it no work, and none in {} (branch unit-{id}) until it is gone.", path.display()),
+                    None => "Give it no work, and none in this folder until it is gone: no other engineer starts here before that.".into(),
+                };
+                self.notice(&lead.session, format!("{said} and {how}. {until} If it stays, ask the operator to close it in Live."));
+                continue;
+            }
+            let place = match self.finish_worktree(id) {
+                _ if checks => "It left no verdict and counts as lost. Request the review again to start another, or escalate if the run allows no more.".into(),
+                // Named for a removed one too: its commits may be pushed and not merged
+                Some((_, summary)) => format!("{summary} Its branch is unit-{id}."),
+                None => "What it changed stays in the folder.".into(),
+            };
+            // Without our hangup it ended by itself, or before a service that stopped could say so
+            let (ended, by) = if hung.is_ok() { ("was ended", "Ended by the harness") } else { ("has ended", "Ended") };
+            self.update(|s| {
+                let Some(t) = s.sessions.get_mut(id) else { return };
+                // Said here, so not again by `tell_lost_validators` or to a later lead
+                t.unit_end_seen = true;
+                let report = super::Report {
+                    id: format!("r{}", &runner::random_id()[..10]),
+                    session: id.into(),
+                    name: super::label(t),
+                    cwd: t.cwd.clone(),
+                    kind: "done".into(),
+                    text: format!("{by}: its run's lead was replaced, and it worked under an earlier charter. Its conversation is kept. {place}"),
+                    created: runner::now_ms(),
+                    supervisor: t.supervisor.clone(),
+                    closed: super::Report::recorded(runner::now_ms()),
+                    ..Default::default()
+                };
+                s.reports.push(report);
+            });
+            self.notice(&lead.session, format!("{said} and {ended}. {place}"));
+        }
     }
 
     fn check_unit_identity(&self, sign_in: &str) -> Result<(), String> {
@@ -1789,7 +1916,9 @@ impl Harness {
             return Err("Unexpected unit session identity".into());
         }
         record.confirmed = true;
-        self.attach_unit_lead(book.records.last().ok_or(STALE)?, book);
+        let record = book.records.last().ok_or(STALE)?;
+        self.attach_unit_lead(record, book);
+        self.end_earlier_members(record, book);
         journal.save(book)?;
         Ok(book.records.last().ok_or(STALE)?.session.clone())
     }
@@ -2025,6 +2154,7 @@ impl Harness {
             }
             _ => return Err(format!("A {member} has no unit action {act}")),
         };
+        self.tell_run(&book, &run, told::refused(args, &out).map(|step| (me, step)));
         let state = book.state(&run);
         for (key, value) in state.as_object().into_iter().flatten() {
             out[key] = value.clone();
@@ -2055,6 +2185,11 @@ impl Harness {
                 .iter()
                 .filter(|(_, t)| t.state == ENDED && !t.unit_end_seen && t.unit_member.as_deref() == Some("validator"))
                 .filter_map(|(id, t)| Some((id.clone(), t.unit_run.clone().filter(led)?, t.unit_project.clone()?)))
+                // Closed in Live or gone with its runner before this looked: the row went, and what is kept of it says so
+                .chain(store.ended.iter().filter_map(|(id, e)| {
+                    let project = e.unit_lost.clone()?;
+                    Some((id.clone(), e.unit_run.clone().filter(led)?, project))
+                }))
                 .collect()
         };
         if ended.is_empty() {
@@ -2086,6 +2221,9 @@ impl Harness {
                 }
                 if let Some(t) = s.sessions.get_mut(&id) {
                     t.unit_end_seen = true;
+                }
+                if let Some(e) = s.ended.get_mut(&id) {
+                    e.unit_lost = None;
                 }
                 if let Some(lead) = lead {
                     let text = if unchecked {
@@ -2186,6 +2324,7 @@ impl Harness {
                         );
                     }
                     self.attach_unit_lead(record, &book);
+                    self.end_earlier_members(record, &book);
                 }
                 self.check_unit_identity(&sign_in)?;
                 journal.save(&book)?;
@@ -2206,6 +2345,7 @@ impl Harness {
                     .map(|e| json!({"runId":e.run_id,"member":e.member,"session":e.session}));
             }
         }
+        self.tell_runs(&book);
         self.check_unit_identity(&sign_in)?;
         let opted = local || book.binding.as_ref() == Some(&binding);
         let runs: Vec<_> = book.records.iter().filter(|e| opted && book.in_scope(e, &r)).collect();
@@ -2455,12 +2595,33 @@ mod tests {
         rig.answer("work_blocked", json!({"content":[],"structuredContent":{"blocked":[]}}));
         let read = h.control(&json!({"op":"work","project":"sample","signIn":h.sign_in()})).unwrap();
         assert!(read["bound"]["w-3"]["named"].to_string().contains(&lead), "{read}");
-        // A replaced lead keeps the issue the first one was started with
+        // A replaced lead keeps the issue the first one was started with, also under a changed charter, which ends the
+        // engineers of the earlier one (MCR-667)
+        let engineers: Vec<String> = lock(&spawned)[1..].iter().map(|row| row["id"].as_str().unwrap().to_owned()).collect();
         h.runner(json!({"op":"signal","id":lead,"signal":"HUP"})).unwrap();
-        engineer["action"] = json!("replaceLead");
-        engineer["target"] = json!(lead);
-        let replaced = call(&engineer).unwrap()["started"]["session"].as_str().unwrap().to_owned();
+        let mut heir = engineer.clone();
+        heir["revision"] = json!(units::save(&dir, with_backlog(), "shipped").unwrap());
+        for action in ["status", "optIn", "approve"] {
+            heir["action"] = json!(action);
+            heir["digest"] = call(&heir).unwrap()["digest"].clone();
+        }
+        (heir["action"], heir["target"]) = (json!("replaceLead"), json!(lead));
+        let replaced = call(&heir).unwrap()["started"]["session"].as_str().unwrap().to_owned();
         assert_eq!(lock(&h.store).sessions[&replaced].refs, ["sample/w-3", "jira:MCR-1"]);
+        let task = lock(&spawned).last().unwrap()["argv"].to_string();
+        for part in ["only sample/w-3. ", "memory tool work_show, project sample, id w-3", "Its Jira issue is MCR-1.", "worked under an earlier charter"] {
+            assert!(task.contains(part), "{part}: {task}");
+        }
+        let rows = h.runner_sessions().unwrap();
+        for id in &engineers {
+            assert!(task.contains(id.as_str()) && !active(&rows, id), "{id}: {task}");
+        }
+        // The run goes on for its item, so no other starts for it
+        show("open");
+        (heir["action"], heir["issueKey"]) = (json!("status"), json!("MCR-1"));
+        heir.as_object_mut().unwrap().remove("runId");
+        heir.as_object_mut().unwrap().remove("target");
+        assert_eq!(call(&heir).unwrap()["start"]["held"], json!({"runId":run,"session":replaced}));
         super::super::tests::stop_test_runner(&dir, server);
     }
 
@@ -3889,7 +4050,7 @@ mod tests {
         assert!(next != engineer && here(&next));
         assert_eq!(lock(&spawned).len(), 7);
         // MCR-745: a changed charter ends the tool for the members already running, with no approval to give it back.
-        // The engineer left from before it can record nothing, and still holds the folder's only place
+        // The engineer left from before it can record nothing. The lead's replacement ends it, which frees the folder's only place
         let mut file = crate::roles::read(&dir).roles.unwrap();
         file.roles["lead"].permissions.deny.push("WebFetch".into());
         std::fs::write(dir.join("roles.yaml"), crate::roles::render(&file).unwrap()).unwrap();
@@ -3903,12 +4064,38 @@ mod tests {
         req["action"] = json!("status");
         req["digest"] = call(&req).unwrap()["digest"].clone();
         (req["action"], req["runId"], req["target"]) = (json!("replaceLead"), row(&lead)["runId"].clone(), json!(lead));
+        // Its process takes a while to exit, and two may not write here at once: the replacement waits for the exit
+        h.runner(json!({"op":"test-late-exit","lists":8})).unwrap();
         let heir = call(&req).unwrap()["started"]["session"].as_str().unwrap().to_owned();
-        assert!(unit(&heir, json!({"action":"engineer"})).unwrap_err().contains("one engineer works at a time"));
-        assert!(unit(&next, json!({"action":"ready"})).unwrap_err().contains("Stop and ask the operator"));
-        h.runner(json!({"op":"signal","id":next,"signal":"HUP"})).unwrap();
+        let exited = |id: &str| h.runner_sessions().unwrap().iter().any(|row| row["id"] == id && !row["exit"].is_null());
+        assert!(exited(&next));
+        // The validator that left its verdict holds nothing back, and stays open (MCR-742)
+        assert!(!exited(&fourth));
+        h.runner(json!({"op":"test-late-exit","lists":0})).unwrap();
+        assert!(lock(&spawned).last().unwrap()["argv"].to_string().contains(&format!("Engineer {next} in this folder worked under an earlier charter")));
+        let told = h.agent_tool(&heir, "read_inbox", &json!({})).unwrap().to_string();
+        assert!(told.contains(&format!("engineer {next} worked under an earlier charter and was ended. What it changed stays in the folder.")), "{told}");
         let fresh = unit(&heir, json!({"action":"engineer"})).unwrap()["started"].as_str().unwrap().to_owned();
         unit(&fresh, json!({"action":"ready"})).unwrap();
+
+        // One that takes the hangup and still runs is not said to have ended, and no other engineer starts beside it
+        h.runner(json!({"op":"test-set","id":fresh,"set":{"signal":{}}})).unwrap();
+        file.roles["lead"].permissions.deny.push("WebSearch".into());
+        std::fs::write(dir.join("roles.yaml"), crate::roles::render(&file).unwrap()).unwrap();
+        h.runner(json!({"op":"signal","id":heir,"signal":"HUP"})).unwrap();
+        for key in ["runId", "target", "digest"] {
+            req.as_object_mut().unwrap().remove(key);
+        }
+        req["action"] = json!("status");
+        req["digest"] = call(&req).unwrap()["digest"].clone();
+        (req["action"], req["runId"], req["target"]) = (json!("replaceLead"), row(&lead)["runId"].clone(), json!(heir));
+        let third = call(&req).unwrap()["started"]["session"].as_str().unwrap().to_owned();
+        let told = h.agent_tool(&third, "read_inbox", &json!({})).unwrap().to_string();
+        assert!(told.contains(&format!("engineer {fresh} worked under an earlier charter and was asked to end, and may still run. Give it no work, and none in this folder until it is gone")), "{told}");
+        assert!(!told.contains("was ended"), "{told}");
+        assert!(unit(&third, json!({"action":"engineer"})).unwrap_err().contains("in a folder with no branch one engineer works at a time"));
+        h.runner(json!({"op":"test-set","id":fresh,"set":{"exit":{"code":0,"signal":null,"at":1}}})).unwrap();
+        assert!(unit(&third, json!({"action":"engineer"})).is_ok());
         // The same folder's runs from a branch, if it ever has one, are another base's
         assert_eq!(h.control(&json!({"op":"unit_context","repository":folder})).unwrap()["contexts"][0]["base"], "");
         super::super::tests::stop_test_runner(&dir, server);
@@ -4338,6 +4525,340 @@ mod tests {
         for who in [lead, engineer, last] {
             assert!(unit(who, json!({"action":"status"})).unwrap_err().contains("approval changed"));
         }
+        super::super::tests::stop_test_runner(&dir, server);
+    }
+
+    // MCR-667: an engineer keeps the charter it was started under, so under a new one it could record nothing and
+    // nobody could give it more. The replacement of the lead ends it, and loses none of its work
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_lead_keeps_engineers_of_its_charter_and_ends_those_of_an_earlier_one() {
+        use crate::runner::lock;
+        use std::sync::Arc;
+        let base = crate::ipc::test_socket_dir("unitheirs");
+        std::fs::create_dir_all(&base).unwrap();
+        let temp = tempfile::tempdir_in(base).unwrap();
+        let dir = dunce::canonicalize(temp.path()).unwrap();
+        let repo = dir.join("track/repo");
+        crate::worktrees::tests::init(&repo);
+        runner::set_consent(&dir, true).unwrap();
+        std::fs::write(dir.join("features.json"), r#"{"preset":"alpha"}"#).unwrap();
+        let (spawned, server) = super::super::tests::recording_runner(&dir, Arc::new(Mutex::new(Vec::new())), std::time::Duration::ZERO, false);
+        let mut h = Harness::open(&dir);
+        h.launch_home = Some(dir.join("home"));
+        let h = &h;
+        let mut req = request(&repo);
+        (req["local"], req["project"]) = (json!(true), json!(""));
+        let asking = |revision: &str| {
+            let mut req = req.clone();
+            req["revision"] = json!(revision);
+            let ask = |req: &Value| h.control(&json!({"op":"unit_runtime","request":req}));
+            req["digest"] = ask(&req).unwrap()["digest"].clone();
+            move |set: Value| {
+                let mut req = req.clone();
+                req.as_object_mut().unwrap().extend(set.as_object().unwrap().clone());
+                h.control(&json!({"op":"unit_runtime","request":req}))
+            }
+        };
+        let live = |id: &str| h.runner_sessions().unwrap().iter().any(|row| row["id"] == id && row["exit"].is_null());
+        let above = |id: &str| lock(&h.store).sessions[id].supervisor.clone();
+        let folder = |id: &str| lock(&h.store).sessions[id].worktree.as_ref().map(|tree| tree.path.clone());
+        let end = |id: &str| h.runner(json!({"op":"signal","id":id,"signal":"HUP"})).unwrap();
+        let inbox = |who: &str| h.agent_tool(who, "read_inbox", &json!({})).unwrap().to_string();
+        let task = || lock(&spawned).last().unwrap()["argv"].to_string();
+        let ask = asking("shipped");
+        let started = ask(json!({"action":"start","issue":"Correct addition"})).unwrap()["started"].clone();
+        let run = started["runId"].clone();
+        let engineer = |lead: &str| h.agent_tool(lead, "unit", &json!({"action":"engineer"})).unwrap()["started"].as_str().unwrap().to_owned();
+        let first = started["session"].as_str().unwrap().to_owned();
+        let [edited, committed, clean] = [(); 3].map(|_| engineer(&first));
+
+        // Under the same charter the engineers are the new lead's, and nobody is ended
+        end(&first);
+        let replaced = ask(json!({"action":"replaceLead","runId":run,"target":first})).unwrap();
+        let second = replaced["started"]["session"].as_str().unwrap().to_owned();
+        for id in [&edited, &committed, &clean] {
+            assert!(live(id) && task().contains(&format!("Engineer {id} on unit-{id}.")));
+            assert_eq!(above(id).as_ref(), Some(&second));
+        }
+        assert!(!inbox(&second).contains("earlier charter"));
+
+        // One leaves an unsaved change, one a commit nobody merged, one nothing
+        let (edits, commits, gone) = (folder(&edited).unwrap(), folder(&committed).unwrap(), folder(&clean).unwrap());
+        std::fs::write(edits.join("half.txt"), "half done").unwrap();
+        crate::worktrees::tests::git(&commits, &["commit", "--allow-empty", "-qm", "built"]);
+        let revision = units::save(&dir, with_backlog(), "shipped").unwrap();
+        let ask = asking(&revision);
+        end(&second);
+
+        // A launch that nobody confirmed ends no one
+        h.runner(json!({"op":"test-lose-spawn","hide":true})).unwrap();
+        let replace = |target: &str| ask(json!({"action":"replaceLead","runId":run,"target":target}));
+        assert!(replace(&second).unwrap_err().contains("Unit launch unconfirmed"));
+        let lost = ask(json!({})).unwrap()["runs"].as_array().unwrap().last().unwrap()["session"].as_str().unwrap().to_owned();
+        for id in [&edited, &committed, &clean] {
+            assert!(live(id));
+        }
+        end(&lost);
+        h.runner(json!({"op":"test-show"})).unwrap();
+        h.runner(json!({"op":"forget","id":lost})).unwrap();
+        ask(json!({"action":"closeMissing","runId":run,"target":lost})).unwrap();
+
+        // The new charter's lead inherits none of them: they are ended, and its task says so
+        let third = replace(&lost).unwrap()["started"]["session"].as_str().unwrap().to_owned();
+        let told = inbox(&third);
+        for id in [&edited, &committed, &clean] {
+            assert!(!live(id), "{id}");
+            assert!(task().contains(&format!("Engineer {id} on unit-{id} worked under an earlier charter: the harness ends it")), "{}", task());
+            assert!(told.contains(&format!("engineer {id} worked under an earlier charter and was ended")), "{told}");
+        }
+        // No work is lost, and the lead knows where it is
+        assert_eq!(std::fs::read_to_string(edits.join("half.txt")).unwrap(), "half done");
+        assert!(commits.is_dir() && !gone.exists());
+        for id in [&edited, &committed, &clean] {
+            assert!(told.contains(&format!("Its branch is unit-{id}.")), "{told}");
+        }
+        for kept in [&edits, &commits] {
+            assert!(told.contains(&format!("Kept worktree {}", kept.display())), "{told}");
+        }
+        assert!(told.contains("uncommitted or untracked changes") && told.contains("unmerged HEAD"), "{told}");
+        assert_eq!((folder(&edited), folder(&clean)), (Some(edits), None));
+        let reports = lock(&h.store).reports.iter().filter(|r| r.text.contains("earlier charter")).count();
+        assert_eq!(reports, 3);
+        // Their seats are free
+        let fresh = engineer(&third);
+        assert_eq!(above(&fresh).as_ref(), Some(&third));
+
+        // A service that stopped before the launch was confirmed ends them when the operator checks it
+        let journal = h.unit_journal(&local_project(req["repository"].as_str().unwrap())).unwrap();
+        let mut book = ready(&journal);
+        let earlier = book.records[0].digest.clone();
+        for e in book.records.iter_mut() {
+            if e.session == fresh {
+                e.digest = earlier.clone();
+            } else if e.session == third {
+                e.confirmed = false;
+            }
+        }
+        journal.save(&book).unwrap();
+        ask(json!({"action":"reconcile","runId":run,"target":third})).unwrap();
+        assert!(!live(&fresh) && inbox(&third).contains(&format!("engineer {fresh} worked under an earlier charter and was ended")));
+
+        // A replacement that ended before it was checked reads nothing: the next one ends them, and is told
+        let fresh = engineer(&third);
+        let mut book = ready(&journal);
+        for e in book.records.iter_mut() {
+            if e.session == fresh {
+                e.digest = earlier.clone();
+            } else if e.session == third {
+                e.confirmed = false;
+            }
+        }
+        journal.save(&book).unwrap();
+        end(&third);
+        ask(json!({"action":"reconcile","runId":run,"target":third})).unwrap();
+        assert!(live(&fresh));
+        let fourth = replace(&third).unwrap()["started"]["session"].as_str().unwrap().to_owned();
+        assert!(!live(&fresh) && inbox(&fourth).contains(&format!("engineer {fresh} worked under an earlier charter and was ended")));
+        super::super::tests::stop_test_runner(&dir, server);
+    }
+
+    // MCR-667: the lead hears that a member of an earlier charter ended only when its exit was seen. One that still runs
+    // keeps its seat, and a validator without a verdict goes the same way as an engineer
+    #[cfg(unix)]
+    #[test]
+    fn a_member_of_an_earlier_charter_is_said_to_have_ended_only_when_it_did() {
+        use crate::runner::lock;
+        use std::sync::Arc;
+        let base = crate::ipc::test_socket_dir("unitstays");
+        std::fs::create_dir_all(&base).unwrap();
+        let temp = tempfile::tempdir_in(base).unwrap();
+        let dir = dunce::canonicalize(temp.path()).unwrap();
+        let repo = dir.join("track/repo");
+        let commit = crate::worktrees::tests::init(&repo);
+        runner::set_consent(&dir, true).unwrap();
+        std::fs::write(dir.join("features.json"), r#"{"preset":"alpha"}"#).unwrap();
+        let (spawned, server) = super::super::tests::recording_runner(&dir, Arc::new(Mutex::new(Vec::new())), std::time::Duration::ZERO, false);
+        let mut h = Harness::open(&dir);
+        h.launch_home = Some(dir.join("home"));
+        let mut req = request(&repo);
+        (req["local"], req["project"]) = (json!(true), json!(""));
+        let h = &h;
+        // Under the charter of now, the lead `target` replaced once it ended
+        let replace = |req: &mut Value, target: &str| {
+            h.runner(json!({"op":"signal","id":target,"signal":"HUP"})).unwrap();
+            let mut ask = req.clone();
+            ask["digest"] = h.control(&json!({"op":"unit_runtime","request":ask})).unwrap()["digest"].clone();
+            (ask["action"], ask["target"]) = (json!("replaceLead"), json!(target));
+            ask["runId"] = json!(lock(&h.store).sessions[target].unit_run);
+            let question = Request::parse(ask.clone()).unwrap().question(None).unwrap();
+            assert!(question.contains("A validator of an earlier charter without a verdict is ended too, and counts as lost"), "{question}");
+            // The operator's check of a replacement does the same, and says so
+            let mut check = ask.clone();
+            check["action"] = json!("reconcile");
+            let question = Request::parse(check).unwrap().question(None).unwrap();
+            assert!(question.contains("For a replacement lead, engineers of an earlier charter are ended"), "{question}");
+            h.control(&json!({"op":"unit_runtime","request":ask})).unwrap()["started"]["session"].as_str().unwrap().to_owned()
+        };
+        let live = |id: &str| h.runner_sessions().unwrap().iter().any(|row| row["id"] == id && row["exit"].is_null());
+        let set = |id: &str, set: Value| h.runner(json!({"op":"test-set","id":id,"set":set})).unwrap();
+        let exit = json!({"exit":{"code":0,"signal":null,"at":1}});
+        let inbox = |who: &str| h.agent_tool(who, "read_inbox", &json!({})).unwrap().to_string();
+        let task = || lock(&spawned).last().unwrap()["argv"].to_string();
+        let unit = |who: &str, args: Value| h.agent_tool(who, "unit", &args);
+        let engineer = |lead: &str| unit(lead, json!({"action":"engineer"})).map(|made| made["started"].as_str().unwrap().to_owned());
+        let review = |lead: &str| unit(lead, json!({"action":"review","head":commit})).map(|made| made["validator"].as_str().unwrap().to_owned());
+
+        let mut start = req.clone();
+        start["digest"] = h.control(&json!({"op":"unit_runtime","request":req})).unwrap()["digest"].clone();
+        (start["action"], start["issue"]) = (json!("start"), json!("Correct addition"));
+        let first = h.control(&json!({"op":"unit_runtime","request":start})).unwrap()["started"]["session"].as_str().unwrap().to_owned();
+        // One ends before the replacement, with work in its checkout: as when the service stops between the hangup and the word
+        let left = engineer(&first).unwrap();
+        let checkout = |id: &str| lock(&h.store).sessions[id].worktree.clone().unwrap().path;
+        std::fs::write(checkout(&left).join("half.txt"), "half done").unwrap();
+        h.runner(json!({"op":"signal","id":left,"signal":"HUP"})).unwrap();
+        let [ends, stays, refuses] = [(); 3].map(|_| engineer(&first).unwrap());
+        unit(&ends, json!({"action":"ready","head":commit})).unwrap();
+        let checker = review(&first).unwrap();
+        let kept = checkout(&stays);
+        set(&stays, json!({"signal":{}}));
+        set(&refuses, json!({"signal":{"error":"The signal was refused"}}));
+        req["revision"] = json!(units::save(&dir, with_backlog(), "shipped").unwrap());
+
+        let second = replace(&mut req, &first);
+        assert!(!live(&ends) && !live(&checker) && live(&stays) && live(&refuses));
+        let told = inbox(&second);
+        let earlier = |member: &str, id: &str, how: &str| format!("{member} {id} worked under an earlier charter and {how}");
+        assert!(told.contains(&earlier("engineer", &ends, "was ended. ")), "{told}");
+        assert!(told.contains(&earlier("engineer", &stays, &format!("was asked to end, and may still run. Give it no work, and none in {} (branch unit-{stays}) until it is gone.", kept.display()))), "{told}");
+        assert!(told.contains(&earlier("engineer", &refuses, "could not be ended (The signal was refused), so it may still run. Give it no work")), "{told}");
+        assert!(kept.is_dir() && checkout(&refuses).is_dir());
+        assert!(told.contains(&earlier("engineer", &left, &format!("has ended. Kept worktree {}", checkout(&left).display()))) && told.contains(&format!("Its branch is unit-{left}.")), "{told}");
+        // No report says that one of the two ended
+        for (id, reports) in [(&ends, 1), (&checker, 1), (&stays, 0), (&refuses, 0)] {
+            assert_eq!(lock(&h.store).reports.iter().filter(|r| r.session == *id && r.text.contains("Ended by the harness")).count(), reports);
+        }
+        // Both keep their seats until they are gone
+        let fresh = engineer(&second).unwrap();
+        assert!(engineer(&second).unwrap_err().contains("Engineer limit reached"));
+        set(&stays, exit.clone());
+        assert!(engineer(&second).is_ok());
+
+        // The validator could record nothing either: it is lost, and said to be once, here and not by the timer too
+        assert!(told.contains(&earlier("validator", &checker, "was ended. It left no verdict and counts as lost. Request the review again")), "{told}");
+        assert!(lock(&h.store).sessions[&checker].unit_end_seen);
+        drop(lock(&SERIAL));
+        h.tell_lost_validators();
+        assert!(!inbox(&second).contains("without a verdict"));
+        let status = unit(&second, json!({"action":"status"})).unwrap();
+        assert_eq!((&status["validators"][0]["state"], &status["rounds"]), (&json!("lost"), &json!([])));
+        let next = review(&second).unwrap();
+
+        // One that takes the hangup and still runs holds the review back, and the lead is told when it is gone
+        set(&next, json!({"signal":{}}));
+        let mut file = crate::roles::read(&dir).roles.unwrap();
+        file.roles["lead"].permissions.deny.push("WebFetch".into());
+        std::fs::write(dir.join("roles.yaml"), crate::roles::render(&file).unwrap()).unwrap();
+        // One exits by itself between the list and the hangup, which the runner then refuses
+        set(&fresh, json!({"signal":{"error":"The session has ended","exit":exit["exit"]}}));
+        let third = replace(&mut req, &second);
+        assert!(task().contains(&format!("Validator {next} worked under an earlier charter: the harness ends it as you start. It left no verdict and counts as lost")), "{}", task());
+        let told = inbox(&third);
+        assert!(told.contains(&earlier("validator", &next, "was asked to end, and may still run. No review starts until it is gone.")), "{told}");
+        assert!(told.contains(&earlier("engineer", &fresh, "has ended. Removed worktree")) && !told.contains(&left), "{told}");
+        assert!(told.contains(&earlier("engineer", &refuses, "could not be ended")), "{told}");
+        assert!(review(&third).unwrap_err().contains("previous validator has no verdict"));
+        set(&next, exit);
+        assert!(!live(&next));
+        until(|| h.tell_lost_validators(), || lock(&h.store).sessions[&next].unit_end_seen);
+        assert!(inbox(&third).contains(&format!("validator {next} ended without a verdict")));
+        assert!(review(&third).is_ok());
+        super::super::tests::stop_test_runner(&dir, server);
+    }
+
+    // MCR-667: Live forgets a session as soon as its exit shows, so mostly before the units' timer looks. What is kept
+    // of the session tells its lead all the same, once, also after the service started again
+    #[cfg(unix)]
+    #[test]
+    fn a_validator_closed_in_live_is_told_to_its_lead_once() {
+        use crate::runner::lock;
+        use std::sync::Arc;
+        let base = crate::ipc::test_socket_dir("unitclosed");
+        std::fs::create_dir_all(&base).unwrap();
+        let temp = tempfile::tempdir_in(base).unwrap();
+        let dir = dunce::canonicalize(temp.path()).unwrap();
+        let repo = dir.join("track/repo");
+        let commit = crate::worktrees::tests::init(&repo);
+        runner::set_consent(&dir, true).unwrap();
+        std::fs::write(dir.join("features.json"), r#"{"preset":"alpha"}"#).unwrap();
+        let (_spawned, server) = super::super::tests::recording_runner(&dir, Arc::new(Mutex::new(Vec::new())), std::time::Duration::ZERO, false);
+        let mut h = Harness::open(&dir);
+        h.launch_home = Some(dir.join("home"));
+        let mut req = request(&repo);
+        (req["local"], req["project"]) = (json!(true), json!(""));
+        let ask = |set: Value| {
+            let mut req = req.clone();
+            req["digest"] = h.control(&json!({"op":"unit_runtime","request":req})).unwrap()["digest"].clone();
+            req.as_object_mut().unwrap().extend(set.as_object().unwrap().clone());
+            h.control(&json!({"op":"unit_runtime","request":req})).unwrap()["started"].clone()
+        };
+        let started = ask(json!({"action":"start","issue":"Correct addition"}));
+        let lead = started["session"].as_str().unwrap().to_owned();
+        let engineer = h.agent_tool(&lead, "unit", &json!({"action":"engineer"})).unwrap()["started"].as_str().unwrap().to_owned();
+        h.agent_tool(&engineer, "unit", &json!({"action":"ready","head":commit})).unwrap();
+        let review = |h: &Harness| h.agent_tool(&lead, "unit", &json!({"action":"review","head":commit})).unwrap()["validator"].as_str().unwrap().to_owned();
+        let end = |h: &Harness, id: &str| h.runner(json!({"op":"signal","id":id,"signal":"HUP"})).unwrap();
+        // As Live's Close session: the hangup, and the forget once the exit shows
+        let forget = |h: &Harness, id: &str| {
+            h.control(&json!({"op":"forget_ended","id":id,"close":true})).unwrap();
+            assert!(!lock(&h.store).sessions.contains_key(id));
+        };
+        let close = |h: &Harness, id: &str| {
+            end(h, id);
+            forget(h, id);
+        };
+        // How often the lead is told of `id` in its unread messages, after the timer looked at all there is
+        let told = |h: &Harness, id: &str| {
+            until(|| h.tell_lost_validators(), || {
+                let store = lock(&h.store);
+                store.ended.values().all(|e| e.unit_lost.is_none()) && store.sessions.values().all(|t| t.unit_member.as_deref() != Some("validator") || t.state != ENDED || t.unit_end_seen)
+            });
+            h.agent_tool(&lead, "read_inbox", &json!({})).unwrap().to_string().matches(&format!("validator {id} ended without a verdict")).count()
+        };
+
+        let closed = review(&h);
+        close(&h, &closed);
+        // The service stops before its timer looked, and starts again
+        let mut h2 = Harness::open(&dir);
+        h2.launch_home = h.launch_home.clone();
+        // The vault outlives the service
+        std::mem::swap(&mut h2.roles_known, &mut h.roles_known);
+        assert_eq!(told(&h2, &closed), 1);
+        assert_eq!(told(&h2, &closed), 0);
+
+        // Told while it was still listed, then closed
+        let listed = review(&h2);
+        end(&h2, &listed);
+        h2.runner_sessions().unwrap();
+        assert_eq!(told(&h2, &listed), 1);
+        forget(&h2, &listed);
+        assert_eq!(told(&h2, &listed), 0);
+
+        // Gone from the runner's list with nobody closing it here
+        let dropped = review(&h2);
+        end(&h2, &dropped);
+        h2.runner(json!({"op":"forget","id":dropped})).unwrap();
+        h2.runner_sessions().unwrap();
+        assert!(!lock(&h2.store).sessions.contains_key(&dropped));
+        assert_eq!(told(&h2, &dropped), 1);
+
+        // One that left its verdict is no loss
+        let judged = review(&h2);
+        h2.agent_tool(&judged, "unit", &json!({"action":"verdict","verdict":"approve"})).unwrap();
+        h2.agent_tool(&lead, "read_inbox", &json!({})).unwrap();
+        close(&h2, &judged);
+        assert_eq!(told(&h2, &judged), 0);
         super::super::tests::stop_test_runner(&dir, server);
     }
 
@@ -4970,20 +5491,25 @@ mod tests {
         assert_eq!(new_lead["runId"], lead["runId"]);
         assert_ne!(new_lead["session"], id);
         assert_eq!(json!(lock(&h.store).sessions[worker].supervisor), new_lead["session"]);
+        // It worked under the charter before the edit, so it ended with the replacement
+        let ended = |id: &str| h.runner_sessions().unwrap().iter().any(|row| row["id"] == id && !row["exit"].is_null());
+        assert!(ended(worker));
         assert!(call(&h, &req).is_err());
         req["action"] = json!("engineer");
-        for _ in 0..2 {
-            let workers = call(&h, &req).unwrap();
+        let mut workers = Value::Null;
+        for _ in 0..3 {
+            workers = call(&h, &req).unwrap();
             let latest = workers["runs"].as_array().unwrap().last().unwrap()["session"]
                 .as_str()
                 .unwrap();
             assert_eq!(json!(lock(&h.store).sessions[latest].supervisor), new_lead["session"]);
         }
         assert!(call(&h, &req).unwrap_err().contains("limit"));
-        assert_eq!(lock(&spawned).len(), 7);
-        h.runner(json!({"op":"signal","id":worker,"signal":"HUP"})).unwrap();
-        call(&h, &req).unwrap();
         assert_eq!(lock(&spawned).len(), 8);
+        let latest = &workers["runs"].as_array().unwrap().last().unwrap()["session"];
+        h.runner(json!({"op":"signal","id":latest,"signal":"HUP"})).unwrap();
+        call(&h, &req).unwrap();
+        assert_eq!(lock(&spawned).len(), 9);
         req["action"] = json!("revoke");
         req["revision"] = json!("obsolete");
         req["digest"] = Value::Null;
