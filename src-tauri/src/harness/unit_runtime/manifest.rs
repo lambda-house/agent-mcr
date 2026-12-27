@@ -25,9 +25,10 @@ const MAY: [&str; 5] = [
 ];
 const OPERATOR_ONLY: [&str; 7] = ["release", "tag", "deployment", "force push", "issue closure", "evaluation", "the other owner words of each role"];
 /// What a reader could take the record for and nobody established
-const UNCHECKED: [&str; 4] = [
+const UNCHECKED: [&str; 5] = [
     "That a Jira issue exists or is open, and that a workgraph item belongs to the Jira issue named beside it: Agent MCR did not ask",
     "That a workflow named here runs for this base, is required or passes",
+    "Any other CI: only the workflows in .github/workflows were read, for the triggers pull_request and pull_request_target",
     "That the local build and the environment are what their names say",
     "Anything that happened after the start. What members record is their own word",
 ];
@@ -109,7 +110,8 @@ struct Checks {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "found", rename_all = "camelCase", deny_unknown_fields)]
 enum PullRequestCi {
-    Named { files: Vec<String> },
+    /// `complete`: every other workflow there was read too
+    Named { files: Vec<String>, complete: bool },
     None {},
     Unread {},
 }
@@ -206,7 +208,7 @@ impl PullRequestCi {
             }
         }
         match (files.is_empty(), unread) {
-            (false, _) => Self::Named { files },
+            (false, _) => Self::Named { files, complete: !unread },
             (true, true) => Self::Unread {},
             (true, false) => Self::None {},
         }
@@ -215,13 +217,14 @@ impl PullRequestCi {
     /// For the native question: what was found and no more
     fn line(&self) -> String {
         match self {
-            Self::Named { files } => {
+            Self::Named { files, complete } => {
                 let more = files.len().saturating_sub(3);
                 let more = if more > 0 { format!(" and {more} more") } else { String::new() };
-                format!("Pull request checks: a pull request is named as a trigger in {}{more}. Whether that runs for this base, is required or passes was not checked.", files[..files.len().min(3)].join(", "))
+                let others = if *complete { "" } else { " Other workflows there were not read or could not be, so there may be more." };
+                format!("Pull request checks: a pull request is named as a trigger in {}{more}. Whether that runs for this base, is required or passes was not checked.{others}", files[..files.len().min(3)].join(", "))
             }
-            Self::None {} => "Pull request checks: no workflow found that runs on a pull request, in .github/workflows at this commit. The lead's word that CI is green may then rest on nothing.".into(),
-            Self::Unread {} => "Pull request checks: the workflows at this commit could not be read, so nobody knows whether one runs on a pull request.".into(),
+            Self::None {} => "Pull request checks: no workflow found in .github/workflows at this commit that names pull_request or pull_request_target as a trigger. Nobody looked further: a workflow that runs on a push, or another CI system, may still check a pull request. If none does, the lead's word that CI is green rests on nothing.".into(),
+            Self::Unread {} => "Pull request checks: not every workflow in .github/workflows at this commit could be read, and those that were name no pull request as a trigger. Whether one runs on a pull request is not known.".into(),
         }
     }
 }
@@ -530,7 +533,7 @@ mod tests {
             git(&["commit", "-q", "--allow-empty", "-m", "workflows"]);
             Ground::read(&repo, git(&["rev-parse", "HEAD"])).unwrap().ci
         };
-        let named = |files: &[&str]| PullRequestCi::Named { files: files.iter().map(|f| format!(".github/workflows/{f}")).collect() };
+        let named = |files: &[&str], complete| PullRequestCi::Named { files: files.iter().map(|f| format!(".github/workflows/{f}")).collect(), complete };
         assert_eq!(read(), PullRequestCi::None {});
         std::fs::write(folder.join("push.yml"), "on: push").unwrap();
         std::fs::write(folder.join("notes.md"), "on: pull_request").unwrap();
@@ -552,20 +555,29 @@ mod tests {
             std::fs::write(folder.join(format!("a{n}.yml")), "on: push").unwrap();
         }
         assert_eq!(read(), PullRequestCi::Unread {});
-        // One that was found stands, whatever else could not be read
+        // One that was found stands, and says that the last file was not read
         std::fs::write(folder.join("a0.yml"), "on: [push, pull_request]").unwrap();
-        assert_eq!(read(), named(&["a0.yml"]));
+        assert_eq!(read(), named(&["a0.yml"], false));
+        for n in 1..=PullRequestCi::FILES {
+            std::fs::remove_file(folder.join(format!("a{n}.yml"))).unwrap();
+        }
+        assert_eq!(read(), named(&["a0.yml"], true));
+        std::fs::write(folder.join("odd.yaml"), "on: [").unwrap();
+        assert_eq!(read(), named(&["a0.yml"], false));
         assert!(Ground::read(&repo, "0".repeat(40)).unwrap_err().contains("date of the base commit"));
     }
 
     /// The question says what was found, and "no CI" never as a fact
     #[test]
     fn the_question_tells_none_found_from_not_read() {
-        let files = |n: usize| PullRequestCi::Named { files: (0..n).map(|n| format!("{n}.yml")).collect() };
-        assert!(files(1).line().contains("trigger in 0.yml. Whether that runs for this base"));
-        assert!(files(5).line().contains("0.yml, 1.yml, 2.yml and 2 more."));
-        assert!(PullRequestCi::None {}.line().contains("no workflow found that runs on a pull request"));
-        assert!(PullRequestCi::Unread {}.line().contains("could not be read"));
+        let files = |n: usize, complete| PullRequestCi::Named { files: (0..n).map(|n| format!("{n}.yml")).collect(), complete };
+        assert!(files(1, true).line().contains("trigger in 0.yml. Whether that runs for this base"));
+        assert!(files(5, true).line().contains("0.yml, 1.yml, 2.yml and 2 more."));
+        assert!(!files(1, true).line().contains("not read") && files(1, false).line().contains("Other workflows there were not read"));
+        // What was looked at is said, and that a push workflow and another CI system were not
+        let none = PullRequestCi::None {}.line();
+        assert!(none.contains("in .github/workflows at this commit that names pull_request or pull_request_target") && none.contains("runs on a push, or another CI system"), "{none}");
+        assert!(PullRequestCi::Unread {}.line().contains("is not known"));
     }
 
     /// Each approved value is in the digest: a manifest with one of them changed is no manifest of that digest

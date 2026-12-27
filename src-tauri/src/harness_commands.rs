@@ -3065,7 +3065,7 @@ mod tests {
         // Held to the manifest of the check made for this question, whatever digest the page names (MCR-796)
         let manifest = harness::unit_runtime::sample_manifest(&start.sent[1], &newer, "https://github.com/acme/app")["digest"].clone();
         assert_eq!((start.sent[0].get("manifest"), &start.sent[1]["manifest"]), (None, &manifest));
-        assert!(asked.contains(manifest.as_str().unwrap()) && asked.contains("no workflow found that runs on a pull request"), "{asked}");
+        assert!(asked.contains(manifest.as_str().unwrap()) && asked.contains("no workflow found in .github/workflows"), "{asked}");
         assert_eq!(remote.tracked("main"), newer);
         assert!(start.answer.is_ok());
     }
