@@ -136,6 +136,16 @@ export function workGroups(project: WorkProject): Record<WorkGroupKey, WorkLine[
   return groups;
 }
 
+/** The words typed into the pane's filter (MCR-777); none is no filter */
+export const filterWords = (text: string) => text.toLowerCase().split(/\s+/).filter(Boolean);
+
+/** Whether a row holds every word, in any case, in its id, title or labels (its Jira key is one, `jira:KEY`): text, never a pattern */
+export function matchesFilter(row: WorkRow, words: readonly string[]): boolean {
+  if (!words.length) return true;
+  const fields = [row.id, row.title ?? '', ...row.labels].map(f => f.toLowerCase());
+  return words.every(word => fields.some(f => f.includes(word)));
+}
+
 /** What a held item waits for, in words */
 export function waitsFor(why: WorkWhy): string {
   const parts = [
@@ -164,6 +174,10 @@ export function jiraKey(labels: readonly string[]): string | undefined {
 
 /** The first `jira:` label, whatever it holds: shown as text when it is no key */
 export const jiraLabel = (labels: readonly string[]) => labels.find(l => l.startsWith('jira:'));
+
+/** Jira's own state, as an import wrote it into a label (MCR-777): never who holds the item in memory */
+export const IN_PROGRESS_LABEL = 'jira-status:in-progress';
+export const inProgressInJira = (labels: readonly string[]) => labels.includes(IN_PROGRESS_LABEL);
 
 /**
  * The one link a row may have: its strict key on the Jira site that Settings →
@@ -206,6 +220,40 @@ export function keptChoice(): WorkChoice {
 
 export function keepChoice(choice: WorkChoice): void {
   try { localStorage.setItem(CHOICE_KEY, JSON.stringify(choice)); } catch { /* kept for this window only */ }
+}
+
+/**
+ * The project the pane dropped last and the sign-in it was bound to (MCR-777):
+ * a name to offer in the box, never a choice. It is kept apart from the choice,
+ * so nothing that reads the choice can read this project.
+ */
+const DROPPED_KEY = 'hs-work-dropped';
+
+/** The run of the service a sign-in names (`run:number`, `work.rs` `identity`) */
+const runOf = (signIn: string) => signIn.includes(':') ? signIn.slice(0, signIn.lastIndexOf(':')) : '';
+
+export function keepDropped(project: string, signIn: string): void {
+  try { localStorage.setItem(DROPPED_KEY, JSON.stringify({ project, signIn })); } catch { /* not offered after a restart of the app */ }
+}
+
+export function forgetDropped(): void {
+  try { localStorage.removeItem(DROPPED_KEY); } catch { /* none kept */ }
+}
+
+/**
+ * The name to offer under the sign-in there is now: only when the service was
+ * started again since. On the same run memory was connected again, perhaps as
+ * another account: the name is forgotten.
+ */
+export function offeredProject(signIn: string): string | undefined {
+  try {
+    const kept = JSON.parse(localStorage.getItem(DROPPED_KEY) ?? 'null') as Record<string, unknown> | null;
+    const { project, signIn: was } = kept ?? {};
+    const [now, then] = [runOf(signIn), typeof was === 'string' ? runOf(was) : ''];
+    if (typeof project === 'string' && projectNameOk(project) && now && then && now !== then) return project;
+  } catch { /* none kept that can be read */ }
+  forgetDropped();
+  return undefined;
 }
 
 /** Keep both sources, displaying an overlapping identity once. */

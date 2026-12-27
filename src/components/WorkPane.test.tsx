@@ -53,6 +53,7 @@ beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   host = document.createElement('div'); document.body.appendChild(host); root = createRoot(host);
   localStorage.removeItem('hs-work-choice');
+  localStorage.removeItem('hs-work-dropped');
   vi.mocked(harnessApi.work).mockResolvedValue(project);
   signedIn('run-a:1');
   useWork.setState(initialWork());
@@ -63,6 +64,8 @@ afterEach(async () => { await act(async () => root.unmount()); host.remove(); li
 
 // What the pane can tell: not that the account changed (MCR-466). A restart of the service drops the project too
 const DROPPED = 'The harness service was started again, or memory was connected again, since the project was chosen. The account may be another one, so the project is no longer read. Type it again to read it.';
+// After a restart of the service only: the name waits in the box (MCR-777)
+const OFFERED = 'The harness service was started again, or memory was connected again, since the project was chosen. The account may be another one, so the project is no longer read. Its name is still in the box: press Show to read it.';
 
 describe('Work pane', () => {
   it('shows the project by group, with who holds an item and what one waits for', async () => {
@@ -300,6 +303,155 @@ describe('Work pane', () => {
     expect(localStorage.getItem('hs-work-choice') ?? '').not.toContain('a-secret-plan');
   });
 
+  // MCR-777: a project of about 300 items
+  describe('with 309 items read', () => {
+    const large: WorkProject = {
+      ...project, matched: 330, omitted: 0, closedEarlier: 21, blocked: [],
+      items: Array.from({ length: 309 }, (_, n) => ({
+        id: `w-${n + 1}`, title: `Item ${n + 1}${n % 100 === 4 ? ' about the backup' : ''}`, kind: 'task', priority: 2, created: 1,
+        ...n < 210 ? { status: 'open' } : { status: 'closed', closed: 1000 - n },
+        labels: [`jira:DEMO-${1000 + n}`, `jira-status:${n === 4 ? 'in-progress' : 'to-do'}`],
+      })),
+    };
+    const filter = () => host.querySelector('input[aria-label="Filter items"]') as HTMLInputElement;
+    const visible = () => [...host.querySelectorAll('.hs-work li')].filter(li => !li.closest('[hidden]')).map(li => li.querySelector('.hs-work-id')?.textContent);
+    const heads = () => [...host.querySelectorAll('[role="group"]')].filter(g => !g.closest('[hidden]')).map(g => g.querySelector('h3')?.textContent);
+    const count = () => host.querySelector('.hs-work-count')?.textContent;
+    const show = async () => { vi.mocked(harnessApi.work).mockResolvedValue(large); await act(async () => root.render(<WorkPanel/>)); await flush(); };
+
+    it('filters the rows it has read, says how many of how many are shown, and reads nothing for it', async () => {
+      await show();
+      expect(visible().length).toBe(309);
+      expect(heads()).toEqual(['Ready210', 'Closed in the last 7 days99']);
+      expect(count()).toBe('309 items');
+      const reads = vi.mocked(harnessApi.work).mock.calls.length;
+      await type(filter(), 'backup');
+      expect(visible()).toEqual(['w-5', 'w-105', 'w-205', 'w-305']);
+      expect(count()).toBe('4 of 309 items');
+      expect(heads()).toEqual(['Ready3 of 210', 'Closed in the last 7 days1 of 99']);
+      // What was not read was not searched either
+      expect(host.textContent).toContain('21 items closed earlier are not shown. The filter looks only at the items read.');
+      await type(filter(), 'demo-1104');
+      expect(visible()).toEqual(['w-105']);
+      expect(heads()).toEqual(['Ready1 of 210']);
+      await type(filter(), 'no such thing');
+      expect(visible()).toEqual([]);
+      expect(count()).toBe('0 of 309 items');
+      await type(filter(), '');
+      expect(visible().length).toBe(309);
+      expect(count()).toBe('309 items');
+      expect(vi.mocked(harnessApi.work).mock.calls.length).toBe(reads);
+      expect(harnessApi.workItem).not.toHaveBeenCalled();
+    });
+
+    it('keeps an opened row read while the filter hides it', async () => {
+      vi.mocked(harnessApi.workItem).mockResolvedValue({ state: 'ok', signIn: 'run-a:1', item: { id: 'w-1', body: 'its text' }, claim: null, waitingFor: [], links: [], comments: [], commentsEarlier: 0 });
+      await show();
+      await act(async () => rowOf('w-1').querySelector('button')!.click()); await flush();
+      expect(harnessApi.workItem).toHaveBeenCalledTimes(1);
+      await type(filter(), 'backup');
+      expect(visible()).not.toContain('w-1');
+      await type(filter(), 'no such thing');
+      expect(heads()).toEqual([]);
+      await type(filter(), ''); await flush();
+      expect(rowOf('w-1').textContent).toContain('its text');
+      expect(harnessApi.workItem).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps the filter over a poll and a failed read, and clears it with another project', async () => {
+      await show();
+      await type(filter(), 'backup');
+      await act(async () => { await refreshWork(); }); await flush();
+      expect(count()).toBe('4 of 309 items');
+      vi.mocked(harnessApi.work).mockRejectedValueOnce(new Error('timed out'));
+      await act(async () => { await refreshWork(); }); await flush();
+      expect(filter()).toBeNull();
+      await act(async () => { await refreshWork(); }); await flush();
+      expect([filter().value, count()]).toEqual(['backup', '4 of 309 items']);
+      vi.mocked(harnessApi.work).mockResolvedValue({ ...large, project: 'teob-lean' });
+      await type(host.querySelector('input[aria-label="Project name"]') as HTMLInputElement, 'teob-lean');
+      await act(async () => (host.querySelector('form[aria-label="Project"]') as HTMLFormElement).requestSubmit()); await flush();
+      expect([filter().value, count()]).toEqual(['', '309 items']);
+    });
+
+    it('says that Jira has an item in progress, apart from who holds it in memory', async () => {
+      await show();
+      const said = rowOf('w-5').querySelector('.hs-work-jira-state')!;
+      expect(said.textContent).toBe('In progress in Jira');
+      // Where it is from, and that it is no claim
+      expect(said.getAttribute('title')).toBe('From the label jira-status:in-progress, as it was when the item was imported or last updated. It does not say that anyone holds the item in memory.');
+      // It stays ready in memory: a label moves no row
+      expect(rowOf('w-5').closest('[role="group"]')?.getAttribute('aria-label')).toBe('Ready');
+      expect(rowOf('w-5').textContent).not.toContain('held by');
+      expect(host.querySelectorAll('.hs-work-jira-state').length).toBe(1);
+    });
+  });
+
+  it('has no filter over a project without items', async () => {
+    vi.mocked(harnessApi.work).mockResolvedValue({ ...project, items: [], blocked: [] });
+    await act(async () => root.render(<WorkPanel/>)); await flush();
+    expect(host.querySelector('input[aria-label="Filter items"]')).toBeNull();
+  });
+
+  // MCR-777: the name only, in the box; the sign-in rule of review 19220 stays
+  describe('after a restart of the service', () => {
+    const box = () => host.querySelector('input[aria-label="Project name"]') as HTMLInputElement;
+    const restart = async () => {
+      vi.mocked(harnessApi.work).mockResolvedValue({ ...project, project: 'teob-lean' });
+      await act(async () => root.render(<WorkPanel/>)); await flush();
+      await choose('teob-lean');
+      vi.mocked(harnessApi.work).mockResolvedValue({ state: 'changed', memory: 'mcr-agents', project: 'teob-lean' });
+    };
+
+    it('offers the last project in the box and reads it only at Show, under the sign-in there is now', async () => {
+      await restart();
+      signedIn('run-b:0');
+      // The app started again too: the pane begins with what it kept
+      await act(async () => root.render(null));
+      useWork.setState(initialWork());
+      await act(async () => root.render(<WorkPanel/>)); await flush();
+      expect(host.querySelector('[role="group"]')).toBeNull();
+      expect(box().value).toBe('teob-lean');
+      expect(host.textContent).toContain(OFFERED);
+      const before = sent().length;
+      await act(async () => { await refreshWork(); }); await flush();
+      // And at one more start without a choice: still offered, still not read
+      await act(async () => root.render(null));
+      useWork.setState(initialWork());
+      await act(async () => root.render(<WorkPanel/>)); await flush();
+      expect(box().value).toBe('teob-lean');
+      expect(sent().length).toBe(before);
+      expect(JSON.parse(localStorage.getItem('hs-work-choice')!)).toEqual({ project: null });
+      vi.mocked(harnessApi.work).mockResolvedValue({ ...project, project: 'teob-lean', signIn: 'run-b:0' });
+      await act(async () => (host.querySelector('form[aria-label="Project"]') as HTMLFormElement).requestSubmit()); await flush();
+      expect(vi.mocked(harnessApi.work).mock.calls.slice(before)).toEqual([['teob-lean', 'run-b:0']]);
+      expect(host.textContent).toContain('Ready one');
+      // Chosen again: nothing is left to offer
+      expect(localStorage.getItem('hs-work-dropped')).toBeNull();
+    });
+
+    it('offers nothing after another sign-in on the same run', async () => {
+      await restart();
+      signedIn('run-a:2');
+      await act(async () => { await refreshWork(); }); await flush();
+      expect(box().value).toBe('');
+      expect(host.textContent).toContain(DROPPED);
+      expect(JSON.stringify({ ...localStorage })).not.toContain('teob-lean');
+    });
+
+    it('leaves a name typed before the sign-in is known, and offers the last one again to an empty box only', async () => {
+      await restart();
+      vi.mocked(harnessApi.workSignIn).mockResolvedValue({ state: 'not_connected', memory: 'mcr-agents', project: '' });
+      await act(async () => { await refreshWork(); }); await flush();
+      expect(box().value).toBe('');
+      await type(box(), 'demo');
+      signedIn('run-b:0');
+      await act(async () => { await refreshWork(); }); await flush();
+      expect(box().value).toBe('demo');
+      expect(host.textContent).toContain(DROPPED);
+    });
+  });
+
   it('keeps the chosen project with the sign-in it was chosen under', async () => {
     vi.mocked(harnessApi.work).mockResolvedValue({ ...project, project: 'teob-lean', signIn: 'run-a:1' });
     await act(async () => root.render(<WorkPanel/>)); await flush();
@@ -444,7 +596,11 @@ describe('Work pane', () => {
     expect(harnessApi.work).toHaveBeenLastCalledWith('a-secret-plan', 'run-a:1');
     expect(vi.mocked(harnessApi.work).mock.calls.every(([, signIn]) => typeof signIn === 'string' && signIn !== '')).toBe(true);
     expect(host.textContent).not.toContain('Ready one');
-    expect(host.textContent).toContain(DROPPED);
+    // B is on another run of the service: the name is offered (MCR-777), and nothing is read
+    expect(host.textContent).toContain(OFFERED);
+    const before = sent().length;
+    await act(async () => { await refreshWork(); }); await flush();
+    expect(sent().length).toBe(before);
     expect(localStorage.getItem('hs-work-choice') ?? '').not.toContain('a-secret-plan');
   });
 
