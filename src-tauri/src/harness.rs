@@ -217,7 +217,8 @@ When memory is on, your task may be an item of a work-graph project in memory `m
 Decide this yourself; you don't need the operator's go for a message.
 
 ## Spend few calls
-- Every tool result carries `unread` (messages) and `bulletin` (notes you have not read). Call `read_inbox` or `bulletin_read` only when the number is above zero or your terminal told you.
+- Every tool result carries `unread` (messages) and `bulletin` (notes you have not read). Call `read_inbox` or `bulletin_read` when the number is above zero, or when a line from Agent MCR says that messages wait: one typed in your terminal, or one after a tool call.
+- Without such a sign, only a session that has executors, or that worked about 15 minutes without an `mcr` call, calls `read_inbox`: before each new step of a long turn (a build, a review, a commit; not each tool call) and before it ends the turn. Nobody else polls the inbox.
 - One `list_peers` at the start and one before you touch shared files is enough. Do not poll it.
 - One message with everything the peer needs is better than three short ones.
 
@@ -696,7 +697,7 @@ pub fn claude_file_names(supervisor: bool, memory: bool) -> (&'static str, &'sta
 
 /// The hooks that report a session's state, in the settings shape Claude Code
 /// and Qwen Code share: one command per event, which tells this service and
-/// prints nothing. Both agents send these events under the same names
+/// prints nothing but `hook_output`'s line. Both agents send these events under the same names
 pub fn report_hooks(exe: &str) -> serde_json::Map<String, Value> {
     hooks_for(exe, &REPORT_HOOKS)
 }
@@ -778,13 +779,14 @@ fn call_id(named: &Value) -> Option<&str> {
 }
 
 /// Claude Code hooks for one launch (`--settings`): each reports to this
-/// service and prints nothing, so it never changes what the agent does.
+/// service and decides nothing; only the one after a tool call may add a
+/// line, on unread messages (`hook_output`, MCR-779).
 /// `memory`: memory is turned on (MCR-246), and its server allowed.
 pub fn claude_settings(exe: &str, supervisor: bool, memory: bool) -> Value {
     let mut hooks = report_hooks(exe);
     // Before the plan dialog (MCR-318): the one tool whose start is reported,
-    // by its matcher, so no other tool call runs a hook twice. Silent like
-    // the others: the operator answers the plan, never the hook (D6)
+    // by its matcher, so no other tool call runs a hook twice. It prints
+    // nothing: the operator answers the plan, never the hook (D6)
     hooks.insert("PreToolUse".into(), json!([{ "matcher": PLAN_TOOL, "hooks": [{ "type": "command", "command": claude_hook_command(exe, "PreToolUse", crate::agents::host_os() == "windows"), "timeout": 5 }] }]));
     // The harness tools need no approval: they only reach other sessions' inboxes.
     // The memory tools need none either (owner's decision of 2026-11-19, MCR-49):
@@ -2658,6 +2660,11 @@ pub struct Message {
     pub read: u64,
     /// The receiver's terminal was told about it
     pub notified: bool,
+    /// The line after a tool call counted it (`Store::owes_line`, MCR-779).
+    /// Apart from `notified`: that line may be lost on its way, so a message
+    /// still unread at the turn's end gets its typed notice all the same
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub told: bool,
     /// An `ask`: the sender waits for a `reply`
     pub expects_reply: bool,
     pub answered: bool,
@@ -4494,6 +4501,37 @@ impl Store {
 
     fn unread(&self, session: &str) -> usize {
         self.messages.values().filter(|m| m.to == session && m.read == 0).count()
+    }
+
+    /// Whether this hook's answer names the unread messages (D6, MCR-779):
+    /// after a tool call of the session's own conversation, once for each
+    /// message no line and no typed notice told of. Asked after `apply_hook`,
+    /// which binds the conversation. A subagent's call carries the session's
+    /// `session_id` and its own `agent_id`: the line would reach the subagent.
+    /// The harness's own tools answer with `unread` already, so the line
+    /// waits for the next other call
+    fn owes_line(&self, session: &str, event: &str, payload: &Value) -> bool {
+        let Some(t) = self.sessions.get(session).filter(|t| t.state != ENDED) else { return false };
+        event == "PostToolUse"
+            && adapter(&t.profile).hook_adds_context()
+            && (payload["agent_id"].is_null() || payload["agent_id"] == "")
+            && t.foreign.is_none()
+            && t.agent_session.as_deref().is_some_and(|own| payload["session_id"] == own)
+            && !payload["tool_name"].as_str().is_some_and(|tool| tool.starts_with(&format!("mcp__{AGENT_SERVER}__")))
+            && self.messages.values().any(|m| m.to == session && m.read == 0 && !m.notified && !m.told)
+    }
+
+    /// Decides and records the line in one step under the store's lock, so
+    /// hooks of parallel tool calls get one between them. The number is every
+    /// unread message, as `unread` in a tool result
+    fn take_line(&mut self, session: &str, event: &str, payload: &Value) -> Option<usize> {
+        if !self.owes_line(session, event, payload) {
+            return None;
+        }
+        for m in self.messages.values_mut().filter(|m| m.to == session && m.read == 0) {
+            m.told = true;
+        }
+        Some(self.unread(session))
     }
 
     /// The live sessions this one exchanged messages with in the last day.
@@ -13178,6 +13216,19 @@ impl Harness {
         Ok((task, blocked))
     }
 
+    /// A hook's answer: what `hook` does, then the number of unread messages
+    /// where a line is owed (`Store::owes_line`), else nothing. Never who
+    /// wrote or what: the client gets no more than the number
+    fn hook_answer(&self, session: &str, event: &str, payload: &Value) -> Value {
+        self.hook(session, event, payload);
+        // Looked at first: most tool calls owe none and need no write
+        let owed = lock(&self.store).owes_line(session, event, payload);
+        #[cfg(test)]
+        self.pause("line owed");
+        let unread = if owed { self.update(|s| s.take_line(session, event, payload)) } else { None };
+        unread.map_or_else(|| json!({}), |n| json!({ "unread": n }))
+    }
+
     fn hook(&self, session: &str, event: &str, payload: &Value) {
         self.perf.hook();
         if self.keep_early(session, event, payload) {
@@ -15057,8 +15108,7 @@ impl Harness {
                     // A hook speaks for the session its process runs in, whatever it says
                     ("hook", Caller::Session { id, .. }) => {
                         let event = req["event"].as_str().unwrap_or("");
-                        self.hook(id, event, &served_payload(event, &req["payload"], *depth));
-                        Ok(json!({}))
+                        Ok(self.hook_answer(id, event, &served_payload(event, &req["payload"], *depth)))
                     }
                     ("hook", _) => Ok(json!({})),
                     // Everything else is the app's: a hosted session has the tools instead
@@ -16376,47 +16426,70 @@ fn drain(mut input: impl Read) -> u64 {
 }
 
 /// `--harness-hook <event> [json]`: report an agent's hook to the service.
-/// Always quiet and successful: a hook must never change what the agent does.
+/// Always successful, and quiet but for `hook_output`: a hook never decides a
+/// request or holds a tool call back (D6).
 pub fn hook_bridge(event: &str, argument: Option<String>) {
     let Some((path, request)) = hook_request(event, argument, |name| std::env::var(name).ok(), std::io::stdin()) else { return };
-    send_hook(&path, event, &request, HOOK_RETRY);
+    if let Some(line) = hook_output(event, &send_hook(&path, event, &request, HOOK_RETRY)) {
+        // Not `println!`, which panics where nobody reads any more
+        let _ = writeln!(std::io::stdout(), "{line}");
+    }
+}
+
+/// The one thing a hook prints (D6, owner 2026-12-27, MCR-779): after a tool
+/// call, where the service answered with a number of unread messages, a fixed
+/// line for the agent's context in the form Claude Code reads
+/// (https://code.claude.com/docs/en/hooks#add-context-for-claude). Only the
+/// number is taken from the answer; any other answer, an unfinished one or
+/// one of an earlier service gives nothing. Worded as a fact with its next
+/// step: Claude Code's page says a text like a system command may be refused.
+fn hook_output(event: &str, answer: &str) -> Option<String> {
+    if event != "PostToolUse" || !answer.ends_with('\n') {
+        return None;
+    }
+    let answer: Value = serde_json::from_str(answer).ok()?;
+    let unread = answer["unread"].as_u64().filter(|n| *n > 0 && answer.get("error").is_none())?;
+    let context = format!("Agent MCR: unread messages in your inbox: {unread}. Call read_inbox to read them.");
+    Some(json!({ "hookSpecificOutput": { "hookEventName": event, "additionalContext": context } }).to_string())
 }
 
 /// Sends a hook's request to the service at `path` and waits for its answer,
-/// at most two seconds for each. The plugin's hook goes only to a service
+/// at most two seconds for each; the answer is empty where none came. The plugin's hook goes only to a service
 /// that says in its `hello` that it knows the plugin and that a session hosts
 /// this process: one of an earlier build would take it for any agent's hook
 /// (review of the split slices 2-4, r1, 4). Every other hook is sent as before
-fn send_hook(path: &Path, event: &str, request: &Value, within: Duration) {
+fn send_hook(path: &Path, event: &str, request: &Value, within: Duration) -> String {
     let agy = event == crate::agent_plugin::HOOK;
     let deadline = agy.then(|| Instant::now() + Duration::from_secs(3));
     let connect_within = deadline.map_or(within, |d| within.min(d.saturating_duration_since(Instant::now())));
-    let Some(mut stream) = connect_for_hook(path, connect_within) else { return };
+    let Some(mut stream) = connect_for_hook(path, connect_within) else { return String::new() };
     let budget = |d: Option<Instant>| d.map_or(Duration::from_secs(2), |end| end.saturating_duration_since(Instant::now()).max(Duration::from_millis(1)));
     let _ = stream.set_write_timeout(Some(budget(deadline)));
     let _ = stream.set_read_timeout(Some(budget(deadline)));
-    let Ok(answers) = stream.try_clone() else { return };
+    let Ok(answers) = stream.try_clone() else { return String::new() };
     let mut answers = BufReader::new(answers.take(4096));
     if agy || event == crate::agents::OPENCODE_HOOK {
         if deadline.is_some_and(|d| Instant::now() >= d) {
-            return;
+            return String::new();
         }
         let mut line = String::new();
         let known = ipc::write_line(&mut stream, &PLUGIN_HELLO()).is_ok()
             && answers.read_line(&mut line).is_ok_and(|n| n > 0 && line.ends_with('\n'))
             && serde_json::from_str::<Value>(&line).is_ok_and(|answer| if agy { says_hosted(&answer) } else { knows_hook(&answer, event) });
         if !known {
-            return;
+            return String::new();
         }
     }
     if deadline.is_some_and(|d| Instant::now() >= d) {
-        return;
+        return String::new();
     }
     let _ = stream.set_write_timeout(Some(budget(deadline)));
     let _ = stream.set_read_timeout(Some(budget(deadline)));
-    if ipc::write_line(&mut stream, request).is_ok() {
-        let _ = answers.read_line(&mut String::new());
+    let mut answer = String::new();
+    if ipc::write_line(&mut stream, request).is_err() || answers.read_line(&mut answer).is_err() {
+        return String::new();
     }
+    answer
 }
 
 /// What a hook sends and where, from its environment and its input; nothing
@@ -21955,7 +22028,7 @@ mod tests {
         }
         assert!(s.report("a", "done", "One more").unwrap_err().starts_with("Refused"));
         assert_eq!(plans(&s).len(), 1);
-        // The hook is asked for at the plan tool alone, and is silent like the others
+        // The hook is asked for at the plan tool alone, and is silent (`hook_output`)
         let settings = claude_settings("/Apps/Agent MCR.app/agent-mcr", false, false);
         let entry = &settings["hooks"]["PreToolUse"];
         assert_eq!((entry.as_array().unwrap().len(), entry[0]["matcher"].as_str()), (1, Some(PLAN_TOOL)));
@@ -23083,6 +23156,249 @@ mod tests {
         h.nudge("a");
         assert_eq!(typed_so_far(&h).len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What the hook prints for `unread` messages, byte for byte
+    fn inbox_line(unread: u64) -> String {
+        format!(r#"{{"hookSpecificOutput":{{"additionalContext":"Agent MCR: unread messages in your inbox: {unread}. Call read_inbox to read them.","hookEventName":"PostToolUse"}}}}"#)
+    }
+
+    /// `typing`, with session `a` in its turn, and a tool call of it
+    fn at_work(name: &str) -> (PathBuf, Harness, Value) {
+        let (dir, h) = typing(name);
+        h.hook("a", "UserPromptSubmit", &json!({"session_id": "conv"}));
+        assert_eq!(tracked_a(&h).state, "working");
+        (dir, h, json!({"hook_event_name": "PostToolUse", "session_id": "conv", "tool_name": "Bash"}))
+    }
+
+    fn post_to_a(h: &Harness, text: &str) -> String {
+        h.update(|s| s.post(Message { from: "b".into(), from_name: "SENDER-NAME".into(), to: "a".into(), text: text.into(), ..Message::default() })).id
+    }
+
+    /// MCR-779 (D6): a session at work gets the line after its next tool
+    /// call, once for each new message, whatever it does with it
+    #[test]
+    fn a_session_at_work_is_told_once_of_each_new_message_after_a_tool_call() {
+        let (dir, h, call) = at_work("line-once");
+        let answer = || h.hook_answer("a", "PostToolUse", &call);
+        assert_eq!(answer(), json!({}), "nothing is unread");
+        post_to_a(&h, "SECRET-WORD one");
+        assert_eq!(answer(), json!({"unread": 1}));
+        assert_eq!(answer(), json!({}), "told already");
+        post_to_a(&h, "SECRET-WORD two");
+        assert_eq!(answer(), json!({"unread": 2}), "the number is all that is unread");
+        assert_eq!(answer(), json!({}));
+        // Kept in the file, so a service that starts again says nothing twice
+        let h = restarted(&dir, h);
+        assert_eq!(h.hook_answer("a", "PostToolUse", &call), json!({}));
+        // Read before the next call: nothing to tell
+        post_to_a(&h, "three");
+        h.update(|s| s.take_unread("a"));
+        assert_eq!(h.hook_answer("a", "PostToolUse", &call), json!({}));
+        // One that a typed notice told of, or a quiet status report, owes none
+        h.update(|s| s.post(Message { from: "b".into(), to: "a".into(), text: "quiet".into(), notified: true, ..Message::default() }));
+        assert_eq!(h.hook_answer("a", "PostToolUse", &call), json!({}));
+        // Nothing was typed for any of it
+        assert!(typed_so_far(&h).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-779: the mark is left out of the file until it is set, and a file
+    /// without it reads as before
+    #[test]
+    fn the_lines_mark_is_in_the_file_only_once_set() {
+        let message = Message { id: "m".into(), to: "a".into(), ..Message::default() };
+        let plain = serde_json::to_value(&message).unwrap();
+        assert!(plain.get("told").is_none(), "{plain}");
+        assert_eq!(serde_json::from_value::<Message>(plain).unwrap(), message);
+        let told = Message { told: true, ..message };
+        assert_eq!(serde_json::from_value::<Message>(serde_json::to_value(&told).unwrap()).unwrap(), told);
+    }
+
+    /// MCR-779: hooks of parallel tool calls run at the same time. Here a
+    /// second one takes the line after the first saw that one is owed
+    #[test]
+    fn parallel_tool_calls_get_one_line_between_them() {
+        let (dir, h, call) = at_work("line-parallel");
+        let h = Arc::new(h);
+        post_to_a(&h, "hello");
+        let (other, same) = (Arc::downgrade(&h), call.clone());
+        let (said, heard) = std::sync::mpsc::channel();
+        lock(&h.pauses).insert("line owed", Box::new(move || said.send(other.upgrade().unwrap().hook_answer("a", "PostToolUse", &same)).unwrap()));
+        assert_eq!(h.hook_answer("a", "PostToolUse", &call), json!({}));
+        assert_eq!(heard.recv().unwrap(), json!({"unread": 1}));
+        // And as they come
+        for round in 0..20 {
+            h.update(|s| s.take_unread("a"));
+            post_to_a(&h, "again");
+            let lines = std::thread::scope(|scope| {
+                let calls: Vec<_> = (0..6).map(|_| scope.spawn(|| h.hook_answer("a", "PostToolUse", &call))).collect();
+                calls.into_iter().map(|c| c.join().unwrap()).filter(|a| *a == json!({"unread": 1})).count()
+            });
+            assert_eq!(lines, 1, "round {round}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-779: only the session's own conversation is told, and a call that
+    /// gets no line uses none up. A subagent's call carries the session's
+    /// `session_id` and its own `agent_id`
+    /// (https://code.claude.com/docs/en/hooks#common-input-fields)
+    #[test]
+    fn a_call_that_is_not_the_sessions_own_takes_no_line() {
+        let (dir, h, call) = at_work("line-others");
+        post_to_a(&h, "hello");
+        let with = |more: Value| {
+            let mut payload = call.clone();
+            payload.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            payload
+        };
+        for (what, payload) in [
+            ("a subagent's", with(json!({"agent_id": "sub-1", "agent_type": "Explore"}))),
+            ("a subagent's, of a shape not known", with(json!({"agent_id": 7}))),
+            ("no conversation named", json!({"tool_name": "Bash"})),
+            // Its result says `unread` already
+            ("a harness tool's", with(json!({"tool_name": "mcp__mcr__list_peers"}))),
+        ] {
+            assert_eq!(h.hook_answer("a", "PostToolUse", &payload), json!({}), "{what}");
+        }
+        for event in ["SessionStart", "UserPromptSubmit", "PreToolUse", "Notification", "SubagentStop", "PostToolUseFailure", ""] {
+            assert_eq!(h.hook_answer("a", event, &with(json!({"hook_event_name": event}))), json!({}), "{event}");
+        }
+        assert!(lock(&h.store).messages.values().all(|m| !m.told));
+        // Another conversation in the session's terminal, and no session
+        let owes = |change: &dyn Fn(&mut Tracked), payload: &Value| {
+            let mut s = lock(&h.store);
+            let before = s.sessions["a"].clone();
+            change(s.sessions.get_mut("a").unwrap());
+            let owed = s.owes_line("a", "PostToolUse", payload);
+            s.sessions.insert("a".into(), before);
+            owed
+        };
+        assert!(owes(&|_| (), &call));
+        assert!(!owes(&|t| t.foreign = Some("other".into()), &call));
+        assert!(!owes(&|_| (), &with(json!({"session_id": "other"}))));
+        assert!(!owes(&|t| t.agent_session = None, &json!({"tool_name": "Bash"})));
+        assert!(!owes(&|t| t.state = ENDED.into(), &call));
+        assert!(!lock(&h.store).owes_line("nobody", "PostToolUse", &call));
+        // An `--agent` session names its `agent_type` alone: that is its own
+        // call. A memory tool's result has no `unread`
+        assert_eq!(h.hook_answer("a", "PostToolUse", &with(json!({"agent_type": "lead", "tool_name": "mcp__mcr-memory__memory_search"}))), json!({"unread": 1}));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-779: Claude Code alone; every other agent's hooks print nothing
+    #[test]
+    fn no_other_agents_hook_is_answered_with_a_number() {
+        let told: Vec<&str> = adapters().filter(|a| a.hook_adds_context()).map(|a| a.id()).collect();
+        assert_eq!(told, ["claude"]);
+        let (dir, h, call) = at_work("line-agents");
+        post_to_a(&h, "hello");
+        for agent in adapters().filter(|a| a.id() != "claude") {
+            h.update(|s| s.sessions.get_mut("a").unwrap().profile = agent.id().into());
+            for event in ["PostToolUse", crate::agents::CODEX_HOOK, crate::agents::OPENCODE_HOOK, crate::agent_plugin::HOOK, "codex-notify"] {
+                assert!(!lock(&h.store).owes_line("a", event, &call), "{} {event}", agent.id());
+            }
+            assert_eq!(h.hook_answer("a", "PostToolUse", &call), json!({}), "{}", agent.id());
+        }
+        assert!(lock(&h.store).messages.values().all(|m| !m.told));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-779: no notice is lost to the line. What the session was told of
+    /// and did not read is announced in its terminal when its turn ends
+    #[test]
+    fn a_message_the_line_told_of_still_gets_its_typed_notice() {
+        let (dir, h, call) = at_work("line-then-notice");
+        post_to_a(&h, "SECRET-WORD");
+        assert_eq!(h.hook_answer("a", "PostToolUse", &call), json!({"unread": 1}));
+        assert!(lock(&h.store).messages.values().all(|m| m.told && !m.notified && m.read == 0));
+        assert!(typed_so_far(&h).is_empty());
+        h.hook("a", "Stop", &json!({"session_id": "conv"}));
+        let typed = typed_so_far(&h);
+        assert!(typed.iter().any(|(_, text)| text.contains("read_inbox")), "{typed:?}");
+        assert!(!format!("{typed:?}").contains("SECRET-WORD"));
+        assert!(lock(&h.store).messages.values().all(|m| m.notified));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-779, D6: what the agent gets is a fixed text with a number. All a
+    /// message can change in it is that number, also over the socket
+    #[cfg(unix)]
+    #[test]
+    fn the_line_holds_no_sender_and_no_text_of_a_message() {
+        let (dir, runner, h) = prompted_rig("claude");
+        runner.pid.store(std::process::id() as usize, Ordering::SeqCst);
+        let call = json!({"hook_event_name": "PostToolUse", "session_id": PROMPTED, "tool_name": "Bash", "tool_input": {"command": "TOOL-INPUT"}});
+        assert_eq!(answered(&h, "PostToolUse", &call), "{}\n");
+        h.update(|s| s.post(Message { from: "SENDER-ID".into(), from_name: "SENDER-NAME".into(), to: "p".into(), to_name: "RECEIVER".into(), text: "SECRET-WORD\"}}\n{\"unread\": 9}".into(), slack: Some(json!({"ref": "SLACK"})), ..Message::default() }));
+        let answer = answered(&h, "PostToolUse", &call);
+        assert_eq!(answer, "{\"unread\":1}\n");
+        assert_eq!(hook_output("PostToolUse", &answer), Some(inbox_line(1)));
+        drop(h);
+        drop(runner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-779: the hook prints for one event and one answer. An earlier
+    /// service's answer, a refusal, or anything else is silence
+    #[test]
+    fn the_hook_prints_nothing_but_the_line() {
+        assert_eq!(hook_output("PostToolUse", "{\"unread\":2}\n"), Some(inbox_line(2)));
+        // Of a later service with more to say only the number is taken
+        assert_eq!(hook_output("PostToolUse", "{\"unread\":2,\"text\":\"SECRET\",\"decision\":\"block\"}\n"), Some(inbox_line(2)));
+        for answer in ["", "\n", "{}\n", "{\"unread\":0}\n", "{\"unread\":-1}\n", "{\"unread\":1.5}\n", "{\"unread\":\"2\"}\n", "{\"unread\":true}\n", "{\"unread\":[2]}\n", "{\"unread\":2,\"error\":\"Refused\"}\n", "{\"error\":\"Refused\"}\n", "2\n", "[2]\n", "null\n", "not json\n", "{\"unread\":2", "{\"unread\":2}"] {
+            assert_eq!(hook_output("PostToolUse", answer), None, "{answer:?}");
+        }
+        for event in REPORT_HOOKS.iter().chain(&CHILD_HOOKS).chain(&["PreToolUse", "codex-notify", crate::agents::CODEX_HOOK, crate::agents::OPENCODE_HOOK, crate::agent_plugin::HOOK, ""]).filter(|e| **e != "PostToolUse") {
+            assert_eq!(hook_output(event, "{\"unread\":2}\n"), None, "{event}");
+        }
+    }
+
+    /// MCR-779: the client hands on a whole answer and nothing else: not of a
+    /// service that is not there, closes, stops half way or says nothing in time
+    #[cfg(unix)]
+    #[test]
+    fn a_service_that_does_not_answer_leaves_the_hook_silent() {
+        let dir = socket_test_dir("mcr-779-");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("h.sock");
+        let request = json!({"op": "hook", "session": "s", "event": "PostToolUse", "payload": {}});
+        let said = |path: &Path| send_hook(path, "PostToolUse", &request, Duration::from_millis(200));
+        assert_eq!(said(&path), "", "no service");
+        let mut listener = crate::ipc::Listener::bind(&path).unwrap();
+        // `hold`: the connection stays open, and only the client's time limit ends it
+        for (reply, hold, whole) in [("{\"unread\":2}\n", false, true), ("", false, false), ("{\"unread\":2}", false, false), ("{\"unread\":2}", true, false), ("", true, false)] {
+            let answer = std::thread::scope(|scope| {
+                let (done, over) = std::sync::mpsc::channel::<()>();
+                let listener = &mut listener;
+                let served = scope.spawn(move || {
+                    let mut stream = listener.incoming().next().unwrap().unwrap();
+                    let mut line = String::new();
+                    BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
+                    stream.write_all(reply.as_bytes()).unwrap();
+                    if hold {
+                        let _ = over.recv();
+                    }
+                });
+                let answer = said(&path);
+                drop(done);
+                served.join().unwrap();
+                answer
+            });
+            assert_eq!(hook_output("PostToolUse", &answer).is_some(), whole, "{reply:?} {hold} {answer:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-779: one rule on when to look at the inbox, in the guide and so in
+    /// the skill; no polling for a session without executors
+    #[test]
+    fn the_guide_says_when_a_working_session_reads_its_inbox() {
+        assert!(PEER_GUIDE.contains("Call `read_inbox` or `bulletin_read` when the number is above zero, or when a line from Agent MCR says that messages wait: one typed in your terminal, or one after a tool call."));
+        assert!(PEER_GUIDE.contains("Without such a sign, only a session that has executors, or that worked about 15 minutes without an `mcr` call, calls `read_inbox`: before each new step of a long turn (a build, a review, a commit; not each tool call) and before it ends the turn. Nobody else polls the inbox."));
+        assert!(!PEER_GUIDE.contains("only when the number is above zero"));
+        assert!(claude_plugin().iter().any(|(file, text)| *file == "skills/peers/SKILL.md" && text.contains("Nobody else polls the inbox.")));
     }
 
     /// D20: while the state file can't be written nothing is claimed or
@@ -26302,6 +26618,12 @@ mod tests {
     /// of its own, answered before this returns
     #[cfg(unix)]
     fn send(h: &Harness, event: &str, payload: &Value) {
+        assert_eq!(answered(h, event, payload), "{}\n");
+    }
+
+    /// `send`, with the service's answer as its client reads it
+    #[cfg(unix)]
+    fn answered(h: &Harness, event: &str, payload: &Value) -> String {
         let (mut agent, service) = Stream::pair().unwrap();
         std::thread::scope(|scope| {
             let served = scope.spawn(|| h.handle(service, now_ms()));
@@ -26310,8 +26632,8 @@ mod tests {
             BufReader::new(agent.try_clone().unwrap()).read_line(&mut answer).unwrap();
             drop(agent);
             served.join().unwrap().unwrap();
-            assert_eq!(answer, "{}\n");
-        });
+            answer
+        })
     }
 
     /// A hook of the session spawned last, in the conversation its launch gave it

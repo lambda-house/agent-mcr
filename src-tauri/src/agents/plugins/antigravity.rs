@@ -44,6 +44,7 @@ pub static ENVELOPE: Envelope = Envelope {
         empty_box: false,
         faint_placeholder: false,
         child_dialogs_outlive_turn: false,
+        hook_adds_context: false,
         nested: Some("ANTIGRAVITY_AGENT"),
         title_prefix: None,
     },

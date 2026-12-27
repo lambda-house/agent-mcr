@@ -1,6 +1,6 @@
 == claude
 profile: id=claude label="Claude Code" command="claude --permission-mode acceptEdits" can_supervise=true task_tracking=true plan_first=true
-signals: is_agent=true plain_terminal=false names_conversation=true reports_from_start=true silent_until_first_turn=false detects_prompt=false sees_prompt=false shows_empty_input_box=true faint_placeholder=false child_dialogs_outlive_turn=false
+signals: is_agent=true plain_terminal=false names_conversation=true reports_from_start=true silent_until_first_turn=false detects_prompt=false sees_prompt=false shows_empty_input_box=true faint_placeholder=false child_dialogs_outlive_turn=false hook_adds_context=true
 intake: takes_mcp=true takes_note=true nested_marker=None conversation_hook=None title_prefix=None file_names=("claude-hooks.json", "claude-mcp.json")/("claude-supervisor-hooks-no-memory.json", "claude-supervisor-mcp-no-memory.json")
 permissions: asks_before_terminal_write=true private_tmpdir=false expresses: model=true fallback=true efforts=["low", "medium", "high", "xhigh", "max"] plan_first=true
 ladder: rungs=[("plan", ReadOnly), ("manual", Ask), ("acceptEdits", Edit), ("auto", Auto)] bare=Some(Edit) mode_optional=false tools=Tools { deny: true, only: true } mcp_preapprove=true guard=DenyRules sandbox=false promotes_under_root=[Ask, Edit] under_root=Nothing
@@ -8,49 +8,49 @@ history: records=Some(Claude) transcripts=Some((".claude/projects", 1)) interrup
   file macos sup=false mem=false claude-hooks-no-memory.json: 1404 bytes, fnv 2ed3fbc7a619617a
   file macos sup=false mem=false claude-mcp-no-memory.json: 119 bytes, fnv 47694bbccdd4e180
   file macos sup=false mem=false claude-plugin/.claude-plugin/plugin.json: 117 bytes, fnv 9f571911eae8cc38
-  file macos sup=false mem=false claude-plugin/skills/peers/SKILL.md: 10365 bytes, fnv 80093e6bce2a3033
+  file macos sup=false mem=false claude-plugin/skills/peers/SKILL.md: 10720 bytes, fnv 12cf1c437ae7e8d2
   file macos sup=false mem=false claude-plugin/skills/reporting/SKILL.md: 11286 bytes, fnv 0c716d5bd4749fd5
   file macos sup=false mem=false claude-plugin/skills/plugins/SKILL.md: 5083 bytes, fnv fc4518f6b5bc15d9
   file macos sup=false mem=true claude-hooks.json: 1429 bytes, fnv a47cf26d09944bf2
   file macos sup=false mem=true claude-mcp.json: 220 bytes, fnv 89536cd2e3c9cd2a
   file macos sup=false mem=true claude-plugin/.claude-plugin/plugin.json: 117 bytes, fnv 9f571911eae8cc38
-  file macos sup=false mem=true claude-plugin/skills/peers/SKILL.md: 10365 bytes, fnv 80093e6bce2a3033
+  file macos sup=false mem=true claude-plugin/skills/peers/SKILL.md: 10720 bytes, fnv 12cf1c437ae7e8d2
   file macos sup=false mem=true claude-plugin/skills/reporting/SKILL.md: 11286 bytes, fnv 0c716d5bd4749fd5
   file macos sup=false mem=true claude-plugin/skills/plugins/SKILL.md: 5083 bytes, fnv fc4518f6b5bc15d9
   file macos sup=true mem=false claude-supervisor-hooks-no-memory.json: 2558 bytes, fnv f48d376f486ae96c
   file macos sup=true mem=false claude-supervisor-mcp-no-memory.json: 219 bytes, fnv 6424a669b0369f0c
   file macos sup=true mem=false claude-plugin/.claude-plugin/plugin.json: 117 bytes, fnv 9f571911eae8cc38
-  file macos sup=true mem=false claude-plugin/skills/peers/SKILL.md: 10365 bytes, fnv 80093e6bce2a3033
+  file macos sup=true mem=false claude-plugin/skills/peers/SKILL.md: 10720 bytes, fnv 12cf1c437ae7e8d2
   file macos sup=true mem=false claude-plugin/skills/reporting/SKILL.md: 11286 bytes, fnv 0c716d5bd4749fd5
   file macos sup=true mem=false claude-plugin/skills/plugins/SKILL.md: 5083 bytes, fnv fc4518f6b5bc15d9
   file macos sup=true mem=true claude-supervisor-hooks.json: 2583 bytes, fnv e6a89a3ed8983e24
   file macos sup=true mem=true claude-supervisor-mcp.json: 320 bytes, fnv ff90f93bf5be5aca
   file macos sup=true mem=true claude-plugin/.claude-plugin/plugin.json: 117 bytes, fnv 9f571911eae8cc38
-  file macos sup=true mem=true claude-plugin/skills/peers/SKILL.md: 10365 bytes, fnv 80093e6bce2a3033
+  file macos sup=true mem=true claude-plugin/skills/peers/SKILL.md: 10720 bytes, fnv 12cf1c437ae7e8d2
   file macos sup=true mem=true claude-plugin/skills/reporting/SKILL.md: 11286 bytes, fnv 0c716d5bd4749fd5
   file macos sup=true mem=true claude-plugin/skills/plugins/SKILL.md: 5083 bytes, fnv fc4518f6b5bc15d9
   file windows sup=false mem=false claude-hooks-no-memory.json: 1416 bytes, fnv 007974182be9f58a
   file windows sup=false mem=false claude-mcp-no-memory.json: 119 bytes, fnv 47694bbccdd4e180
   file windows sup=false mem=false claude-plugin/.claude-plugin/plugin.json: 117 bytes, fnv 9f571911eae8cc38
-  file windows sup=false mem=false claude-plugin/skills/peers/SKILL.md: 10365 bytes, fnv 80093e6bce2a3033
+  file windows sup=false mem=false claude-plugin/skills/peers/SKILL.md: 10720 bytes, fnv 12cf1c437ae7e8d2
   file windows sup=false mem=false claude-plugin/skills/reporting/SKILL.md: 11286 bytes, fnv 0c716d5bd4749fd5
   file windows sup=false mem=false claude-plugin/skills/plugins/SKILL.md: 5083 bytes, fnv fc4518f6b5bc15d9
   file windows sup=false mem=true claude-hooks.json: 1441 bytes, fnv 802f6c0c912acde2
   file windows sup=false mem=true claude-mcp.json: 220 bytes, fnv 89536cd2e3c9cd2a
   file windows sup=false mem=true claude-plugin/.claude-plugin/plugin.json: 117 bytes, fnv 9f571911eae8cc38
-  file windows sup=false mem=true claude-plugin/skills/peers/SKILL.md: 10365 bytes, fnv 80093e6bce2a3033
+  file windows sup=false mem=true claude-plugin/skills/peers/SKILL.md: 10720 bytes, fnv 12cf1c437ae7e8d2
   file windows sup=false mem=true claude-plugin/skills/reporting/SKILL.md: 11286 bytes, fnv 0c716d5bd4749fd5
   file windows sup=false mem=true claude-plugin/skills/plugins/SKILL.md: 5083 bytes, fnv fc4518f6b5bc15d9
   file windows sup=true mem=false claude-supervisor-hooks-no-memory.json: 2570 bytes, fnv c0b1fe8ebcd9af5c
   file windows sup=true mem=false claude-supervisor-mcp-no-memory.json: 219 bytes, fnv 6424a669b0369f0c
   file windows sup=true mem=false claude-plugin/.claude-plugin/plugin.json: 117 bytes, fnv 9f571911eae8cc38
-  file windows sup=true mem=false claude-plugin/skills/peers/SKILL.md: 10365 bytes, fnv 80093e6bce2a3033
+  file windows sup=true mem=false claude-plugin/skills/peers/SKILL.md: 10720 bytes, fnv 12cf1c437ae7e8d2
   file windows sup=true mem=false claude-plugin/skills/reporting/SKILL.md: 11286 bytes, fnv 0c716d5bd4749fd5
   file windows sup=true mem=false claude-plugin/skills/plugins/SKILL.md: 5083 bytes, fnv fc4518f6b5bc15d9
   file windows sup=true mem=true claude-supervisor-hooks.json: 2595 bytes, fnv 20f70dc1956c7874
   file windows sup=true mem=true claude-supervisor-mcp.json: 320 bytes, fnv ff90f93bf5be5aca
   file windows sup=true mem=true claude-plugin/.claude-plugin/plugin.json: 117 bytes, fnv 9f571911eae8cc38
-  file windows sup=true mem=true claude-plugin/skills/peers/SKILL.md: 10365 bytes, fnv 80093e6bce2a3033
+  file windows sup=true mem=true claude-plugin/skills/peers/SKILL.md: 10720 bytes, fnv 12cf1c437ae7e8d2
   file windows sup=true mem=true claude-plugin/skills/reporting/SKILL.md: 11286 bytes, fnv 0c716d5bd4749fd5
   file windows sup=true mem=true claude-plugin/skills/plugins/SKILL.md: 5083 bytes, fnv fc4518f6b5bc15d9
   [bare]
@@ -205,7 +205,7 @@ history: records=Some(Claude) transcripts=Some((".claude/projects", 1)) interrup
     mode: macos=Some("auto (root ~/work)") linux=Some("auto (root ~/work)")
 == codex
 profile: id=codex label="Codex" command="codex --sandbox workspace-write --ask-for-approval on-request" can_supervise=false task_tracking=true plan_first=false
-signals: is_agent=true plain_terminal=false names_conversation=false reports_from_start=false silent_until_first_turn=true detects_prompt=true sees_prompt=true shows_empty_input_box=true faint_placeholder=true child_dialogs_outlive_turn=false
+signals: is_agent=true plain_terminal=false names_conversation=false reports_from_start=false silent_until_first_turn=true detects_prompt=true sees_prompt=true shows_empty_input_box=true faint_placeholder=true child_dialogs_outlive_turn=false hook_adds_context=false
 intake: takes_mcp=true takes_note=true nested_marker=None conversation_hook=None title_prefix=None file_names=("", "")/("", "")
 permissions: asks_before_terminal_write=false private_tmpdir=true expresses: model=true fallback=false efforts=["low", "medium", "high", "xhigh"] plan_first=false
 ladder: rungs=[("read-only", ReadOnly), ("workspace-write", Edit)] bare=Some(Edit) mode_optional=false tools=Tools { deny: false, only: false } mcp_preapprove=false guard=Sandbox sandbox=true promotes_under_root=[] under_root=Sockets
@@ -337,7 +337,7 @@ history: records=Some(Codex) transcripts=Some((".codex/sessions", 3)) interrupt=
     mode: macos=Some("workspace-write + unix sockets (root ~/work, no ports: not checked)") linux=Some("workspace-write (root ~/work, unix sockets are passed on macos only)")
 == qwen
 profile: id=qwen label="Qwen Code" command="qwen --approval-mode auto-edit" can_supervise=false task_tracking=true plan_first=false
-signals: is_agent=true plain_terminal=false names_conversation=true reports_from_start=true silent_until_first_turn=false detects_prompt=false sees_prompt=false shows_empty_input_box=false faint_placeholder=false child_dialogs_outlive_turn=true
+signals: is_agent=true plain_terminal=false names_conversation=true reports_from_start=true silent_until_first_turn=false detects_prompt=false sees_prompt=false shows_empty_input_box=false faint_placeholder=false child_dialogs_outlive_turn=true hook_adds_context=false
 intake: takes_mcp=true takes_note=true nested_marker=Some("QWEN_CODE") conversation_hook=None title_prefix=Some("Qwen - ") file_names=("qwen-hooks.json", "qwen-mcp.json")/("qwen-hooks.json", "qwen-mcp-no-memory.json")
 permissions: asks_before_terminal_write=false private_tmpdir=false expresses: model=true fallback=true efforts=[] plan_first=false
 ladder: rungs=[("plan", ReadOnly), ("default", Ask), ("auto-edit", Edit), ("auto", Auto)] bare=Some(Edit) mode_optional=false tools=Tools { deny: true, only: false } mcp_preapprove=true guard=DenyRules sandbox=false promotes_under_root=[] under_root=Nothing
@@ -432,7 +432,7 @@ history: records=Some(Qwen) transcripts=Some((".qwen/projects", 2)) interrupt=ke
     mode: macos=Some("auto-edit (profile)") linux=Some("auto-edit (profile)")
 == shell
 profile: id=shell label="Terminal" command="" can_supervise=false task_tracking=false plan_first=false
-signals: is_agent=false plain_terminal=true names_conversation=false reports_from_start=false silent_until_first_turn=false detects_prompt=false sees_prompt=false shows_empty_input_box=false faint_placeholder=false child_dialogs_outlive_turn=false
+signals: is_agent=false plain_terminal=true names_conversation=false reports_from_start=false silent_until_first_turn=false detects_prompt=false sees_prompt=false shows_empty_input_box=false faint_placeholder=false child_dialogs_outlive_turn=false hook_adds_context=false
 intake: takes_mcp=false takes_note=true nested_marker=None conversation_hook=None title_prefix=None file_names=("", "")/("", "")
 permissions: asks_before_terminal_write=false private_tmpdir=false expresses: model=false fallback=false efforts=[] plan_first=false
 ladder: rungs=[] bare=None mode_optional=false tools=Tools { deny: false, only: false } mcp_preapprove=false guard=None sandbox=false promotes_under_root=[] under_root=Nothing
@@ -505,7 +505,7 @@ history: records=None transcripts=None interrupt=signal INT working=signal INT i
     mode: macos=None linux=None
 == antigravity
 profile: id=antigravity label="Antigravity" command="agy --mode accept-edits" can_supervise=false task_tracking=true plan_first=false
-signals: is_agent=true plain_terminal=false names_conversation=false reports_from_start=true silent_until_first_turn=false detects_prompt=true sees_prompt=true shows_empty_input_box=false faint_placeholder=false child_dialogs_outlive_turn=false
+signals: is_agent=true plain_terminal=false names_conversation=false reports_from_start=true silent_until_first_turn=false detects_prompt=true sees_prompt=true shows_empty_input_box=false faint_placeholder=false child_dialogs_outlive_turn=false hook_adds_context=false
 intake: takes_mcp=true takes_note=true nested_marker=Some("ANTIGRAVITY_AGENT") conversation_hook=None title_prefix=None file_names=("antigravity-settings.json", "")/("antigravity-settings.json", "")
 permissions: asks_before_terminal_write=false private_tmpdir=false expresses: model=true fallback=false efforts=["low", "medium", "high", "xhigh", "max"] plan_first=false
 ladder: rungs=[("plan", ReadOnly), ("accept-edits", Edit), ("auto", Auto)] bare=Some(Edit) mode_optional=true tools=Tools { deny: true, only: false } mcp_preapprove=true guard=DenyRules sandbox=false promotes_under_root=[] under_root=Nothing
@@ -592,7 +592,7 @@ history: records=Some(Antigravity) transcripts=Some((".gemini/antigravity-cli/br
     mode: macos=Some("accept-edits (profile)") linux=Some("accept-edits (profile)")
 == pi
 profile: id=pi label="Pi" command="pi" can_supervise=false task_tracking=false plan_first=false
-signals: is_agent=false plain_terminal=false names_conversation=false reports_from_start=false silent_until_first_turn=false detects_prompt=false sees_prompt=false shows_empty_input_box=false faint_placeholder=false child_dialogs_outlive_turn=false
+signals: is_agent=false plain_terminal=false names_conversation=false reports_from_start=false silent_until_first_turn=false detects_prompt=false sees_prompt=false shows_empty_input_box=false faint_placeholder=false child_dialogs_outlive_turn=false hook_adds_context=false
 intake: takes_mcp=false takes_note=true nested_marker=None conversation_hook=None title_prefix=None file_names=("", "")/("", "")
 permissions: asks_before_terminal_write=false private_tmpdir=false expresses: model=false fallback=false efforts=[] plan_first=false
 ladder: rungs=[] bare=None mode_optional=false tools=Tools { deny: false, only: false } mcp_preapprove=false guard=None sandbox=false promotes_under_root=[] under_root=Nothing
@@ -665,7 +665,7 @@ history: records=None transcripts=None interrupt=key "\u{1b}" working=key "\u{1b
     mode: macos=None linux=None
 == opencode
 profile: id=opencode label="OpenCode" command="opencode" can_supervise=false task_tracking=false plan_first=false
-signals: is_agent=false plain_terminal=false names_conversation=false reports_from_start=false silent_until_first_turn=false detects_prompt=false sees_prompt=false shows_empty_input_box=false faint_placeholder=false child_dialogs_outlive_turn=false
+signals: is_agent=false plain_terminal=false names_conversation=false reports_from_start=false silent_until_first_turn=false detects_prompt=false sees_prompt=false shows_empty_input_box=false faint_placeholder=false child_dialogs_outlive_turn=false hook_adds_context=false
 intake: takes_mcp=true takes_note=true nested_marker=Some("OPENCODE_SESSION_ID") conversation_hook=Some("opencode-session") title_prefix=None file_names=("opencode-plugin/index.js", "")/("opencode-plugin/index.js", "")
 permissions: asks_before_terminal_write=false private_tmpdir=false expresses: model=false fallback=false efforts=[] plan_first=false
 ladder: rungs=[("read-only", ReadOnly), ("ask", Ask), ("edit", Edit)] bare=Some(Edit) mode_optional=true tools=Tools { deny: false, only: false } mcp_preapprove=false guard=PermissionBestEffort sandbox=false promotes_under_root=[] under_root=Nothing
