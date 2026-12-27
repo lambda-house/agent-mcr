@@ -46,6 +46,12 @@ fn local_project(repo: &str) -> String {
     format!("{LOCAL}{}", digest(repo.as_bytes()))
 }
 
+/// Whether two runs' remotes are one repository. A Git host may take Acme/App for acme/app: without case at most too much
+/// is held. For matching runs only: a consent is held to the remote as it is written
+fn one_remote(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
 fn work_history(repo: &str) -> String {
     format!("{WORK}{}", digest(repo.as_bytes()))
 }
@@ -1429,7 +1435,7 @@ impl Book {
         }
         // One pull request holds one run's work, and its number is one of its remote: `origin` may have named another
         // repository for an earlier run. A run of this folder whose remote nobody kept counts, as it may be the same
-        let same = |other: &str| self.remote_of(run).zip(self.remote_of(other)).is_none_or(|(own, other)| own == other);
+        let same = |other: &str| self.remote_of(run).zip(self.remote_of(other)).is_none_or(|(own, other)| one_remote(own, other));
         if self.facts.iter().any(|f| f.run_id != run && matches!(f.what, What::Opened { pr: n, .. } if n == pr) && same(&f.run_id)) {
             return Err(format!("Pull request #{pr} belongs to another run of this repository"));
         }
@@ -2465,7 +2471,7 @@ impl Harness {
             for mut e in book.records {
                 let Some(pin) = book.pins.get(&e.digest) else { continue };
                 let (Some(history), Some(repository)) = (pin["project"].as_str(), pin["binding"]["repository"].as_str()) else { continue };
-                if history.starts_with(LOCAL) || history.starts_with(WORK) && pin["remote"] != json!(r.remote) {
+                if history.starts_with(LOCAL) || history.starts_with(WORK) && !pin["remote"].as_str().zip(r.remote.as_deref()).is_some_and(|(its, own)| one_remote(its, own)) {
                     continue;
                 }
                 if !history.starts_with(WORK) {
@@ -3703,6 +3709,8 @@ mod tests {
             repo
         });
         pointed(&stranger, "other");
+        // The same repository, as another person wrote it
+        crate::worktrees::tests::git(&clone, &["config", "remote.origin.url", "git@github.com:Acme/App.git"]);
         runner::set_consent(&dir, true).unwrap();
         std::fs::write(dir.join("features.json"), r#"{"preset":"alpha"}"#).unwrap();
         let (spawned, server) = super::super::tests::recording_runner(&dir, Arc::new(Mutex::new(Vec::new())), std::time::Duration::ZERO, false);
@@ -3737,7 +3745,8 @@ mod tests {
             assert!(step(&there, "start", source).unwrap_err().contains("already a run for this issue"));
         }
         // Another issue, or the same key in another repository, is free
-        assert_eq!(step(&there, "status", jira("MCR-2")).unwrap()["start"], json!({}));
+        let free = step(&there, "status", jira("MCR-2")).unwrap();
+        assert_eq!((&free["start"], &free["remote"]), (&json!({}), &json!("https://github.com/Acme/App")));
         assert_eq!(step(&other, "status", jira("MCR-1")).unwrap()["start"], json!({}));
         assert_eq!(lock(&spawned).len(), 1);
 
@@ -3864,56 +3873,57 @@ mod tests {
         let (_spawned, server) = super::super::tests::recording_runner(&dir, Arc::new(Mutex::new(Vec::new())), std::time::Duration::ZERO, false);
         let mut h = Harness::open(&dir);
         h.launch_home = Some(dir.join("home"));
-        // Both steps of the operator, a start, and the commit an engineer recorded: the lead, its run and that commit
-        let begun = |repo: &Path, key: &str| {
-            let call = |req: &Value| h.control(&json!({"op":"unit_runtime","request":shown(req)})).unwrap();
-            let mut req = request(repo);
-            checked(&call(&req), &mut req);
-            for action in ["optIn", "approve"] {
-                req["action"] = json!(action);
-                call(&req);
-            }
-            (req["action"], req["source"]) = (json!("start"), jira(key));
-            let started = call(&req)["started"].clone();
-            let (lead, run) = (started["session"].as_str().unwrap().to_owned(), started["runId"].as_str().unwrap().to_owned());
-            let head = crate::worktrees::tests::git(repo, &["rev-parse", "HEAD"]).trim().to_owned();
-            let journal = h.unit_journal(&work_history(repo.to_str().unwrap())).unwrap();
-            let Opened::Ready(mut book) = journal.open_for(Action::Status, None, "").unwrap() else { panic!("no history") };
-            book.ready(&run, "eng", head.clone());
-            journal.save(&book).unwrap();
-            (lead, run, head)
-        };
-        let review = |(lead, _, head): &(String, String, String), pr: u64| h.agent_tool(lead, "unit", &json!({"action":"review","head":head,"pr":pr}));
-        let first = begun(&repo, "MCR-1");
-        review(&first, 1).unwrap();
-        // The other checkout of the same repository
-        let second = begun(&clone, "MCR-2");
-        let refused = review(&second, 1).unwrap_err();
-        assert!(refused.contains("#1 belongs to another run") && refused.contains(&first.1) && refused.contains(repo.to_str().unwrap()), "{refused}");
-        review(&second, 2).unwrap();
-        // `origin` names another repository now, which has a #1 and a #2 of its own
-        pointed(&repo, "moved");
-        let moved = begun(&repo, "MCR-3");
-        review(&moved, 1).unwrap();
-        // The first run as one of this remote, of a third one, and of one that an earlier build did not keep, which may be
-        // the same: whether it can take the number that the run of `moved` has
-        let own = h.unit_journal(&work_history(repo.to_str().unwrap())).unwrap();
+        // One launch: the lead in the clone, with the commit an engineer recorded
+        crate::worktrees::tests::git(&clone, &["config", "remote.origin.url", "git@github.com:Acme/App.git"]);
+        let call = |req: &Value| h.control(&json!({"op":"unit_runtime","request":shown(req)})).unwrap();
+        let mut req = request(&clone);
+        checked(&call(&req), &mut req);
+        for action in ["optIn", "approve"] {
+            req["action"] = json!(action);
+            call(&req);
+        }
+        (req["action"], req["source"]) = (json!("start"), jira("MCR-2"));
+        let started = call(&req)["started"].clone();
+        let (lead, run) = (started["session"].as_str().unwrap(), started["runId"].as_str().unwrap());
+        let head = crate::worktrees::tests::git(&clone, &["rev-parse", "HEAD"]).trim().to_owned();
+        let own = h.unit_journal(&work_history(clone.to_str().unwrap())).unwrap();
         let book = || match own.open_for(Action::Status, None, "").unwrap() {
             Opened::Ready(book) => book,
             Opened::Recovery(_) => panic!("no history"),
         };
-        let head = "a".repeat(40);
-        for (remote, taken) in [(json!("https://github.com/acme/moved"), true), (json!("https://github.com/acme/third"), false), (Value::Null, true)] {
+        let mut ready = book();
+        ready.ready(run, "eng", head.clone());
+        own.save(&ready).unwrap();
+        // The history of the other checkout: a run that has #1 of the repository its `origin` named
+        let first = "f".repeat(32);
+        let elsewhere = |remote: &str| {
+            let mut book = book();
+            (book.records[0].run_id, book.records[0].session, book.records[0].issue) = (first.clone(), "first".into(), "jira:MCR-1".into());
+            book.records[0].jira_key = Some("MCR-1".into());
+            let pin = book.pins.get_mut(&book.records[0].digest).unwrap();
+            (pin["remote"], pin["binding"]["repository"]) = (json!(remote), json!(repo));
+            book.facts = vec![Fact { run_id: first.clone(), session: "first".into(), at: 1, what: What::Opened { head: "a".repeat(40), pr: 1 } }];
+            h.unit_journal(&work_history(repo.to_str().unwrap())).unwrap().save(&book).unwrap();
+        };
+        let review = || h.agent_tool(lead, "unit", &json!({"action":"review","head":head,"pr":1}));
+        elsewhere("https://github.com/acme/app");
+        let refused = review().unwrap_err();
+        assert!(refused.contains("#1 belongs to another run") && refused.contains(&first) && refused.contains(repo.to_str().unwrap()), "{refused}");
+        // Its `origin` named another repository, which has a #1 of its own
+        elsewhere("https://github.com/acme/other");
+        review().unwrap();
+        // An earlier run of the same folder, before `origin` was pointed at this repository. The remote that an earlier
+        // build did not keep may be the same
+        for (remote, taken) in [(json!("https://github.com/acme/app"), true), (json!("https://github.com/acme/other"), false), (Value::Null, true)] {
             let mut book = book();
             let mut pin = book.pins[&book.records[0].digest].clone();
             pin["remote"] = remote;
             book.pins.insert("b".repeat(64), pin);
-            for e in book.records.iter_mut().filter(|e| e.run_id == first.1) {
-                e.digest = "b".repeat(64);
-            }
-            book.facts.retain(|f| f.run_id != first.1);
-            book.ready(&first.1, "eng", head.clone());
-            assert_eq!(book.opened(&first.1, &first.0, &head, 1).is_err(), taken);
+            let mut e: Record = serde_json::from_value(json!(book.records[0])).unwrap();
+            (e.run_id, e.digest) = (first.clone(), "b".repeat(64));
+            book.records.push(e);
+            book.ready(&first, "eng", head.clone());
+            assert_eq!(book.opened(&first, "first", &head, 1).is_err(), taken);
         }
         super::super::tests::stop_test_runner(&dir, server);
     }
