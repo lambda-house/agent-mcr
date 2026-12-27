@@ -92,8 +92,8 @@ export function boundText(b: WorkBound | undefined, ago: (at: number) => string)
 
 export interface WorkItem {
   state: 'ok';
-  /** The row shows the rest; the close reason stays with memory */
-  item: { id: string; body?: string | null };
+  /** The row shows the rest; the close reason stays with memory. The status is newer than the row's */
+  item: { id: string; status?: string | null; body?: string | null };
   /** The sign-in it was read under, with the run of the service: shown only under the project's own */
   signIn?: string;
   claim: WorkClaim | null;

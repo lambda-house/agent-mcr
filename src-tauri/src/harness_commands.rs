@@ -419,6 +419,56 @@ fn unit_root(repository: &str) -> Option<String> {
     }
 }
 
+/// Where a Work unit's lead pushes, as Git resolves it now: the project page of `origin`'s push
+/// address (MCR-677). Only the page is said, never the address: a remote can hold a password.
+fn unit_remote(repository: &str) -> Result<String, String> {
+    use crate::changes::Git;
+    let args = ["remote", "get-url", "--push", "--all", "origin"].map(String::from);
+    let out = crate::changes::SharedGit::started()
+        .run(std::path::Path::new(repository), &args, 4096)
+        .map_err(|e| format!("Git did not answer for {repository}: {e}"))?;
+    let Some(out) = out else {
+        return Err(format!("{repository} has no remote named origin, where the lead pushes. Add one with git remote add origin, then check again"));
+    };
+    let listed = String::from_utf8(out.stdout).unwrap_or_default();
+    let mut pushed = listed.lines();
+    let (Some(address), None, false) = (pushed.next(), pushed.next(), out.truncated) else {
+        return Err(format!("The remote origin of {repository} has more than one push address, or none that can be read. Leave it one, then check again"));
+    };
+    crate::reference_links::remotes(&format!("origin\t{address} (fetch)"))
+        .first()
+        .and_then(|found| found["url"].as_str().map(str::to_owned))
+        .ok_or_else(|| format!("The remote origin of {repository} names no project page of a Git host, so no pull request can be opened there"))
+}
+
+/// What the app asks for a unit's step, or why it asks nothing: a confirmation is never asked for a
+/// step that cannot follow. `ground` is the repository as Git answered for it, with a Work unit's remote.
+/// A Work start is checked by the service first, its item included (MCR-677)
+fn unit_question(
+    checked: &harness::unit_runtime::Request,
+    request: &Value,
+    ground: &Result<Option<String>, String>,
+    ask: impl Fn(Value) -> Result<Value, String>,
+) -> Result<Option<String>, String> {
+    let Some(mut message) = checked.question(ground.as_ref().ok().and_then(|remote| remote.as_deref())) else {
+        // A Local start is asked nothing (MCR-676): what would refuse its question refuses the start
+        return if checked.unasked_start() { ground.clone().map(|_| None) } else { Ok(None) };
+    };
+    ground.as_ref().map_err(String::clone)?;
+    if checked.approving() || checked.work_start() {
+        let mut preview = request.clone();
+        preview["action"] = json!("status");
+        let status = ask(json!({"op":"unit_runtime","request":preview}))?;
+        if checked.approving() {
+            message.push_str("\n\n");
+            message.push_str(&checked.approval_details(&status)?);
+        } else {
+            checked.may_start(&status)?;
+        }
+    }
+    Ok(Some(message))
+}
+
 /// The branch `repository`'s checkout is on: the base a one-click Local start takes (MCR-676).
 /// None on a detached head, outside Git, or for a name the service takes for no base: there
 /// the start names no base and the unit's members work in the folder itself. Git that could not
@@ -466,31 +516,29 @@ pub async fn unit_runtime(app: tauri::AppHandle, request: Value, access: State<'
             return Err("Enable Agent Units and background processes first".into());
         }
         // Asked only where members get checkouts: with no base they work in the folder itself, whatever it is
-        let root = if checked.prepares() && !checked.shared() { unit_root(&checked.repository) } else { None };
-        // A Local start is asked nothing (MCR-676): what would refuse its question refuses the start
-        if let (true, Some(why)) = (checked.unasked_start(), &root) {
-            return Err(why.clone());
-        }
-        if let Some(mut message) = checked.question() {
-            // Refused before the question: a confirmation is never asked for a step that cannot follow
-            if let Some(why) = &root {
-                return Err(why.clone());
-            }
-            if checked.approving() {
-                let mut preview = request.clone();
-                preview["action"] = json!("status");
-                let status = service(json!({"op":"unit_runtime","request":preview}))?;
-                message.push_str("\n\n");
-                message.push_str(&checked.approval_details(&status)?);
-            }
+        let ground = match checked.prepares() && !checked.shared() {
+            true => match unit_root(&checked.repository) {
+                Some(why) => Err(why),
+                None if checked.local => Ok(None),
+                None => unit_remote(&checked.repository).map(Some),
+            },
+            false => Ok(None),
+        };
+        if let Some(message) = unit_question(&checked, &request, &ground, service)? {
             if !confirmed(&app, "Experimental Agent Units", message, "Confirm", true) {
                 return Err("Cancelled".into());
             }
         }
         let mut out = service(json!({"op":"unit_runtime","request":request}))?;
-        // A check shows it with the service's own blockers; a history in recovery has none to add to
-        if let (Some(why), Some(blockers)) = (root, out["blockers"].as_array_mut()) {
-            blockers.push(json!(why));
+        // A check shows both with the service's own answer; a history in recovery has no blockers to add to
+        match ground {
+            Ok(Some(remote)) => out["remote"] = json!(remote),
+            Ok(None) => {}
+            Err(why) => {
+                if let Some(blockers) = out["blockers"].as_array_mut() {
+                    blockers.push(json!(why));
+                }
+            }
         }
         Ok(out)
     }).await
@@ -2724,6 +2772,78 @@ mod tests {
         for call in ["symbolic-ref", "--verify"] {
             assert_eq!(unit_base(&TopOnly(call), top).unwrap_err(), format!("Git did not answer for {top}: timed out"), "{call}");
         }
+    }
+
+    /// MCR-677: the native questions name where the lead pushes, read by the app and without a credential in it. A
+    /// checkout with no remote a pull request can be opened on starts no Work unit
+    #[test]
+    fn a_work_units_remote_is_where_origin_pushes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = dunce::canonicalize(tmp.path()).unwrap().join("repo");
+        crate::worktrees::tests::init(&repo);
+        let git = |args: &[&str]| crate::worktrees::tests::git(&repo, args);
+        let remote = || unit_remote(repo.to_str().unwrap());
+        let none = remote().unwrap_err();
+        assert!(none.contains("has no remote named origin") && none.contains("git remote add origin"), "{none}");
+        git(&["remote", "add", "fork", "https://github.com/acme/app"]);
+        assert_eq!(remote().unwrap_err(), none);
+        git(&["remote", "add", "origin", "git@github.com:acme/app.git"]);
+        assert_eq!(remote().unwrap(), "https://github.com/acme/app");
+        git(&["remote", "set-url", "--push", "origin", "https://someone:a-word@github.com/acme/other.git"]);
+        assert_eq!(remote().unwrap(), "https://github.com/acme/other");
+        // Two push addresses: one question cannot name one of them
+        git(&["remote", "set-url", "--push", "--add", "origin", "https://github.com/acme/third"]);
+        assert!(remote().unwrap_err().contains("more than one"));
+        git(&["remote", "remove", "origin"]);
+        git(&["remote", "add", "origin", "/srv/app.git"]);
+        let local = remote().unwrap_err();
+        assert!(local.contains("no project page") && !local.contains("/srv/app.git"), "{local}");
+        assert!(unit_remote(tmp.path().join("gone").to_str().unwrap()).unwrap_err().starts_with("Git did not answer for "));
+    }
+
+    /// MCR-677: what cannot start asks nothing. The person is never led through a confirmation for an item that is
+    /// closed or has a run, nor for a checkout with no remote
+    #[test]
+    fn a_work_start_that_cannot_follow_is_refused_before_its_question() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = dunce::canonicalize(tmp.path()).unwrap();
+        let digest = "a".repeat(64);
+        let request = |action: &str| json!({"action":action,"project":"sample","repository":repo,"base":"main","localBuild":"local","ciEnvironment":"test","revision":"shipped","digest":digest,"issue":"w-3"});
+        let good = json!({"digest":digest,"optedIn":true,"approved":true,"blockers":[],"roles":"The roles","start":{}});
+        let asked = std::cell::RefCell::new(Vec::new());
+        let question = |action: &str, ground: Result<Option<String>, String>, status: &Value| {
+            let request = request(action);
+            let checked = harness::unit_runtime::Request::parse(request.clone()).unwrap();
+            unit_question(&checked, &request, &ground, |sent| {
+                asked.borrow_mut().push(sent["request"]["action"].clone());
+                Ok(status.clone())
+            })
+        };
+        let remote = || Ok(Some("https://github.com/acme/app".to_string()));
+        assert!(question("start", remote(), &good).unwrap().unwrap().contains("sample/w-3"));
+        assert_eq!(*asked.borrow(), [json!("status")], "the service checks a start before the question");
+        for action in ["optIn", "approve", "start"] {
+            asked.borrow_mut().clear();
+            assert_eq!(question(action, Err("No remote".into()), &good).unwrap_err(), "No remote");
+            assert!(asked.borrow().is_empty(), "{action}");
+        }
+        for (field, value, why) in [
+            ("start", json!({"refused":"sample/w-3 is closed in Work"}), "sample/w-3 is closed in Work"),
+            ("start", json!({"refused":"There is already a run"}), "There is already a run"),
+            // It ended since the form's check: a further attempt has to be asked for as one
+            ("start", json!({"earlier":"b".repeat(32)}), "changed"),
+            // A history in recovery, or a service from before this check
+            ("start", Value::Null, "changed"),
+            ("approved", json!(false), "changed"),
+            ("blockers", json!(["Something"]), "changed"),
+            ("digest", json!("b".repeat(64)), "changed"),
+        ] {
+            let mut status = good.clone();
+            status[field] = value;
+            assert!(question("start", remote(), &status).unwrap_err().contains(why), "{field} {why}");
+        }
+        // A check asks nothing, and a missing remote stands in its answer instead
+        assert_eq!(question("status", Err("No remote".into()), &good).unwrap(), None);
     }
 
     /// MCR-670: a Work project's repository is one the person opened. A typed or suggested path grants

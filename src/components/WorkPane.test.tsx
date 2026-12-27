@@ -164,6 +164,25 @@ describe('Work pane', () => {
     expect(rowOf('w-3').querySelector('.hs-work-opened')).toBeNull();
   });
 
+  // MCR-677
+  it('offers a unit on an opened item only, with that item as memory gives it now, and only while the feature is on', async () => {
+    vi.mocked(harnessApi.workItem).mockResolvedValue({ state: 'ok', signIn: 'run-a:1', claim: null, waitingFor: [], item: { id: 'w-1', status: 'closed' }, links: [], comments: [], commentsEarlier: 0 });
+    const starts = () => [...host.querySelectorAll('button')].filter(b => b.textContent === 'Start unit…');
+    const units = async (on: boolean) => { await act(async () => useFeatures.setState({ status: { preset: 'alpha', chosen: true, features: [{ id: 'work-units', on }] } as unknown as FeaturesStatus })); await flush(); };
+    await units(true);
+    await act(async () => root.render(<WorkPanel/>)); await flush();
+    expect(starts()).toHaveLength(0);
+    await act(async () => rowOf('w-1').querySelector<HTMLButtonElement>('.hs-work-toggle')!.click()); await flush();
+    expect(starts()).toHaveLength(1);
+    expect(rowOf('w-1').contains(starts()[0])).toBe(true);
+    // The row still says open; the opened item was read later and is closed
+    await act(async () => starts()[0].click()); await flush();
+    expect(rowOf('w-1').textContent).toContain('main/w-1 is closed. Reopen it, or start from an open item.');
+    await units(false);
+    expect(rowOf('w-1').querySelector('.hs-work-opened')).not.toBeNull();
+    expect(starts()).toHaveLength(0);
+  });
+
   it('reads a typed project and keeps it; a name that is not one is refused before asking', async () => {
     await act(async () => root.render(<WorkPanel/>)); await flush();
     const input = host.querySelector('input[aria-label="Project name"]') as HTMLInputElement;
