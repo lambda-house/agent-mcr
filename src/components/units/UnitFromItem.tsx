@@ -98,6 +98,9 @@ function Form({ at, item, onDone, onStarted }: { at: string; item: WorkSource; o
     return () => { mounted.current = false; };
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // At each change, not at a step: a poll that moves the row to another group, or fails, takes the form away
+  useEffect(() => { typed.set(item.project, binding); }, [item.project, binding]);
+
   const start = status?.start;
   const blocked = !!status && (!!status.blockers.length || !!start?.refused);
   const step: Step = !status || blocked ? 'status' : !status.optedIn ? 'optIn' : !status.approved ? 'approve' : 'start';
@@ -109,7 +112,6 @@ function Form({ at, item, onDone, onStarted }: { at: string; item: WorkSource; o
     sending.current = true;
     const note = (value?: ItemStart) => useItemStarts.setState({ [at]: value });
     const names = action === 'status' || action === 'start';
-    typed.set(item.project, binding);
     // A check answers what an earlier start came to
     if (names) note(action === 'start' ? { state: 'starting' } : undefined);
     setPending(true); setNotice(''); setError('');
@@ -208,7 +210,7 @@ function Form({ at, item, onDone, onStarted }: { at: string; item: WorkSource; o
     {unread && <p role="alert" className="units-error">{unread} {!pending && <Button size="xs" onClick={load}>Retry</Button>}</p>}
     {error && <p role="alert" className="units-error">{error}</p>}
     <div className="units-launch-actions">
-      <Button size="sm" disabled={!bound(binding) || pending} title="Runs, recovery and this project’s opt-in" onClick={() => { typed.set(item.project, binding); setRuns(true); }}>Unit runs…</Button>
+      <Button size="sm" disabled={!bound(binding) || pending} title="Runs, recovery and this project’s opt-in" onClick={() => setRuns(true)}>Unit runs…</Button>
       <Button type="submit" variant="primary" size="sm" disabled={!able}>{STEP[step]}</Button>
     </div>
   </form>;
