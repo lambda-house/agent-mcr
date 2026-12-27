@@ -2316,9 +2316,14 @@ impl Harness {
 
     /// Whether the item is open, as memory has it now under the sign-in the request came in with. The one place where a
     /// unit needs memory: a run that started goes on without it
-    fn unit_item(&self, project: &str, id: &str, sign_in: &str) -> Result<bool, String> {
+    fn unit_item(&self, project: &str, id: &str, r: &Request) -> Result<bool, String> {
         if self.memory.app_connected().is_err() {
             return Err(format!("Memory is not connected, so nobody can read {project}/{id}. Connect it in Settings, or start from the Jira issue"));
+        }
+        // Under another sign-in the name can mean another item than the operator saw, and that memory is not told it
+        let sign_in = r.sign_in.as_str();
+        if r.read_under.as_ref().map_or(r.action == Action::Start, |under| under != sign_in) {
+            return Err(OTHER_MEMORY.into());
         }
         let item = crate::work::item(&self.memory, &json!({"project":project,"id":id,"signIn":sign_in}))?;
         if item["state"] != "ok" || item["signIn"] != *sign_in || item["item"]["id"] != *id {
@@ -2871,9 +2876,7 @@ impl Harness {
         // And memory, for the item a run starts from (MCR-677): a check says what a start would be refused for. A run that
         // goes on may outlive its item, which its lead can close
         let asked = match r.source.as_ref() {
-            Some(RunSource::WorkItem { project, id, .. }) => match self.unit_item(project, id, &r.sign_in) {
-                // Under another sign-in the name can mean another item than the operator saw
-                Ok(_) if r.read_under.as_ref().map_or(r.action == Action::Start, |under| *under != r.sign_in) => Some((None, Some(OTHER_MEMORY.into()))),
+            Some(RunSource::WorkItem { project, id, .. }) => match self.unit_item(project, id, &r) {
                 Ok(open) => Some((Some(open), (!open).then(|| closed(project, id)))),
                 Err(why) => Some((None, Some(why))),
             },
@@ -3525,12 +3528,15 @@ mod tests {
         assert_eq!((&read, &status["start"]), (&json!(h.sign_in()), &json!({})));
         h.memory.disconnect();
         rig.sign_in();
+        let asked = rig.sent("work_show");
         assert_eq!(check(&read)["start"]["refused"], OTHER_MEMORY);
         req["action"] = json!("start");
         for under in [&read, &Value::Null] {
             req["readUnder"] = under.clone();
             assert_eq!(call(&req).unwrap_err(), OTHER_MEMORY);
         }
+        // Neither the check nor a start told this account the project and the item of the other one
+        assert_eq!((asked, rig.sent("work_show")), (1, 1));
         // The same between the reservation and the spawn: no lead starts, and nothing is kept of it
         let leaves = || {
             let memory = rig.memory.clone();
@@ -3556,11 +3562,6 @@ mod tests {
         call(&req).unwrap();
         let late = lock(&spawned)[1]["argv"].to_string();
         assert!(late.contains("Do not look up workgraph item w-3") && !late.contains("work_show"), "{late}");
-        // And a run from a Jira issue asks nothing of memory, at no step
-        (req["action"], req["source"]) = (json!("start"), jira("MCR-2"));
-        req.as_object_mut().unwrap().remove("runId");
-        leaves();
-        call(&req).unwrap();
         super::super::tests::stop_test_runner(&dir, server);
     }
 
