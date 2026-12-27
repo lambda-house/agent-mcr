@@ -3350,7 +3350,7 @@ describe('a unit from + (MCR-670, MCR-676)', () => {
   const units = (on: boolean) => useFeatures.setState({ status: { preset: 'stable', chosen: true, features: [{ id: 'work-units', label: 'Agent Units', summary: '', channel: 'alpha', on, own: on, inUse: false }] } });
   const lead: Hosted = { ...running, id: 'lead-1', started: 9, title: 'Unit lead', meta: { label: 'Claude Code', profile: 'claude', unitRun: 'run-abcdef-1', unitMember: 'supervisor' } };
   // What the service says of a Local project: it has no opt-in and no approval to give
-  const ready = { revision: 'r', digest: 'd'.repeat(64), charter: 'c', optedIn: true, approved: true, blockers: [] as string[], limitations: ['Local only'], runs: [] as unknown[] };
+  const ready = { revision: 'r', digest: 'd'.repeat(64), covered: 'shown', charter: 'c', optedIn: true, approved: true, blockers: [] as string[], limitations: ['Local only'], runs: [] as unknown[] };
   const started = { ...ready, started: { runId: 'run-abcdef-1', member: 'supervisor', session: 'lead-1' } };
   /** Every command the page sent to Rust, in order */
   let sent: [string, Record<string, unknown>][];
@@ -3424,7 +3424,7 @@ describe('a unit from + (MCR-670, MCR-676)', () => {
     await act(async () => item('Feature delivery')!.click()); await flush(); await flush();
     // One check and one start for that folder, with the saved revision and no task: nothing else was asked of the runtime
     expect(requests().map(r => r.action)).toEqual(['status', 'start']);
-    expect(requests()[1]).toMatchObject({ repository: '/work/repo', local: true, base: 'main', revision: 'r', digest: 'd'.repeat(64) });
+    expect(requests()[1]).toMatchObject({ repository: '/work/repo', local: true, base: 'main', revision: 'r', digest: 'd'.repeat(64), covered: 'shown' });
     expect(requests().map(r => r.issue)).toEqual([undefined, undefined]);
     // No dialog was shown, and the lead the service named is in the pane
     expect(document.querySelector('[role="dialog"]')).toBeNull();
@@ -3443,6 +3443,48 @@ describe('a unit from + (MCR-670, MCR-676)', () => {
     await startUnit();
     expect(sent.find(([command]) => command === 'unit_context')![1]).toEqual({ repository: '/work/repo' });
     expect(requests().map(r => [r.action, r.base])).toEqual([['status', 'feature/x'], ['start', 'feature/x']]);
+  });
+
+  it('says in the list whether an auto-mode root covers the unit it starts, and asks and holds back nothing for it (MCR-669)', async () => {
+    vi.mocked(harnessApi.list).mockResolvedValue([ended, running, lead]);
+    answer = request => ({ status: { ...ready, autoMode: 'Your auto-mode root /work covers /work/wt' }, start: started } as Record<string, unknown>)[request.action as string];
+    await show();
+    await startUnit();
+    expect(requests().map(r => r.action)).toEqual(['status', 'start']);
+    expect(shown()).toEqual(['lead-1']);
+    expect(document.querySelector('[role="dialog"], [role="alert"]')).toBeNull();
+    const note = [...host.querySelectorAll('[role="status"]')].find(e => e.textContent!.includes('Unit in /work/repo: Your auto-mode root /work covers /work/wt'))!;
+    // However long the names in it are, they scroll in a part of their own and Dismiss stays outside it
+    const scrolled = note.querySelector('.hs-unit-auto-text')!;
+    expect(scrolled.textContent).toContain('/work/wt');
+    expect(scrolled.getAttribute('tabindex')).toBe('0');
+    expect(scrolled.querySelector('button')).toBeNull();
+    await act(async () => note.querySelector('button')!.click());
+    expect(host.textContent).not.toContain('auto-mode root');
+  });
+
+  it('says nothing of an auto-mode root for a start that was refused, and leaves the note of a unit that runs (MCR-669)', async () => {
+    vi.mocked(harnessApi.list).mockResolvedValue([ended, running, lead]);
+    let refuses = true;
+    let root = '/first';
+    answer = request => {
+      if (request.action !== 'start') return { ...ready, autoMode: `Your auto-mode root ${root} covers /work/wt` };
+      if (refuses) throw 'What your auto-mode roots give the unit changed since the check.';
+      return started;
+    };
+    await show();
+    await startUnit();
+    expect(starts()).toHaveLength(1);
+    expect(said('Starting the unit in /work/repo failed. What your auto-mode roots give the unit changed')).toBeDefined();
+    expect(host.textContent).not.toContain('Your auto-mode root');
+    refuses = false;
+    await startUnit();
+    expect(host.textContent).toContain('Unit in /work/repo: Your auto-mode root /first covers');
+    refuses = true; root = '/second';
+    await startUnit();
+    expect(starts()).toHaveLength(3);
+    expect(host.textContent).toContain('Your auto-mode root /first covers');
+    expect(host.textContent).not.toContain('/second');
   });
 
   it('starts in any folder, as a session does (owner, 20 Dec 2026): with no branch to start from, with no base, and the members work in the folder itself', async () => {

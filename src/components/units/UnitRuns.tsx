@@ -100,7 +100,7 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
     const here = () => at === epoch.current;
     setPending(true); setNotice(''); setError('');
     try {
-      const next = await unitRuntime({ action, binding: on, revision, digest: action === 'recover' ? recovery?.digest : status?.digest, run, head: run ? heads[run.runId] : undefined, fetch });
+      const next = await unitRuntime({ action, binding: on, revision, digest: action === 'recover' ? recovery?.digest : status?.digest, covered: status?.covered, run, head: run ? heads[run.runId] : undefined, fetch });
       if ('started' in next && next.started) onLaunched();
       if (!here()) return;
       if (next.revision !== revision) {
@@ -271,6 +271,7 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
     {status && <>
       <p className="units-launch-state">{inFolder ? 'Local review only · no branch to start from: the members work in the folder itself, one engineer at a time' : binding.local ? 'Local review only' : `${status.optedIn ? 'Project opted in' : 'Opt-in required'} · ${status.approved ? 'Charter approved' : 'Approval required'}`} · charter <code>{status.digest.slice(0, 12)}</code></p>
       {status.blockers.map(line => <p key={line} className="units-gap">{line}</p>)}
+      {status.autoMode && <p className="units-hint">For a new run: {status.autoMode}</p>}
       {!binding.local && !status.optedIn && <p className="units-hint">A project's runs are listed while it is opted in. Opting in asks you first and starts nothing.</p>}
       {status.optedIn && !groups.length && <p className="units-hint">No run is recorded for this project.</p>}
       {shown.map(({ runId, runs, delivery: d }) => {

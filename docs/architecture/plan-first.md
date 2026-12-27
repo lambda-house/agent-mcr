@@ -2,7 +2,7 @@
 
 ## What it does
 
-Plan first (MCR-318, owner, 6 Dec 2026): leads and sessions started by hand are assumed to explore, so Claude Code starts in plan mode, and its plan reaches Reports. Implementers start as before.
+Plan first (MCR-318, owner, 6 Dec 2026): leads and sessions started by hand are assumed to explore, so Claude Code starts in plan mode, and its plan reaches Reports. Implementers and units don't.
 
 Related: [harness-service.md](harness-service.md) (hooks, marks, the state file), [typing-holds.md](typing-holds.md) (keys at a mark), [agent-contract.md](agent-contract.md) (rungs), [FEATURES.md](../FEATURES.md) (the flag `plan-first`, which sets only what the page offers by default).
 
@@ -12,7 +12,7 @@ Related: [harness-service.md](harness-service.md) (hooks, marks, the state file)
 
 **Rules**
 - Claude Code only (`Expresses::plan_first`). Qwen Code has a plan mode but no hook that gives its plan, and Codex has none.
-- A new conversation plans first when its profile says `start = "plan"`, or when it is a bare session the operator starts with no supervisor and no task. The operator's `create` may say `plan` either way, which goes before the rule that a resume doesn't plan: that is how a restart plans again.
+- A new conversation plans first when its profile says `start = "plan"`, or when it is a bare session the operator starts with no supervisor and no task. The operator's `create` may say `plan` either way, before the rule that a resume doesn't plan: so a restart plans again. A unit's says no.
 - Never the root Supervisor, also at a restart: it acts on the operator's requests. Never by an agent's word: `Harness::create` removes `plan` from its request, and an executor plans first only by its own profile.
 - A profile whose tools leave out the plan tool (`presents_plans`) can't plan first: in plan mode it could never present its plan. `check` refuses it, `lower_of` drops the start with a note, and `launch_as` asks it of the operator's choice too.
 

@@ -569,10 +569,10 @@ fn unit_ground(checked: &harness::unit_runtime::Request, fetch: Option<&dyn Fn()
 
 /// What the app asks for a unit's step, or why it asks nothing: a confirmation is never asked for a
 /// step that cannot follow. `ground` is the repository as Git answered for it, with a Work unit's remote.
-/// A Work start is checked by the service first, its item included (MCR-677)
+/// A Work start is checked by the service first, its item included (MCR-677), and `request` then carries that check
 fn unit_question(
     checked: &harness::unit_runtime::Request,
-    request: &Value,
+    request: &mut Value,
     ground: &Result<Option<UnitGround>, String>,
     ask: impl Fn(Value) -> Result<Value, String>,
 ) -> Result<Option<String>, String> {
@@ -585,15 +585,30 @@ fn unit_question(
         let base = ground.as_ref().and_then(|ground| ground.base.as_ref()).ok_or("The base branch was not fetched. Check the project again")?;
         message.push_str(&format!("\n\nThe lead and every engineer start from this commit of the remote's branch:\n{}\n{}\n{}", base.commit, base.date, quoted_text(&base.subject)));
     }
-    if checked.approving() || checked.work_start() {
+    if checked.approving() || checked.starts_member() {
         let mut preview = request.clone();
         preview["action"] = json!("status");
+        if !checked.approving() && !checked.work_start() {
+            // The check is of the folder, the charter and what the run's start showed. Its item would only ask memory again
+            for part in ["issue", "issueKey", "target", "head"] {
+                preview.as_object_mut().ok_or("Expected a Units request")?.remove(part);
+            }
+        }
         let status = ask(json!({"op":"unit_runtime","request":preview}))?;
         if checked.approving() {
             message.push_str("\n\n");
             message.push_str(&checked.approval_details(&status)?);
-        } else {
+        } else if checked.work_start() {
             checked.may_start(&status)?;
+        }
+        if checked.starts_member() {
+            // The launch is held to what this question shows, not to an earlier check of the page
+            request["covered"] = checked.shown(&status)?;
+        }
+        // Whether an auto-mode root covers the members' folder now, as the check says it (MCR-669)
+        if let Some(line) = status["autoMode"].as_str() {
+            message.push_str("\n\n");
+            message.push_str(line);
         }
     }
     Ok(Some(message))
@@ -678,7 +693,7 @@ fn unit_step(
     confirmed: impl FnOnce(String) -> bool,
 ) -> Result<Value, String> {
     let ground = unit_ground(checked, (fetch || checked.work_start()).then_some(&folder as &dyn Fn() -> Result<PathBuf, String>));
-    if let Some(message) = unit_question(checked, &request, &ground, &service)? {
+    if let Some(message) = unit_question(checked, &mut request, &ground, &service)? {
         if !confirmed(message) {
             return Err("Cancelled".into());
         }
@@ -3014,20 +3029,43 @@ mod tests {
         let repo = dunce::canonicalize(tmp.path()).unwrap();
         let digest = "a".repeat(64);
         let request = |action: &str| json!({"action":action,"project":"sample","repository":repo,"base":"main","localBuild":"local","ciEnvironment":"test","revision":"shipped","digest":digest,"issue":"w-3"});
-        let good = json!({"digest":digest,"optedIn":true,"approved":true,"blockers":[],"roles":"The roles","start":{}});
+        let of_a_run = |mut request: Value| {
+            if !matches!(request["action"].as_str(), Some("optIn" | "approve" | "start")) {
+                (request["runId"], request["target"], request["head"]) = (json!("c".repeat(32)), json!("d".repeat(12)), json!("e".repeat(40)));
+            }
+            request
+        };
+        let good = json!({"digest":digest,"optedIn":true,"approved":true,"blockers":[],"roles":"The roles","autoMode":"Whether a root covers the folder","covered":"f".repeat(64),"start":{}});
         let asked = std::cell::RefCell::new(Vec::new());
         let question = |action: &str, ground: Result<Option<UnitGround>, String>, status: &Value| {
-            let request = request(action);
+            let mut request = of_a_run(request(action));
+            // What an earlier check of the page showed
+            request["covered"] = json!("0".repeat(64));
             let checked = harness::unit_runtime::Request::parse(request.clone()).unwrap();
-            unit_question(&checked, &request, &ground, |sent| {
+            let run = request["runId"].clone();
+            let message = unit_question(&checked, &mut request, &ground, |sent| {
+                // A preview is of the folder and of what the run's start showed: the run's other parts stay out of it
+                assert!(["target", "head"].iter().all(|part| sent["request"][part].is_null()) && sent["request"]["runId"] == run);
+                assert_eq!(sent["request"]["issue"].is_null(), !matches!(action, "approve" | "start"));
                 asked.borrow_mut().push(sent["request"]["action"].clone());
                 Ok(status.clone())
-            })
+            })?;
+            // Each launch is held to what its own question showed
+            let launches = matches!(action, "start" | "engineer" | "validate" | "replaceLead" | "replaceValidator");
+            assert_eq!(request["covered"], if launches { status["covered"].clone() } else { json!("0".repeat(64)) }, "{action}");
+            Ok::<_, String>(message)
         };
         let base = crate::git::Base { commit: "c".repeat(40), date: "2026-12-27T10:00:00+01:00".into(), subject: "Fix".into(), behind: None, own: None };
         let remote = || Ok(Some(UnitGround { remote: "https://github.com/acme/app".into(), base: Some(base.clone()) }));
         assert!(question("start", remote(), &good).unwrap().unwrap().contains("sample/w-3"));
         assert_eq!(*asked.borrow(), [json!("status")], "the service checks a start before the question");
+        // The questions that let members start say whether a root covers them, and those that start none ask nobody (MCR-669)
+        for (action, says) in [("optIn", false), ("approve", true), ("start", true), ("engineer", true), ("validate", true), ("replaceLead", true), ("replaceValidator", true),
+            ("recover", false), ("reconcile", false), ("closeMissing", false), ("revoke", false)] {
+            asked.borrow_mut().clear();
+            assert_eq!(question(action, remote(), &good).unwrap().unwrap().contains("Whether a root covers the folder"), says, "{action}");
+            assert_eq!(asked.borrow().len(), says as usize, "{action}");
+        }
         for action in ["optIn", "approve", "start"] {
             asked.borrow_mut().clear();
             assert_eq!(question(action, Err("No remote".into()), &good).unwrap_err(), "No remote");
@@ -3042,12 +3080,25 @@ mod tests {
             ("start", Value::Null, "changed"),
             ("approved", json!(false), "changed"),
             ("blockers", json!(["Something"]), "changed"),
-            ("digest", json!("b".repeat(64)), "changed"),
         ] {
             let mut status = good.clone();
             status[field] = value;
             assert!(question("start", remote(), &status).unwrap_err().contains(why), "{field} {why}");
         }
+        // Nobody could tell what the member gets: the check's reason, and no question whose step would be refused
+        let mut unread = good.clone();
+        (unread["autoMode"], unread["covered"]) = (json!("The file cannot be used"), Value::Null);
+        for action in ["start", "engineer", "validate", "replaceLead", "replaceValidator"] {
+            assert_eq!(question(action, remote(), &unread).unwrap_err(), "The file cannot be used", "{action}");
+        }
+        // The roles changed since the page's check: the question would describe others than those the launch compares
+        let mut other = good.clone();
+        other["digest"] = json!("b".repeat(64));
+        for action in ["start", "engineer", "validate", "replaceLead", "replaceValidator"] {
+            assert!(question(action, remote(), &other).unwrap_err().contains("changed"), "{action}");
+        }
+        // An approval starts nobody, and shows that reason
+        assert!(question("approve", remote(), &unread).unwrap().unwrap().contains("The file cannot be used"));
         // A check asks nothing, and a missing remote stands in its answer instead
         assert_eq!(question("status", Err("No remote".into()), &good).unwrap(), None);
     }
@@ -3075,7 +3126,7 @@ mod tests {
         let asked = std::cell::RefCell::new(None);
         let service = |op: Value| {
             sent.borrow_mut().push(op["request"].clone());
-            Ok(json!({"digest":digest,"optedIn":true,"approved":true,"blockers":[],"roles":"The roles","start":{}}))
+            Ok(json!({"digest":digest,"optedIn":true,"approved":true,"blockers":[],"roles":"The roles","covered":"f".repeat(64),"start":{}}))
         };
         let answer = unit_request(request).and_then(|(checked, request, fetch)| {
             unit_step(&checked, request, fetch, || folder.clone().map(|name| remote.root().join(name)), service, |message| {

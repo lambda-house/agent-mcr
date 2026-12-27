@@ -6,21 +6,22 @@
 //! What members record with the tool is their word: for delivery evidence the harness
 //! asks neither git nor GitHub, so a head, a pull request and green CI are attested, never
 //! verified. The merge gate compares those records and stops no command.
-use super::{agent_found, Facts, Harness, Origin, ENDED};
+use super::{agent_found, Facts, Harness, Origin, UnitLaunch, ENDED};
 mod cleanup;
 mod told;
 pub(super) use told::Shown;
 use crate::agents::envelope::Rung;
 use crate::profiles::{self, digest, Launchable};
 use crate::units::{self, charter, definition::Definition, delivery, resolve, skills::Snapshot};
+use crate::worktrees::MainCheckout;
 use crate::{features, refs, runner, vault::Vault};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, path::Path, sync::Mutex};
+use std::{collections::BTreeMap, path::{Path, PathBuf}, sync::Mutex};
 
 const LOCAL_LIMIT: &str = "Local task only. Read the operator's task with the unit tool, action status, field issue. Work in the assigned checkout. No Work memory, publishing, pull request, merge, release or deployment. Use only local tests. Report done after your final handoff. The lead reports the tested branch, commit and verdict and finishes last.";
 /// For a Local lead started without a task (MCR-676): it says how the unit works, asks the operator and records the answer
-const LOCAL_ASK: &str = " No task is recorded yet. First tell the operator in a few lines how this unit works: its members, what each does, how a review runs and what the unit never does. Then ask the operator for the task and record it in one line with the unit tool, action task, before you start an engineer.";
+const LOCAL_ASK: &str = " No task is recorded yet. First tell the operator in a few lines how this unit works: its members, what each does, how a review runs and what the unit never does. Then ask the operator for the task and record it in one line with the unit tool, action task, before you start an engineer. Say too that a Jira issue or another tracked work item is started through the start form: Start unit… in the Work pane.";
 /// A Local unit in a folder that has no branch to start from (owner, 20 Dec 2026, MCR-676): outside Git, below a
 /// checkout's top folder, or on a detached head. No member gets a checkout, a branch or a commit of its own
 const FOLDER_LIMIT: &str = "Local task only. Read the operator's task with the unit tool, action status, field issue. Every member of this unit works in the same folder, the one the lead started in: there is no branch, checkout or commit per member, so one engineer works at a time, nobody commits, switches a branch, stashes, resets or cleans there, and the validator must change nothing. No Work memory, publishing, pull request, merge, release or deployment. Use only local tests. Report done after your final handoff. The lead reports what was done, what was tested and the verdict, and finishes last.";
@@ -39,14 +40,22 @@ fn local_project(repo: &str) -> String {
     format!("local:{}", digest(repo.as_bytes()))
 }
 
-const LIMIT: &str = "Delivery for this run's issue only. The lead alone pushes unit branches, opens one pull request against the base and merges it with gh pr merge --merge, and only after the unit tool's check allows that head. Engineers build, test and commit on their unit branch, record the commit with the unit tool and never push. The harness starts one fresh validator per head, and the validator records its verdict with the unit tool. No release, tag, deployment, force push, issue closure or evaluation. Other owner words and permission prompts still apply. Use status for progress. Report done only at your final handoff when you are no longer needed. Units automatically ends your idle session after that turn. The lead reports done last, after it recorded the merge and processed all member handoffs. Report done again after any follow-up.";
+const LIMIT: &str = "Delivery for this run's issue only. The lead alone pushes unit branches, opens one pull request against the base and merges it with gh pr merge --merge, and only after the unit tool's check allows that head. Engineers build, test and commit on their unit branch, record the commit with the unit tool and never push. The harness starts one fresh validator per head, and the validator records its verdict with the unit tool. No release, tag, deployment, force push, issue closure or evaluation. Other owner words still apply. Use status for progress. Report done only at your final handoff when you are no longer needed. Units automatically ends your idle session after that turn. The lead reports done last, after it recorded the merge and processed all member handoffs. Report done again after any follow-up.";
+/// What decides whether a member asks (owner, 27 Dec 2026, MCR-669), said in the check and in every question
+const AUTO: &str = "Members run in auto mode where an auto-mode root of yours covers their folder. A run keeps at most the root, the allowed MCP servers and the main checkout that its start showed: what you take away counts at the next launch, what you add needs a new run. Outside every root, what their role or your Claude settings do not allow asks you.";
+/// Said in the check: what the deny rules are worth
+const DENIES: &str = "Only a Work unit's lead may push and merge. For everybody else deny rules stop the usual spellings of both; they are no wall.";
+/// The only built-in tools of a validator in the operator's own folder. A positive list: a tool a later Claude Code
+/// brings is not in it. `Skill` is out because a skill can run a command or start a subagent; the `mcr` tool `guide`
+/// holds the role guide too. `--tools` leaves MCP servers alone, so `harness_mcp_only` goes with it
+const READS: [&str; 3] = ["Read", "Grep", "Glob"];
 /// How each member uses the `unit` tool. Typed into its task, so fixed text only
 fn tool_guide(member: &str, local: bool, shared: bool) -> &'static str {
     if shared {
         return match member {
-            "supervisor" => " Use the unit tool. Start an engineer with engineer: it works in this folder, one at a time. Once it has recorded ready, request review with no head and no pr: the validator reads the folder as it is. Keep the folder still while it does: first tell the engineer to stop changing it, and start no engineer and change nothing until the verdict. Read status for the verdict, address findings and request a new review after the next ready as needed. Leave the work in the folder for the operator.",
+            "supervisor" => " Use the unit tool. Start an engineer with engineer: it works in this folder, one at a time. Once it has recorded ready, tell it to stop changing the folder and run the tests yourself. Then request review with no head and no pr: the validator reads the folder as it is and can run nothing, so send it a message at once with each test command you ran and its result. Keep the folder still while it does: start no engineer and change nothing until the verdict. Read status for the verdict, address findings and request a new review after the next ready as needed. Leave the work in the folder for the operator.",
             "engineer" => " When the build and the tests pass, call the unit tool with action ready and no head, then tell the lead.",
-            _ => " Record your verdict with the unit tool, action verdict: approve, request-changes or reject, each finding with a severity P1, P2 or P3, a title and where. List in resolved the earlier finding ids the folder no longer shows.",
+            _ => " Your role guide is in the mcr tool guide. You can read files and run nothing: the lead runs the tests and sends you each command and its result. Take them from read_inbox, or ask the lead, before your verdict. Record your verdict with the unit tool, action verdict: approve, request-changes or reject, each finding with a severity P1, P2 or P3, a title and where. List in resolved the earlier finding ids the folder no longer shows. The verdict has no field for test evidence: name the lead's commands and results in your done report, as the lead's word.",
         };
     }
     if local && member == "supervisor" {
@@ -74,6 +83,14 @@ const FINDINGS: usize = 40;
 /// Records one run may leave in the project's history
 const FACTS: usize = 400;
 const STALE: &str = "The project, preset, sign-in or roles changed. Review the current charter again.";
+/// A start the check before it did not show: refused, as the operator would get more than they read
+const CHANGED: &str = "What your auto-mode roots or this repository give the unit changed since the check. Check again, then start it.";
+/// The same for a later member the operator asked for, whose question showed what is left for its run
+const NOT_SHOWN: &str = "What your auto-mode roots or this repository give this run is not what its question showed, so no member started. Choose the step again: its question shows what the member gets now.";
+/// What a run's start showed named another folder than Git gives by now: a member there would work where nobody agreed to
+pub(super) const ELSEWHERE: &str = "This repository now puts checkouts in another folder than the start of this run showed, so no member starts there. Start a new run: its check shows that folder.";
+/// Follows an error after the trust write was tried
+pub(super) const TRUST_LEFT: &str = "Claude Code's own config may already record the folder trust";
 /// How an earlier build could write a Work unit's base before its plain name
 const OLD_BASES: [&str; 3] = ["origin/", "refs/remotes/origin/", "refs/heads/"];
 const MOVED: &str = "The base branch moved since it was shown, or the checkout no longer has it. Check the project again.";
@@ -121,6 +138,10 @@ pub(crate) struct Request {
     run_id: Option<String>,
     target: Option<String>,
     head: Option<String>,
+    /// The digest of the `Grant` the operator was shown, `covered` in the status: by a start's check, or by the app's
+    /// question for a run's later member. It is compared and nothing more: a request can name no root, server or checkout
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    covered: Option<String>,
     /// The commit of the base the app fetched and showed for a Work start (MCR-794). The app overwrites what a page sends
     #[serde(default, skip_serializing_if = "Option::is_none")]
     base_commit: Option<String>,
@@ -176,6 +197,9 @@ impl Request {
             return Err("Invalid Units request".into());
         }
         if !matches!(r.action, Action::Status | Action::Revoke) && !r.digest.as_deref().is_some_and(|s| hex(s, 64)) {
+            return Err(STALE.into());
+        }
+        if r.covered.as_deref().is_some_and(|s| !hex(s, 64)) {
             return Err(STALE.into());
         }
         if r.action == Action::Start {
@@ -330,6 +354,11 @@ impl Request {
         !self.local && self.action == Action::Start
     }
 
+    /// A step the app asks about that starts a member. Recovery, reconciling and closing a missing launch start none
+    pub(crate) fn starts_member(&self) -> bool {
+        self.work_start() || matches!(self.action, Action::Engineer | Action::Validate | Action::ReplaceLead | Action::ReplaceValidator)
+    }
+
     /// The app fetches the base only for these two (MCR-794)
     pub(crate) fn needs_fetched_base(&self) -> bool {
         !self.local && matches!(self.action, Action::Status | Action::Start)
@@ -340,12 +369,26 @@ impl Request {
         if let Some(why) = status["start"]["refused"].as_str() {
             return Err(why.into());
         }
-        if status["digest"] != json!(self.digest) || status["approved"] != true || status["blockers"] != json!([])
-            || !status["start"].is_object() || status["start"]["earlier"] != json!(self.run_id)
+        if status["approved"] != true || status["blockers"] != json!([]) || !status["start"].is_object()
+            || status["start"]["earlier"] != json!(self.run_id)
         {
             return Err(STALE.into());
         }
         Ok(())
+    }
+
+    /// The digest of what this check says the member gets, for the question of every launch. The check has to be of the
+    /// charter the page sent: its roles decide what the question says of the servers, and the launch compares the page's
+    /// digest alone, so roles put back before the click would give what nobody was shown. The service would refuse the
+    /// step without a digest, so the check's own reason is given in place of a question
+    pub(crate) fn shown(&self, status: &Value) -> Result<Value, String> {
+        if status["digest"] != json!(self.digest) {
+            return Err(STALE.into());
+        }
+        match &status["covered"] {
+            Value::String(digest) => Ok(json!(digest)),
+            _ => Err(status["autoMode"].as_str().unwrap_or(STALE).into()),
+        }
     }
 
     /// `remote` is where a Work unit's lead pushes, read by the app
@@ -417,10 +460,10 @@ impl Request {
             return Some(format!("{action}\n\nLocal folder {}\nIts whole Units history: the runs from every branch, and those in the folder itself{charter}", self.repository));
         }
         if self.shared() {
-            return Some(format!("{action}\n\nLocal folder {}\nNo branch to start from: every member works in this folder\n\n{FOLDER_LIMIT}{charter}", self.repository));
+            return Some(format!("{action}\n\nLocal folder {}\nNo branch to start from: every member works in this folder\n\n{FOLDER_LIMIT} {AUTO}{charter}", self.repository));
         }
         if self.local {
-            return Some(format!("{action}\n\nLocal repository {}\nBase {}\n\n{LOCAL_LIMIT}{charter}", self.repository, self.base));
+            return Some(format!("{action}\n\nLocal repository {}\nBase {}\n\n{LOCAL_LIMIT} {AUTO}{charter}", self.repository, self.base));
         }
         let remote = remote.map(|url| format!("Remote origin {url}\n")).unwrap_or_default();
         let mut start = String::new();
@@ -434,7 +477,7 @@ impl Request {
             start.push_str("\n\nThe lead may push unit branches to that remote, open one pull request and merge it.");
         }
         Some(format!(
-            "{action}?\n{}\n{}\n{remote}Base {} · Build {} · CI {}{start}\n\n{LIMIT}{charter}",
+            "{action}?\n{}\n{}\n{remote}Base {} · Build {} · CI {}{start}\n\n{LIMIT} {AUTO}{charter}",
             self.project, self.repository, self.base, self.local_build, self.ci_environment
         ))
     }
@@ -463,6 +506,10 @@ fn limited(mut role: Launchable, member: &str, skills: &Snapshot, max: u32, loca
         return Err("the lead's role must deliver (push: delivery), or nobody in the run can push and merge".into());
     }
     let p = &mut role.profile;
+    // `"plan": false` in the launch lifts only `planFirst`, not a role whose own mode is plan, and no root promotes it
+    if crate::agents::adapter(&p.adapter).envelope().surface.rung_of_mode(p.permissions.mode.as_deref()) == Some(Rung::ReadOnly) {
+        return Err("its role's mode is plan, so it would wait for you to accept a plan. Give the role another mode, such as acceptEdits, in Settings".into());
+    }
     if p.role == profiles::Role::Supervisor
         || p.context.inventory.disable_skills
         || p.context
@@ -485,9 +532,11 @@ fn limited(mut role: Launchable, member: &str, skills: &Snapshot, max: u32, loca
         profiles::with_delivery_denies(p);
     }
     // A scratch checkout is the validator's own to run in. In a folder with no branch it reads the
-    // operator's own files, where a mode that lets edits pass also lets a command that writes there
-    // pass (PR 197 review): it starts no higher than the rung that asks, and keeps every deny. What
-    // the operator's own Claude settings allow still runs unasked: this is no wall around the folder
+    // operator's own files (PR 197 review). It starts no higher than the rung that asks, but a root
+    // makes auto of that too, so it gets no tool that runs a command or changes a file (MCR-669), from
+    // Claude or from another MCP server, and keeps every deny; its launch adds some (`agents::OWN_SERVERS`).
+    // Hooks, plugins, env values and helper commands still run: the operator's own, and, once the project is
+    // trusted, those in its own .claude settings
     if shared && member == "validator" {
         let surface = crate::agents::adapter(&p.adapter).envelope().surface;
         if surface.rung_of_mode(p.permissions.mode.as_deref()).is_none_or(|rung| rung > Rung::Ask) {
@@ -496,10 +545,19 @@ fn limited(mut role: Launchable, member: &str, skills: &Snapshot, max: u32, loca
             })?;
             p.permissions.mode = Some(ask.into());
         }
+        let own = p.tools.only.take();
+        let reads: Vec<String> = READS.iter().filter(|t| own.as_ref().is_none_or(|own| own.iter().any(|o| o == *t || o == "default"))).map(|t| t.to_string()).collect();
+        if !reads.iter().any(|t| t == "Read") {
+            return Err("the validator's role leaves out the tool Read, which a review in your own folder needs".into());
+        }
+        p.tools.only = Some(reads);
+        p.context.inventory.harness_mcp_only = true;
+        // It never plans first, and a profile without the plan tool may not say so
+        p.permissions.start = None;
     }
     for tool in ["Agent", "Task"] {
         if !p.tools.deny.iter().any(|d| d == tool) {
-            p.tools.deny.push(tool.into());
+            p.tools.deny.push(tool.to_string());
         }
     }
     p.limits.max_executors = Some(max.min(p.limits.max_executors.unwrap_or(max)));
@@ -557,18 +615,20 @@ fn plan(dir: &Path, r: &Request, unit: Definition, sign_in: &str) -> Result<Plan
     let mut limitations = vec![
         LIMIT.into(),
         "For delivery evidence the harness asks neither git nor GitHub. A head, a pull request and green CI are what members record, and the merge check compares those records.".into(),
-        "Members run without auto mode. A shell command their role or your Claude settings do not allow still asks you.".into(),
+        AUTO.into(),
+        DENIES.into(),
         "No evaluator is started and no deployment is tested. A run ends at the recorded merge.".into(),
     ];
     if r.local {
         limitations = vec![
             "Local review only. Members report test results and commits. The harness does not verify them. No publishing or merging.".into(),
-            "Members use local instructions and the focused-work skill where assigned. Delivery skills and the evaluator stay inactive. Claude may ask for permission.".into(),
+            format!("Members use local instructions and the focused-work skill where assigned. Delivery skills and the evaluator stay inactive. {AUTO}"),
+            DENIES.into(),
         ];
     }
     if r.shared() {
         limitations[0] = "Local review only. Members report test results. The harness does not verify them. No publishing or merging.".into();
-        limitations.push("This folder has no branch to start from, so every member works in the folder itself: no checkout, branch or commit per member, one engineer at a time, and a review reads the folder as it is. The validator there starts in manual mode, whatever its role says, and keeps its role's denies: a shell command your Claude settings do not allow asks you first.".into());
+        limitations.push("This folder has no branch to start from, so every member works in the folder itself: no checkout, branch or commit per member, one engineer at a time, and a review reads the folder as it is. The validator there gets at most Read, Grep and Glob to work with, whatever its role says. Its launch skips the MCP servers that you or the project configured, turns artifacts and Claude in Chrome off, and denies the tools of both and of Claude Code's other built-in servers. The lead runs the tests and tells it the result. Hooks, plugins, env values and helper commands still run there: yours, and those in the project's own .claude settings once Claude Code takes the project as trusted.".into());
     }
     for b in charter.blockers {
         match b {
@@ -622,10 +682,10 @@ fn plan(dir: &Path, r: &Request, unit: Definition, sign_in: &str) -> Result<Plan
     for (member, l) in &roles {
         let p = &l.profile;
         limitations.push(format!(
-            "{member} · {} · {} · {} · up to {} executors · owner words {}",
+            "{member} · {} · {} · role's mode {} · up to {} executors · owner words {}",
             p.id,
             here.roles[&unit.spec.members[member].role].inference,
-            p.permissions.mode.as_deref().unwrap_or("default mode"),
+            p.permissions.mode.as_deref().unwrap_or("not set"),
             p.limits.max_executors.unwrap_or(0),
             p.owner_words().join(", ")
         ));
@@ -681,6 +741,31 @@ struct Book {
     /// it refuses a history that holds any (unknown field)
     #[serde(default, skip_serializing_if = "Texts::is_empty")]
     texts: Texts,
+    /// What each run's start showed, by run id. A run without one, from before MCR-669, gets nothing of the operator's settings
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    grants: BTreeMap<String, Grant>,
+}
+
+/// Where a run's members work, and the most it gets of the operator's auto-mode settings: what the check before its start
+/// showed (MCR-669). A later launch gets of it what is still found then, so a root that begins to match and a repository a
+/// member rewrote add nothing. Outside every root the folder alone is held
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Grant {
+    /// Their own folder, or the one that holds their checkouts
+    members: PathBuf,
+    root: Option<String>,
+    /// The root's own folder, resolved
+    folder: Option<PathBuf>,
+    servers: Vec<String>,
+    /// The main checkout a launch records as trusted
+    main: Option<PathBuf>,
+}
+
+impl Grant {
+    fn digest(&self) -> Result<String, String> {
+        Ok(digest(&serde_json::to_vec(self).map_err(|e| e.to_string())?))
+    }
 }
 
 type Texts = BTreeMap<String, String>;
@@ -912,7 +997,7 @@ impl Journal<'_> {
                 return Err(STALE.into());
             }
             let mut book = self.read_image(hash, "backup").map_err(|_| format!(
-                "No matching backup. Keep the damaged original. Restore an exact copy as {backup} in the Agent MCR config folder and check the project again."
+                "No matching backup. Keep the damaged original. Restore an exact copy as {backup} in the Agent MCR config folder and check the project again. Without one this history stays blocked: for new work start a Local unit in another checkout or folder, or use another Work project."
             ))?;
             book.binding = None;
             book.approved = None;
@@ -1681,6 +1766,8 @@ impl Book {
         let label = if r.local { "Local" } else { &issue };
         let mut request = json!({"profile":p.roles[member].profile.id,"agent":"claude","role":member,
             "name":format!("{label} · {member} · {}",&run_id[..8]),"task":task,"refs":links,
+            // The operator agreed to the run: nobody in it waits with a plan (MCR-669), whatever its role says of its start
+            "plan":false,
             "supervisor":up,"worktree":tree,"unitRun":run_id,"unitSession":session});
         if r.shared() {
             request["cwd"] = json!(r.repository);
@@ -1707,6 +1794,93 @@ impl Book {
         });
         Ok(request)
     }
+}
+
+/// Where the members of a run work, and what the operator's own settings make of it
+struct Covered {
+    /// The real folder they get, or the one that will hold their checkouts
+    folder: PathBuf,
+    matched: crate::auto_mode::RootMatch,
+    trust: Trust,
+}
+
+/// What a member's launch records as trusted besides its own folder
+enum Trust {
+    /// The repository's main checkout, under the matched root
+    Repository(PathBuf),
+    /// A shared folder that stands for itself: outside Git, or its repository's main checkout
+    Folder,
+    /// No main checkout under the root that may be recorded
+    Uncovered,
+}
+
+/// Who asks for a member's launch. It is the entry the request came in by, which the service opens by the caller's own
+/// process: `unit_runtime` for the app alone, `unit_tool` for a session. No request names it
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum By {
+    /// They answered a question: the launch is held to what that showed
+    Operator,
+    /// Nobody was asked: the run's grant alone holds
+    Lead,
+}
+
+impl Covered {
+    fn grant(&self) -> Grant {
+        Grant {
+            members: self.folder.clone(),
+            root: self.matched.root.clone(),
+            folder: self.matched.folder.clone(),
+            servers: self.matched.allowed_servers.clone(),
+            main: if let Trust::Repository(main) = &self.trust { Some(main.clone()) } else { None },
+        }
+    }
+
+    /// Held to what the run's start showed
+    fn held(mut self, grant: Option<&Grant>) -> Result<Self, String> {
+        if grant.is_some_and(|g| g.members != self.folder) {
+            return Err(ELSEWHERE.into());
+        }
+        let shown = grant.map(|g| crate::auto_mode::RootMatch {
+            root: g.root.clone(),
+            folder: g.folder.clone(),
+            allowed_servers: g.servers.clone(),
+            rejected: Vec::new(),
+        });
+        self.matched = self.matched.within(&shown.unwrap_or_default());
+        if matches!(&self.trust, Trust::Repository(main) if grant.and_then(|g| g.main.as_ref()) != Some(main)) {
+            self.trust = Trust::Uncovered;
+        }
+        Ok(self)
+    }
+}
+
+/// What `covered` found, for the operator to read before they agree: in the check, in both one-click places and in the
+/// app's question. Every member's role has a mode a root promotes, as `limited` refuses plan
+fn auto_line(found: &Result<Covered, String>, roles: &Roles) -> String {
+    let (folder, m, trust) = match found {
+        Ok(Covered { folder, matched, trust }) => (folder.display(), matched, trust),
+        Err(why) => return why.clone(),
+    };
+    let Some(root) = &m.root else {
+        let ignored: String = m.rejected.iter().map(|note| format!(" Note: {note}.")).collect();
+        return format!("No auto-mode root is used for {folder}, where the members work: they do not run in auto mode and may ask you.{ignored}");
+    };
+    let without: Vec<&str> = roles.iter().filter(|(_, l)| l.profile.context.inventory.harness_mcp_only).map(|(member, _)| member.as_str()).collect();
+    let not_for = if without.is_empty() { String::new() } else { format!(" (not for {})", without.join(", ")) };
+    let servers = match m.allowed_servers.as_slice() {
+        [] => String::new(),
+        names => format!(" and {}{not_for}", names.join(", ")),
+    };
+    let except = if without.is_empty() { String::new() } else { format!(" except {}", without.join(", ")) };
+    // Recording is an attempt, and what follows from it reaches past the unit
+    let brings = "turns on what the project's own .claude settings bring: hooks, plugins, env values, helper commands, allow rules, additional directories and the .mcp.json servers they approve";
+    let trust = match trust {
+        Trust::Repository(main) => format!("Each launch tries to record the member's folder and {} as trusted in Claude Code's own config, both in one write. That covers the whole repository, all its worktrees and sessions outside Agent MCR, stays after the unit ends, and {brings}. If that config is busy or damaged nothing is recorded, and if that checkout has changed only the member's folder is. Claude Code may ask then.", main.display()),
+        Trust::Folder => format!("Each launch tries to record this folder as trusted in Claude Code's own config. That covers everything in it, all worktrees of a repository it is or becomes, and sessions outside Agent MCR, stays after the unit ends, and {brings}. If that config is busy or damaged nothing is recorded, and Claude Code may ask."),
+        Trust::Uncovered => format!("Claude Code keeps trust by a repository's main checkout. None is recorded for this unit: the root covers none, Git named none, or the unit's start did not show it. Each launch tries to record only the member's own folder, and Claude Code may ask. Your yes covers the whole repository, all its worktrees and sessions outside Agent MCR, stays after the unit ends, and {brings}. If Git gave no answer, the record of the member's own folder may already do all that."),
+    };
+    let delivers = if roles.values().any(|l| l.profile.delivers()) { ", and for the lead git push origin and gh pr merge --merge" } else { "" };
+    format!("Your auto-mode root {root} covers {folder}, where the members work: they run in auto mode there, and its own review can still stop a command. Allowed without that review: the tools of Agent MCR's own MCP servers{servers}{delivers}. Every member{except} also loads the other MCP servers that you or the project configured, and the review decides on their tools. {trust}")
 }
 
 /// Which row blocks a resume, and what lifts it (MCR-662). A row's metadata is anyone's text: only an id and a seat
@@ -1923,16 +2097,20 @@ impl Harness {
 
     pub(super) fn check_unit_spawn(&self, req: &Value, sign_in: &str) -> Result<(), String> {
         let r = Request::parse(req["unitRequest"].clone())?;
+        // Asked again as memory and the checkout took their time; later members keep the run's commit (MCR-794). Before
+        // the rest, as Git can wait: what the operator withdrew meanwhile counts
+        if r.work_start() {
+            r.base_unmoved()?;
+        }
+        #[cfg(test)]
+        self.pause("base compared");
         let sign_in = if r.local { LOCAL_SCOPE } else { sign_in };
         let (yaml, revision) = units::load_revision(&self.dir)?;
         let current = plan(&self.dir, &r, units::parse_pilot(&yaml)?, sign_in)?;
         if revision != r.revision || !current.blockers.is_empty() || r.digest.as_ref() != Some(&current.digest) {
             return Err(STALE.into());
         }
-        self.check_unit_identity(sign_in)?;
-        // Last, right before the first lead starts: memory and the checkout took their time. Later members keep the
-        // run's commit (MCR-794)
-        if r.work_start() { r.base_unmoved() } else { Ok(()) }
+        self.check_unit_identity(sign_in)
     }
 
     /// The item as memory has it now, under the unit's sign-in. A closed one starts no run; a run that goes on may
@@ -1953,6 +2131,7 @@ impl Harness {
     #[allow(clippy::too_many_arguments)]
     fn unit_launch(
         &self,
+        by: By,
         r: &Request,
         value: Value,
         p: &Plan,
@@ -1972,7 +2151,32 @@ impl Harness {
             let lead = book.records.iter().rfind(|e| Some(&e.run_id) == r.run_id.as_ref() && e.member == "supervisor").filter(|e| refs::item_ok(&e.issue));
             lead.and_then(|e| super::lock(&self.store).sessions.get(&e.session)?.refs.iter().find_map(|key| key.strip_prefix("jira:").map(str::to_owned)))
         };
+        // Every member's launch, the operator's and the lead's: a start gets what its check showed, and a later one what is
+        // left of that
+        let found = self.covered(r)?;
+        let (found, grant) = if r.action == Action::Start {
+            let grant = found.grant();
+            if r.covered != Some(grant.digest()?) {
+                return Err(CHANGED.into());
+            }
+            (found, Some(grant))
+        } else {
+            let grant = r.run_id.as_ref().and_then(|run| book.grants.get(run)).cloned();
+            let found = found.held(grant.as_ref())?;
+            if by == By::Operator && r.covered != Some(found.grant().digest()?) {
+                return Err(NOT_SHOWN.into());
+            }
+            (found, grant)
+        };
+        let Covered { matched: shown, trust, .. } = found;
+        let main = if let Trust::Repository(main) = trust { Some(main) } else { None };
+        let members = grant.as_ref().map(|g| g.members.clone());
+        let unit = UnitLaunch { sent: std::cell::Cell::new(false), shown, main, members };
         let mut req = book.reserve(r, p, &self.runner_sessions()?)?;
+        if let Some(grant) = grant.filter(|_| r.action == Action::Start) {
+            let run = book.records.last().ok_or("Missing reservation")?.run_id.clone();
+            book.grants.insert(run, grant);
+        }
         if let Some(key) = key.filter(|key| !r.local && refs::jira_key_ok(key)) {
             req["refs"].as_array_mut().ok_or(STALE)?.push(json!(format!("jira:{key}")));
             req["task"] = json!(format!("{} Its Jira issue is {key}.", req["task"].as_str().ok_or(STALE)?));
@@ -1988,23 +2192,25 @@ impl Harness {
         // slot, manufactures a successful start or permits a retry.
         journal.save(book)?;
         let record = book.records.last_mut().ok_or("Missing reservation")?;
-        let sent = std::cell::Cell::new(false);
         let result = match self.create_as(
             &req,
             false,
             Some(p.roles[&record.member].clone()),
-            Origin::Unit(&sent),
+            Origin::Unit(&unit),
             &declared,
         ) {
             Ok(result) => result,
-            Err(error) if !sent.get() => {
-                book.records.pop();
+            Err(error) if !unit.sent.get() => {
+                if let Some(gone) = book.records.pop().filter(|_| r.action == Action::Start) {
+                    book.grants.remove(&gone.run_id);
+                }
                 journal.save(book)?;
                 return Err(error);
             }
             Err(error) => {
+                let trust = if unit.shown.root.is_some() { format!(" {TRUST_LEFT}.") } else { String::new() };
                 return Err(format!(
-                    "{error}. Unit launch unconfirmed. Check Live for {} before proceeding.",
+                    "{error}. Unit launch unconfirmed. Check Live for {} before proceeding.{trust}",
                     record.session
                 ))
             }
@@ -2081,6 +2287,7 @@ impl Harness {
             run_id: Some(run.clone()),
             target: None,
             head: None,
+            covered: None,
             base_commit: None,
         };
         let binding = digest(&serde_json::to_vec(&(&sign_in, r.binding())).map_err(|e| e.to_string())?);
@@ -2122,7 +2329,7 @@ impl Harness {
             r.action = action;
             let value = serde_json::to_value(&*r).map_err(|e| e.to_string())?;
             *r = Request::parse(value.clone())?;
-            self.unit_launch(r, value, &p, book, &journal, &sign_in, under)
+            self.unit_launch(By::Lead, r, value, &p, book, &journal, &sign_in, under)
         };
         if local && (matches!(act, "followup" | "check" | "merged") || args.get("pr").is_some()) {
             return Err("Local runs stop at review. No pull request or merge is permitted.".into());
@@ -2341,6 +2548,31 @@ impl Harness {
         }
     }
 
+    /// The real folder the members of a run in `r`'s folder get, and the operator's root over it, as each launch
+    /// would find it now. An error is the sentence that says why nobody could tell. Asks Git: never under the store's lock
+    fn covered(&self, r: &Request) -> Result<Covered, String> {
+        let repo = Path::new(&r.repository);
+        let folder = if r.shared() {
+            dunce::canonicalize(repo).map_err(|e| e.to_string())
+        } else {
+            crate::worktrees::checkouts(repo)
+        }
+        .map_err(|e| format!("Nobody could tell whether an auto-mode root covers the members' folder: {e}"))?;
+        // The folder of the checkouts may not be there yet: a root that names it counts all the same, as it will
+        // for the member whose launch makes it
+        let matched = self
+            .launch_home()
+            .and_then(|home| crate::auto_mode::prospective_root(&self.dir, &home, &folder))
+            .map_err(|e| format!("{e}. No member starts until that is repaired."))?;
+        let trust = match crate::worktrees::main_checkout(repo) {
+            Ok(MainCheckout::At(main)) if r.shared() && main == folder => Trust::Folder,
+            Ok(MainCheckout::At(main)) if matched.folder.as_ref().is_some_and(|root| main.starts_with(root)) => Trust::Repository(main),
+            Ok(MainCheckout::NoRepository) if r.shared() => Trust::Folder,
+            _ => Trust::Uncovered,
+        };
+        Ok(Covered { folder, matched, trust })
+    }
+
     pub(super) fn unit_runtime(&self, value: Value, under: &refs::Entered) -> Result<Value, String> {
         let r = Request::parse(value.clone())?;
         let local = r.local;
@@ -2354,6 +2586,11 @@ impl Harness {
                 Some(refs::work_item(&reference).map_or(Ok(()), |(project, id)| self.unit_item(project, id, &sign_in, true)))
             }
             None => None,
+        };
+        // So is Git, for where the members will work. It blocks nothing: outside a root they ask
+        let covered = match r.action {
+            Action::Revoke | Action::Recover => None,
+            _ => Some(self.covered(&r)),
         };
         // Before the lock too: Git can wait
         if r.work_start() {
@@ -2388,6 +2625,17 @@ impl Harness {
             return Err(STALE.into());
         }
         let p = plan(&self.dir, &r, units::parse_pilot(&yaml)?, &sign_in)?;
+        // Not in the charter: the root is the operator's own setting. An approval neither freezes it nor ends when it
+        // changes, and what the operator confirms is held to what they were shown. The question for a run's later step
+        // names its run, and is told what is left for that run. Unit runs names none in its check: its line is about a
+        // new run
+        let later = r.run_id.as_ref().filter(|_| r.action == Action::Status && r.issue.is_none());
+        let covered = covered.map(|found| found.and_then(|found| if let Some(run) = later { found.held(book.grants.get(run)) } else { Ok(found) }));
+        let shown = match &covered {
+            Some(Ok(found)) => Some(found.grant().digest()?),
+            _ => None,
+        };
+        let auto = covered.map(|found| auto_line(&found, &p.roles));
         if r.action != Action::Status && r.digest.as_ref() != Some(&p.digest) {
             return Err(STALE.into());
         }
@@ -2440,7 +2688,7 @@ impl Harness {
                 if !opted || !book.approved(&p) {
                     return Err("Approve this project and charter first".into());
                 }
-                let session = self.unit_launch(&r, value, &p, &mut book, &journal, &sign_in, under)?;
+                let session = self.unit_launch(By::Operator, &r, value, &p, &mut book, &journal, &sign_in, under)?;
                 // The launch's own word for what it started: the page selects this session and guesses none
                 started = book
                     .records
@@ -2471,7 +2719,7 @@ impl Harness {
             run
         }).collect();
         let mut out = json!({"revision":revision,"digest":p.digest,"charter":p.charter,"optedIn":opted,
-            "approved":opted && book.approved(&p),"blockers":blockers,"limitations":p.limitations,"roles":p.details,"runs":runs,
+            "approved":opted && book.approved(&p),"blockers":blockers,"limitations":p.limitations,"roles":p.details,"autoMode":auto,"covered":shown,"runs":runs,
             "delivery":delivery});
         if let Some(started) = started {
             out["started"] = started;
@@ -2554,6 +2802,12 @@ mod tests {
 
     fn with_backlog() -> String {
         FEATURE_DELIVERY.replace("role: evaluator-claude", "role: backlog")
+    }
+    /// The digests a check showed, as the page sends them back
+    pub(super) fn checked(status: &Value, request: &mut Value) {
+        for name in ["digest", "covered"] {
+            request[name] = status[name].clone();
+        }
     }
     fn request(dir: &Path) -> Value {
         json!({"action":"status","project":"sample","repository":dir,"base":"main","localBuild":"local","ciEnvironment":"test","revision":"shipped"})
@@ -2663,7 +2917,7 @@ mod tests {
         (value["issue"], value["issueKey"]) = (json!("w-3"), json!("MCR-1"));
         let asked = Request::parse(value.clone()).unwrap().question(Some(REMOTE)).unwrap();
         assert!(asked.starts_with("Start the Feature Delivery unit, saved revision shipped, for sample/w-3 (Jira issue MCR-1)?\nsample\n"), "{asked}");
-        for part in [dir.path().to_str().unwrap(), "\nRemote origin https://github.com/acme/app\n", "Base main", "may push unit branches to that remote, open one pull request and merge it", LIMIT] {
+        for part in [dir.path().to_str().unwrap(), "\nRemote origin https://github.com/acme/app\n", "Base main", "may push unit branches to that remote, open one pull request and merge it", LIMIT, AUTO] {
             assert!(asked.contains(part), "{part}: {asked}");
         }
         assert!(!asked.contains("further attempt") && asked.contains("title in the form comes from memory"), "{asked}");
@@ -2719,7 +2973,7 @@ mod tests {
         };
         let mut req = request(&repo);
         let call = |req: &Value| h.control(&json!({"op":"unit_runtime","request":shown(req)}));
-        req["digest"] = call(&req).unwrap()["digest"].clone();
+        checked(&call(&req).unwrap(), &mut req);
         for action in ["optIn", "approve"] {
             req["action"] = json!(action);
             call(&req).unwrap();
@@ -2829,7 +3083,7 @@ mod tests {
         heir["revision"] = json!(units::save(&dir, with_backlog(), "shipped").unwrap());
         for action in ["status", "optIn", "approve"] {
             heir["action"] = json!(action);
-            heir["digest"] = call(&heir).unwrap()["digest"].clone();
+            checked(&call(&heir).unwrap(), &mut heir);
         }
         (heir["action"], heir["target"]) = (json!("replaceLead"), json!(lead));
         let replaced = call(&heir).unwrap()["started"]["session"].as_str().unwrap().to_owned();
@@ -3910,7 +4164,7 @@ mod tests {
         let blocked = format!("revoked:{hash}");
         for _ in 0..2 {
             let refused = journal.open_for(Action::Recover, Some(&hash), "shipped").err().unwrap();
-            assert!(refused.contains("No matching backup") && refused.contains(&format!("test-{hash}.backup")), "{refused}");
+            assert!(refused.contains("No matching backup") && refused.contains("start a Local unit in another checkout or folder") && refused.contains(&format!("test-{hash}.backup")), "{refused}");
             for action in [Action::OptIn, Action::Approve, Action::Start] {
                 assert!(ask(action).err().unwrap().contains("Restore verified Units history first"));
             }
@@ -4002,7 +4256,7 @@ mod tests {
         let revision = units::save(dir, with_backlog(), "shipped").unwrap();
         req["revision"] = json!(revision);
         let call = |r: &Value| h.control(&json!({"op":"unit_runtime","request":r}));
-        req["digest"] = call(&req).unwrap()["digest"].clone();
+        checked(&call(&req).unwrap(), &mut req);
         req["action"] = json!("optIn");
         call(&req).unwrap();
         req["action"] = json!("approve");
@@ -4057,7 +4311,7 @@ mod tests {
         req["project"] = json!("");
         let status = call(&req).unwrap();
         assert_eq!(status["blockers"], json!([]));
-        req["digest"] = status["digest"].clone();
+        checked(&status, &mut req);
         for action in ["optIn", "approve"] {
             req["action"] = json!(action);
             call(&req).unwrap();
@@ -4098,8 +4352,9 @@ mod tests {
             assert!(argv.contains("'Bash(git push:*)' 'Bash(gh pr merge:*)'"));
             assert!(!argv.contains("mcp__mcr-memory"));
         }
-        // In its own scratch checkout the validator keeps its role's mode: only one in the operator's folder asks
-        assert!(lock(&spawned)[2]["argv"].to_string().contains("'--permission-mode' 'acceptEdits'"));
+        // In its own scratch checkout the validator keeps its role's mode and tools. No root covers it here
+        let argv = lock(&spawned)[2]["argv"].to_string();
+        assert!(argv.contains("'--permission-mode' 'acceptEdits'") && !argv.contains("'--tools'"), "{argv}");
         // A Local project has no opt-in to withdraw (MCR-676): with a history that reads, nothing is blocked
         req["action"] = json!("revoke");
         assert!(call(&req).unwrap_err().contains("nothing to block"));
@@ -4137,7 +4392,7 @@ mod tests {
         // Nobody opted this repository in or approved a charter: the check says a unit may start
         let status = call(&req).unwrap();
         assert_eq!((&status["optedIn"], &status["approved"], &status["blockers"]), (&json!(true), &json!(true), &json!([])));
-        req["digest"] = status["digest"].clone();
+        checked(&status, &mut req);
         req["action"] = json!("start");
         // The app asks nothing for it, and a Work start is still asked
         assert_eq!(Request::parse(req.clone()).unwrap().question(None), None);
@@ -4147,7 +4402,8 @@ mod tests {
         let started = call(&req).unwrap();
         let lead = started["started"]["session"].as_str().unwrap().to_owned();
         assert_eq!(started["runs"][0]["issue"], "");
-        assert!(lock(&spawned)[0]["argv"].to_string().contains("No task is recorded yet. First tell the operator"));
+        let argv = lock(&spawned)[0]["argv"].to_string();
+        assert!(argv.contains("No task is recorded yet. First tell the operator") && argv.contains("is started through the start form") && !argv.contains("from memory"));
         let unit = |who: &str, args: Value| h.agent_tool(who, "unit", &args);
         assert_eq!(unit(&lead, json!({"action":"status"})).unwrap()["issue"], "");
         // No engineer works on a task nobody recorded
@@ -4232,7 +4488,7 @@ mod tests {
         let status = call(&req).unwrap();
         assert_eq!((&status["approved"], &status["blockers"]), (&json!(true), &json!([])));
         assert!(status["limitations"].to_string().contains("every member works in the folder itself"));
-        req["digest"] = status["digest"].clone();
+        checked(&status, &mut req);
         req["action"] = json!("start");
         assert_eq!(Request::parse(req.clone()).unwrap().question(None), None);
         // The role guide wins over a member's task, so it says the same of such a folder: an
@@ -4278,8 +4534,8 @@ mod tests {
         let first = unit(&lead, json!({"action":"review"})).unwrap()["validator"].as_str().unwrap().to_owned();
         assert!(here(&first));
         assert!(typed(2).contains("Review the work in this folder independently") && !typed(2).contains("Review the whole head"));
-        // PR 197 review: in the operator's own folder the validator starts in the mode that asks, where its
-        // role's acceptEdits would let one that writes there pass. Every deny of the role and the unit stays
+        // PR 197 review: in the operator's own folder, with no root over it, the validator starts in the mode that
+        // asks, not in its role's acceptEdits, and only reads. Every deny of the role and the unit stays
         let pin = |id: &str| profiles::pinned(&dir, &lock(&h.store).sessions[id].agent_profile.clone().unwrap()).unwrap().profile;
         assert_eq!(pin(&first).permissions.mode.as_deref(), Some("manual"));
         assert!(typed(2).contains("'--permission-mode' 'manual'") && !typed(2).contains("acceptEdits"), "{}", typed(2));
@@ -4289,7 +4545,8 @@ mod tests {
         }
         // Only the review is lowered: the lead and the engineer start as their roles say
         assert!(!typed(0).contains("'--permission-mode' 'manual'") && !typed(1).contains("'--permission-mode' 'manual'"));
-        assert!(status["limitations"].to_string().contains("The validator there starts in manual mode"));
+        assert!(typed(2).contains("'--tools' 'Read' 'Grep' 'Glob' '--") && typed(2).contains("the lead runs the tests"));
+        assert!(status["limitations"].to_string().contains("The validator there gets at most Read, Grep and Glob"));
         let found = json!({"action":"verdict","verdict":"request-changes","findings":[{"severity":"P2","title":"A note is missing","where":"notes.md"}]});
         let judged = unit(&first, found).unwrap();
         let round = judged["rounds"][0]["head"].as_str().unwrap().to_owned();
@@ -4337,7 +4594,7 @@ mod tests {
             req.as_object_mut().unwrap().remove(key);
         }
         req["action"] = json!("status");
-        req["digest"] = call(&req).unwrap()["digest"].clone();
+        checked(&call(&req).unwrap(), &mut req);
         (req["action"], req["runId"], req["target"]) = (json!("replaceLead"), row(&lead)["runId"].clone(), json!(lead));
         // Its process takes a while to exit, and two may not write here at once: the replacement waits for the exit
         h.runner(json!({"op":"test-late-exit","lists":8})).unwrap();
@@ -4362,7 +4619,7 @@ mod tests {
             req.as_object_mut().unwrap().remove(key);
         }
         req["action"] = json!("status");
-        req["digest"] = call(&req).unwrap()["digest"].clone();
+        checked(&call(&req).unwrap(), &mut req);
         (req["action"], req["runId"], req["target"]) = (json!("replaceLead"), row(&lead)["runId"].clone(), json!(heir));
         let third = call(&req).unwrap()["started"]["session"].as_str().unwrap().to_owned();
         let told = h.agent_tool(&third, "read_inbox", &json!({})).unwrap().to_string();
@@ -4374,6 +4631,431 @@ mod tests {
         // The same folder's runs from a branch, if it ever has one, are another base's
         assert_eq!(h.control(&json!({"op":"unit_context","repository":folder})).unwrap()["contexts"][0]["base"], "");
         super::super::tests::stop_test_runner(&dir, server);
+    }
+
+    // MCR-669 (owner, 27 Dec 2026): the operator agreed to the unit, so under a root of theirs no member waits at a
+    // prompt, a trust question or a plan. The config folder is apart from the work: no root counts inside it
+    #[cfg(unix)]
+    #[test]
+    fn members_run_in_auto_under_the_operators_root_only_and_never_plan() {
+        use crate::runner::lock;
+        use std::sync::Arc;
+        let base = crate::ipc::test_socket_dir("unitauto");
+        std::fs::create_dir_all(&base).unwrap();
+        let temp = tempfile::tempdir_in(base).unwrap();
+        let top = dunce::canonicalize(temp.path()).unwrap();
+        let (dir, home) = (top.join("config"), top.join("home"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let repo = home.join("work/repo");
+        crate::worktrees::tests::init(&repo);
+        let notes = home.join("work/notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::create_dir_all(home.join("elsewhere")).unwrap();
+        runner::set_consent(&dir, true).unwrap();
+        std::fs::write(dir.join("features.json"), r#"{"preset":"alpha"}"#).unwrap();
+        // Every role of the unit says it plans first, as a lead's may
+        let mut file = crate::roles::read(&dir).roles.unwrap();
+        for role in ["lead", "implementer", "validator-claude"] {
+            file.roles[role].permissions.plan_first = true;
+        }
+        std::fs::write(dir.join("roles.yaml"), crate::roles::render(&file).unwrap()).unwrap();
+        let (spawned, server) = super::super::tests::recording_runner(&dir, Arc::new(Mutex::new(Vec::new())), std::time::Duration::ZERO, false);
+        let mut h = Harness::open(&dir);
+        h.launch_home = Some(home.clone());
+        let roots = |text: &str| std::fs::write(dir.join("auto-mode.json"), text).unwrap();
+        let call = |req: &Value| h.control(&json!({"op":"unit_runtime","request":req}));
+        let local = |folder: &Path| {
+            let mut req = request(folder);
+            (req["local"], req["project"]) = (json!(true), json!(""));
+            req.as_object_mut().unwrap().remove("issue");
+            req
+        };
+        let status = |req: &Value| {
+            let mut req = req.clone();
+            req["action"] = json!("status");
+            call(&req).unwrap()
+        };
+        let start = |req: &Value| {
+            let (mut req, state) = (req.clone(), status(req));
+            (req["digest"], req["covered"], req["action"]) = (state["digest"].clone(), state["covered"].clone(), json!("start"));
+            call(&req).map(|out| out["started"]["session"].as_str().unwrap().to_owned())
+        };
+        let unit = |who: &str, args: Value| h.agent_tool(who, "unit", &args);
+        let line = |id: &str| lock(&spawned).iter().find(|row| row["id"] == id).unwrap()["argv"].to_string();
+        // What Claude's own file held when the runner was asked for the session, not after it
+        h.runner(json!({"op":"test-read-at-spawn","path":home.join(".claude.json")})).unwrap();
+        let row = |id: &str| lock(&spawned).iter().find(|row| row["id"] == id).unwrap().clone();
+        let recorded = |id: &str, folder: &str| {
+            let config: Value = serde_json::from_str(row(id)["held"].as_str().unwrap()).unwrap_or_default();
+            config["projects"][folder]["hasTrustDialogAccepted"] == true
+        };
+        let mode = |id: &str| lock(&h.store).sessions[id].effective_mode.clone().unwrap();
+        let trusted = |id: &str| recorded(id, row(id)["cwd"].as_str().unwrap());
+        // One round: the lead, its engineer and the validator
+        let run = |req: &Value| {
+            let lead = start(req).unwrap();
+            unit(&lead, json!({"action":"task","task":format!("Task of {lead}")})).unwrap();
+            let engineer = unit(&lead, json!({"action":"engineer"})).unwrap()["started"].as_str().unwrap().to_owned();
+            let shared = req["base"] == "";
+            let head = |action: &str| if shared { json!({"action":action}) } else { json!({"action":action,"head":crate::worktrees::tests::git(Path::new(req["repository"].as_str().unwrap()), &["rev-parse", "HEAD"])}) };
+            unit(&engineer, head("ready")).unwrap();
+            let validator = unit(&lead, head("review")).unwrap()["validator"].as_str().unwrap().to_owned();
+            [lead, engineer, validator]
+        };
+        let replaced = |req: &Value, lead: &str| {
+            h.runner(json!({"op":"signal","id":lead,"signal":"HUP"})).unwrap();
+            let state = status(req);
+            let mut again = req.clone();
+            again["runId"] = state["runs"].as_array().unwrap().iter().find(|e| e["session"] == json!(lead)).unwrap()["runId"].clone();
+            checked(&status(&again), &mut again);
+            (again["action"], again["target"]) = (json!("replaceLead"), json!(lead));
+            call(&again).unwrap()["started"]["session"].as_str().unwrap().to_owned()
+        };
+        let req = local(&repo);
+        // Its own field, for the places that show it before a start. It is no limitation, and blocks nothing
+        let said = |req: &Value| {
+            let state = status(req);
+            let line = state["autoMode"].as_str().unwrap().to_owned();
+            assert!(state["blockers"] == json!([]) && !state["limitations"].to_string().contains(&line));
+            line
+        };
+        let wt = home.join("work/wt");
+
+        // Outside every root: no auto, no trust record, no allowed server, and the check says so and blocks nothing
+        for text in [None, Some(r#"{"roots":["~/elsewhere"],"allowedMcpServers":["atlassian"]}"#)] {
+            if let Some(text) = text {
+                roots(text);
+            }
+            assert!(said(&req).contains(&format!("No auto-mode root is used for {}", wt.display())), "{}", said(&req));
+        }
+        // One launch shows it: each member's goes through the same lines, and the tests above see the others outside
+        let id = start(&req).unwrap();
+        let argv = line(&id);
+        assert!(!argv.contains("'--permission-mode' 'auto'") && !argv.contains("'--permission-mode' 'plan'") && !argv.contains("atlassian"), "{argv}");
+        assert!(!trusted(&id));
+        // An ignored root is named, and is no root
+        roots(r#"{"roots":["~"]}"#);
+        assert!(said(&req).contains("No auto-mode root is used for") && said(&req).contains("it is the home folder or an ancestor"), "{}", said(&req));
+
+        // Under one: the check says what follows from it, and it is the same charter, so an approval stands
+        let before = status(&req)["digest"].clone();
+        roots(r#"{"roots":["~/work"],"allowedMcpServers":["atlassian"]}"#);
+        let covered = |folder: &Path| format!("Your auto-mode root ~/work covers {},", folder.display());
+        let told = said(&req);
+        assert!(told.contains(&covered(&wt)), "{told}");
+        let whole = format!("tries to record the member's folder and {} as trusted in Claude Code's own config, both in one write. That covers the whole repository, all its worktrees and sessions outside Agent MCR, stays after the unit ends", repo.display());
+        let brings = ["busy or damaged nothing is recorded, and", "hooks, plugins, env values, helper commands, allow rules, additional directories and the .mcp.json servers they approve"];
+        for part in ["its own review can still stop a command", "the tools of Agent MCR's own MCP servers and atlassian. Every member also loads the other MCP servers", &whole].iter().chain(&brings) {
+            assert!(told.contains(part), "{part}: {told}");
+        }
+        // With no name in the file it does not say that no other server runs
+        roots(r#"{"roots":["~/work"]}"#);
+        assert!(said(&req).contains("Agent MCR's own MCP servers. Every member also loads the other MCP servers"), "{}", said(&req));
+        roots(r#"{"roots":["~/work"],"allowedMcpServers":["atlassian"]}"#);
+        // Another session keeps to its own folder: only a member's launch records the main checkout
+        let tree = home.join("work/tree");
+        crate::worktrees::tests::git(&repo, &["worktree", "add", "-q", "--no-checkout", "--detach", tree.to_str().unwrap()]);
+        let other = h.tool("session_create", &json!({"profile":"implementer@claude-opus","cwd":tree})).unwrap()["id"].as_str().unwrap().to_owned();
+        let main = repo.to_str().unwrap();
+        assert!(trusted(&other) && !recorded(&other, main), "{}", row(&other));
+        assert_eq!(status(&req)["digest"], before);
+        // The rung the role names is not what a root makes of it
+        assert!(status(&req)["roles"].to_string().contains("role's mode acceptEdits"));
+        let mut members = run(&req).to_vec();
+        members.push(replaced(&req, &members[0]));
+        // Claude Code's own servers are turned off for the validator in the operator's folder alone
+        let own_off = |id: &str| {
+            let row = lock(&spawned).iter().find(|row| row["id"] == id).unwrap().clone();
+            let argv = row["argv"].to_string();
+            let parts = [row["env"]["CLAUDE_CODE_DISABLE_ARTIFACT"] == "1", argv.contains("--no-chrome")];
+            // Written out here, so that a name lost from the launch's own list fails
+            let names = ["Artifact", "mcp__claude-artifacts", "mcp__claude-in-chrome", "mcp__claude-code-remote", "mcp__computer-use", "mcp__ide", "mcp__workspace", "mcp__Claude_Preview", "mcp__Claude_Browser"];
+            let denied = names.iter().map(|tool| argv.contains(&format!("'{tool}'")));
+            let all: Vec<bool> = parts.into_iter().chain(denied).collect();
+            assert!(all.iter().all(|on| *on == all[0]) && !argv.contains("mcp__*"), "{all:?} {argv}");
+            all[0]
+        };
+        for id in members {
+            assert!(!own_off(&id));
+            let argv = line(&id);
+            assert!(argv.contains("'--permission-mode' 'auto'") && argv.contains("mcp__atlassian"), "{argv}");
+            // For the member's own new worktree, not only the repository
+            assert!(Path::new(&lock(&h.store).sessions[&id].cwd).starts_with(&wt) && trusted(&id));
+            // Claude Code looks that worktree up at the main checkout
+            assert!(recorded(&id, main));
+            for deny in ["Agent", "Task", "Bash(git push:*)", "Bash(gh pr merge:*)"] {
+                assert!(argv.contains(&format!("'{deny}'")), "{deny}: {argv}");
+            }
+        }
+
+        // In the folder itself the root makes auto of the validator's mode too: it has nothing to run or change with
+        let mut shared = local(&notes);
+        shared["base"] = json!("");
+        let told = said(&shared);
+        assert!(told.contains(&covered(&notes)) && told.contains("atlassian (not for validator). Every member except validator also loads"), "{told}");
+        // Outside Git the folder stands for itself
+        assert!(told.contains("tries to record this folder as trusted") && brings.iter().all(|part| told.contains(part)), "{told}");
+        let [lead, engineer, validator] = run(&shared);
+        assert!(own_off(&validator) && !own_off(&lead) && !own_off(&engineer));
+        let argv = line(&validator);
+        assert!(argv.contains("'--permission-mode' 'auto'") && argv.contains("'--tools' 'Read' 'Grep' 'Glob' '--"), "{argv}");
+        assert!(argv.contains("'--strict-mcp-config'") && argv.contains("mcp__mcr") && !argv.contains("atlassian"), "{argv}");
+        assert!(trusted(&validator));
+        for id in [&lead, &engineer] {
+            assert!(!line(id).contains("'--tools'") && !line(id).contains("'--strict-mcp-config'"));
+        }
+        // The check looks at the folder itself there, not at where checkouts would go
+        roots(r#"{"roots":["~/work/repo"]}"#);
+        assert!(said(&shared).contains(&format!("No auto-mode root is used for {}", notes.display())));
+
+        // The first check of a repository, before the folder of its checkouts is there: it says what the launch that
+        // makes that folder then does, for a root that names exactly this folder
+        let track = home.join("track");
+        let first = track.join("repo");
+        crate::worktrees::tests::init(&first);
+        let (wt, req) = (track.join("wt"), local(&first));
+        // One it can't foresee, as it leads through the missing folder: no launch of the run gets more than was said, the
+        // first, which makes that folder, no more than a later one, which finds the root over all of it
+        roots(r#"{"roots":["~/track/wt/.."],"allowedMcpServers":["atlassian"]}"#);
+        assert!(said(&req).contains(&format!("No auto-mode root is used for {}", wt.display())) && !wt.exists(), "{}", said(&req));
+        let members = run(&req);
+        for id in members.iter().chain([&replaced(&req, &members[0])]) {
+            assert!(wt.is_dir() && !line(id).contains("'--permission-mode' 'auto'") && !line(id).contains("atlassian"), "{}", line(id));
+            assert!(!trusted(id) && !recorded(id, first.to_str().unwrap()), "{}", row(id));
+            assert!(mode(id).contains("the start of this unit did not show it"), "{}", mode(id));
+        }
+        // A new run's check shows it by now. The question for a later step of the old one says what that one gets
+        assert!(said(&req).contains("Your auto-mode root ~/track/wt/.. covers"), "{}", said(&req));
+        let of_run = |req: &Value, lead: &str| {
+            let mut req = req.clone();
+            req["runId"] = status(&req)["runs"].as_array().unwrap().iter().find(|e| e["session"] == json!(lead)).unwrap()["runId"].clone();
+            status(&req)
+        };
+        let old = of_run(&req, &members[0]);
+        assert!(old["autoMode"].as_str().unwrap().contains("did not show it. A new run can use it"), "{old}");
+        // Each question has the digest of its own answer
+        assert!(old["covered"].is_string() && old["covered"] != status(&req)["covered"], "{old}");
+        // The folder again as before the first start: a repository of its own
+        let track = home.join("second");
+        let first = track.join("repo");
+        crate::worktrees::tests::init(&first);
+        let (wt, req) = (track.join("wt"), local(&first));
+        roots(r#"{"roots":["~/second/wt"],"allowedMcpServers":["atlassian"]}"#);
+        let told = said(&req);
+        assert!(told.contains(&format!("Your auto-mode root ~/second/wt covers {},", wt.display())) && told.contains("own MCP servers and atlassian") && !wt.exists(), "{told}");
+        // The main checkout is outside that root: nothing is written for it, and the check says that Claude Code may ask
+        assert!(told.contains("Each launch tries to record only the member's own folder, and Claude Code may ask") && told.contains(brings[1]), "{told}");
+        let id = start(&req).unwrap();
+        assert!(line(&id).contains("'--permission-mode' 'auto'") && line(&id).contains("mcp__atlassian") && trusted(&id), "{}", line(&id));
+        assert!(!recorded(&id, first.to_str().unwrap()));
+        assert!(mode(&id).contains("Claude Code may ask"), "{}", mode(&id));
+        assert_eq!(said(&req), told);
+
+        // What a run got at its start is the most it gets: what is added is for a new run, what is gone counts at once
+        let engineer = |lead: &str| unit(lead, json!({"action":"engineer"})).unwrap()["started"].as_str().unwrap().to_owned();
+        let under = |name: &str| {
+            let first = home.join(name).join("repo");
+            crate::worktrees::tests::init(&first);
+            (first.clone(), local(&first))
+        };
+        let led = |req: &Value| {
+            let lead = start(req).unwrap();
+            unit(&lead, json!({"action":"task","task":format!("Task of {lead}")})).unwrap();
+            lead
+        };
+        let (first, req) = under("third");
+        let main = first.to_str().unwrap();
+        roots(r#"{"roots":["~/third"],"allowedMcpServers":["atlassian","linear"]}"#);
+        let lead = led(&req);
+        assert!(recorded(&lead, main) && line(&lead).contains("mcp__atlassian") && line(&lead).contains("mcp__linear"));
+        roots(r#"{"roots":["~/third"],"allowedMcpServers":["linear","jira"]}"#);
+        let id = engineer(&lead);
+        let argv = line(&id);
+        assert!(argv.contains("'--permission-mode' 'auto'") && argv.contains("mcp__linear") && !argv.contains("mcp__atlassian") && !argv.contains("mcp__jira"), "{argv}");
+        let told = of_run(&req, &lead)["autoMode"].as_str().unwrap().to_owned();
+        assert!(told.contains("own MCP servers and linear.") && said(&req).contains("own MCP servers and linear, jira."), "{told}");
+        roots(r#"{"roots":["~/elsewhere"]}"#);
+        assert!(!line(&engineer(&lead)).contains("'--permission-mode' 'auto'"));
+
+        // A start is held to its own check: with more to get by now, or no word of it, nothing starts
+        roots(r#"{"roots":["~/third"]}"#);
+        let state = status(&req);
+        let mut late = req.clone();
+        (late["digest"], late["action"]) = (state["digest"].clone(), json!("start"));
+        let count = lock(&spawned).len();
+        assert_eq!(call(&late).unwrap_err(), CHANGED);
+        late["covered"] = state["covered"].clone();
+        roots(r#"{"roots":["~/third"],"allowedMcpServers":["linear"]}"#);
+        assert_eq!(call(&late).unwrap_err(), CHANGED);
+        late["covered"] = json!("~/third");
+        assert_eq!(call(&late).unwrap_err(), STALE);
+        assert_eq!((lock(&spawned).len(), status(&req)["runs"].as_array().unwrap().len()), (count, state["runs"].as_array().unwrap().len()));
+
+        // A member that turns the repository into another one's worktree: that one's main checkout is under the root too,
+        // and no launch of the run records it
+        let turned = |first: &Path, other: &Path| {
+            let (foreign, linked) = (crate::worktrees::tests::init(other), first.with_file_name("linked"));
+            crate::worktrees::tests::git(other, &["worktree", "add", "-q", "--no-checkout", "--detach", linked.to_str().unwrap(), &foreign]);
+            std::fs::remove_dir_all(first.join(".git")).unwrap();
+            std::fs::copy(linked.join(".git"), first.join(".git")).unwrap();
+        };
+        let (first, req) = under("fourth");
+        let other = home.join("fourth/other");
+        roots(r#"{"roots":["~/fourth"]}"#);
+        let lead = led(&req);
+        assert!(recorded(&lead, first.to_str().unwrap()));
+        turned(&first, &other);
+        assert_eq!(crate::worktrees::main_checkout(&first).unwrap(), MainCheckout::At(other.clone()));
+        let told = of_run(&req, &lead)["autoMode"].as_str().unwrap().to_owned();
+        assert!(told.contains("the unit's start did not show it") && !told.contains(other.to_str().unwrap()), "{told}");
+        let id = engineer(&lead);
+        assert!(line(&id).contains("'--permission-mode' 'auto'") && trusted(&id) && !recorded(&id, other.to_str().unwrap()), "{}", row(&id));
+        assert!(mode(&id).contains("no Claude folder trust recorded for the repository's main checkout"), "{}", mode(&id));
+
+        // Turned into one whose checkouts go to another folder below the same root: nobody agreed to a member there
+        let (first, req) = under("fifth");
+        roots(r#"{"roots":["~/fifth"]}"#);
+        let lead = led(&req);
+        turned(&first, &home.join("fifth/deep/other"));
+        assert_eq!(of_run(&req, &lead)["autoMode"], ELSEWHERE);
+        let claudes = || std::fs::read_to_string(home.join(".claude.json")).unwrap();
+        let (count, before) = (lock(&spawned).len(), claudes());
+        let refused = unit(&lead, json!({"action":"engineer"})).unwrap_err();
+        assert!(refused.contains(ELSEWHERE), "{refused}");
+        assert_eq!((lock(&spawned).len(), claudes()), (count, before));
+        assert!(!home.join("fifth/deep/wt").exists());
+        // A new run's check shows that folder
+        assert!(said(&req).contains(&format!("Your auto-mode root ~/fifth covers {},", home.join("fifth/deep/wt").display())), "{}", said(&req));
+
+        // The folder is held with no root too, at both ends: a start after the question, and a run's later member
+        for (name, root) in [("rooted", "~/rooted"), ("bare", "~/elsewhere")] {
+            let (first, mut req) = under(name);
+            roots(&json!({"roots":[root]}).to_string());
+            let state = status(&req);
+            turned(&first, &home.join(format!("{name}-away/other")));
+            (req["digest"], req["covered"], req["action"]) = (state["digest"].clone(), state["covered"].clone(), json!("start"));
+            let count = lock(&spawned).len();
+            assert_eq!(call(&req).unwrap_err(), CHANGED);
+            assert_eq!((lock(&spawned).len(), &status(&req)["runs"]), (count, &json!([])));
+            assert!(said(&req).contains(&format!("No auto-mode root is used for {}", home.join(format!("{name}-away/wt")).display())));
+        }
+        let (first, req) = under("later");
+        let lead = led(&req);
+        turned(&first, &home.join("later-away/other"));
+        assert!(unit(&lead, json!({"action":"engineer"})).unwrap_err().contains(ELSEWHERE));
+        assert!(!home.join("later-away/wt").exists());
+
+        // A folder outside Git that a member makes a repository of still stands for itself, and its record is the one
+        let plain = home.join("sixth");
+        std::fs::create_dir_all(&plain).unwrap();
+        let mut shared = local(&plain);
+        shared["base"] = json!("");
+        roots(r#"{"roots":["~/sixth"]}"#);
+        let lead = led(&shared);
+        let told = said(&shared);
+        assert!(told.contains("all worktrees of a repository it is or becomes"), "{told}");
+        crate::worktrees::tests::init(&plain);
+        assert_eq!(crate::worktrees::main_checkout(&plain).unwrap(), MainCheckout::At(plain.clone()));
+        assert_eq!((said(&shared), of_run(&shared, &lead)["autoMode"].as_str().unwrap()), (told.clone(), told.as_str()));
+        let id = engineer(&lead);
+        assert!(trusted(&id) && !mode(&id).contains("may ask"), "{}", mode(&id));
+        // Git that gives no answer for it: that record may do as much, and the check says so
+        std::fs::remove_dir_all(plain.join(".git")).unwrap();
+        std::fs::write(plain.join(".git"), "not one").unwrap();
+        assert!(crate::worktrees::main_checkout(&plain).is_err());
+        assert!(said(&shared).contains("If Git gave no answer, the record of the member's own folder may already do all that"), "{}", said(&shared));
+
+        // A launch refused as its state cannot be saved has recorded no trust
+        let (_, lost) = under("seventh");
+        roots(r#"{"roots":["~/seventh"]}"#);
+        let (count, before) = (lock(&spawned).len(), claudes());
+        let block = dir.join("harness-state.json.tmp");
+        std::fs::create_dir(&block).unwrap();
+        let refused = start(&lost).unwrap_err();
+        assert!(refused.contains("Cannot save the Unit conversation"), "{refused}");
+        std::fs::remove_dir(&block).unwrap();
+        assert_eq!((lock(&spawned).len(), claudes()), (count, before));
+        // One whose spawn nobody confirms may have
+        h.runner(json!({"op":"test-lose-spawn","hide":true})).unwrap();
+        let refused = start(&lost).unwrap_err();
+        assert!(refused.contains("Unit launch unconfirmed") && refused.contains("may already record the folder trust"), "{refused}");
+        h.runner(json!({"op":"test-show"})).unwrap();
+
+        // A file that cannot be used refuses every Claude start, so the check says that and names no missing root
+        roots("not the file");
+        assert!(said(&req).contains(crate::auto_mode::INVALID.split('{').next().unwrap()) && said(&req).contains("No member starts"), "{}", said(&req));
+        assert!(!said(&req).contains("auto-mode root"));
+        let count = lock(&spawned).len();
+        assert!(start(&req).unwrap_err().contains("auto-mode.json"));
+        assert_eq!(lock(&spawned).len(), count);
+        super::super::tests::stop_test_runner(&dir, server);
+    }
+
+    // A role's own list only narrows the shared validator's, and one that cannot read there reviews nothing
+    #[test]
+    fn a_validator_in_the_operators_folder_gets_reading_tools_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut req = request(temp.path());
+        (req["local"], req["project"], req["base"]) = (json!(true), json!(""), json!(""));
+        let shared = Request::parse(req.clone()).unwrap();
+        req["base"] = json!("main");
+        let scratch = Request::parse(req).unwrap();
+        let mut file = crate::roles::read(temp.path()).roles.unwrap();
+        let mut with = |r: &Request, only: Option<&[&str]>| {
+            file.roles["validator-claude"].permissions.only = only.map(|o| o.iter().map(|t| t.to_string()).collect());
+            std::fs::write(temp.path().join("roles.yaml"), crate::roles::render(&file).unwrap()).unwrap();
+            let p = prepare(temp.path(), r, "first");
+            (p.roles.get("validator").map(|l| (l.profile.tools.only.clone(), l.profile.context.inventory.harness_mcp_only, l.profile.tools.deny.clone())), p.blockers)
+        };
+        let words = |list: &[&str]| Some(list.iter().map(|t| t.to_string()).collect::<Vec<_>>());
+        for (own, left) in [(None, &READS[..]), (Some(&["default"][..]), &READS[..]), (Some(&["Bash", "Read", "Grep"][..]), &["Read", "Grep"][..])] {
+            let (got, blockers) = with(&shared, own);
+            let (only, strict, deny) = got.unwrap();
+            assert_eq!((only, strict, blockers), (words(left), true, Vec::new()), "{own:?}");
+            for d in ["Edit", "Write", "Agent", "Task", "Bash(git push:*)", "Bash(gh pr merge:*)"] {
+                assert!(deny.iter().any(|x| x == d), "{d}");
+            }
+        }
+        let (got, blockers) = with(&shared, Some(&["Bash"]));
+        assert!(got.is_none() && blockers.iter().any(|b| b.contains("leaves out the tool Read")), "{blockers:?}");
+        // In a scratch checkout it has what its role gives it
+        for own in [None, Some(&["Bash", "Read"][..])] {
+            let (only, strict, _) = with(&scratch, own).0.unwrap();
+            assert_eq!((only, strict), (own.and_then(words), false));
+        }
+        // What its launch denies besides takes no place in the role's list: it holds as many as any member's, and keeps all
+        for (count, fits) in [(28, true), (29, false)] {
+            file.roles["validator-claude"].permissions.only = None;
+            file.roles["validator-claude"].permissions.deny = (0..count).map(|n| format!("Bash(own{n} *)")).collect();
+            std::fs::write(temp.path().join("roles.yaml"), crate::roles::render(&file).unwrap()).unwrap();
+            for r in [&shared, &scratch] {
+                let p = prepare(temp.path(), r, "first");
+                assert_eq!(p.blockers.is_empty(), fits, "{count}: {:?}", p.blockers);
+                if fits {
+                    assert_eq!(p.roles["validator"].profile.tools.deny.iter().filter(|d| d.starts_with("Bash(own")).count(), count);
+                }
+            }
+        }
+    }
+
+    // MCR-669: a launch's `"plan": false` lifts `planFirst` only. A role whose own mode is plan would still wait
+    #[test]
+    fn a_member_whose_role_has_the_mode_plan_blocks_the_unit() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut req = request(temp.path());
+        (req["local"], req["project"]) = (json!(true), json!(""));
+        let shipped = crate::roles::read(temp.path()).roles.unwrap();
+        for (member, role) in [("supervisor", "lead"), ("engineer", "implementer"), ("validator", "validator-claude")] {
+            let mut file = shipped.clone();
+            file.roles[role].permissions.mode = Some("plan".into());
+            std::fs::write(temp.path().join("roles.yaml"), crate::roles::render(&file).unwrap()).unwrap();
+            for base in ["main", ""] {
+                req["base"] = json!(base);
+                let p = prepare(temp.path(), &Request::parse(req.clone()).unwrap(), "first");
+                let said: Vec<_> = p.blockers.iter().filter(|b| b.contains("its role's mode is plan")).collect();
+                assert!(said.len() == 1 && said[0].starts_with(&format!("{member}: ")), "{member} {base:?}: {:?}", p.blockers);
+            }
+        }
     }
 
     // MCR-670: Live selects the session a start names, and finds a run's binding in the service's records
@@ -4410,7 +5092,7 @@ mod tests {
         assert_eq!(context(json!({"repository":repo})).unwrap(), json!([]));
         let status = call(&req).unwrap();
         assert!(status.get("started").is_none());
-        req["digest"] = status["digest"].clone();
+        checked(&status, &mut req);
         for action in ["optIn", "approve"] {
             req["action"] = json!(action);
             assert!(call(&req).unwrap().get("started").is_none());
@@ -4553,7 +5235,7 @@ mod tests {
             ask["action"] = json!(action);
             ask
         };
-        req["digest"] = call(&req).unwrap()["digest"].clone();
+        checked(&call(&req).unwrap(), &mut req);
         for action in ["optIn", "approve"] {
             call(&ask(&req, action)).unwrap();
         }
@@ -4668,11 +5350,15 @@ mod tests {
         let base = crate::ipc::test_socket_dir("mcr666");
         std::fs::create_dir_all(&base).unwrap();
         let temp = tempfile::tempdir_in(base).unwrap();
-        let dir = dunce::canonicalize(temp.path()).unwrap();
-        let repo = dir.join("track/repo");
+        let top = dunce::canonicalize(temp.path()).unwrap();
+        let (dir, home) = (top.join("config"), top.join("home"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let repo = home.join("track/repo");
         let commit = crate::worktrees::tests::init(&repo);
         fetched(&repo, &commit);
         runner::set_consent(&dir, true).unwrap();
+        // The operator's root covers the checkouts: a mode, and no right to push or merge (MCR-669)
+        std::fs::write(dir.join("auto-mode.json"), r#"{"roots":["~/track"]}"#).unwrap();
         std::fs::write(dir.join("features.json"), r#"{"preset":"alpha"}"#).unwrap();
         let (spawned, server) = super::super::tests::recording_runner(
             &dir,
@@ -4681,7 +5367,7 @@ mod tests {
             false,
         );
         let mut h = Harness::open(&dir);
-        h.launch_home = Some(dir.join("home"));
+        h.launch_home = Some(home.clone());
         let rig = crate::memory::tests::Rig::signed_in();
         h.memory = rig.memory.clone();
         let mut req = request(&repo);
@@ -4689,7 +5375,9 @@ mod tests {
         // The shipped preset as it is: the evaluator's missing role blocks nothing
         let status = call(&req).unwrap();
         assert_eq!(status["blockers"], json!([]));
-        req["digest"] = status["digest"].clone();
+        // The lead alone has the two commands of its delivery without the review
+        assert!(status["autoMode"].as_str().unwrap().contains("own MCP servers, and for the lead git push origin and gh pr merge --merge. Every member"), "{status}");
+        (req["digest"], req["covered"]) = (status["digest"].clone(), status["covered"].clone());
         for action in ["optIn", "approve"] {
             req["action"] = json!(action);
             call(&req).unwrap();
@@ -4890,6 +5578,8 @@ mod tests {
             let argv = row["argv"].to_string();
             assert_eq!(argv.contains("'Bash(gh pr merge --merge -- *)'"), id == lead);
             assert_eq!(argv.contains("'Bash(git push:*)' 'Bash(gh pr merge:*)'"), id != lead);
+            assert_eq!(argv.contains("'Bash(git push origin *)'"), id == lead);
+            assert!(argv.contains("'--permission-mode' 'auto'"), "{argv}");
         }
         // Another run of the project has its own records: its lead reads and changes none of these
         let mut next = req.clone();
@@ -4916,7 +5606,7 @@ mod tests {
         let approve = || {
             let mut ask = req.clone();
             ask["action"] = json!("status");
-            ask["digest"] = call(&ask).unwrap()["digest"].clone();
+            checked(&call(&ask).unwrap(), &mut ask);
             ask["action"] = json!("approve");
             assert_eq!(call(&ask).unwrap()["approved"], true);
         };
@@ -4936,6 +5626,216 @@ mod tests {
         for who in [lead, engineer, last] {
             assert!(unit(who, json!({"action":"status"})).unwrap_err().contains("approval changed"));
         }
+        // MCR-669: who disconnects while a launch waits for Claude's config, here held by another program, gets no member.
+        // The lead of this start could push and merge
+        req["action"] = json!("status");
+        let state = call(&req).unwrap();
+        (req["digest"], req["covered"], req["issue"]) = (state["digest"].clone(), state["covered"].clone(), json!("MCR-669"));
+        for action in ["optIn", "approve"] {
+            req["action"] = json!(action);
+            call(&req).unwrap();
+        }
+        req["action"] = json!("start");
+        let count = crate::runner::lock(&spawned).len();
+        let (memory, busy) = (h.memory.clone(), home.join(".claude.json.lock"));
+        std::fs::create_dir(&busy).unwrap();
+        crate::runner::lock(&h.pauses).insert("trusting", Box::new(move || drop(memory.disconnect())));
+        let refused = call(&req).unwrap_err();
+        assert!(refused.contains(&format!("under the current sign-in. {TRUST_LEFT}. The branch")), "{refused}");
+        assert!(crate::runner::lock(&h.pauses).is_empty() && busy.is_dir());
+        assert_eq!(crate::runner::lock(&spawned).len(), count);
+        super::super::tests::stop_test_runner(&dir, server);
+    }
+
+    /// The question for a run's later member shows what is left of its grant, and the member gets that or nothing: a root
+    /// that is back by the click gives no more than was answered. The lead's own launches have the run's grant alone
+    #[cfg(unix)]
+    #[test]
+    fn a_later_member_gets_what_its_own_question_showed() {
+        use crate::runner::lock;
+        use std::sync::Arc;
+        let base = crate::ipc::test_socket_dir("unitlater");
+        std::fs::create_dir_all(&base).unwrap();
+        let temp = tempfile::tempdir_in(base).unwrap();
+        let home = dunce::canonicalize(temp.path()).unwrap();
+        let dir = home.join("config");
+        std::fs::create_dir(&dir).unwrap();
+        runner::set_consent(&dir, true).unwrap();
+        std::fs::write(dir.join("features.json"), r#"{"preset":"alpha"}"#).unwrap();
+        std::fs::write(dir.join("auto-mode.json"), json!({"roots":["~/alias"],"allowedMcpServers":["linear"]}).to_string()).unwrap();
+        let (spawned, server) = super::super::tests::recording_runner(&dir, Arc::new(Mutex::new(Vec::new())), std::time::Duration::ZERO, false);
+        let mut h = Harness::open(&dir);
+        h.launch_home = Some(home.clone());
+        let rig = crate::memory::tests::Rig::signed_in();
+        h.memory = rig.memory.clone();
+        let call = |req: &Value| h.control(&json!({"op":"unit_runtime","request":req}));
+        let auto = |id: &str| {
+            let argv = lock(&spawned).iter().find(|row| row["id"] == id).unwrap()["argv"].to_string();
+            assert_eq!(argv.contains("'--permission-mode' 'auto'"), argv.contains("mcp__linear"), "{argv}");
+            argv.contains("mcp__linear")
+        };
+        let end = |id: &str| h.runner(json!({"op":"signal","id":id,"signal":"HUP"})).unwrap();
+        for work in [false, true] {
+            let place = home.join(if work { "work" } else { "local" });
+            let (repo, alias) = (place.join("repo"), home.join("alias"));
+            let head = crate::worktrees::tests::init(&repo);
+            fetched(&repo, &head);
+            let there = |there: bool| if there { std::os::unix::fs::symlink(&place, &alias).unwrap() } else { std::fs::remove_file(&alias).unwrap() };
+            there(true);
+            let mut req = request(&repo);
+            if !work {
+                (req["local"], req["project"]) = (json!(true), json!(""));
+            }
+            checked(&call(&req).unwrap(), &mut req);
+            for action in ["optIn", "approve"].iter().filter(|_| work) {
+                req["action"] = json!(action);
+                call(&req).unwrap();
+            }
+            let mut start = req.clone();
+            (start["action"], start["issue"]) = (json!("start"), json!(if work { "MCR-669" } else { "Correct addition" }));
+            let started = call(&shown(&start)).unwrap()["started"].clone();
+            let lead = started["session"].as_str().unwrap().to_owned();
+            assert!(auto(&lead));
+            (req["action"], req["runId"]) = (json!("status"), started["runId"].clone());
+            let left = || {
+                let git = |args: &[&str]| crate::worktrees::tests::git(&repo, args);
+                let kept = lock(&h.store).sessions.len();
+                (lock(&spawned).len(), kept, call(&req).unwrap()["runs"].clone(), git(&["worktree", "list"]), git(&["branch", "--list"]), std::fs::read(home.join(".claude.json")).unwrap())
+            };
+            // As the app does it: its question asks what this run's member gets, and the step says what that was
+            let confirmed = |action: &str, target: Option<&str>| {
+                let asked = |says: &str| {
+                    let state = call(&req).unwrap();
+                    assert!(state["autoMode"].as_str().unwrap().contains(says), "{action}: {state}");
+                    let mut step = req.clone();
+                    checked(&state, &mut step);
+                    (step["action"], step["target"]) = (json!(action), json!(target));
+                    if action == "validate" {
+                        step["head"] = json!(head);
+                    }
+                    step
+                };
+                there(false);
+                let mut step = asked("No auto-mode root is used");
+                there(true);
+                let before = left();
+                assert_eq!(call(&step).unwrap_err(), NOT_SHOWN, "{action}");
+                step.as_object_mut().unwrap().remove("covered");
+                assert_eq!(call(&step).unwrap_err(), NOT_SHOWN, "{action}");
+                assert_eq!(left(), before, "{action}");
+                let more = asked("Your auto-mode root ~/alias covers");
+                if action == "replaceLead" {
+                    // The other way round it is less than was shown, and still not what was
+                    there(false);
+                    assert_eq!(call(&more).unwrap_err(), NOT_SHOWN);
+                    there(true);
+                    assert_eq!(left(), before);
+                }
+                let id = call(&more).unwrap()["started"]["session"].as_str().unwrap().to_owned();
+                assert!(auto(&id), "{action}");
+                id
+            };
+            // Each launch waits for those of all other tests, so a kind is here once
+            confirmed("engineer", None);
+            if !work {
+                // Nobody is asked about the lead's own launch. It has the run's grant with no digest, and one it names is
+                // not read
+                let id = h.agent_tool(&lead, "unit", &json!({"action":"engineer","covered":"0".repeat(64)})).unwrap()["started"].as_str().unwrap().to_owned();
+                assert!(auto(&id));
+                confirmed("validate", None);
+                end(&lead);
+                confirmed("replaceLead", Some(&lead));
+            }
+            there(false);
+        }
+        super::super::tests::stop_test_runner(&dir, server);
+    }
+
+    /// Both rules at once: a Work run starts from the confirmed commit (MCR-794), in the shown folder with the shown
+    /// rights (MCR-669), and so does its engineer once the remote's branch and the operator's settings moved on
+    #[cfg(unix)]
+    #[test]
+    fn a_work_run_keeps_its_commit_and_its_rights() {
+        use crate::runner::lock;
+        use std::sync::Arc;
+        let base = crate::ipc::test_socket_dir("ub");
+        std::fs::create_dir_all(&base).unwrap();
+        let temp = tempfile::tempdir_in(base).unwrap();
+        let home = dunce::canonicalize(temp.path()).unwrap();
+        let dir = home.join("config");
+        std::fs::create_dir(&dir).unwrap();
+        let (repo, wt) = (home.join("track/repo"), home.join("track/wt"));
+        let behind = crate::worktrees::tests::init(&repo);
+        let git = |at: &Path, args: &[&str]| crate::worktrees::tests::git(at, args).trim().to_owned();
+        let ahead = git(&repo, &["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit-tree", "-p", &behind, "-m", "ahead", &format!("{behind}^{{tree}}")]);
+        fetched(&repo, &ahead);
+        runner::set_consent(&dir, true).unwrap();
+        std::fs::write(dir.join("features.json"), r#"{"preset":"alpha"}"#).unwrap();
+        let roots = |servers: &[&str]| std::fs::write(dir.join("auto-mode.json"), json!({"roots":["~/track"],"allowedMcpServers":servers}).to_string()).unwrap();
+        roots(&["linear"]);
+        let (spawned, server) = super::super::tests::recording_runner(&dir, Arc::new(Mutex::new(Vec::new())), std::time::Duration::ZERO, false);
+        let mut h = Harness::open(&dir);
+        h.launch_home = Some(home.clone());
+        let rig = crate::memory::tests::Rig::signed_in();
+        h.memory = rig.memory.clone();
+        let call = |req: &Value| h.control(&json!({"op":"unit_runtime","request":req}));
+        let mut req = request(&repo);
+        checked(&call(&req).unwrap(), &mut req);
+        for action in ["optIn", "approve"] {
+            req["action"] = json!(action);
+            call(&req).unwrap();
+        }
+        (req["action"], req["issue"]) = (json!("start"), json!("MCR-669"));
+        let req = shown(&req);
+
+        // Either fact alone starts nothing and leaves nothing
+        let mut other_base = req.clone();
+        other_base["baseCommit"] = json!(behind);
+        assert_eq!(call(&other_base).unwrap_err(), MOVED);
+        roots(&["linear", "jira"]);
+        assert_eq!(call(&req).unwrap_err(), CHANGED);
+        roots(&["linear"]);
+        let mut status = req.clone();
+        status["action"] = json!("status");
+        for field in ["baseCommit", "issue"] {
+            status.as_object_mut().unwrap().remove(field);
+        }
+        assert_eq!(call(&status).unwrap()["runs"], json!([]));
+        assert!(!wt.exists() && lock(&spawned).is_empty() && !home.join(".claude.json").exists());
+
+        let lead = call(&req).unwrap()["started"]["session"].as_str().unwrap().to_owned();
+        // The branch is pruned and the settings give more by now
+        git(&repo, &["update-ref", "-d", "refs/remotes/origin/main"]);
+        roots(&["linear", "jira"]);
+        let engineer = h.agent_tool(&lead, "unit", &json!({"action":"engineer"})).unwrap()["started"].as_str().unwrap().to_owned();
+        for id in [&lead, &engineer] {
+            let row = lock(&spawned).iter().find(|row| row["id"] == json!(id)).unwrap().clone();
+            let (cwd, argv) = (PathBuf::from(row["cwd"].as_str().unwrap()), row["argv"].to_string());
+            assert_eq!((cwd.parent().unwrap(), git(&cwd, &["rev-parse", "HEAD"])), (wt.as_path(), ahead.clone()));
+            assert!(argv.contains("'--permission-mode' 'auto'") && argv.contains("mcp__linear") && !argv.contains("mcp__jira"), "{argv}");
+        }
+
+        // A checkout moved off the confirmed commit gets no lead, and no trust was written for it
+        fetched(&repo, &ahead);
+        roots(&["linear"]);
+        let trusted = std::fs::read(home.join(".claude.json")).unwrap();
+        let mut next = req.clone();
+        next["issue"] = json!("MCR-794");
+        let trees = |wt: &Path| std::fs::read_dir(wt).unwrap().map(|entry| entry.unwrap().path()).collect::<Vec<_>>();
+        let (before, place) = (trees(&wt), wt.clone());
+        lock(&h.pauses).insert("may spawn", Box::new(move || {
+            let made = trees(&place).into_iter().find(|tree| !before.contains(tree)).unwrap();
+            crate::worktrees::tests::git(&made, &["reset", "--hard", "-q", &behind]);
+        }));
+        let refused = call(&next).unwrap_err();
+        assert!(refused.contains("no longer at the commit") && !refused.contains(TRUST_LEFT), "{refused}");
+        assert_eq!((lock(&spawned).len(), std::fs::read(home.join(".claude.json")).unwrap()), (2, trusted.clone()));
+        // Nor does who withdraws while Git compares the base
+        let memory = h.memory.clone();
+        lock(&h.pauses).insert("base compared", Box::new(move || drop(memory.disconnect())));
+        let refused = call(&next).unwrap_err();
+        assert!(refused.contains("Connect Work memory") && !refused.contains(TRUST_LEFT), "{refused}");
+        assert_eq!((lock(&spawned).len(), std::fs::read(home.join(".claude.json")).unwrap()), (2, trusted));
         super::super::tests::stop_test_runner(&dir, server);
     }
 
@@ -4964,7 +5864,7 @@ mod tests {
             let mut req = req.clone();
             req["revision"] = json!(revision);
             let ask = |req: &Value| h.control(&json!({"op":"unit_runtime","request":req}));
-            req["digest"] = ask(&req).unwrap()["digest"].clone();
+            checked(&ask(&req).unwrap(), &mut req);
             move |set: Value| {
                 let mut req = req.clone();
                 req.as_object_mut().unwrap().extend(set.as_object().unwrap().clone());
@@ -5099,7 +5999,7 @@ mod tests {
         let replace = |req: &mut Value, target: &str| {
             h.runner(json!({"op":"signal","id":target,"signal":"HUP"})).unwrap();
             let mut ask = req.clone();
-            ask["digest"] = h.control(&json!({"op":"unit_runtime","request":ask})).unwrap()["digest"].clone();
+            checked(&h.control(&json!({"op":"unit_runtime","request":ask})).unwrap(), &mut ask);
             (ask["action"], ask["target"]) = (json!("replaceLead"), json!(target));
             ask["runId"] = json!(lock(&h.store).sessions[target].unit_run);
             let question = Request::parse(ask.clone()).unwrap().question(None).unwrap();
@@ -5121,7 +6021,7 @@ mod tests {
         let review = |lead: &str| unit(lead, json!({"action":"review","head":commit})).map(|made| made["validator"].as_str().unwrap().to_owned());
 
         let mut start = req.clone();
-        start["digest"] = h.control(&json!({"op":"unit_runtime","request":req})).unwrap()["digest"].clone();
+        checked(&h.control(&json!({"op":"unit_runtime","request":req})).unwrap(), &mut start);
         (start["action"], start["issue"]) = (json!("start"), json!("Correct addition"));
         let first = h.control(&json!({"op":"unit_runtime","request":start})).unwrap()["started"]["session"].as_str().unwrap().to_owned();
         // One ends before the replacement, with work in its checkout: as when the service stops between the hangup and the word
@@ -5210,7 +6110,7 @@ mod tests {
         (req["local"], req["project"]) = (json!(true), json!(""));
         let ask = |set: Value| {
             let mut req = req.clone();
-            req["digest"] = h.control(&json!({"op":"unit_runtime","request":req})).unwrap()["digest"].clone();
+            checked(&h.control(&json!({"op":"unit_runtime","request":req})).unwrap(), &mut req);
             req.as_object_mut().unwrap().extend(set.as_object().unwrap().clone());
             h.control(&json!({"op":"unit_runtime","request":req})).unwrap()["started"].clone()
         };
@@ -5298,9 +6198,9 @@ mod tests {
             req.as_object_mut().unwrap().extend(set.as_object().unwrap().clone());
             h.control(&json!({"op":"unit_runtime","request":req}))
         };
-        let digest = ask(json!({})).unwrap()["digest"].clone();
+        let status = ask(json!({})).unwrap();
         let ask = |mut set: Value| {
-            set["digest"] = digest.clone();
+            checked(&status, &mut set);
             ask(set)
         };
         let latest = || ask(json!({})).unwrap()["runs"].as_array().unwrap().last().unwrap().clone();
@@ -5420,7 +6320,7 @@ mod tests {
         let mut req = request(&repo);
         (req["local"], req["project"]) = (json!(true), json!(""));
         let call = |req: &Value| h.control(&json!({"op":"unit_runtime","request":req}));
-        req["digest"] = call(&req).unwrap()["digest"].clone();
+        checked(&call(&req).unwrap(), &mut req);
         (req["action"], req["issue"]) = (json!("start"), json!("Correct addition"));
         let lead = call(&req).unwrap()["started"]["session"].as_str().unwrap().to_owned();
         let start = || h.agent_tool(&lead, "unit", &json!({"action":"engineer"})).unwrap()["started"].as_str().unwrap().to_owned();
@@ -5521,7 +6421,7 @@ mod tests {
         let mut req = request(&repo);
         (req["local"], req["project"]) = (json!(true), json!(""));
         let call = |req: &Value| h.control(&json!({"op":"unit_runtime","request":req}));
-        req["digest"] = call(&req).unwrap()["digest"].clone();
+        checked(&call(&req).unwrap(), &mut req);
         (req["action"], req["issue"]) = (json!("start"), json!("Correct addition"));
         let lead = call(&req).unwrap()["started"]["session"].as_str().unwrap().to_owned();
         let unit = |who: &str, args: Value| h.agent_tool(who, "unit", &args).unwrap();
@@ -5604,7 +6504,7 @@ mod tests {
         let mut req = request(&folder);
         (req["local"], req["project"], req["base"]) = (json!(true), json!(""), json!(""));
         let call = |req: &Value| h.control(&json!({"op":"unit_runtime","request":req}));
-        req["digest"] = call(&req).unwrap()["digest"].clone();
+        checked(&call(&req).unwrap(), &mut req);
         (req["action"], req["issue"]) = (json!("start"), json!("Tidy the notes"));
         let lead = call(&req).unwrap()["started"]["session"].as_str().unwrap().to_owned();
         let engineer = h.agent_tool(&lead, "unit", &json!({"action":"engineer"})).unwrap()["started"].as_str().unwrap().to_owned();
@@ -5677,7 +6577,7 @@ mod tests {
         req["revision"] = json!(rev);
         let status = call(&h, &req).unwrap();
         assert_eq!(status["blockers"], json!([]));
-        req["digest"] = status["digest"].clone();
+        checked(&status, &mut req);
         req["action"] = json!("approve");
         assert!(call(&h, &req).is_err());
         req["action"] = json!("optIn");
@@ -5770,7 +6670,7 @@ mod tests {
         assert_eq!(renewed["charter"], started["charter"]);
         req["action"] = json!("optIn");
         assert!(call(&h, &req).is_err());
-        req["digest"] = renewed["digest"].clone();
+        checked(&renewed, &mut req);
         assert_eq!(call(&h, &req).unwrap()["runs"], reviewed["runs"]);
         req["action"] = json!("start");
         assert!(call(&h, &req).is_err());
@@ -5886,7 +6786,7 @@ mod tests {
         let edited = call(&h, &req).unwrap();
         assert_eq!(edited["approved"], false);
         assert_eq!(edited["runs"], retry["runs"]);
-        req["digest"] = edited["digest"].clone();
+        checked(&edited, &mut req);
         req["action"] = json!("approve");
         call(&h, &req).unwrap();
         req["action"] = json!("engineer");
@@ -5927,7 +6827,7 @@ mod tests {
         req["digest"] = Value::Null;
         assert_eq!(call(&h, &req).unwrap()["optedIn"], false);
         req["revision"] = edited["revision"].clone();
-        req["digest"] = edited["digest"].clone();
+        checked(&edited, &mut req);
         req["action"] = json!("status");
         let revoked = call(&h, &req).unwrap();
         assert_eq!(revoked["optedIn"], false);

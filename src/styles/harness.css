@@ -31,6 +31,10 @@
 .hs-modal-sec { display: flex; flex-direction: column; gap: 9px; }
 .hs-modal-label { display: flex; align-items: center; justify-content: space-between; font-size: 12px; font-weight: 500; color: var(--text-muted); padding: 0 2px; }
 .hs-modal-hint { margin: 8px 4px 0; font-size: 12px; color: var(--text-faint); line-height: 1.45; }
+/* A unit's auto-mode line above the list: its paths and server names scroll, and Dismiss stays in view (MCR-669) */
+.hs-unit-auto { display: flex; align-items: flex-start; gap: var(--sp-2); flex-shrink: 0; }
+.hs-unit-auto > button { flex-shrink: 0; }
+.hs-unit-auto-text { flex: 1; min-width: 0; max-height: calc(var(--sp-6) * 4); overflow-y: auto; overflow-wrap: anywhere; }
 .hs-modal-check { display: inline-flex; align-items: center; gap: var(--sp-2); align-self: flex-start; padding: 0 calc(var(--sp-1) / 2); font-size: var(--fs-12); color: var(--text); cursor: pointer; }
 /* New agent: the branch and the base of a session on a branch (MCR-233) */
 .hs-branch { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--sp-2); }
