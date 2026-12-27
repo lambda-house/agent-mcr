@@ -121,7 +121,7 @@ enum PullRequestCi {
 struct Member {
     role: String,
     agent: String,
-    /// None: the agent's own default
+    /// None: the agent's own default. The mode is the role's own: `AutoMode::applies` may put auto in its place
     #[serde(default, skip_serializing_if = "Option::is_none")]
     model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -141,6 +141,9 @@ struct Limits {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AutoMode {
+    /// Whether one of the operator's roots covers the members' folder: they then run in auto mode, whatever `Member::mode`
+    /// says. The root's own path is not told
+    applies: bool,
     /// Of the run's `Grant`, which has the folders
     digest: String,
     servers: Vec<String>,
@@ -405,7 +408,7 @@ impl Manifest {
             },
             may: MAY.map(str::to_owned).into(),
             operator_only: OPERATOR_ONLY.map(str::to_owned).into(),
-            auto_mode: AutoMode { digest: grant.digest()?, servers: grant.servers.clone() },
+            auto_mode: AutoMode { applies: grant.root.is_some(), digest: grant.digest()?, servers: grant.servers.clone() },
             charter: p.charter.clone(),
         };
         // The operator's own words, which may hold what the record must not
@@ -480,7 +483,7 @@ pub(super) fn sample(source: &RunSource, commit: &str, remote: &str) -> Value {
         limits: Limits { engineers_at_once: 2, engineers: 12, review_rounds: 4, validators_without_verdict: 4 },
         may: MAY.map(str::to_owned).into(),
         operator_only: OPERATOR_ONLY.map(str::to_owned).into(),
-        auto_mode: AutoMode { digest: "d".repeat(64), servers: vec!["linear".into()] },
+        auto_mode: AutoMode { applies: true, digest: "d".repeat(64), servers: vec!["linear".into()] },
         charter: "e".repeat(64),
     };
     json!(Manifest { manifest: VERSION, digest: approved.digest().unwrap(), item_read_at: None, approved })

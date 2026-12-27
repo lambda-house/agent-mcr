@@ -3395,6 +3395,8 @@ mod tests {
         assert_eq!((&approved["base"]["commit"], &approved["repository"]), (&json!(ahead), &json!({"name":"repo","remote":"https://github.com/acme/app"})));
         assert_eq!((&approved["source"]["reference"], &approved["source"]["jiraKey"], approved["source"]["textDigest"].as_str().unwrap().len()), (&json!("sample/w-3"), &json!("MCR-1"), 64));
         assert!(told["itemReadAt"].is_u64() && told["charters"].is_null());
+        // No auto-mode root covers this folder
+        assert_eq!(approved["autoMode"]["applies"], false);
         assert!(!told.to_string().contains(TEXT) && !told.to_string().contains(dir.to_str().unwrap()), "{told}");
         assert_eq!((&started["runs"][0]["issue"], &started["runs"][0]["baseCommit"]), (&json!("sample/w-3"), &json!(ahead)));
         // Told where the pull request goes: the plain name, not the ref the members start from
@@ -6406,6 +6408,7 @@ mod tests {
         let first = kept(&manifests());
         assert_eq!((first.0, &first.1["approved"]["source"]), (1, &json!({"kind":"jira","reference":"jira:MCR-669","checked":false})));
         assert_eq!((&first.1["approved"]["autoMode"]["servers"], &first.1["itemReadAt"]), (&json!(["linear"]), &Value::Null));
+        assert_eq!(first.1["approved"]["autoMode"]["applies"], true);
         assert!(!first.1.to_string().contains(home.to_str().unwrap()), "{first:?}");
         let lead = started["started"]["session"].as_str().unwrap().to_owned();
         // The branch is pruned and the settings give more by now
