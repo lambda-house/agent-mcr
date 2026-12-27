@@ -12865,7 +12865,11 @@ impl Harness {
             store.check_supervision(me, &id, args)?;
             (store.keeps_for_handover(&id), store.worked_for(&id))
         } else {
-            lock(&self.store).may_end(me, &id)?;
+            {
+                let store = lock(&self.store);
+                store.may_end(me, &id)?;
+                store.check_supervision(me, &id, args)?;
+            }
             let writer = self.writer(&id);
             let _typing = lock(&writer);
             // A key the app has not told of yet may begin the operator's next line
