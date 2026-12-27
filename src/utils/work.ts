@@ -43,6 +43,20 @@ export type WorkAway = { state: 'off' | 'not_connected' | 'signed_out'; memory: 
 /** A row opened under another sign-in than its rows were read with: the rows are dropped and read again */
 export type WorkChanged = { state: 'changed'; memory: string; project: string };
 
+export interface DeliveryRecord {
+  fields: Record<string, string>;
+  last: number | null;
+  related: string[];
+  items: string[];
+}
+
+export type WorkMemory = {
+  state: 'ok';
+  project: string;
+  signIn: string;
+  scope: string;
+} & ({ ids: string[] } | { record: DeliveryRecord });
+
 export interface WorkProject {
   state: 'ok';
   memory: string;

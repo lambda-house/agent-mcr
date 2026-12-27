@@ -2,7 +2,7 @@
 
 ## What it does
 
-- The Work pane in Live shows one work-graph project of teob memory, read only (MCR-426; owner, 10 Dec 2026: "Work pane in Live").
+- The Work pane in Live shows a read-only board for one work-graph project and four delivery views across connected memory (MCR-426; owner, 10 Dec 2026: "Work pane in Live").
 - A session's row and the pane's rows say which work items a hosted session was given or linked itself (refs) and which work calls it made (MCR-427).
 - `work.rs` reads memory for the pane, `refs.rs` holds the grammar of a ref, `observed.rs` keeps the calls, `WorkPane.tsx` and `utils/work.ts` show them.
 
@@ -12,9 +12,16 @@ Related: [memory.md](memory.md) (the Memory server: sign-ins, deadlines, locks),
 
 **What it may do**
 - It never writes to memory: no work tool that writes is called from here. An opened item can start a unit ([units.md](units.md)).
-- The service asks with its own sign-in, never through an agent's bridge. The memory is the service's choice, `DEFAULT_MEMORY`: the page names only a project, so it can't point the service's grant at another memory.
+- The service asks with its own sign-in, never through an agent's bridge. The memory is the service's choice, `DEFAULT_MEMORY`: the page can select a project and a delivery record within that memory.
 - What memory returns is data: plain text, never a command or a click. Bodies and close reasons never reach the app with the list, only the fields of `ROW`.
-- The one link is a row's Jira issue (owner, 10 Dec 2026: "keep both"). `jiraUrl` takes only a key that matches `JIRA_KEY` from a label, and the site from Settings → Links ([reference-links.md](reference-links.md)). Without a site for its project the key is text: the app knows no site of its own (MCR-25). A click follows the Board's rule.
+- The one external link is a row's Jira issue (owner, 10 Dec 2026: "keep both"). `jiraUrl` takes only a key that matches `JIRA_KEY` from a label, and the site from Settings → Links ([reference-links.md](reference-links.md)). Without a site for its project the key is text: the app knows no site of its own (MCR-25). A click follows the Board's rule.
+
+**Five views (MCR-798)**
+- Board uses the existing groups as columns. Claims determine In work. The separate Jira label may be stale.
+- Changes lists pull requests and commits. Environments, Pipelines and Releases each list one class. Some records have no project tag, so these views explicitly span the connected memory. The page can now name a delivery class or ID as well as a board project. The service fixes the memory and allows only the five delivery classes. A board item can ask for its related records by its exact project and ID.
+- On selection, `memory_entities` returns up to 500 IDs. `WorkDelivery.tsx` requests up to eight records per page in sequence through `memory_entity`. The app filters that page locally. Switching away stops further requests. Each request uses the same deadline and sign-in checks as opening an item.
+- Only typed attributes supply state. The date shown is the latest returned entry naming the record. A release or pull request can name a run even when there are no pipeline entities. The pane never queries CI or deployment services.
+- Internal links follow typed references and records mentioned in the same fact. Board links select the exact item within the chosen project. Evidence, URLs and arbitrary fact text stay in memory.
 
 **An answer is whole or refused**
 - An answer without the work graph's shape is refused, never shown in part. That includes a gate of an unknown kind, which is never relabelled, and a list that is `null`.
@@ -23,7 +30,7 @@ Related: [memory.md](memory.md) (the Memory server: sign-ins, deadlines, locks),
 
 **Time**
 - The whole read fits in the control client's 10 s: no request starts after `WAIT` (5 s), and none is waited for after it.
-- The app's reads ask memory one at a time (`Cache::one_read`). Answers are kept 30 s and failures 10 s, so a polling pane doesn't ask a slow service again at once.
+- The app's reads ask memory one at a time (`Cache::one_read`). Board answers are kept 30 s and failures 10 s, so a polling pane doesn't ask a slow service again at once.
 - Memory is never asked while it is off or not connected, nor while macOS asks for the Keychain. A kept answer isn't given either while it is off or not connected.
 - Known limit: the 10 s hold only while this read's own write of memory's state file doesn't stall ([MCR-434](https://teob.atlassian.net/browse/MCR-434)).
 

@@ -14506,6 +14506,7 @@ impl Harness {
             // Which binding Live asks `unit_runtime` with (MCR-670): it starts nothing and grants nothing
             "unit_context" => self.unit_context(req),
             "work_sign_in" => crate::work::sign_in_now(&self.memory),
+            "work_memory" => crate::work::entries(&self.memory, req),
             "work_item" => crate::work::item(&self.memory, req),
             // Memory is a preview the person turns on and off (MCR-246); off ends a sign-in
             "memory_switch" => match req["on"].as_bool() {

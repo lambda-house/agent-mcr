@@ -12,7 +12,7 @@ import type { WorkItem, WorkProject } from '../utils/work';
 import { forgetItemStarts } from './units/UnitFromItem';
 import { definition, shipped } from './units/fixture';
 
-vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<object>(), harnessApi: { work: vi.fn(), workItem: vi.fn(), workSignIn: vi.fn(), list: vi.fn() } }));
+vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<object>(), harnessApi: { work: vi.fn(), workItem: vi.fn(), workMemory: vi.fn(), workSignIn: vi.fn(), list: vi.fn() } }));
 vi.mock('../utils/tauri', () => ({ isTauri: () => true, openExternal: vi.fn(), pickDirectory: vi.fn() }));
 // The setting as the service would answer it, read when the pane first shows
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async () => { throw new Error('not read here'); }) }));
@@ -71,6 +71,86 @@ const DROPPED = 'The harness service was started again, or memory was connected 
 const OFFERED = 'The harness service was started again, or memory was connected again, since the project was chosen. The account may be another one, so the project is no longer read. Its name is still in the box: press Show to read it.';
 
 describe('Work pane', () => {
+  const click = async (label: string) => {
+    await act(async () => [...host.querySelectorAll('button')].find(button => button.textContent === label)!.click());
+    await flush();
+  };
+
+  const account = { state: 'ok' as const, signIn: 'run-a:1', project: 'main' };
+  const env = 'environment:name=test';
+  const release = 'release:commit=abc|environment=test';
+  const commit = 'commit:sha=abc';
+  const pr = 'pull_request:repository=example|number=1';
+  const record = { last: Date.now(), items: ['w-2'], related: [release], fields: { name: 'Test', running: 'abc' } };
+
+  it('shows typed delivery records, follows refs and never derives pipeline state from a run', async () => {
+    vi.mocked(harnessApi.workMemory)
+      .mockResolvedValueOnce({ ...account, scope: 'environment', ids: [env] })
+      .mockResolvedValueOnce({ ...account, scope: env, record })
+      .mockResolvedValueOnce({ ...account, scope: release, record: { ...record, fields: { image: 'preview:1', status: 'live', run: '123' }, related: [commit] } })
+      .mockResolvedValueOnce({ ...account, scope: commit, record: { ...record, fields: { sha: 'abc' }, related: [pr] } })
+      .mockResolvedValueOnce({ ...account, scope: pr, record: { ...record, fields: { title: '<b>merged</b>', status: 'open' } } })
+      .mockResolvedValueOnce({ ...account, scope: 'pipeline', ids: [] });
+    await act(async () => root.render(<WorkPanel/>)); await flush();
+    expect(host.querySelectorAll('.hs-work-board > [role="group"]')).toHaveLength(5);
+    expect(harnessApi.workMemory).not.toHaveBeenCalled();
+    await click('Environments');
+    expect(harnessApi.workMemory).toHaveBeenLastCalledWith('main', 'run-a:1', env);
+    expect(host.textContent).toContain('Running commit');
+    expect(host.textContent).toContain('Latest entry');
+    const filter = host.querySelector<HTMLInputElement>('[aria-label="Filter records"]')!;
+    await type(filter, 'unrelated');
+    expect(host.textContent).toContain('No matching records');
+    await type(filter, 'test');
+    expect(harnessApi.workMemory).toHaveBeenCalledTimes(2);
+    await click('Release · commit=abc|environment=test');
+    expect(host.querySelector('.hs-work-status')?.textContent).toBe('live');
+    expect(host.textContent).toContain('preview:1');
+    await click('Commit · sha=abc');
+    await click('Pull request · repository=example|number=1');
+    expect(host.textContent).toContain('<b>merged</b>');
+    expect(host.querySelector('.hs-work-records b')).toBeNull();
+    expect(host.querySelector('.hs-work-status')?.textContent).toBe('open');
+    await click('Board · w-2');
+    expect(host.querySelector('.hs-work-count')?.textContent).toBe('1 of 5 items');
+    await click('Pipelines');
+    expect(host.textContent).toContain('Memory has no pipeline records');
+    expect(host.querySelector('.hs-work-status')).toBeNull();
+  });
+
+  it('reads related delivery records only when requested from a board item', async () => {
+    vi.mocked(harnessApi.workItem).mockResolvedValue({ ...account, item: { id: 'w-2' }, claim: null, waitingFor: [], links: [], comments: [], commentsEarlier: 0 });
+    const scope = 'work_item:project=main|id=w-2';
+    vi.mocked(harnessApi.workMemory).mockResolvedValue({ ...account, scope, record: { ...record, fields: {}, items: [] } });
+    await act(async () => root.render(<WorkPanel/>)); await flush();
+    await act(async () => rowOf('w-2').querySelector('button')!.click()); await flush();
+    expect(harnessApi.workMemory).not.toHaveBeenCalled();
+    await click('Related records');
+    expect(harnessApi.workMemory).toHaveBeenCalledWith('main', 'run-a:1', scope);
+    expect(host.textContent).toContain('Release · commit=abc|environment=test');
+  });
+
+  it('drops the project when memory answers under a different account', async () => {
+    vi.mocked(harnessApi.workMemory).mockResolvedValue({ ...account, signIn: 'other', scope: 'release', ids: [release] });
+    await act(async () => root.render(<WorkPanel/>)); await flush();
+    await click('Releases');
+    expect(useWork.getState().project).toBeNull();
+    expect(harnessApi.workMemory).toHaveBeenCalledTimes(1);
+  });
+
+  it('stops a page of reads on navigation and ignores late replies', async () => {
+    let finish!: () => void;
+    vi.mocked(harnessApi.workMemory)
+      .mockResolvedValueOnce({ ...account, scope: 'environment', ids: [env, 'environment:name=prod'] })
+      .mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve({ ...account, scope: env, record }); }));
+    await act(async () => root.render(<WorkPanel/>)); await flush();
+    await click('Environments');
+    await click('Board');
+    await act(async () => finish());
+    expect(harnessApi.workMemory).toHaveBeenCalledTimes(2);
+    expect(groups()).toHaveLength(5);
+  });
+
   it('shows the project by group, with who holds an item and what one waits for', async () => {
     await act(async () => root.render(<WorkPanel/>)); await flush();
     // The default project is bound to the sign-in there is before it is read
@@ -431,7 +511,7 @@ describe('Work pane', () => {
     it('filters the rows it has read, says how many of how many are shown, and reads nothing for it', async () => {
       await show();
       expect(visible().length).toBe(309);
-      expect(heads()).toEqual(['Ready210', 'Closed in the last 7 days99']);
+      expect(heads()).toEqual(['Ready210', 'In work0', 'Held0', 'Parked0', 'Closed in the last 7 days99']);
       expect(count()).toBe('309 items');
       const reads = vi.mocked(harnessApi.work).mock.calls.length;
       await type(filter(), 'backup');

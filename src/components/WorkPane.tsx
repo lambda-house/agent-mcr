@@ -1,5 +1,5 @@
 import { incident, useIncidentState } from '../utils/incidents';
-import { useEffect, useMemo, useState } from 'react';
+import { createContext, useContext, useEffect, useMemo, useState } from 'react';
 import { ChevronDown, ChevronRight } from 'lucide-react';
 import { create } from 'zustand';
 import { Pane, usePane, useSurfaceShown } from '@lambda-house/workbench';
@@ -11,6 +11,7 @@ import { formatAge } from '../utils/agent';
 import { sharedPoll } from '../utils/sharedPoll';
 import { FEATURE, featureOn, useFeature, useFeatures } from '../utils/features';
 import { IN_PROGRESS_LABEL, WORK_GROUPS, boundText, filterWords, forgetDropped, inProgressInJira, jiraKey, jiraLabel, jiraUrl, keepChoice, keepDropped, keptChoice, matchesFilter, offeredProject, projectNameOk, waitsFor, workGroups, type WorkAway, type WorkBound, type WorkItem, type WorkLine, type WorkProject, type WorkRow } from '../utils/work';
+import { Delivery, workViews, activeView } from './WorkDelivery';
 import { FeatureGate } from './FeaturesSettings';
 import { ReferenceLink } from './RowReferences';
 import UnitFromItem from './units/UnitFromItem';
@@ -155,8 +156,11 @@ function JiraLink({ labels }: { labels: string[] }) {
   return label ? <span className="hs-work-jira-text" title="Not a Jira key this pane links">{label}</span> : null;
 }
 
+const SelectRecord = createContext<(scope: string) => void>(() => {});
+
 /** What an opened row shows: memory's `work_show`, as text */
 function Opened({ memory, project, row, signIn }: { memory: string; project: string; row: WorkRow; signIn?: string }) {
+  const select = useContext(SelectRecord);
   const { id } = row;
   const [shown, setShown] = useState<WorkItem | WorkAway | null>(null);
   const [error, setError] = useIncidentState('work.read.failed', '');
@@ -190,6 +194,7 @@ function Opened({ memory, project, row, signIn }: { memory: string; project: str
         <p className="hs-board-text">{c.text}</p>
       </li>)}
     </ul>}
+    <Button size="xs" variant="ghost" onClick={() => select('work_item:project=' + project + '|id=' + id)}>Related records</Button>
     {/* The one way from here to a run (MCR-677). Its status is this read's, newer than the row's */}
     <UnitFromItem item={{ memory, project, id, title: row.title, labels: row.labels, status: item.status ?? row.status, signIn }} onStarted={() => void refreshWork()}/>
   </div>;
@@ -222,34 +227,36 @@ function Row({ line, group, memory, project, signIn, bound, open, hidden, onTogg
   </li>;
 }
 
-function Project({ answer, filter, onFilter }: { answer: WorkProject; filter: string; onFilter: (text: string) => void }) {
+function Project({ answer, filter, exact, onFilter }: { answer: WorkProject; filter: string; exact: boolean; onFilter: (text: string) => void }) {
   const groups = useMemo(() => workGroups(answer), [answer]);
   // Over the rows already read only (MCR-777): a filter asks memory nothing
   const words = useMemo(() => filterWords(filter), [filter]);
-  const found = useMemo(() => new Set(answer.items.filter(row => matchesFilter(row, words)).map(row => row.id)), [answer, words]);
+  const found = useMemo(() => new Set(answer.items.filter(row => exact ? row.id === filter : matchesFilter(row, words)).map(row => row.id)), [answer, words, exact, filter]);
   const matching = (lines: WorkLine[]) => lines.filter(l => found.has(l.row.id)).length;
   const total = WORK_GROUPS.reduce((n, g) => n + groups[g.key].length, 0);
   const matched = WORK_GROUPS.reduce((n, g) => n + matching(groups[g.key]), 0);
   const [open, setOpen] = useState<Set<string>>(new Set());
   const toggle = (id: string) => setOpen(o => { const next = new Set(o); if (!next.delete(id)) next.add(id); return next; });
-  const shown = WORK_GROUPS.filter(g => groups[g.key].length);
   return <>
-    {!shown.length && <p className="hs-empty">{answer.closedEarlier
+    {!total && <p className="hs-empty">{answer.closedEarlier
       ? `Project ${answer.project} has no open items and none closed in the last 7 days.`
-      : `Project ${answer.project} of ${answer.memory} has no items. Memory has no list of its projects yet, so check the name.`}</p>}
+      : `Project ${answer.project} of ${answer.memory} has no work items. Select another view to see delivery records.`}</p>}
     {total > 0 && <div className="hs-work-filter">
       <input value={filter} maxLength={200} spellCheck={false} aria-label="Filter items" placeholder="Filter by id, Jira key, title or label" onChange={e => onFilter(e.target.value)}/>
       <small className="hs-work-count" role="status">{words.length ? `${matched} of ${total} items` : `${total} items`}</small>
     </div>}
-    {shown.map(g => {
+    {exact && !matched && <p className="hs-empty">This item is outside the current board.</p>}
+    {total > 0 && <div className="hs-work-board" role="region" aria-label="Work items by state" tabIndex={0}>
+    {WORK_GROUPS.map(g => {
       const lines = groups[g.key];
       const n = matching(lines);
-      return <div key={g.key} className="hs-board-group" role="group" aria-label={g.title} hidden={!n}>
+      return <div key={g.key} className="hs-board-group" role="group" aria-label={g.title} hidden={words.length > 0 && !n}>
         <h3 className="hs-board-group-head"><strong>{g.title}</strong><small>{words.length ? `${n} of ${lines.length}` : lines.length}</small></h3>
         {/* An opened row the filter leaves out is hidden, not taken away: shown again, it would be read again */}
         <ul>{lines.filter(l => found.has(l.row.id) || open.has(l.row.id)).map(line => <Row key={line.row.id} line={line} group={g.key} memory={answer.memory} project={answer.project} signIn={answer.signIn} bound={answer.bound?.[line.row.id]} open={open.has(line.row.id)} hidden={!found.has(line.row.id)} onToggle={() => toggle(line.row.id)}/>)}</ul>
       </div>;
     })}
+    </div>}
     {(answer.omitted > 0 || answer.closedEarlier > 0) && <p className="hs-board-help">
       {answer.omitted > 0 ? `${answer.omitted} more items matched than were read. ` : ''}
       {answer.closedEarlier > 0 ? `${answer.closedEarlier} items closed earlier are not shown.` : ''}
@@ -270,11 +277,17 @@ export function WorkPanel() {
   useWorkPoll(on && shown && isTauri());
   useEffect(() => { if (!on) stopReading(); }, [on]);
   const { project, chosenUnder, dropped, offered, answer, error } = useWork();
+  // A delivery ID must never be resubmitted under another account or project.
+  const [selection, setSelection] = useState<{ project: string; signIn: string; scope: string }>();
+  const scope = selection && selection.project === project && selection.signIn === chosenUnder ? selection.scope : '';
+  const setScope = (next: string) => setSelection(project && chosenUnder && next ? { project, signIn: chosenUnder, scope: next } : undefined);
+  const view = activeView(scope);
   const [draft, setDraft] = useState(project ?? '');
   const [typo, setTypo] = useState('');
   // Held here: a failed read takes the rows away, not what the person typed
   const [filter, setFilter] = useState('');
-  useEffect(() => { setDraft(project ?? ''); setFilter(''); }, [project]);
+  const [exact, setExact] = useState(false);
+  useEffect(() => { setDraft(project ?? ''); setFilter(''); setExact(false); setSelection(undefined); }, [project]);
   // Into an empty box only: the sign-in may come after the person began to type
   useEffect(() => { if (offered) setDraft(typed => typed.trim() ? typed : offered); }, [offered]);
   const show = () => {
@@ -295,19 +308,31 @@ export function WorkPanel() {
         <FeatureGate id={FEATURE.work}>{null}</FeatureGate>
       </> : <>
         <header className="hs-board-head">
-          <small>A work-graph project of memory {answer?.memory ?? 'mcr-agents'}, read only{answer?.state === 'ok' ? `, read ${formatAge(answer.readAt)}` : ''}</small>
+          <small>Project in {answer?.memory ?? 'mcr-agents'}, read only{!scope && answer?.state === 'ok' ? `, board read ${formatAge(answer.readAt)}` : ''}</small>
         </header>
         <form className="hs-work-project" aria-label="Project" onSubmit={e => { e.preventDefault(); show(); }}>
           <input value={draft} maxLength={64} spellCheck={false} aria-label="Project name" placeholder="main" onChange={e => setDraft(e.target.value)}/>
           <Button type="submit" size="xs" variant="primary" disabled={!draft.trim() || !chosenUnder}>Show</Button>
         </form>
         {typo && <div className="hs-error" role="alert">{typo}</div>}
+        {project && chosenUnder && <nav className="hs-work-actions" aria-label="Work views">
+          {workViews.map(([name, target]) => <Button key={name} size="xs" aria-pressed={name === view}
+            variant={name === view ? 'primary' : 'ghost'} onClick={() => setScope(target)}>{name}</Button>)}
+        </nav>}
+        {scope && project && chosenUnder && (!answer || answer.state === 'ok')
+          ? shown && isTauri() && <Delivery key={JSON.stringify([project, chosenUnder, scope])} project={project}
+              signIn={chosenUnder} scope={scope} select={setScope} away={AWAY} changed={dropProject}
+              openItem={id => { setFilter(id); setExact(true); setScope(''); }}/>
+          : <>
         {error && <div className="hs-error" role="alert">{error}</div>}
         {/* Keyed by its sign-in: rows opened under another sign-in close */}
-        {answer?.state === 'ok' ? <Project key={answer.signIn ?? ''} answer={answer} filter={filter} onFilter={setFilter}/>
+        {answer?.state === 'ok' ? <SelectRecord.Provider value={setScope}>
+            <Project key={answer.signIn ?? ''} answer={answer} filter={filter} exact={exact} onFilter={value => { setFilter(value); setExact(false); }}/>
+          </SelectRecord.Provider>
           : answer ? <p className="hs-empty">{AWAY[answer.state]}</p>
           : !project ? <p className="hs-empty">{dropped ? `The harness service was started again, or memory was connected again, since the project was chosen. The account may be another one, so the project is no longer read. ${offered && draft.trim() === offered ? 'Its name is still in the box: press Show to read it.' : 'Type it again to read it.'}` : 'Type a project to read.'}</p>
           : !error && <p className="hs-empty">Reading {project}…</p>}
+        </>}
       </>}
     </div>
   </Pane>;

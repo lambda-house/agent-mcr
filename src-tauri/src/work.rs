@@ -1,9 +1,9 @@
-//! The Work pane's reads (MCR-426): one work-graph project of teob memory,
+//! The Work pane reads one work graph and connected delivery records (MCR-798),
 //! read for the app through the service's own sign-in (`Memory::read_for_app_under`).
 //! Read only: no tool that writes is ever called from here.
 //!
 //! The memory is the service's own choice, `DEFAULT_MEMORY`: the page names
-//! only a project, so it cannot point the service's grant at another memory.
+//! a board project or an allowed delivery class or entity within that memory.
 //! `read` asks `work_list` (every item, open and closed), then `work_blocked`
 //! (each open item that is not ready, with what it waits for and who holds
 //! it), both within one wait inside the control client's ten seconds. The
@@ -499,32 +499,154 @@ pub fn item(memory: &Memory, req: &Value) -> Result<Value, String> {
     if !id_ok(id) {
         return Err("An item's id has letters, digits and . _ - only, such as w-12".into());
     }
+    let args = json!({"memory": DEFAULT_MEMORY, "project": project, "id": id});
+    read_detail(memory, req, &project, TOOL, args, |shown, sign_in| show_item(&project, id, shown, sign_in))
+}
+
+/// Both detail views share the same deadline, serialisation and sign-in checks.
+fn read_detail(memory: &Memory, req: &Value, project: &str, tool: &str, args: Value, render: impl FnOnce(Value, u64) -> Result<Value, String>) -> Result<Value, String> {
     // A memory that is off or not connected says so, whatever the row was read under
     if let Err(fail) = memory.app_connected() {
-        return away(&fail, &project).ok_or_else(|| failed("The item could not be read", fail));
+        return away(&fail, project).ok_or_else(|| failed("The record could not be read", fail));
     }
     // The sign-in the row was read under (`signIn` of its project): asked under
     // that one only, and nothing memory says, answer or error, is given under another
     let rows_under = req["signIn"].as_str().unwrap_or("");
     let until = Instant::now() + WAIT;
     let Some(_one) = memory.work.one_read(until) else {
-        return Err("Memory is still answering an earlier read: open the item again".into());
+        return Err("Memory is still answering an earlier read: try again".into());
     };
     // Looked at after the wait for the turn, and the call is made under that
     // sign-in only, to its credentials, a renewal's included: one that comes
     // since gets nothing, not even the item's id (`read_for_app_under`)
     let sign_in = memory.sign_in_number();
     if identity(sign_in) != rows_under {
-        return Ok(rows_changed(&project));
+        return Ok(rows_changed(project));
     }
-    let answer = within(until, || memory.read_for_app_under(TOOL, json!({"memory": DEFAULT_MEMORY, "project": project, "id": id}), until.saturating_duration_since(Instant::now()), sign_in));
+    let answer = within(until, || memory.read_for_app_under(tool, args, until.saturating_duration_since(Instant::now()), sign_in));
     if memory.sign_in_number() != sign_in {
-        return Ok(rows_changed(&project));
+        return Ok(rows_changed(project));
     }
     let shown = match answer {
-        Err(fail) => return away(&fail, &project).ok_or_else(|| failed("The item could not be read", fail)),
-        Ok(result) => structured(result, TOOL)?,
+        Err(fail) => return away(&fail, project).ok_or_else(|| failed("The record could not be read", fail)),
+        Ok(result) => structured(result, tool)?,
     };
+    render(shown, sign_in)
+}
+
+/// MCR-798. The board is per project. A delivery record need not name a
+/// project at all, so the four delivery views explicitly span DEFAULT_MEMORY.
+fn delivery_fields(class: &str) -> Option<&'static [&'static str]> {
+    Some(match class {
+        "pull_request" => &["repository", "number", "title", "status", "ci_run", "merge_commit"],
+        "commit" => &["sha", "subject", "repository", "branch"],
+        "release" => &["version", "environment", "status", "commit", "image", "run", "at"],
+        "environment" => &["name", "software", "running", "release", "version"],
+        "pipeline" => &["name", "status", "run", "commit", "at"],
+        _ => return None,
+    })
+}
+
+fn delivery_id(id: &str) -> bool {
+    id.len() <= 512 && !id.chars().any(char::is_control)
+        && id.split_once(':').is_some_and(|(class, key)| delivery_fields(class).is_some() && !key.trim().is_empty())
+}
+
+pub fn entries(memory: &Memory, req: &Value) -> Result<Value, String> {
+    let project = project_of(req)?;
+    let scope = req["scope"].as_str().unwrap_or("");
+    if delivery_fields(scope).is_some() {
+        let args = json!({"memory": DEFAULT_MEMORY, "class": scope, "limit": 500});
+        return read_detail(memory, req, &project, "memory_entities", args, |shown, sign_in| {
+            let bad = || malformed("memory_entities", "an invalid delivery list");
+            let list = shown["entities"].as_array().filter(|l| l.len() <= 500).ok_or_else(bad)?;
+            let prefix = format!("{scope}:");
+            let mut ids = Vec::new();
+            for entry in list {
+                let id = entry["id"].as_str().filter(|id| id.starts_with(&prefix) && delivery_id(id)).ok_or_else(bad)?;
+                if entry["class"] != scope || ids.contains(&id) {
+                    return Err(bad());
+                }
+                ids.push(id);
+            }
+            Ok(json!({"state": "ok", "project": project, "signIn": identity(sign_in), "scope": scope, "ids": ids}))
+        });
+    }
+    // A board item can ask for its typed co-mentions only within this project.
+    let board_item = scope.strip_prefix(&format!("work_item:project={project}|id=")).is_some_and(id_ok);
+    if !board_item && !delivery_id(scope) {
+        return Err("Invalid delivery record".into());
+    }
+    let args = json!({"memory": DEFAULT_MEMORY, "entity": scope});
+    read_detail(memory, req, &project, "memory_entity", args, |shown, sign_in| {
+        let record = delivery_record(&shown, scope, &project)?;
+        Ok(json!({"state": "ok", "project": project, "signIn": identity(sign_in), "scope": scope, "record": record}))
+    })
+}
+
+/// State is taken solely from typed attributes. Never forward evidence, URLs,
+/// arbitrary fact bodies or unrelated classes to the page.
+fn delivery_record(shown: &Value, id: &str, project: &str) -> Result<Value, String> {
+    let bad = || malformed("memory_entity", "an incomplete or unrelated delivery record");
+    let (class, _) = id.split_once(':').ok_or_else(bad)?;
+    if shown["entity"]["id"] != id || shown["entity"]["class"] != class || shown["complete"] == false {
+        return Err(bad());
+    }
+    let mut fields = Map::new();
+    let attrs = &shown["attributes"];
+    if !attrs.is_null() && !attrs.is_object() {
+        return Err(bad());
+    }
+    let allowed = if class == "work_item" { &[][..] } else { delivery_fields(class).ok_or_else(bad)? };
+    for &key in allowed {
+        let value = &attrs[key];
+        if let Some(t) = value.as_str() {
+            fields.insert(key.into(), json!(cut(t, TEXT_MAX)));
+        } else if value.is_number() {
+            fields.insert(key.into(), json!(value.to_string()));
+        }
+    }
+    let mut related = std::collections::BTreeSet::new();
+    let mut items = std::collections::BTreeSet::new();
+    let prefix = format!("work_item:project={project}|id=");
+    let mut last = None;
+    for fact in shown["facts"].as_array().ok_or_else(bad)? {
+        let mentions: Vec<_> = fact["mentions"].as_array().into_iter().flatten().filter_map(Value::as_str)
+            .map(|m| m.rsplit_once(" (").map_or(m, |(name, _)| name)).collect();
+        if !mentions.contains(&id) {
+            continue;
+        }
+        last = last.max(ms(&fact["valid_from"]).as_u64());
+        for name in mentions {
+            if name != id && delivery_id(name) && related.len() < LINKS_MAX {
+                related.insert(name.to_owned());
+            }
+            if let Some(item) = name.strip_prefix(&prefix).filter(|key| id_ok(key) && items.len() < LINKS_MAX && class != "work_item") {
+                items.insert(item);
+            }
+        }
+    }
+    // Observed refs can be present without co-mentions. Preserve their keys
+    // exactly, including compound release keys. Never infer a pipeline from a run.
+    for (field, target, key) in [
+        ("running", "commit", "sha="), ("commit", "commit", "sha="),
+        ("merge_commit", "commit", "sha="), ("environment", "environment", "name="),
+        ("release", "release", ""),
+    ] {
+        if let Some(value) = attrs[field].as_str().filter(|v| allowed.contains(&field) && !v.is_empty() && v.len() <= 512) {
+            let value = value.strip_prefix(&format!("{target}:")).unwrap_or(value);
+            let value = value.strip_prefix(key).unwrap_or(value);
+            let link = format!("{target}:{key}{value}");
+            if delivery_id(&link) && link != id {
+                related.insert(link);
+            }
+        }
+    }
+    Ok(json!({"fields": fields, "last": last, "related": related, "items": items}))
+}
+
+fn show_item(project: &str, id: &str, shown: Value, sign_in: u64) -> Result<Value, String> {
+    const TOOL: &str = "work_show";
     let raw = &shown["item"];
     item_checked(raw, TOOL)?;
     if raw["id"] != id {
@@ -865,6 +987,62 @@ mod tests {
         rig.answer("work_show", ok(json!({"item": item_ok})));
         let shown = item(&rig.memory, &opened(&rig, "w-12")).unwrap();
         assert_eq!((shown["comments"].clone(), shown["links"].clone()), (json!([]), json!([])));
+    }
+
+    #[test]
+    fn delivery_reads_are_scoped_to_the_sign_in_and_allowed_classes() {
+        let rig = connected();
+        let mut req = opened(&rig, "unused");
+        req["scope"] = json!("environment");
+        rig.answer("memory_entities", ok(json!({"entities":[{"class":"environment","id":"environment:name=test"}]})));
+        let index = entries(&rig.memory, &req).unwrap();
+        assert_eq!(rig.calls("memory_entities")[0], json!({"memory":"mcr-agents","class":"environment","limit":500}));
+        req["scope"] = index["ids"][0].clone();
+        rig.answer("memory_entity", ok(json!({"entity":{"class":"environment","id":"environment:name=test"},
+            "attributes":{"running":"abc","release":"commit=abc|environment=test","url":"private"},
+            "facts":[{"mentions":["environment:name=test (subject)"],"valid_from":"2026-01-01T00:00:00Z","content":"private"}]})));
+        let record = entries(&rig.memory, &req).unwrap();
+        assert_eq!(record["record"]["related"], json!(["commit:sha=abc","release:commit=abc|environment=test"]));
+        assert!(record["record"]["last"].is_number());
+        assert!(!record.to_string().contains("private"));
+        req["scope"] = json!("environment:name=other");
+        assert!(entries(&rig.memory, &req).is_err());
+        for scope in ["", "work_item", "work_item:project=other|id=w-1", "person", "person:name=x", "commit:", "release:x\n"] {
+            req["scope"] = json!(scope);
+            assert!(entries(&rig.memory, &req).is_err());
+        }
+        req["signIn"] = json!("old");
+        req["scope"] = json!("pipeline");
+        assert_eq!(entries(&rig.memory, &req).unwrap()["state"], "changed");
+        assert_eq!(rig.calls("memory_entities").len(), 1);
+    }
+
+    #[test]
+    fn board_items_expose_only_delivery_links_in_their_mentions() {
+        let rig = connected();
+        let mut req = opened(&rig, "w-1");
+        let id = "work_item:project=main|id=w-1";
+        req["scope"] = json!(id);
+        rig.answer("memory_entity", ok(json!({"entity":{"class":"work_item","id":id},
+            "attributes":{"title":"private","release":"bad"},
+            "facts":[{"mentions":[id,"commit:sha=abc (object)","person:name=private (about)"]}]})));
+        let record = entries(&rig.memory, &req).unwrap();
+        assert_eq!(record["record"]["related"], json!(["commit:sha=abc"]));
+        assert_eq!(record["record"]["items"], json!([]));
+        assert!(!record.to_string().contains("private"));
+    }
+
+    #[test]
+    fn only_typed_delivery_state_and_links_are_shown() {
+        let id = "pull_request:repository=example|number=1";
+        let shown = json!({"entity":{"class":"pull_request","id":id},
+            "attributes":{"status":"open","ci_run":"1234","merge_commit":"abc"},
+            "facts":[{"content":"merged and deployed", "mentions":[id,"work_item:project=main|id=w-1 (object)","work_item:project=other|id=w-2 (object)"]}]});
+        let record = delivery_record(&shown, id, "main").unwrap();
+        assert_eq!(record["fields"]["status"], "open");
+        assert_eq!(record["related"], json!(["commit:sha=abc"]));
+        assert_eq!(record["items"], json!(["w-1"]));
+        assert_eq!(record["last"], Value::Null);
     }
 
     #[test]
