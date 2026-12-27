@@ -3048,6 +3048,7 @@ mod tests {
 
     /// The request as the page and the app send it: a source and a task only with the steps that take them, and a Work
     /// start with the commit the operator was shown
+    #[cfg(unix)]
     pub(in crate::harness::unit_runtime) fn shown(req: &Value) -> Value {
         let mut req = req.clone();
         for (part, takes) in [("source", ["status", "start"]), ("task", ["start", "start"])] {
