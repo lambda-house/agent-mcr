@@ -66,7 +66,7 @@ export default function UnitFromItem({ item, onStarted }: UnitFromItemProps) {
 
 /**
  * One step at a click, each asked again in the app's own dialog; no answer starts the next step. The service checks
- * the item, the sign-in, the checkout, the charter and the opt-in at each of them, whatever is shown here.
+ * the item, the checkout, the charter and the opt-in at each of them, whatever is shown here.
  */
 function Form({ at, item, onDone, onStarted }: { at: string; item: WorkSource; onDone: () => void; onStarted: () => void }) {
   const id = useId();

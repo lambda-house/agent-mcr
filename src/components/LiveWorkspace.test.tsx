@@ -3722,7 +3722,7 @@ describe('a unit from + (MCR-670, MCR-676)', () => {
   // PR 197 review: the service refuses a folder whose history it cannot read. Closing Unit runs on that with a line
   // about the branch lost what it said, and left no way to the restore from the folder's own +
   it('shows what the service said of a history it cannot read in the folder\'s Unit runs, and blocks and restores it there with no base made up', async () => {
-    const damaged = 'Units history is missing or damaged. Block the project and recover from a verified backup.';
+    const damaged = 'Units history is missing or damaged. Block it and recover from a verified backup.';
     context = () => { throw new Error(damaged); };
     await show();
     await plus();

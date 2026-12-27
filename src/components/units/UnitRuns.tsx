@@ -48,7 +48,7 @@ const UNREAD_BASE = 'Not read: check the project';
  * A project's unit runs (MCR-670): what its members recorded, links to their sessions, and
  * under Recovery what the lead normally does itself. It needs no task and no live member:
  * a first launch that went missing is closed here and completed work is read here. A Local
- * project has no opt-in and no approval (MCR-676): only a Work project's are given and
+ * project has no opt-in and no approval (MCR-676): only a Work unit's are given and
  * revoked here. Every action but the check is asked again in the app's own dialog.
  */
 export default function UnitRuns({ binding: given, run: asked, bases = [], fresh = 0, unread = '', onReread, home = '', unavailable: why, isLive, onOpenSession, onLaunched, onUnconfirmed }: UnitRunsProps) {
@@ -234,7 +234,7 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
         <span>Mode</span>
         <span role="group" aria-label="Run mode" className="units-launch-mode">
           {[true, false].map(mode => <Button key={String(mode)} size="xs" variant={binding.local === mode ? 'primary' : undefined} aria-pressed={binding.local === mode}
-            onClick={() => setMode(mode)}>{mode ? 'Local' : 'Work project'}</Button>)}
+            onClick={() => setMode(mode)}>{mode ? 'Local' : 'Work unit'}</Button>)}
         </span>
       </>}
       {(Object.keys(WORK_FIELDS) as (keyof typeof WORK_FIELDS)[]).filter(field => !binding.local || field === 'base').map(field => [

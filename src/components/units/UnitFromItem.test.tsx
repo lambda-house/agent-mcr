@@ -252,9 +252,9 @@ it('leads through no step while something stands in the way, and says what', asy
   await click('Check project');
   expect(text()).toContain('Reopen it, or start from an open item');
   expect(primary().textContent).toBe('Check project');
-  vi.mocked(invoke).mockImplementationOnce(async () => { throw 'Connect Work memory and refresh Units under the current sign-in'; });
+  vi.mocked(invoke).mockImplementationOnce(async () => { throw 'Memory is not connected, so nobody can read sample/w-3'; });
   await click('Check project');
-  expect(host.querySelector('[role=alert]')!.textContent).toContain('Connect Work memory');
+  expect(host.querySelector('[role=alert]')!.textContent).toContain('Memory is not connected');
 });
 
 it('says what to do for a closed item, and for no checkout, before anything is asked', async () => {
