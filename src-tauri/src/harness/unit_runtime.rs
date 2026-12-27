@@ -443,17 +443,22 @@ impl Request {
         if let Some(why) = status["start"]["refused"].as_str() {
             return Err(why.into());
         }
-        if status["digest"] != json!(self.digest) || status["approved"] != true || status["blockers"] != json!([])
-            || !status["start"].is_object() || status["start"]["earlier"] != json!(self.run_id)
+        if status["approved"] != true || status["blockers"] != json!([]) || !status["start"].is_object()
+            || status["start"]["earlier"] != json!(self.run_id)
         {
             return Err(STALE.into());
         }
         Ok(())
     }
 
-    /// The digest of what this check says the member gets. The service would refuse the step without one, so the check's
-    /// own reason is given in place of a question
+    /// The digest of what this check says the member gets, for the question of every launch. The check has to be of the
+    /// charter the page sent: its roles decide what the question says of the servers, and the launch compares the page's
+    /// digest alone, so roles put back before the click would give what nobody was shown. The service would refuse the
+    /// step without a digest, so the check's own reason is given in place of a question
     pub(crate) fn shown(&self, status: &Value) -> Result<Value, String> {
+        if status["digest"] != json!(self.digest) {
+            return Err(STALE.into());
+        }
         match &status["covered"] {
             Value::String(digest) => Ok(json!(digest)),
             _ => Err(status["autoMode"].as_str().unwrap_or(STALE).into()),
@@ -6023,7 +6028,7 @@ mod tests {
                     let mut step = req.clone();
                     checked(&state, &mut step);
                     (step["action"], step["target"]) = (json!(action), json!(target));
-                    if matches!(action, "validate" | "replaceValidator") {
+                    if action == "validate" {
                         step["head"] = json!(head);
                     }
                     step
@@ -6037,7 +6042,7 @@ mod tests {
                 assert_eq!(call(&step).unwrap_err(), NOT_SHOWN, "{action}");
                 assert_eq!(left(), before, "{action}");
                 let more = asked("Your auto-mode root ~/alias covers");
-                if action == "engineer" {
+                if action == "replaceLead" {
                     // The other way round it is less than was shown, and still not what was
                     there(false);
                     assert_eq!(call(&more).unwrap_err(), NOT_SHOWN);
@@ -6048,20 +6053,17 @@ mod tests {
                 assert!(auto(&id), "{action}");
                 id
             };
+            // Each launch waits for those of all other tests, so a kind is here once
             confirmed("engineer", None);
-            // Nobody is asked about the lead's own launch. It has the run's grant with no digest, and one it names is not read
-            for args in [json!({"action":"engineer"}), json!({"action":"engineer","covered":"0".repeat(64)})] {
-                let id = h.agent_tool(&lead, "unit", &args).unwrap()["started"].as_str().unwrap().to_owned();
-                assert!(auto(&id));
-                end(&id);
-            }
             if !work {
-                let validator = confirmed("validate", None);
-                end(&validator);
-                confirmed("replaceValidator", Some(&validator));
+                // Nobody is asked about the lead's own launch. It has the run's grant with no digest, and one it names is
+                // not read
+                let id = h.agent_tool(&lead, "unit", &json!({"action":"engineer","covered":"0".repeat(64)})).unwrap()["started"].as_str().unwrap().to_owned();
+                assert!(auto(&id));
+                confirmed("validate", None);
+                end(&lead);
+                confirmed("replaceLead", Some(&lead));
             }
-            end(&lead);
-            confirmed("replaceLead", Some(&lead));
             there(false);
         }
         super::super::tests::stop_test_runner(&dir, server);

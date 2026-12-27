@@ -2948,7 +2948,6 @@ mod tests {
             ("start", Value::Null, "changed"),
             ("approved", json!(false), "changed"),
             ("blockers", json!(["Something"]), "changed"),
-            ("digest", json!("b".repeat(64)), "changed"),
         ] {
             let mut status = good.clone();
             status[field] = value;
@@ -2959,6 +2958,12 @@ mod tests {
         (unread["autoMode"], unread["covered"]) = (json!("The file cannot be used"), Value::Null);
         for action in ["start", "engineer", "validate", "replaceLead", "replaceValidator"] {
             assert_eq!(question(action, remote(), &unread).unwrap_err(), "The file cannot be used", "{action}");
+        }
+        // The roles changed since the page's check: the question would describe others than those the launch compares
+        let mut other = good.clone();
+        other["digest"] = json!("b".repeat(64));
+        for action in ["start", "engineer", "validate", "replaceLead", "replaceValidator"] {
+            assert!(question(action, remote(), &other).unwrap_err().contains("changed"), "{action}");
         }
         // An approval starts nobody, and shows that reason
         assert!(question("approve", remote(), &unread).unwrap().unwrap().contains("The file cannot be used"));
