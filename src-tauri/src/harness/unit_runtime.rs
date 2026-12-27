@@ -100,8 +100,6 @@ const NOT_SHOWN: &str = "What your auto-mode roots or this repository give this 
 pub(super) const ELSEWHERE: &str = "This repository now puts checkouts in another folder than the start of this run showed, so no member starts there. Start a new run: its check shows that folder.";
 /// Follows an error after the trust write was tried
 pub(super) const TRUST_LEFT: &str = "Claude Code's own config may already record the folder trust";
-/// How an earlier build could write a Work unit's base before its plain name
-const OLD_BASES: [&str; 3] = ["origin/", "refs/remotes/origin/", "refs/heads/"];
 const MOVED: &str = "The base branch moved since it was shown, or the checkout no longer has it. Check the project again.";
 const MAX_BYTES: u64 = 8 * 1024 * 1024;
 /// Nothing prunes a history (MCR-678), so the way on is another one: a Local unit's belongs to its folder, a Work unit's to its project.
@@ -137,6 +135,10 @@ pub(crate) struct Request {
     /// Which history: made here from the folder, never a caller's word
     #[serde(skip)]
     history: String,
+    /// What the repository's `origin` reaches, for a Work unit: read from Git here, or taken from a run's pin. Never a
+    /// caller's word either
+    #[serde(skip)]
+    remote: Option<String>,
     pub(crate) repository: String,
     base: String,
     local_build: String,
@@ -362,6 +364,14 @@ impl Request {
             return Err(MOVED.into());
         }
         Ok(now)
+    }
+
+    /// Reads what a Work unit's `origin` reaches now. Asks Git: never under the store's lock
+    fn read_remote(&mut self) -> Result<(), String> {
+        if !self.local {
+            self.remote = Some(crate::git::origin(&self.repository)?.to_string());
+        }
+        Ok(())
     }
 
     /// The checkout still has the commit the operator was shown
@@ -644,11 +654,15 @@ struct Plan {
 impl Plan {
     /// What a run started under this charter is held to, kept with its history
     fn pin(&self, r: &Request) -> Value {
-        json!({
+        let mut pin = json!({
             "engineers":self.roles["supervisor"].profile.limits.max_executors, "definition":self.unit,"skills":self.skills.text(),"skillDigest":self.skills.digest(),
             "roles":self.roles.iter().map(|(name,l)|(name,&l.text)).collect::<BTreeMap<_,_>>(),
             "project":r.history,"binding":r.binding(),"revision":r.revision
-        })
+        });
+        if let Some(remote) = &r.remote {
+            pin["remote"] = json!(remote);
+        }
+        pin
     }
 }
 
@@ -743,10 +757,12 @@ fn plan(dir: &Path, r: &Request, unit: Definition, sign_in: &str) -> Result<Plan
             .map(|(m, l)| (m.clone(), l.digest.clone()))
             .collect::<BTreeMap<_, _>>()
     };
+    // A Work run belongs to what its lead pushes to as much as to the folder: another remote is another charter
+    let place = r.remote.as_ref().map_or_else(|| json!(r.history), |remote| json!([r.history, remote]));
     let charter = digest(
         &serde_json::to_vec(&(
             "delivery-v1",
-            &r.history,
+            place,
             &r.revision,
             &charter.digest,
             skills.digest(),
@@ -791,6 +807,18 @@ struct Book {
     /// What each run's start showed, by run id. A run without one, from before MCR-669, gets nothing of the operator's settings
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     grants: BTreeMap<String, Grant>,
+    /// Read beside this history where an issue may get a run, and never saved with it
+    #[serde(skip)]
+    others: Vec<Other>,
+}
+
+/// A launch in another history that is for the same repository (MCR-797): of another checkout with the same remote, or of
+/// an earlier build. It can hold an issue and nothing more
+struct Other {
+    /// With the names a record has here, also where an earlier build wrote them otherwise
+    record: Record,
+    merged: bool,
+    repository: String,
 }
 
 /// Where a run's members work, and the most it gets of the operator's auto-mode settings: what the check before its start
@@ -1109,24 +1137,16 @@ impl Book {
     }
 
     fn in_scope(&self, e: &Record, r: &Request) -> bool {
-        self.bound_to(e, r, r.binding())
+        self.pins.get(&e.digest).is_some_and(|pin| pin["binding"] == json!(r.binding()) && pin["project"] == r.history && pin["remote"] == json!(r.remote))
     }
 
-    fn bound_to(&self, e: &Record, r: &Request, binding: charter::Project) -> bool {
-        self.pins.get(&e.digest).is_some_and(|pin| pin["binding"] == json!(binding) && pin["project"] == r.history)
-    }
-
-    /// A run of this project with another base than the one asked for (MCR-794): one an earlier build saved with the
-    /// base written as the checkout names it, or any with a launch that never came up. That launch holds its item
-    /// whatever its base, and no opt-in may reach that one any more, so it can be closed from here. The run is listed
-    /// to read, and `in_scope` decides all else
+    /// A run of this repository with a launch that never came up, under another base or remote than the one asked for
+    /// (MCR-794). That launch holds its issue whatever they are, and an opt-in may reach them no more, so it can be closed
+    /// from here. The run is listed to read, and `in_scope` decides all else
     fn past(&self, e: &Record, r: &Request) -> bool {
-        let Some(base) = self.pins.get(&e.digest).and_then(|pin| pin["binding"]["base"].as_str()) else { return false };
-        !r.local
-            && base != r.base
-            && self.bound_to(e, r, charter::Project { base: Some(base.into()), ..r.binding() })
-            && (OLD_BASES.iter().any(|old| base.strip_prefix(old) == Some(&r.base))
-                || self.records.iter().any(|x| x.run_id == e.run_id && !x.confirmed))
+        let Some(pin) = self.pins.get(&e.digest).filter(|_| !r.local && !self.in_scope(e, r)) else { return false };
+        let binding = charter::Project { base: pin["binding"]["base"].as_str().map(str::to_owned), ..r.binding() };
+        pin["project"] == r.history && pin["binding"] == json!(binding) && self.records.iter().any(|x| x.run_id == e.run_id && !x.confirmed)
     }
 
     fn facts<'a>(&'a self, run: &'a str) -> impl Iterator<Item = &'a Fact> {
@@ -1582,32 +1602,40 @@ impl Book {
             .any(|e| !e.confirmed && !e.closed && e.digest == p.charter)
     }
 
-    /// The latest run of the issue `r` names
-    fn run_of(&self, r: &Request) -> Option<&Record> {
-        self.records.iter().rfind(|e| e.member == "supervisor" && Self::same_item(e, r))
-    }
-
-    fn same_item(e: &Record, r: &Request) -> bool {
-        r.source.as_ref().is_some_and(|source| e.is_for(&source.reference(), source.jira_key()))
+    /// The latest lead for an issue, here or in another history of the repository
+    fn latest(&self, reference: &str, jira_key: Option<&String>) -> Option<&Record> {
+        let leads = |e: &&Record| e.member == "supervisor" && e.is_for(reference, jira_key);
+        let own = self.records.iter().rfind(leads);
+        let other = self.others.iter().map(|o| &o.record).filter(leads).max_by_key(|e| e.at);
+        other.filter(|other| own.is_none_or(|own| other.at > own.at)).or(own)
     }
 
     /// Whether an issue may get a run now, and the ended run a further attempt has to name (MCR-677). A run
-    /// that is open, uncertain or merged holds its item
-    fn attempt(&self, r: &Request, live: &[Value]) -> Result<Option<String>, String> {
+    /// that is open, uncertain or merged holds its issue, in another history of the repository too
+    fn attempt(&self, source: &RunSource, live: &[Value]) -> Result<Option<String>, String> {
         const HELD: &str = "There is already a run for this issue in this repository";
-        let Some(latest) = self.run_of(r) else { return Ok(None) };
-        let of_item: std::collections::BTreeSet<&String> = self.records.iter().filter(|e| Self::same_item(e, r)).map(|e| &e.run_id).collect();
-        let members = || self.records.iter().filter(|e| of_item.contains(&e.run_id));
+        let (reference, jira_key) = (source.reference(), source.jira_key());
+        let of_issue: std::collections::BTreeSet<&String> = self.records.iter().filter(|e| e.is_for(&reference, jira_key)).map(|e| &e.run_id).collect();
+        let members = || self.records.iter().filter(|e| of_issue.contains(&e.run_id));
         if let Some(e) = members().find(|e| !e.confirmed && !e.closed) {
             return Err(format!("{HELD}: resolve the uncertain launch of {} in run {} first", e.session, e.run_id));
         }
-        if let Some(run) = of_item.iter().find(|run| self.merged(run)) {
+        if let Some(run) = of_issue.iter().find(|run| self.merged(run)) {
             return Err(format!("{HELD}, and its merge is recorded: run {run}. Make a new issue for further work"));
         }
         if let Some(e) = members().find(|e| active(live, &e.session)) {
             return Err(format!("{HELD}: run {} is open. Go on in it, or end its sessions in Live first", e.run_id));
         }
-        Ok(Some(latest.run_id.clone()))
+        for Other { record: e, merged, repository } in self.others.iter().filter(|o| o.record.is_for(&reference, jira_key)) {
+            if *merged {
+                return Err(format!("{HELD}, and its merge is recorded: run {}, started from {repository}. Make a new issue for further work", e.run_id));
+            }
+            // Nobody can settle an uncertain launch of that history from here: it counts while the runner lists it
+            if active(live, &e.session) || (!e.confirmed && !e.closed && live.iter().any(|row| row["id"] == e.session)) {
+                return Err(format!("{HELD}: run {}, started from {repository}, still has session {} in Live. End its sessions and close them there first", e.run_id, e.session));
+            }
+        }
+        Ok(self.latest(&reference, jira_key).map(|e| e.run_id.clone()))
     }
 
     fn reserve(&mut self, r: &Request, p: &Plan, live: &[Value]) -> Result<Value, String> {
@@ -1635,7 +1663,7 @@ impl Book {
                     if !issue.is_empty() && self.records.iter().any(|e| e.issue == issue) {
                         return Err("This repository already has a run for that task. Use its history or describe a new task.".into());
                     }
-                } else if let Some(earlier) = self.attempt(r, live)?.filter(|run| r.run_id.as_ref() != Some(run)) {
+                } else if let Some(earlier) = r.source.as_ref().map(|source| self.attempt(source, live)).transpose()?.flatten().filter(|run| r.run_id.as_ref() != Some(run)) {
                     return Err(format!("There is already a run for this issue in this repository: {earlier} ended with no merge recorded. Check the repository again and confirm a further attempt"));
                 }
                 (runner::random_id(), issue, jira_key, "supervisor")
@@ -1654,8 +1682,7 @@ impl Book {
                     return Err("No task is recorded for this run. The lead asks the operator and records it with the unit tool, action task.".into());
                 }
                 // The issue's work goes on in one run: an ended one is not revived beside a further attempt (MCR-677)
-                let later = self.records.iter().rfind(|e| e.member == "supervisor" && e.is_for(&lead.issue, lead.jira_key.as_ref()));
-                if !r.local && later.is_some_and(|e| e.run_id != *id) {
+                if !r.local && self.latest(&lead.issue, lead.jira_key.as_ref()).is_some_and(|e| e.run_id != *id) {
                     return Err("This issue has a later run. Go on in that one".into());
                 }
                 let active = |e: &Record| active(live, &e.session);
@@ -2163,12 +2190,14 @@ impl Harness {
     }
 
     pub(super) fn check_unit_spawn(&self, req: &Value, sign_in: &str) -> Result<(), String> {
-        let r = Request::parse(req["unitRequest"].clone())?;
+        let mut r = Request::parse(req["unitRequest"].clone())?;
         // Asked again as memory and the checkout took their time; later members keep the run's commit (MCR-794). Before
         // the rest, as Git can wait: what the operator withdrew meanwhile counts
         if r.work_start() {
             r.base_unmoved()?;
         }
+        // A changed remote is another charter than the approved one, for a later member too
+        r.read_remote()?;
         #[cfg(test)]
         self.pause("base compared");
         let sign_in = if r.local { LOCAL_SCOPE } else { sign_in };
@@ -2293,6 +2322,52 @@ impl Harness {
         })
     }
 
+    /// The launches in other histories that may hold an issue for `r`'s repository, and a line for each history nobody
+    /// could look into (MCR-797). Every file of a history names its receipt in the vault, and only an image the receipt
+    /// names counts. A Local history holds no issue. The caller holds `SERIAL` and no lock of the store
+    fn unit_others(&self, own: &str, r: &Request) -> Result<(Vec<Other>, Vec<String>), String> {
+        let mut accounts = std::collections::BTreeSet::new();
+        for entry in std::fs::read_dir(&self.dir).map_err(|e| format!("The Units histories cannot be listed: {e}"))? {
+            let name = entry.map_err(|e| format!("The Units histories cannot be listed: {e}"))?.file_name();
+            let account = name.to_str().and_then(|name| name.strip_suffix(".json").or(name.strip_suffix(".backup"))?.rsplit_once('-')).map(|(account, _)| account);
+            accounts.extend(account.filter(|a| *a != own && a.strip_prefix("unit-").is_some_and(|id| hex(id, 64))).map(str::to_owned));
+        }
+        let (mut others, mut unread) = (Vec::new(), Vec::new());
+        for account in accounts {
+            let Some(receipt) = self.roles_known.get(&account).map_err(|e| e.0)? else { continue };
+            let journal = Journal { dir: &self.dir, vault: self.roles_known.as_ref(), account };
+            let Ok(book) = journal.read_image(&receipt, "json") else {
+                unread.push(format!("Another Units history is blocked or damaged, so a run of this issue in it would not show: {} in the Agent MCR config folder.", journal.account));
+                continue;
+            };
+            let merged: std::collections::BTreeSet<String> = book.facts.iter().filter(|f| matches!(f.what, What::Merged { .. })).map(|f| f.run_id.clone()).collect();
+            // An earlier build kept no Jira key beside a Work item. The lead's session has it while Live lists that
+            let keys: BTreeMap<String, String> = {
+                let store = super::lock(&self.store);
+                let key = |e: &Record| store.sessions.get(&e.session)?.refs.iter().find_map(|r| r.strip_prefix("jira:")).map(str::to_owned);
+                book.records.iter().filter(|e| e.member == "supervisor").filter_map(|e| Some((e.run_id.clone(), key(e)?))).collect()
+            };
+            for mut e in book.records {
+                let Some(pin) = book.pins.get(&e.digest) else { continue };
+                let (Some(history), Some(repository)) = (pin["project"].as_str(), pin["binding"]["repository"].as_str()) else { continue };
+                if history.starts_with(LOCAL) || history.starts_with(WORK) && pin["remote"] != json!(r.remote) {
+                    continue;
+                }
+                if !history.starts_with(WORK) {
+                    let item = refs::item_ok(&e.issue);
+                    // It kept no remote: from another folder only the whole name of a Work item says that it is the same
+                    if repository != r.repository && !item {
+                        continue;
+                    }
+                    e.issue = if item { format!("{history}/{}", e.issue) } else { format!("jira:{}", e.issue) };
+                    e.jira_key = e.issue.strip_prefix("jira:").map(str::to_owned).or_else(|| keys.get(&e.run_id).cloned()).filter(|_| repository == r.repository);
+                }
+                others.push(Other { merged: merged.contains(&e.run_id), repository: repository.to_owned(), record: e });
+            }
+        }
+        Ok((others, unread))
+    }
+
     /// The `unit` tool of a member. Who asks and for which run comes from the
     /// session's own launch record, never from an argument, and every call is
     /// checked against the charter the operator approved, as it is now.
@@ -2335,6 +2410,7 @@ impl Harness {
             local,
             revision: word(&pin["revision"])?,
             history: project,
+            remote: if local { None } else { Some(word(&pin["remote"])?) },
             repository: word(&pin["binding"]["repository"])?,
             base: word(&pin["binding"]["base"])?,
             local_build: word(&pin["binding"]["local_build"])?,
@@ -2386,7 +2462,8 @@ impl Harness {
         let launch = |r: &mut Request, book: &mut Book, action: Action| -> Result<String, String> {
             r.action = action;
             let value = serde_json::to_value(&*r).map_err(|e| e.to_string())?;
-            *r = Request::parse(value.clone())?;
+            let remote = r.remote.take();
+            *r = Request { remote, ..Request::parse(value.clone())? };
             self.unit_launch(By::Lead, r, value, &p, book, &journal, &sign_in, under)
         };
         if local && (matches!(act, "followup" | "check" | "merged") || args.get("pr").is_some()) {
@@ -2638,7 +2715,7 @@ impl Harness {
     }
 
     pub(super) fn unit_runtime(&self, value: Value, under: &refs::Entered) -> Result<Value, String> {
-        let r = Request::parse(value.clone())?;
+        let mut r = Request::parse(value.clone())?;
         let local = r.local;
         let sign_in = if local { LOCAL_SCOPE.to_owned() } else { refs::Declared::of(&json!({}), under)?.under };
         self.check_unit_identity(&sign_in)?;
@@ -2651,7 +2728,13 @@ impl Harness {
             },
             RunSource::Jira { .. } => (None, None),
         });
-        // So is Git, for where the members will work. It blocks nothing: outside a root they ask
+        // So is Git, for where the lead pushes. Withdrawing and recovering need no remote
+        let no_remote = match r.action {
+            Action::Revoke | Action::Recover => None,
+            Action::Status => r.read_remote().err(),
+            _ => r.read_remote().map(|()| None)?,
+        };
+        // And for where the members will work. It blocks nothing: outside a root they ask
         let covered = match r.action {
             Action::Revoke | Action::Recover => None,
             _ => Some(self.covered(&r)),
@@ -2667,6 +2750,10 @@ impl Harness {
             Opened::Ready(book) => book,
             Opened::Recovery(response) => return Ok(response),
         };
+        let mut unread = Vec::new();
+        if r.source.is_some() || r.action == Action::ReplaceLead && !local {
+            (book.others, unread) = self.unit_others(&journal.account, &r)?;
+        }
         let binding = digest(&serde_json::to_vec(&(&sign_in, r.binding())).map_err(|e| e.to_string())?);
         // A Local project has no opt-in: its runs are its history, whatever was opted before (MCR-676)
         let opted = local || book.binding.as_ref() == Some(&binding);
@@ -2688,7 +2775,9 @@ impl Harness {
         if r.revision != revision {
             return Err(STALE.into());
         }
-        let p = plan(&self.dir, &r, units::parse_pilot(&yaml)?, &sign_in)?;
+        let mut p = plan(&self.dir, &r, units::parse_pilot(&yaml)?, &sign_in)?;
+        p.blockers.extend(no_remote);
+        p.limitations.extend(unread);
         // Not in the charter: the root is the operator's own setting. An approval neither freezes it nor ends when it
         // changes, and what the operator confirms is held to what they were shown. The question for a run's later step
         // names its run, and is told what is left for that run. Unit runs names none in its check: its line is about a
@@ -2785,15 +2874,18 @@ impl Harness {
         let mut out = json!({"revision":revision,"digest":p.digest,"charter":p.charter,"optedIn":opted,
             "approved":opted && book.approved(&p),"blockers":blockers,"limitations":p.limitations,"roles":p.details,"autoMode":auto,"covered":shown,"runs":runs,
             "delivery":delivery});
+        if let Some(remote) = &r.remote {
+            out["remote"] = json!(remote);
+        }
         if let Some(started) = started {
             out["started"] = started;
         }
         if let Some((source, (open, stops))) = r.source.as_ref().zip(asked) {
             out["source"] = source.status(open);
-            let attempt = self.runner_sessions().and_then(|live| book.attempt(&r, &live));
+            let attempt = self.runner_sessions().and_then(|live| book.attempt(source, &live));
             out["start"] = match (&attempt, stops) {
                 // Which run has the issue, for the form to say
-                (Err(why), _) => json!({"refused":why,"held":book.run_of(&r).map(|e| json!({"runId":e.run_id,"session":e.session}))}),
+                (Err(why), _) => json!({"refused":why,"held":book.latest(&source.reference(), source.jira_key()).map(|e| json!({"runId":e.run_id,"session":e.session}))}),
                 (_, Some(why)) => json!({"refused":why}),
                 (Ok(Some(run)), _) => json!({"earlier":run}),
                 (Ok(None), _) => json!({}),
@@ -2813,10 +2905,7 @@ impl Harness {
         let context = |pin: &Value, project: &str| {
             let word = |v: &Value| v.as_str().map(str::to_owned);
             let local = project.starts_with(LOCAL);
-            // An old name of a Work base cannot be opted in to: its runs are listed under the plain one (`Book::past`)
-            let base = word(&pin["binding"]["base"])?;
-            let base = OLD_BASES.iter().filter(|_| !local).find_map(|old| base.strip_prefix(old)).unwrap_or(&base);
-            Some(json!({"local":local,"repository":word(&pin["binding"]["repository"])?,"base":base,
+            Some(json!({"local":local,"repository":word(&pin["binding"]["repository"])?,"base":word(&pin["binding"]["base"])?,
                 "localBuild":word(&pin["binding"]["local_build"])?,"ciEnvironment":word(&pin["binding"]["ci_environment"])?}))
         };
         if let Some(session) = req["session"].as_str() {
@@ -2893,15 +2982,20 @@ mod tests {
     fn request(dir: &Path) -> Value {
         json!({"action":"status","repository":dir,"base":"main","localBuild":"local","ciEnvironment":"test","revision":"shipped"})
     }
+    /// `repo` as a checkout whose `origin` is this project
+    fn pointed(repo: &Path, project: &str) {
+        crate::worktrees::tests::git(repo, &["init", "-q"]);
+        crate::worktrees::tests::git(repo, &["config", "remote.origin.url", &format!("https://github.com/acme/{project}")]);
+    }
     /// The remote's `main` as the app fetched it: `commit`, whatever the checkout's own `main` has (MCR-794)
     #[cfg(unix)]
     pub(in crate::harness::unit_runtime) fn fetched(repo: &Path, commit: &str) {
+        pointed(repo, "app");
         crate::worktrees::tests::git(repo, &["update-ref", "refs/remotes/origin/main", commit]);
     }
 
     /// The request as the page and the app send it: a source and a task only with the steps that take them, and a Work
     /// start with the commit the operator was shown
-    #[cfg(unix)]
     pub(in crate::harness::unit_runtime) fn shown(req: &Value) -> Value {
         let mut req = req.clone();
         for (part, takes) in [("source", ["status", "start"]), ("task", ["start", "start"])] {
@@ -3226,7 +3320,7 @@ mod tests {
         let (first, lead) = (book.records[0].run_id.clone(), book.records[0].session.clone());
         (r.source, r.run_id) = (of(item("w-3", Some("MCR-1"))), Some(first.clone()));
         // Uncertain, by the item's own words and not only the project's
-        assert!(book.attempt(&r, &[]).unwrap_err().contains("uncertain launch"));
+        assert!(book.attempt(r.source.as_ref().unwrap(), &[]).unwrap_err().contains("uncertain launch"));
         book.records[0].confirmed = true;
         let open = [json!({"id":lead,"exit":null,"meta":{"unitRun":first}})];
         assert!(book.reserve(&r, &p, &open).unwrap_err().contains("is open"));
@@ -3254,6 +3348,132 @@ mod tests {
         // Another item is free
         (r.action, r.run_id, r.source) = (Action::Start, None, of(item("w-4", None)));
         book.reserve(&r, &p, &[]).unwrap();
+    }
+
+    /// MCR-797: one repository, one run for an issue, also from another checkout of it and beside what an earlier build
+    /// saved. Another repository is free, and a history nobody can read is named and stops nothing
+    #[cfg(unix)]
+    #[test]
+    fn a_run_holds_its_issue_in_every_checkout_of_its_repository() {
+        use crate::runner::lock;
+        use std::sync::Arc;
+        let base = crate::ipc::test_socket_dir("mcr797");
+        std::fs::create_dir_all(&base).unwrap();
+        let temp = tempfile::tempdir_in(base).unwrap();
+        let dir = dunce::canonicalize(temp.path()).unwrap();
+        let [repo, clone, stranger] = ["repo", "clone", "stranger"].map(|name| {
+            let repo = dir.join("track").join(name);
+            fetched(&repo, &crate::worktrees::tests::init(&repo));
+            repo
+        });
+        pointed(&stranger, "other");
+        runner::set_consent(&dir, true).unwrap();
+        std::fs::write(dir.join("features.json"), r#"{"preset":"alpha"}"#).unwrap();
+        let (spawned, server) = super::super::tests::recording_runner(&dir, Arc::new(Mutex::new(Vec::new())), std::time::Duration::ZERO, false);
+        let mut h = Harness::open(&dir);
+        h.launch_home = Some(dir.join("home"));
+        let rig = crate::memory::tests::Rig::signed_in();
+        h.memory = rig.memory.clone();
+        let call = |req: &Value| h.control(&json!({"op":"unit_runtime","request":shown(req)}));
+        let step = |req: &Value, action: &str, source: Value| {
+            if let Some(id) = source["id"].as_str() {
+                rig.answer("work_show", json!({"content":[],"structuredContent":{"item":{"id":id,"title":"t","kind":"task","status":"open","labels":[]},"links":[],"comments":[],"waitingFor":[],"claim":null}}));
+            }
+            let mut req = req.clone();
+            (req["action"], req["source"]) = (json!(action), source);
+            call(&req)
+        };
+        let [here, there, other] = [&repo, &clone, &stranger].map(|repo| {
+            let mut req = request(repo);
+            checked(&call(&req).unwrap(), &mut req);
+            for action in ["optIn", "approve"] {
+                step(&req, action, Value::Null).unwrap();
+            }
+            req
+        });
+        let started = step(&here, "start", item("w-3", Some("MCR-1"))).unwrap()["started"].clone();
+        let lead = started["session"].as_str().unwrap();
+        // The other checkout is told which run has it and where, by either name. What starts there is refused
+        for source in [item("w-3", None), jira("MCR-1")] {
+            let start = step(&there, "status", source.clone()).unwrap()["start"].clone();
+            assert_eq!(start["held"], json!({"runId":started["runId"],"session":lead}), "{start}");
+            assert!(start["refused"].as_str().unwrap().contains(&format!("started from {}", repo.display())), "{start}");
+            assert!(step(&there, "start", source).unwrap_err().contains("already a run for this issue"));
+        }
+        // Another issue, or the same key in another repository, is free
+        assert_eq!(step(&there, "status", jira("MCR-2")).unwrap()["start"], json!({}));
+        assert_eq!(step(&other, "status", jira("MCR-1")).unwrap()["start"], json!({}));
+        assert_eq!(lock(&spawned).len(), 1);
+
+        // Ended: a further attempt starts from the other checkout too, and then the first run is not revived beside it
+        h.runner(json!({"op":"signal","id":lead,"signal":"HUP"})).unwrap();
+        assert_eq!(step(&there, "status", jira("MCR-1")).unwrap()["start"], json!({"earlier":started["runId"]}));
+        assert!(step(&there, "start", jira("MCR-1")).is_err());
+        let mut again = there.clone();
+        again["runId"] = started["runId"].clone();
+        // A record's second is what tells the later of two histories
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let second = step(&again, "start", jira("MCR-1")).unwrap()["started"].clone();
+        let mut heir = here.clone();
+        (heir["runId"], heir["target"]) = (started["runId"].clone(), json!(lead));
+        let refused = step(&heir, "replaceLead", Value::Null).unwrap_err();
+        assert!(refused.contains("later run"), "{refused}");
+
+        // Merged there: held for good, whatever still runs
+        let journal = |history: &str| h.unit_journal(history).unwrap();
+        let saved = |history: &str| match journal(history).open_for(Action::Status, None, "").unwrap() {
+            Opened::Ready(book) => book,
+            Opened::Recovery(_) => panic!("no history"),
+        };
+        let work = |repo: &Path| work_history(repo.to_str().unwrap());
+        let mut book = saved(&work(&clone));
+        let (run_id, session) = (second["runId"].as_str().unwrap().to_owned(), second["session"].as_str().unwrap().to_owned());
+        h.runner(json!({"op":"signal","id":session,"signal":"HUP"})).unwrap();
+        book.facts.push(Fact { run_id, session: session.clone(), at: 1, what: What::Merged { head: "a".repeat(40), pr: 1, commit: "b".repeat(40) } });
+        journal(&work(&clone)).save(&book).unwrap();
+        let start = step(&here, "status", jira("MCR-1")).unwrap()["start"].clone();
+        assert!(start["refused"].as_str().unwrap().contains("its merge is recorded"), "{start}");
+        assert_eq!(start["held"]["runId"], second["runId"]);
+
+        // As an earlier build saved it: by Work project, with the bare id, and no remote
+        let mut old = saved(&work(&repo));
+        let mut pin = old.pins.remove(&old.records[0].digest).unwrap();
+        pin["project"] = json!("sample");
+        pin.as_object_mut().unwrap().remove("remote");
+        old.pins.insert(old.records[0].digest.clone(), pin);
+        (old.binding, old.approved) = (None, None);
+        (old.records[0].issue, old.records[0].jira_key, old.records[0].session) = ("w-7".into(), None, session.clone());
+        old.facts = vec![Fact { run_id: old.records[0].run_id.clone(), session: session.clone(), at: 1, what: What::Merged { head: "a".repeat(40), pr: 1, commit: "b".repeat(40) } }];
+        journal("sample").save(&old).unwrap();
+        // The item's whole name tells it anywhere. A key does in the same folder only, as no remote was kept
+        lock(&h.store).sessions.get_mut(&session).unwrap().refs = vec!["sample/w-7".into(), "jira:MCR-7".into()];
+        for (req, source, held) in [(&here, item("w-7", None), true), (&there, item("w-7", None), true), (&here, jira("MCR-7"), true), (&there, jira("MCR-7"), false), (&here, item("w-8", None), false)] {
+            let start = step(req, "status", source.clone()).unwrap()["start"].clone();
+            assert_eq!(start["refused"].is_string(), held, "{source} {start}");
+        }
+        // Read and no more
+        assert_eq!(json!(saved("sample")), json!(old));
+
+        // Damaged or withdrawn: named where an issue is asked for, and the start goes on
+        let account = journal("sample").account;
+        for path in std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.file_name().unwrap().to_str().unwrap().starts_with(&account)) {
+            std::fs::write(path, "{}").unwrap();
+        }
+        let status = step(&here, "status", item("w-7", None)).unwrap();
+        assert!(status["limitations"].to_string().contains(&account), "{status}");
+        assert_eq!((&status["start"], &status["blockers"]), (&json!({}), &json!([])));
+        assert!(!step(&here, "status", Value::Null).unwrap()["limitations"].to_string().contains(&account));
+
+        // Another remote is another charter: the approval does not cover it, and its lead has nothing listed
+        pointed(&repo, "moved");
+        let moved = step(&here, "status", Value::Null).unwrap();
+        assert_eq!((&moved["remote"], &moved["approved"], &moved["runs"]), (&json!("https://github.com/acme/moved"), &json!(false), &json!([])));
+        assert!(step(&here, "start", jira("MCR-9")).is_err());
+        crate::worktrees::tests::git(&repo, &["config", "--unset", "remote.origin.url"]);
+        let gone = step(&here, "status", Value::Null).unwrap();
+        assert!(gone["blockers"].to_string().contains("no remote named origin"), "{gone}");
+        assert!(step(&here, "optIn", Value::Null).unwrap_err().contains("no remote named origin"));
+        super::super::tests::stop_test_runner(&dir, server);
     }
 
     /// A run saved before its commit was kept takes the one of now at its first later member, and keeps it (MCR-794)
@@ -4299,6 +4519,7 @@ mod tests {
     fn recovery_restores_history_but_requires_new_opt_in_and_charter_approval() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
+        pointed(dir, "app");
         runner::set_consent(dir, true).unwrap();
         std::fs::write(dir.join("features.json"), r#"{"preset":"alpha"}"#).unwrap();
         let rig = crate::memory::tests::Rig::signed_in();
@@ -4352,6 +4573,7 @@ mod tests {
     fn identical_import_and_changed_sign_in_never_reuse_approval() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
+        pointed(dir, "app");
         runner::set_consent(dir, true).unwrap();
         std::fs::write(dir.join("features.json"), r#"{"preset":"alpha"}"#).unwrap();
         let rig = crate::memory::tests::Rig::signed_in();
@@ -5309,11 +5531,11 @@ mod tests {
         super::super::tests::stop_test_runner(&dir, server);
     }
 
-    /// MCR-794: a run saved with the base `origin/main` stays readable after memory was connected again, which clears the
-    /// opt-in: the old name cannot be opted in to, the plain one lists it, and nothing starts in it
+    /// MCR-794: a run under another base than the one opted in to is not listed, but for a launch nobody confirmed: that one
+    /// holds its issue, so it is shown and can be closed, and nothing starts in it
     #[cfg(unix)]
     #[test]
-    fn a_run_saved_with_the_checkouts_name_of_its_base_is_read_only_but_for_a_missing_launch() {
+    fn a_launch_that_never_came_up_under_another_base_is_only_closed() {
         use crate::runner::lock;
         use std::sync::Arc;
         let base = crate::ipc::test_socket_dir("mcr794");
@@ -5343,54 +5565,12 @@ mod tests {
         }
         req["source"] = jira("MCR-794");
         let started = call(&ask(&req, "start")).unwrap()["started"].clone();
-        let lead = started["session"].as_str().unwrap().to_owned();
         let journal = h.unit_journal(&work_history(repo.to_str().unwrap())).unwrap();
         let saved = || match journal.open_for(Action::Status, None, "").unwrap() {
             Opened::Ready(book) => book,
             Opened::Recovery(_) => panic!("no history"),
         };
-        for old in OLD_BASES {
-            // As an earlier build saved it, under a charter of that base, and then memory connected again
-            let mut book = saved();
-            let charter = book.records[0].digest.clone();
-            let mut pin = book.pins.remove(&charter).unwrap();
-            pin["binding"]["base"] = json!(format!("{old}main"));
-            book.records[0].digest = digest(old.as_bytes());
-            book.records[0].base_commit = None;
-            book.pins.insert(book.records[0].digest.clone(), pin);
-            (book.binding, book.approved) = (None, None);
-            journal.save(&book).unwrap();
-            // The row of its lead asks with the name that can be opted in to
-            let context = h.control(&json!({"op":"unit_context","session":lead})).unwrap()["contexts"][0].clone();
-            assert_eq!(context["base"], "main", "{old}");
-            let mut wrong = req.clone();
-            wrong["base"] = json!(format!("{old}main"));
-            assert!(call(&ask(&wrong, "optIn")).unwrap_err().contains("main, not origin/main"));
-            assert_eq!(call(&ask(&req, "status")).unwrap()["runs"], json!([]));
-            for action in ["optIn", "approve"] {
-                call(&ask(&req, action)).unwrap();
-            }
-            let listed = call(&ask(&req, "status")).unwrap();
-            assert_eq!((&listed["runs"][0]["session"], &listed["runs"][0]["past"]), (&json!(lead), &json!(true)), "{listed}");
-            assert_eq!(listed["delivery"][0]["runId"], started["runId"]);
-            // Nothing is started or changed in it
-            let mut step = req.clone();
-            (step["runId"], step["target"], step["head"]) = (started["runId"].clone(), json!(lead), json!(commit));
-            step.as_object_mut().unwrap().remove("source");
-            for action in ["engineer", "validate", "replaceLead", "replaceValidator", "reconcile", "closeMissing"] {
-                call(&ask(&step, action)).unwrap_err();
-            }
-            assert!(h.agent_tool(&lead, "unit", &json!({"action":"engineer"})).is_err());
-            assert_eq!(lock(&spawned).len(), 1);
-            // Another base lists none of it
-            let mut other = req.clone();
-            other["base"] = json!("next");
-            other["digest"] = call(&ask(&other, "status")).unwrap()["digest"].clone();
-            call(&ask(&other, "optIn")).unwrap();
-            assert_eq!(call(&ask(&other, "status")).unwrap()["runs"], json!([]));
-        }
-
-        // Its launch was never confirmed: the item is held until the operator closes it, however its base was written
+        // Its launch was never confirmed: the item is held until the operator closes it, also when its base is not the one opted in to now
         let mut started = started;
         for (count, base) in ["refs/heads/main", "heads/main", "release/2"].into_iter().enumerate() {
             let lead = started["session"].as_str().unwrap().to_owned();

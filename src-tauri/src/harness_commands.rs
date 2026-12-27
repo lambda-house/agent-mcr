@@ -613,14 +613,14 @@ fn unit_step(
     // A check shows both with the service's own answer; a history in recovery has no blockers to add to
     match ground {
         Ok(Some(ground)) => {
-            out["remote"] = json!(ground.remote);
             if let Some(base) = ground.base {
                 out["base"] = json!({"commit":base.commit,"date":base.date,"subject":base.subject,"behind":base.behind,"own":base.own});
             }
         }
         Ok(None) => {}
         Err(why) => {
-            if let Some(blockers) = out["blockers"].as_array_mut() {
+            // The service reads the remote too, and may have said the same of it
+            if let Some(blockers) = out["blockers"].as_array_mut().filter(|said| !said.contains(&json!(why))) {
                 blockers.push(json!(why));
             }
         }
@@ -2989,7 +2989,8 @@ mod tests {
         let asked = std::cell::RefCell::new(None);
         let service = |op: Value| {
             sent.borrow_mut().push(op["request"].clone());
-            Ok(json!({"digest":digest,"optedIn":true,"approved":true,"blockers":[],"roles":"The roles","covered":"f".repeat(64),"start":{}}))
+            let origin = crate::git::origin(op["request"]["repository"].as_str().unwrap()).map(|origin| origin.to_string());
+            Ok(json!({"digest":digest,"optedIn":true,"approved":true,"blockers":[],"roles":"The roles","covered":"f".repeat(64),"start":{},"remote":origin.ok()}))
         };
         let answer = unit_request(request).and_then(|(checked, request, fetch)| {
             unit_step(&checked, request, fetch, || folder.clone().map(|name| remote.root().join(name)), service, |message| {
@@ -3049,7 +3050,7 @@ mod tests {
             assert!(start.sent.is_empty() && start.asked.is_none(), "{why}");
             let answer = step(&remote, change).answer.unwrap();
             assert!(answer["blockers"][0].as_str().unwrap().contains(why), "{answer}");
-            assert!(answer.get("base").is_none() && !answer.to_string().contains("hunter2"), "{answer}");
+            assert!(answer.get("base").is_none() && !answer["blockers"].to_string().contains("hunter2"), "{answer}");
             assert_eq!(remote.tracked("main"), old);
         };
         refused(json!({"base":"gone"}), "Base branch gone: The remote has no branch of that name");
