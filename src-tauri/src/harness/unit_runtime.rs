@@ -129,6 +129,8 @@ const NOT_SHOWN: &str = "What your auto-mode roots or this repository give this 
 pub(super) const ELSEWHERE: &str = "This repository now puts checkouts in another folder than the start of this run showed, so no member starts there. Start a new run: its check shows that folder.";
 /// Follows an error after the trust write was tried
 pub(super) const TRUST_LEFT: &str = "Claude Code's own config may already record the folder trust";
+/// A Work item is named within one sign-in: the operator agreed to the item of the one it was read under
+const OTHER_MEMORY: &str = "Memory was signed in again, or signed out, since this Work item was read, and its name can mean another item there. Open the item again, then check again.";
 const MOVED: &str = "The base branch moved since it was shown, or the checkout no longer has it. Check the project again.";
 const MAX_BYTES: u64 = 8 * 1024 * 1024;
 /// Nothing prunes a history (MCR-678), so the way on is another one: each belongs to its folder.
@@ -192,6 +194,10 @@ pub(crate) struct Request {
     /// The commit of the base the app fetched and showed for a Work start (MCR-794). The app overwrites what a page sends
     #[serde(default, skip_serializing_if = "Option::is_none")]
     base_commit: Option<String>,
+    /// The memory sign-in the operator saw a Work item under: the page's own read for a check, and the check's for a start.
+    /// Compared with `sign_in` and nothing more: it opens nothing and names nobody
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    read_under: Option<String>,
 }
 
 /// The one issue a Work run is for (MCR-797). The names are checked in `parse`, and nothing here says the issue exists.
@@ -318,6 +324,9 @@ impl Request {
                 return Err("Only a Work unit's start names an issue".into());
             }
             source.check()?;
+        }
+        if r.read_under.is_some() && !matches!(r.source, Some(RunSource::WorkItem { .. })) {
+            return Err("Invalid Units request".into());
         }
         if let Some(task) = &r.task {
             if !r.unasked_start() {
@@ -1690,7 +1699,7 @@ impl Book {
         if let Some(e) = members().find(|e| active(live, &e.session)) {
             return Err(format!("{HELD}: run {} is open. Go on in it, or end its sessions in Live first", e.run_id));
         }
-        for Other { record: e, merged, repository } in self.others.iter().filter(|o| o.record.is_for(&reference, jira_key)) {
+        for Other { record: e, merged, repository, .. } in self.others.iter().filter(|o| o.record.is_for(&reference, jira_key)) {
             if *merged {
                 return Err(format!("{HELD}, and its merge is recorded: run {}, started from {repository}. Make a new issue for further work", e.run_id));
             }
@@ -1858,7 +1867,10 @@ impl Book {
             Some(kept.map_or_else(|| r.base_now(), Ok)?)
         };
         let limit = if r.shared() { FOLDER_LIMIT } else if r.local { LOCAL_LIMIT } else { LIMIT };
-        let first = if r.local { String::new() } else { read_first(reference, member, r.action == Action::Start, sign_in.as_ref() != Some(&r.sign_in)) };
+        let another = sign_in.as_ref() != Some(&r.sign_in);
+        let first = if r.local { String::new() } else { read_first(reference, member, r.action == Action::Start, another) };
+        // Then the text names the item to look up, and `check_unit_spawn` asks for the same sign-in once more
+        let reads_item = !r.local && !another && refs::work_item(reference).is_some();
         let mut task = format!(
             "Feature Delivery run {run_id}, {member}, only {reference}.{first} Read the pinned role guide. {limit}{}",
             tool_guide(member, r.local, r.shared())
@@ -1926,6 +1938,9 @@ impl Book {
             // The operator agreed to the run: nobody in it waits with a plan (MCR-669), whatever its role says of its start
             "plan":false,
             "supervisor":up,"worktree":tree,"unitRun":run_id,"unitSession":session});
+        if reads_item {
+            request["unitItemUnder"] = json!(r.sign_in);
+        }
         if r.shared() {
             request["cwd"] = json!(r.repository);
         }
@@ -2266,6 +2281,10 @@ impl Harness {
         if revision != r.revision || !current.blockers.is_empty() || r.digest.as_ref() != Some(&current.digest) {
             return Err(STALE.into());
         }
+        // The text of this launch tells the member to look the item up. After the spawn nothing here can tell it otherwise
+        if req["unitItemUnder"].as_str().is_some_and(|under| under != self.sign_in()) {
+            return Err(if r.work_start() { OTHER_MEMORY } else { "Memory was signed in again, or signed out, as this session was about to start. Try again: it then goes on without the Work item" }.into());
+        }
         self.check_units_on()
     }
 
@@ -2506,6 +2525,7 @@ impl Harness {
             head: None,
             covered: None,
             base_commit: None,
+            read_under: None,
         };
         let binding = consent(&r, &r.binding())?;
         let (yaml, revision) = units::load_revision(&self.dir)?;
@@ -2821,6 +2841,8 @@ impl Harness {
         // goes on may outlive its item, which its lead can close
         let asked = match r.source.as_ref() {
             Some(RunSource::WorkItem { project, id, .. }) => match self.unit_item(project, id, &r.sign_in) {
+                // Under another sign-in the name can mean another item than the operator saw
+                Ok(_) if r.read_under.as_ref().map_or(r.action == Action::Start, |under| *under != r.sign_in) => Some((None, Some(OTHER_MEMORY.into()))),
                 Ok(open) => Some((Some(open), (!open).then(|| closed(project, id)))),
                 Err(why) => Some((None, Some(why))),
             },
@@ -2969,6 +2991,9 @@ impl Harness {
         }
         if let Some((source, (open, stops))) = r.source.as_ref().zip(asked) {
             out["source"] = source.status(open);
+            if matches!(source, RunSource::WorkItem { .. }) && open.is_some() {
+                out["source"]["signIn"] = json!(r.sign_in);
+            }
             let attempt = self.runner_sessions().and_then(|live| book.attempt(source, &live));
             out["start"] = match (&attempt, stops) {
                 // Which run has the issue, for the form to say
@@ -3081,8 +3106,8 @@ mod tests {
         crate::worktrees::tests::git(repo, &["update-ref", "refs/remotes/origin/main", commit]);
     }
 
-    /// The request as the page and the app send it: a source and a task only with the steps that take them, and a Work
-    /// start with the commit the operator was shown
+    /// The request as the page and the app send it: a source, the sign-in it was read under and a task only with the steps
+    /// that take them, and a Work start with the commit the operator was shown
     #[cfg(unix)]
     pub(in crate::harness::unit_runtime) fn shown(req: &Value) -> Value {
         let mut req = req.clone();
@@ -3090,6 +3115,9 @@ mod tests {
             if !takes.iter().any(|action| req["action"] == *action) {
                 req.as_object_mut().unwrap().remove(part);
             }
+        }
+        if req["source"]["kind"] != "workItem" {
+            req.as_object_mut().unwrap().remove("readUnder");
         }
         if req["action"] == "start" && req["local"] != true && req["baseCommit"].is_null() {
             let repo = Path::new(req["repository"].as_str().unwrap());
@@ -3275,7 +3303,7 @@ mod tests {
             req["action"] = json!(action);
             call(&req).unwrap();
         }
-        (req["action"], req["source"]) = (json!("start"), item("w-3", Some("MCR-1")));
+        (req["action"], req["source"], req["readUnder"]) = (json!("start"), item("w-3", Some("MCR-1")), json!(h.sign_in()));
         show("closed");
         let refused = call(&req).unwrap_err();
         assert!(refused.contains("sample/w-3 is closed"), "{refused}");
@@ -3418,10 +3446,90 @@ mod tests {
         }
         // The run goes on for its item, so no other starts for it
         show("open");
-        (heir["action"], heir["source"]) = (json!("status"), item("w-3", Some("MCR-1")));
+        (heir["action"], heir["source"], heir["readUnder"]) = (json!("status"), item("w-3", Some("MCR-1")), json!(h.sign_in()));
         heir.as_object_mut().unwrap().remove("runId");
         heir.as_object_mut().unwrap().remove("target");
         assert_eq!(call(&heir).unwrap()["start"]["held"], json!({"runId":run,"session":replaced}));
+        super::super::tests::stop_test_runner(&dir, server);
+    }
+
+    /// MCR-797: an item's name counts within one sign-in. A start under another one than the operator saw the item under is
+    /// refused, and so is a launch whose text sends the member to the item when the sign-in changes before the spawn
+    #[cfg(unix)]
+    #[test]
+    fn an_item_is_started_and_looked_up_only_under_the_sign_in_it_was_read_under() {
+        use crate::runner::lock;
+        use std::sync::Arc;
+        let base = crate::ipc::test_socket_dir("mcr797s");
+        std::fs::create_dir_all(&base).unwrap();
+        let temp = tempfile::tempdir_in(base).unwrap();
+        let dir = dunce::canonicalize(temp.path()).unwrap();
+        let repo = dir.join("track/repo");
+        fetched(&repo, &crate::worktrees::tests::init(&repo));
+        runner::set_consent(&dir, true).unwrap();
+        std::fs::write(dir.join("features.json"), r#"{"preset":"alpha"}"#).unwrap();
+        let (spawned, server) = super::super::tests::recording_runner(&dir, Arc::new(Mutex::new(Vec::new())), std::time::Duration::ZERO, false);
+        let mut h = Harness::open(&dir);
+        h.launch_home = Some(dir.join("home"));
+        let rig = crate::memory::tests::Rig::signed_in();
+        h.memory = rig.memory.clone();
+        rig.answer("work_show", json!({"content":[],"structuredContent":{"item":{"id":"w-3","title":"t","kind":"task","status":"open","labels":[]},"links":[],"comments":[],"waitingFor":[],"claim":null}}));
+        let call = |req: &Value| h.control(&json!({"op":"unit_runtime","request":shown(req)}));
+        let mut req = request(&repo);
+        checked(&call(&req).unwrap(), &mut req);
+        for action in ["optIn", "approve"] {
+            req["action"] = json!(action);
+            call(&req).unwrap();
+        }
+        // The check says what it read the item under, and refuses for a page that read it under another sign-in
+        req["source"] = item("w-3", None);
+        let asked = req.clone();
+        let check = |under: &Value| {
+            let mut ask = asked.clone();
+            (ask["action"], ask["readUnder"]) = (json!("status"), under.clone());
+            call(&ask).unwrap()
+        };
+        let status = check(&Value::Null);
+        let read = status["source"]["signIn"].clone();
+        assert_eq!((&read, &status["start"]), (&json!(h.sign_in()), &json!({})));
+        h.memory.disconnect();
+        rig.sign_in();
+        assert_eq!(check(&read)["start"]["refused"], OTHER_MEMORY);
+        req["action"] = json!("start");
+        for under in [&read, &Value::Null] {
+            req["readUnder"] = under.clone();
+            assert_eq!(call(&req).unwrap_err(), OTHER_MEMORY);
+        }
+        // The same between the reservation and the spawn: no lead starts, and nothing is kept of it
+        let leaves = || {
+            let memory = rig.memory.clone();
+            lock(&h.pauses).insert("may spawn", Box::new(move || drop(memory.disconnect())));
+        };
+        req["readUnder"] = check(&Value::Null)["source"]["signIn"].clone();
+        // The first of its two questions comes before the folder trust: the second one is asked right before the spawn
+        leaves();
+        let refused = call(&req).unwrap_err();
+        assert!(refused.contains(OTHER_MEMORY), "{refused}");
+        rig.sign_in();
+        let status = check(&Value::Null);
+        assert_eq!((&status["runs"], lock(&spawned).len()), (&json!([]), 0));
+        req["readUnder"] = status["source"]["signIn"].clone();
+        let started = call(&req).unwrap()["started"].clone();
+        assert!(lock(&spawned)[0]["argv"].to_string().contains("work_show"));
+        // A later member is refused too, and its next try goes on without the item
+        (req["action"], req["runId"]) = (json!("engineer"), started["runId"].clone());
+        leaves();
+        let refused = call(&req).unwrap_err();
+        assert!(refused.contains("Try again: it then goes on without the Work item"), "{refused}");
+        assert_eq!(lock(&spawned).len(), 1);
+        call(&req).unwrap();
+        let late = lock(&spawned)[1]["argv"].to_string();
+        assert!(late.contains("Do not look up workgraph item w-3") && !late.contains("work_show"), "{late}");
+        // And a run from a Jira issue asks nothing of memory, at no step
+        (req["action"], req["source"]) = (json!("start"), jira("MCR-2"));
+        req.as_object_mut().unwrap().remove("runId");
+        leaves();
+        call(&req).unwrap();
         super::super::tests::stop_test_runner(&dir, server);
     }
 
@@ -3523,7 +3631,7 @@ mod tests {
                 rig.answer("work_show", json!({"content":[],"structuredContent":{"item":{"id":id,"title":"t","kind":"task","status":"open","labels":[]},"links":[],"comments":[],"waitingFor":[],"claim":null}}));
             }
             let mut req = req.clone();
-            (req["action"], req["source"]) = (json!(action), source);
+            (req["action"], req["source"], req["readUnder"]) = (json!(action), source, json!(h.sign_in()));
             call(&req)
         };
         let [here, there, other] = [&repo, &clone, &stranger].map(|repo| {

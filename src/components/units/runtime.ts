@@ -48,7 +48,9 @@ export interface Base { commit: string; date: string; subject: string; behind: n
 /** What a Work unit's run is for: a Jira issue, or a workgraph item with the Jira issue it may have (MCR-797) */
 export type RunSource = { kind: 'jira'; key: string } | { kind: 'workItem'; project: string; id: string; jiraKey?: string };
 /** `state` is null where nobody read it, as for every Jira issue: only the lead reads that one, with its own tools */
-export interface SourceStatus { kind: RunSource['kind']; reference: string; jiraKey?: string; state: 'open' | 'closed' | null; readWith: 'jira' | 'memory' }
+export interface SourceStatus { kind: RunSource['kind']; reference: string; jiraKey?: string; state: 'open' | 'closed' | null; readWith: 'jira' | 'memory';
+  /** The memory sign-in a Work item was read under. The start sends it back, and is refused under another one */
+  signIn?: string }
 /** Whether a run can start for a source now: why not, with the run that holds it, or the ended run a further attempt follows */
 export interface StartCheck { refused?: string; held?: { runId: string; session: string } | null; earlier?: string }
 export interface Recovery { digest: string; backup: string }
@@ -106,13 +108,15 @@ export interface Ask { action: Action; binding: Binding; revision: string; diges
   source?: RunSource;
   /** From the check that was shown before a start */
   covered?: string | null;
+  /** The memory sign-in a Work item was read under: the row's for a check, the check's for a start */
+  readUnder?: string;
   /** The ended run of this source, as the check named it, that a start is a further attempt after */
   earlier?: string;
   /** The person asked for this check: the app fetches a Work unit's base for it. Without it a check asks no network (MCR-794) */
   fetch?: boolean }
 
 /** One request to the runtime. The app checks the folder and asks the person; the service checks the rest. */
-export function unitRuntime({ action, binding, revision, digest, run, source, head, earlier, covered, fetch }: Ask): Promise<Answer> {
+export function unitRuntime({ action, binding, revision, digest, run, source, head, earlier, covered, readUnder, fetch }: Ask): Promise<Answer> {
   const { local, ...work } = binding;
   const request = {
     ...work,
@@ -125,6 +129,7 @@ export function unitRuntime({ action, binding, revision, digest, run, source, he
     // A check that names a source is told whether a run can start for it
     source: action === 'start' || action === 'status' ? source : undefined,
     covered: action === 'start' ? covered ?? undefined : undefined,
+    readUnder: source?.kind === 'workItem' && (action === 'start' || action === 'status') ? readUnder : undefined,
     // Where the members share the folder nobody names a commit: the service names the review
     head: shared(binding) ? undefined : action === 'validate' ? head : action === 'replaceValidator' ? run?.head ?? undefined : undefined,
   };
