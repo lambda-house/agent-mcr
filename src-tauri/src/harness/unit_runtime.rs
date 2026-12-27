@@ -3568,9 +3568,28 @@ mod tests {
         // Ended: a further attempt starts from the other checkout too, and then the first run is not revived beside it
         h.runner(json!({"op":"signal","id":lead,"signal":"HUP"})).unwrap();
         assert_eq!(step(&there, "status", jira("MCR-1")).unwrap()["start"], json!({"earlier":started["runId"]}));
-        assert!(step(&there, "start", jira("MCR-1")).is_err());
+        // A launch that was never confirmed there holds it as long as the runner lists its session, also ended
+        let journal = |history: &str| h.unit_journal(history).unwrap();
+        let saved = |history: &str| match journal(history).open_for(Action::Status, None, "").unwrap() {
+            Opened::Ready(book) => book,
+            Opened::Recovery(_) => panic!("no history"),
+        };
+        let work = |repo: &Path| work_history(repo.to_str().unwrap());
+        let ended = saved(&work(&repo));
+        let mut book = saved(&work(&repo));
+        book.records[0].confirmed = false;
+        journal(&work(&repo)).save(&book).unwrap();
+        let start = step(&there, "status", jira("MCR-1")).unwrap()["start"].clone();
+        assert!(start["refused"].as_str().unwrap().contains(&format!("started from {}, still has session {lead}", repo.display())), "{start}");
         let mut again = there.clone();
         again["runId"] = started["runId"].clone();
+        assert!(step(&again, "start", jira("MCR-1")).unwrap_err().contains("still has session"));
+        for op in [json!({"op":"test-show"}), json!({"op":"forget","id":lead})] {
+            h.runner(op).unwrap();
+        }
+        assert_eq!(step(&there, "status", jira("MCR-1")).unwrap()["start"], json!({"earlier":started["runId"]}));
+        journal(&work(&repo)).save(&ended).unwrap();
+        assert!(step(&there, "start", jira("MCR-1")).is_err());
         // A record's second is what tells the later of two histories
         std::thread::sleep(std::time::Duration::from_millis(1100));
         let second = step(&again, "start", jira("MCR-1")).unwrap()["started"].clone();
@@ -3580,12 +3599,6 @@ mod tests {
         assert!(refused.contains("later run"), "{refused}");
 
         // Merged there: held for good, whatever still runs
-        let journal = |history: &str| h.unit_journal(history).unwrap();
-        let saved = |history: &str| match journal(history).open_for(Action::Status, None, "").unwrap() {
-            Opened::Ready(book) => book,
-            Opened::Recovery(_) => panic!("no history"),
-        };
-        let work = |repo: &Path| work_history(repo.to_str().unwrap());
         let mut book = saved(&work(&clone));
         let (run_id, session) = (second["runId"].as_str().unwrap().to_owned(), second["session"].as_str().unwrap().to_owned());
         h.runner(json!({"op":"signal","id":session,"signal":"HUP"})).unwrap();
