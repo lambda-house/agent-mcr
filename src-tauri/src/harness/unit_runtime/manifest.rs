@@ -7,9 +7,11 @@ use super::{hex, Grant, Plan, Request, RunSource, ENGINEERS, STALE};
 use crate::changes::{Git, SharedGit};
 use crate::profiles::digest;
 use crate::secret_shape::looks_secret;
-use serde::{Deserialize, Serialize};
+use serde::de::{Error, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::fmt;
 use std::path::Path;
 
 const VERSION: u32 = 1;
@@ -226,17 +228,126 @@ impl PullRequestCi {
 
 /// Whether a workflow names a pull request as a trigger. None: this is no workflow that can be read
 fn triggers(text: &[u8]) -> Option<bool> {
-    use serde_yaml::Value as Yaml;
-    let file: Yaml = serde_yaml::from_slice(text).ok()?;
-    // A YAML 1.1 reader takes a bare `on` for true
-    let on = file.as_mapping()?.iter().find(|(key, _)| key.as_str() == Some("on") || key.as_bool() == Some(true))?.1;
-    let names: Vec<&str> = match on {
-        Yaml::String(name) => vec![name],
-        Yaml::Sequence(names) => names.iter().map(Yaml::as_str).collect::<Option<_>>()?,
-        Yaml::Mapping(names) => names.keys().map(Yaml::as_str).collect::<Option<_>>()?,
-        _ => return None,
-    };
-    Some(names.iter().any(|name| matches!(*name, "pull_request" | "pull_request_target")))
+    serde_yaml::from_slice::<Workflow>(text).ok().map(|Workflow(names)| names)
+}
+
+/// Whether the triggers of a workflow have a pull request. The file is anyone's who can push to the base, and a parsed value
+/// copies what each alias in it points to: a small file fills the memory. So nothing is kept, what does not matter here is an
+/// `IgnoredAny`, which follows no alias, and a list has an end
+struct Workflow(bool);
+struct Triggers(bool);
+/// A key of the file: `on`, or another
+struct Key(bool);
+/// The name of one trigger: a pull request, or another
+struct Trigger(bool);
+
+/// Keys of a file and names of its triggers. GitHub has some 40 of the second and fewer of the first
+const NAMES: usize = 100;
+
+impl<'de> Deserialize<'de> for Workflow {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct File;
+        impl<'de> Visitor<'de> for File {
+            type Value = Workflow;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a workflow")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut file: A) -> Result<Workflow, A::Error> {
+                let (mut on, mut keys) = (None, 0);
+                while let Some(Key(is_on)) = file.next_key()? {
+                    keys += 1;
+                    if keys > NAMES || is_on && on.is_some() {
+                        return Err(A::Error::custom("too many keys, or two for the triggers"));
+                    }
+                    if is_on {
+                        on = Some(file.next_value::<Triggers>()?.0);
+                    } else {
+                        file.next_value::<IgnoredAny>()?;
+                    }
+                }
+                on.map(Workflow).ok_or_else(|| A::Error::custom("no triggers"))
+            }
+        }
+        d.deserialize_any(File)
+    }
+}
+
+impl<'de> Deserialize<'de> for Triggers {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct On;
+        impl<'de> Visitor<'de> for On {
+            type Value = Triggers;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a trigger, a list of them or a mapping by their names")
+            }
+            fn visit_str<E: Error>(self, name: &str) -> Result<Triggers, E> {
+                Ok(Triggers(pull_request(name)))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut names: A) -> Result<Triggers, A::Error> {
+                let (mut found, mut count) = (false, 0);
+                while let Some(Trigger(is)) = names.next_element()? {
+                    count += 1;
+                    if count > NAMES {
+                        return Err(A::Error::custom("too many triggers"));
+                    }
+                    found |= is;
+                }
+                Ok(Triggers(found))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut names: A) -> Result<Triggers, A::Error> {
+                let (mut found, mut count) = (false, 0);
+                while let Some((Trigger(is), IgnoredAny)) = names.next_entry()? {
+                    count += 1;
+                    if count > NAMES {
+                        return Err(A::Error::custom("too many triggers"));
+                    }
+                    found |= is;
+                }
+                Ok(Triggers(found))
+            }
+        }
+        d.deserialize_any(On)
+    }
+}
+
+impl<'de> Deserialize<'de> for Key {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Name;
+        impl Visitor<'_> for Name {
+            type Value = Key;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a key")
+            }
+            fn visit_str<E: Error>(self, name: &str) -> Result<Key, E> {
+                Ok(Key(name == "on"))
+            }
+            // A YAML 1.1 reader takes a bare `on` for true
+            fn visit_bool<E: Error>(self, on: bool) -> Result<Key, E> {
+                Ok(Key(on))
+            }
+        }
+        d.deserialize_any(Name)
+    }
+}
+
+impl<'de> Deserialize<'de> for Trigger {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Name;
+        impl Visitor<'_> for Name {
+            type Value = Trigger;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("the name of a trigger")
+            }
+            fn visit_str<E: Error>(self, name: &str) -> Result<Trigger, E> {
+                Ok(Trigger(pull_request(name)))
+            }
+        }
+        d.deserialize_any(Name)
+    }
+}
+
+fn pull_request(trigger: &str) -> bool {
+    matches!(trigger, "pull_request" | "pull_request_target")
 }
 
 impl Approved {
@@ -382,9 +493,26 @@ mod tests {
         for no in ["on: push", "on: [push, workflow_dispatch]", "on:\n  schedule:\n    - cron: '0 0 * * *'", "on: push\njobs:\n  pull_request: {}", "on: pull_request_review"] {
             assert_eq!(triggers(no.as_bytes()), Some(false), "{no}");
         }
-        for unread in ["", "name: x", "on: 3", "on: [push, [pull_request]]", "on: [", "- on: push"] {
+        for unread in ["", "name: x", "on: 3", "on: [push, [pull_request]]", "on: [", "- on: push", "on: push\non: pull_request", "on: push\ntrue: pull_request"] {
             assert_eq!(triggers(unread.as_bytes()), None, "{unread}");
         }
+    }
+
+    /// An alias is followed nowhere but in the triggers' own names, and those have an end. The file here is a small one whose
+    /// aliases stand for 9^6 values: a reader that follows them gives up at the parser's own limit, some thousand steps in
+    #[test]
+    fn a_workflow_cannot_make_its_reader_follow_its_aliases() {
+        let mut nest = String::from("x-0: &a0 [x, x, x, x, x, x, x, x, x]\n");
+        for n in 1..6 {
+            let list = vec![format!("*a{}", n - 1); 9].join(", ");
+            nest.push_str(&format!("x-{n}: &a{n} [{list}]\n"));
+        }
+        for (on, runs) in [("on: [push, pull_request]", true), ("on:\n  pull_request: *a5", true), ("on:\n  push: *a5", false)] {
+            assert_eq!(triggers(format!("{nest}{on}\njobs: *a5\n").as_bytes()), Some(runs), "{on}");
+        }
+        assert_eq!(triggers(format!("{nest}on: *a5").as_bytes()), None);
+        let many = |n: usize| format!("name: &a push\non: [{}]", vec!["*a"; n].join(", "));
+        assert_eq!((triggers(many(NAMES).as_bytes()), triggers(many(NAMES + 1).as_bytes())), (Some(false), None));
     }
 
     /// From the commit alone, and "none found" only when every workflow was read
