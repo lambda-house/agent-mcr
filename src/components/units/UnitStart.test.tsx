@@ -330,6 +330,14 @@ it('names the runs that lose the tool with this approval', async () => {
   result = { ...checked, loses: [{ runId: EARLIER, issue: 'jira:MCR-7' }] };
   await atStart();
   expect(text()).toContain('run dddddddd for jira:MCR-7. Their members cannot use the unit tool after this start.');
+  expect(text()).not.toContain('the unit tool back');
+});
+
+it('names the open runs that get the tool back with this approval, as after a revoke', async () => {
+  result = { ...checked, loses: [], regains: [{ runId: EARLIER, issue: 'jira:MCR-7' }] };
+  await atStart();
+  expect(text()).toContain('Still open here under this charter: run dddddddd for jira:MCR-7. This start gives their members the unit tool back');
+  expect(text()).not.toContain('under another base');
 });
 
 it('says that a start is a further attempt, and names the ended run in it', async () => {

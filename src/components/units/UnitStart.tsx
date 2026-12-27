@@ -7,7 +7,7 @@ import { harnessApi } from '../../utils/harness';
 import { FEATURE, useFeature } from '../../utils/features';
 import { JIRA_KEY, jiraKey } from '../../utils/work';
 import { useSessionsView } from '../../sessionsView';
-import { bound, cancelled, loadSavedUnit, roleGaps, unitRuntime, type Binding, type Manifest, type Recovery, type RunSource, type SavedUnit, type Started, type Status } from './runtime';
+import { bound, cancelled, loadSavedUnit, openRuns, roleGaps, unitRuntime, type Binding, type Manifest, type Recovery, type RunSource, type SavedUnit, type Started, type Status } from './runtime';
 import UnitRuns from './UnitRuns';
 import { BaseCommit, Charter, useRemoteBase } from './WorkBase';
 import './units.css';
@@ -357,7 +357,8 @@ function StartForm({ item, onStarted }: { item?: WorkSource; onStarted: () => vo
     {ci?.found === 'unread' && <p className="units-start-warn"><strong>The workflows at this commit could not be read.</strong> Nobody knows whether one runs on a pull request.</p>}
     {ci?.found === 'named' && <p className="units-hint">Pull request checks named in {ci.files.join(', ')}. Whether one runs for this base, is required or passes was not checked.</p>}
     {start?.earlier && <p className="units-gap">This will be a further attempt: run {start.earlier.slice(0, 8)} for this issue ended with no merge recorded. If it opened a pull request, look at that first.</p>}
-    {!status.approved && !!status.loses?.length && <p className="units-gap">Still open here under another base, setting or charter: {status.loses.map(run => `run ${run.runId.slice(0, 8)} for ${run.issue}`).join(', ')}. Their members cannot use the unit tool after this start.</p>}
+    {!status.approved && !!status.loses?.length && <p className="units-gap">Still open here under another base, setting or charter: {openRuns(status.loses)}. Their members cannot use the unit tool after this start.</p>}
+    {!status.approved && !!status.regains?.length && <p className="units-gap">Still open here under this charter: {openRuns(status.regains)}. This start gives their members the unit tool back: their leads can start members and get a merge allowed again.</p>}
     <p className="units-hint">{status.approved
       ? 'The app asks once more, in its own window, for this start only: the opt-in and the charter are approved already.'
       : 'The app asks once more, in its own window: for this project’s opt-in, this charter and this start together.'} Cancel there changes nothing.</p>

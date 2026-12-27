@@ -229,8 +229,9 @@ it('keeps launches unavailable across revocation, failed recovery and verified r
 
 // MCR-795: a run keeps its way on when the approval is gone, and the app's question names what it gives
 it('offers a recovery launch without an approval, says that its question asks for it, and names who loses the tool', async () => {
-  result = { ...status, runs: [{ ...lead, digest: status.charter }], loses: [{ runId: 'd'.repeat(32), issue: 'jira:MCR-7' }] };
+  result = { ...status, runs: [{ ...lead, digest: status.charter }], loses: [{ runId: 'd'.repeat(32), issue: 'jira:MCR-7' }], regains: [{ runId: 'e'.repeat(32), issue: 'jira:MCR-8' }] };
   await show();
+  expect(host.textContent).toContain('Still open under this charter: run eeeeeeee for jira:MCR-8. Once a launch gives the approval, also a start for another issue, their members have the unit tool again.');
   expect(host.textContent).toContain('Still open under another base, setting or charter: run dddddddd for jira:MCR-7.');
   await click('Replace ended lead…');
   expect(last()).toEqual(expect.objectContaining({ action: 'replaceLead', runId: 'old', digest: 'abc' }));
@@ -239,7 +240,7 @@ it('offers a recovery launch without an approval, says that its question asks fo
   result = { ...status, optedIn: true, runs: [] };
   await click('Check project');
   expect(host.textContent).toContain('A start or a recovery launch asks for the charter too');
-  expect(host.textContent).not.toContain('Still open under another');
+  expect(host.textContent).not.toContain('Still open under');
 });
 
 // MCR-663: the receipt offered belongs to one project's history. Any other project named here has its own

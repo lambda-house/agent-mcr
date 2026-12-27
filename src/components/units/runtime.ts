@@ -15,6 +15,10 @@ export interface Round { round: number; validator: string; head: string; verdict
 export interface Delivery { ready?: { branch?: string; head: string }[]; runId: string; pullRequest: number | null; head: string | null; rounds: Round[]; open: Record<string, string>; followUps: Record<string, string>; checked: string | null; merged: string | null }
 /** The session a start confirmed, in the launch's own words: the page selects this one and guesses none. */
 export interface Started { runId: string; member: string; session: string }
+/** A run with a live session, as the app's question names it */
+export interface OpenRun { runId: string; issue: string }
+/** Such runs in one line */
+export const openRuns = (runs: OpenRun[]) => runs.map(run => `run ${run.runId.slice(0, 8)} for ${run.issue}`).join(', ');
 export interface Status {
   revision: string;
   digest: string;
@@ -43,7 +47,9 @@ export interface Status {
   /** What a Work start would be held to, in the answer to a check that names a source and a commit, or why there is none (MCR-796) */
   manifest?: Manifest | { refused: string };
   /** The open runs whose members lose the unit tool once a launch gives the approval that is missing now (MCR-795) */
-  loses?: { runId: string; issue: string }[];
+  loses?: OpenRun[];
+  /** The open runs whose members get it back by that approval, as after a revoke */
+  regains?: OpenRun[];
 }
 /** The service's own words and facts, which the page only shows: a start names the digest, in the app and not here */
 export interface Manifest {
@@ -126,7 +132,7 @@ export interface Ask { action: Action; binding: Binding; revision: string; diges
   covered?: string | null;
   /** The ended run of this source, as the check named it, that a start is a further attempt after */
   earlier?: string;
-  /** The person asked for this check: the app fetches a Work unit's base for it. Without it a check asks no network (MCR-794) */
+  /** The app fetches a Work unit's base for this check: the start form's, which runs by itself once it is filled in, and the one of the button in Unit runs. Without it a check asks no network (MCR-794) */
   fetch?: boolean }
 
 /** One request to the runtime. The app checks the folder and asks the person; the service checks the rest. */

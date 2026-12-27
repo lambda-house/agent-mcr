@@ -3,7 +3,7 @@ import { Button } from '@lambda-house/ui';
 import { incident, useIncidentState } from '../../utils/incidents';
 import { pickDirectory } from '../../utils/tauri';
 import { tildePath } from '../../utils/paths';
-import { FULL_COMMIT, WORK_FIELDS, bound, cancelled, loadSavedUnit, shared, unitRuntime, type Action, type Binding, type Delivery, type Recovery, type Run, type SavedUnit, type Status, type Unavailable } from './runtime';
+import { FULL_COMMIT, WORK_FIELDS, bound, cancelled, loadSavedUnit, openRuns, shared, unitRuntime, type Action, type Binding, type Delivery, type Recovery, type Run, type SavedUnit, type Status, type Unavailable } from './runtime';
 import { BaseCommit, Charter, useRemoteBase } from './WorkBase';
 import './units.css';
 
@@ -273,7 +273,8 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
       {status.blockers.map(line => <p key={line} className="units-gap">{line}</p>)}
       {status.autoMode && <p className="units-hint">For a new run: {status.autoMode}</p>}
       {!binding.local && !status.approved && <p className="units-hint">A start or a recovery launch asks for the {status.optedIn ? 'charter' : 'opt-in and the charter'} too, in the app’s own question.</p>}
-      {!binding.local && !!status.loses?.length && <p className="units-gap">Still open under another base, setting or charter: {status.loses.map(run => `run ${run.runId.slice(0, 8)} for ${run.issue}`).join(', ')}. Once a launch gives the approval, their members cannot use the unit tool.</p>}
+      {!binding.local && !!status.loses?.length && <p className="units-gap">Still open under another base, setting or charter: {openRuns(status.loses)}. Once a launch gives the approval, their members cannot use the unit tool.</p>}
+      {!binding.local && !status.approved && !!status.regains?.length && <p className="units-gap">Still open under this charter: {openRuns(status.regains)}. Once a launch gives the approval, also a start for another issue, their members have the unit tool again.</p>}
       {!binding.local && <details className="units-full-charter"><summary>Full charter</summary><Charter status={status} unit={saved}/></details>}
       {!groups.length && <p className="units-hint">No run is recorded for this project.</p>}
       {shown.map(({ runId, runs, delivery: d }) => {
