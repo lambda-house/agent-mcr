@@ -156,7 +156,7 @@ pub const FEATURES: &[Feature] = &[
         id: WORK_UNITS,
         channel: Channel::Alpha,
         label: "Agent Units",
-        summary: "Edit the Claude Feature Delivery preset in Units and start its lead from a folder's + in Live: it asks you for the task.",
+        summary: "Edit the Claude Feature Delivery preset in Units and start its lead from a folder's + in Live, where it asks you for the task, or from a work item in the Work pane.",
     },
     Feature {
         id: CONVERSATION_VIEW,

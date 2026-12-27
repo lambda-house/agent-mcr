@@ -485,6 +485,59 @@ mod tests {
         rig.stop();
     }
 
+    /// MCR-667: a new lead under a changed charter ends the members of the earlier one, and a validator is closed in
+    /// Live before the timer looked: each is one step
+    #[test]
+    fn a_replaced_lead_the_members_it_ends_and_a_validator_closed_in_live_are_told_once() {
+        let mut rig = Rig::new("runheir", false, true);
+        let old = rig.lead.clone();
+        let engineer = rig.engineer();
+        let head = rig.commit();
+        rig.unit(&engineer, json!({"action":"ready","head":head})).unwrap();
+        let checker = rig.review(&head);
+        let first = lock(&rig.h.store).track_of(&old).unwrap();
+        rig.hang_up(&old);
+        let charter = crate::units::definition::FEATURE_DELIVERY.replace("role: evaluator-claude", "role: backlog");
+        rig.request["revision"] = json!(crate::units::save(&rig.dir, charter, "shipped").unwrap());
+        rig.request.as_object_mut().unwrap().remove("digest");
+        rig.request["digest"] = rig.operator("status")["digest"].clone();
+        rig.operator("optIn");
+        rig.operator("approve");
+        (rig.request["target"], rig.request["runId"]) = (json!(old), json!(rig.run));
+        rig.lead = rig.operator("replaceLead")["started"]["session"].as_str().unwrap().into();
+        rig.h.runner_sessions().unwrap();
+        // The new lead's track has the run whole, the change of lead in it, and each member's end once
+        let ends = |events: &Value| {
+            let ends = events.as_array().unwrap().iter().map(|e| &e["what"]).filter(|w| w["step"] == "memberEnded");
+            ends.map(|w| (w["member"].as_str().unwrap().to_owned(), w["lost"] == true)).collect::<Vec<_>>()
+        };
+        let told = ["started", "launched", "launched", "ready", "pullRequest", "launched", "roundStarted", "launched", "memberEnded", "memberEnded"];
+        assert_eq!(rig.steps(), told);
+        let events = rig.read()["events"].clone();
+        let replaced: Vec<_> = events.as_array().unwrap().iter().map(|e| &e["what"]).filter(|w| w["replaces"].is_string()).collect();
+        assert_eq!(replaced.len(), 1);
+        assert_eq!((&replaced[0]["replaces"], &replaced[0]["session"]), (&json!(old), &json!(rig.lead)));
+        assert_eq!(ends(&events).into_iter().collect::<BTreeSet<_>>(), BTreeSet::from([(engineer.clone(), false), (checker, true)]));
+        let run = rig.numbers();
+        assert_eq!((&run["outcome"], &run["lost"], &run["rounds"], &run["pr"]), (&Value::Null, &json!(1), &json!(0), &json!(7)));
+        // The old lead's track says that it ended, and that the run went on elsewhere
+        let before = rig.h.track_history(&json!({"track":first})).unwrap()["events"].clone();
+        assert_eq!(ends(&before), [(old, false)]);
+        let last = before.as_array().unwrap().iter().map(|e| &e["what"]).rfind(|w| w["kind"] == "run").unwrap();
+        assert_eq!((&last["step"], &last["outcome"]), (&json!("ended"), &json!("elsewhere")));
+        // Whether its validator was lost, that track cannot know
+        assert_eq!(rig.h.track_stats(&json!({"track":first})).unwrap()["runs"][0]["lost"], Value::Null);
+
+        let closed = rig.review(&head);
+        rig.h.runner(json!({"op":"signal","id":closed,"signal":"HUP"})).unwrap();
+        rig.h.control(&json!({"op":"forget_ended","id":closed,"close":true})).unwrap();
+        rig.look();
+        assert_eq!(rig.steps(), [&told[..], &["launched", "memberEnded"]].concat());
+        assert_eq!(ends(&rig.read()["events"]).last().unwrap(), &(closed, true));
+        assert_eq!(rig.numbers()["lost"], 2);
+        rig.stop();
+    }
+
     #[test]
     fn a_refused_check_is_a_step_and_an_allowed_one_is_not() {
         let args = json!({"head":"a","pr":7});
