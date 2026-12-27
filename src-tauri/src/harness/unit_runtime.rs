@@ -285,18 +285,16 @@ impl Request {
         if r.covered.as_deref().is_some_and(|s| !hex(s, 64)) {
             return Err(STALE.into());
         }
-        if r.action == Action::Start {
-            if !r.local {
-                if r.source.is_none() {
-                    return Err("Name the Jira issue or the Work item this unit is for".into());
-                }
-                // Both stand in the native question, on their own lines
-                if r.revision.is_empty() || !r.revision.bytes().all(|b| b.is_ascii_alphanumeric()) {
-                    return Err(STALE.into());
-                }
-                if r.run_id.as_deref().is_some_and(|s| !hex(s, 32)) {
-                    return Err("Choose a run".into());
-                }
+        if r.action == Action::Start && !r.local {
+            if r.source.is_none() {
+                return Err("Name the Jira issue or the Work item this unit is for".into());
+            }
+            // Both stand in the native question, on their own lines
+            if r.revision.is_empty() || !r.revision.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                return Err(STALE.into());
+            }
+            if r.run_id.as_deref().is_some_and(|s| !hex(s, 32)) {
+                return Err("Choose a run".into());
             }
         }
         if let Some(source) = &r.source {
@@ -1837,7 +1835,7 @@ impl Book {
             Some(kept.map_or_else(|| r.base_now(), Ok)?)
         };
         let limit = if r.shared() { FOLDER_LIMIT } else if r.local { LOCAL_LIMIT } else { LIMIT };
-        let first = if r.local { String::new() } else { read_first(reference, &member) };
+        let first = if r.local { String::new() } else { read_first(reference, member) };
         let mut task = format!(
             "Feature Delivery run {run_id}, {member}, only {reference}.{first} Read the pinned role guide. {limit}{}",
             tool_guide(member, r.local, r.shared())
