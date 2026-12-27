@@ -28,4 +28,4 @@
 - A save replaces the file atomically and keeps its encoding; one in an unknown encoding is refused, as it was decoded with losses (`encode_text`, `atomic_write`).
 - The window never leaves the app's own pages (`navigation_guard`). Links go through `open_external` (web and mail only) or `follow_local_link`.
 - Images from the web load only when the setting or the document's **Load images** allows it. The CSP lets them through, so the page's placeholder (`span.remote-image`) is what holds them back.
-- Other network requests of the app: Homebrew's update check ([consent.md](consent.md)) and a Git fetch of a Work unit's base branch, only on the operator's Check project and start (MCR-794), never in the checkout, whose configuration can name commands. Others need the owner's decision (MCR-24).
+- Other network requests of the app: Homebrew's update check ([consent.md](consent.md)) and a Git fetch of a Work unit's base branch, only for the start form, a check and a launch (MCR-794), never in the checkout, whose configuration can name commands. Others need the owner's decision (MCR-24).
