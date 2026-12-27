@@ -55,11 +55,12 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
   const id = useId();
   const [binding, setBinding] = useState(given);
   const { offer, gap: baseGap } = useRemoteBase(binding, setBinding);
-  // The folder's own base, kept while the mode is Work: that one names the remote's branch
-  const ownBase = useRef(given.base);
+  // The folder's own base, kept for that folder while the mode is Work: that one names the remote's branch
+  const ownBase = useRef({ repository: given.repository, base: given.base });
   const [saved, setSaved] = useState<SavedUnit>();
   const unavailable = why?.(saved?.agent) ?? '';
-  const [status, setStatus] = useState<Status>();
+  // `asked`: the person asked for the check it came from, so the base was fetched, or a blocker says why not
+  const [status, setStatus] = useState<Status & { asked?: boolean }>();
   const [recovery, setRecovery] = useState<Recovery>();
   const [pending, setPending] = useState(false);
   const [notice, setNotice] = useState('');
@@ -84,10 +85,10 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
   const rework = (repository: string) => { rebind({ local: false, repository, base: '' }); if (repository) void offer(repository); };
   const setMode = (local: boolean) => {
     if (local === binding.local) return;
-    if (local) rebind({ local, base: ownBase.current });
-    else { ownBase.current = binding.base; rework(binding.repository); }
+    if (local) rebind({ local, base: ownBase.current.repository === binding.repository ? ownBase.current.base : '' });
+    else { ownBase.current = { repository: binding.repository, base: binding.base }; rework(binding.repository); }
   };
-  const perform = async (action: Action, run?: Run, unit = saved, on = binding) => {
+  const perform = async (action: Action, run?: Run, unit = saved, on = binding, fetch = false) => {
     // Withdrawal and the restore after it need no saved unit, as in the service: an unreadable preset keeps no project
     // opted in, and no history from its backup
     if (sending.current || (!unit && action !== 'revoke' && action !== 'recover')) return;
@@ -99,7 +100,7 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
     const here = () => at === epoch.current;
     setPending(true); setNotice(''); setError('');
     try {
-      const next = await unitRuntime({ action, binding: on, revision, digest: action === 'recover' ? recovery?.digest : status?.digest, run, head: run ? heads[run.runId] : undefined });
+      const next = await unitRuntime({ action, binding: on, revision, digest: action === 'recover' ? recovery?.digest : status?.digest, run, head: run ? heads[run.runId] : undefined, fetch });
       if ('started' in next && next.started) onLaunched();
       if (!here()) return;
       if (next.revision !== revision) {
@@ -112,8 +113,8 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
       else if ('restored' in next) setNotice(on.local ? 'History restored. Check the project again.' : 'History restored. Check the project and opt in again before approving the charter.');
       else if (action === 'revoke') setNotice('Project opt-in revoked.');
       else {
-        // A step after a check keeps the commit the check named
-        setStatus({ ...next, base: next.base ?? status?.base });
+        // A step after a check keeps the commit the check named. Another check says its own or none
+        setStatus(action === 'status' ? { ...next, asked: fetch } : { ...next, base: next.base ?? status?.base, asked: status?.asked });
         if (next.started) setNotice(`Started the ${seat(next.started.member)} as ${next.started.session}.`);
       }
     } catch (reason) {
@@ -136,8 +137,9 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
       loadSavedUnit().then(read => { if (here()) setSaved(read); }, () => { /* The next check reads it and says why */ });
     } finally { sending.current = false; setPending(false); }
   };
-  // Opening this is the request to see the runs: the check asks nothing of the person
-  const check = async (on = binding) => {
+  // Opening this is the request to see the runs: the check asks nothing of the person, and no network. Only the button's
+  // own fetches a Work unit's base (MCR-794)
+  const check = async (on = binding, fetch = false) => {
     // No base was read for this folder: nothing is asked with one that is made up. The folder is asked for again
     if (unknown && on === binding) { onReread?.(); return; }
     let unit = saved;
@@ -147,7 +149,7 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
       if (at !== epoch.current) return;
       setSaved(unit);
     }
-    if (bound(on)) await perform('status', undefined, unit, on);
+    if (bound(on)) await perform('status', undefined, unit, on, fetch);
   };
   useEffect(() => {
     mounted.current = true;
@@ -171,7 +173,7 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
       if (next.revision !== unit.revision) {
         setStatus(undefined); setSaved(undefined);
         setNotice(unitChanged(binding));
-      } else if ('runs' in next) setStatus(next);
+      } else if ('runs' in next) setStatus({ ...next, base: status?.base, asked: !!status?.base });
     } catch (reason) {
       if (!here()) return;
       setStatus(undefined);
@@ -241,12 +243,13 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
           : <input key={field} id={`${id}-${field}`} value={binding[field]} spellCheck={false} placeholder={field === 'base' && binding.local ? unknown ? UNREAD_BASE : NO_BASE : undefined} onChange={e => rebind({ [field]: e.target.value })}/>,
       ])}
       {!binding.local && status?.base && <><span>Starts from</span><BaseCommit base={status.base} name={binding.base}/></>}
+      {!binding.local && status && !status.asked && <><span>Starts from</span><span className="units-wrap">Not checked yet. Check project asks the remote for {binding.base}.</span></>}
     </fieldset>
     {baseGap && <p className="units-gap" role="status">{baseGap}</p>}
     {elsewhere.length > 0 && <p className="units-hint units-runs-bases">Runs from another base: {elsewhere.map(base =>
       <Button key={base} size="xs" disabled={pending} title={base ? `Show the runs started from ${base}` : 'Show the runs started with no base, in the folder itself'} onClick={() => rebase(base)}>{base || 'none (the folder itself)'}</Button>)}</p>}
     <div className="units-launch-actions units-runs-actions">
-      <Button size="sm" disabled={pending || !bound(binding)} onClick={() => void check()}>Check project</Button>
+      <Button size="sm" disabled={pending || !bound(binding)} onClick={() => void check(binding, true)}>Check project</Button>
       {!binding.local && status && !status.optedIn && <Button size="sm" disabled={pending} onClick={() => void perform('optIn')}>Opt in…</Button>}
       {!binding.local && status?.optedIn && !status.approved && <Button size="sm" disabled={pending || status.blockers.length > 0} onClick={() => void perform('approve')}>Review charter…</Button>}
       {!binding.local && !recovery && (status?.optedIn || error) && <Button size="sm" disabled={pending || !bound(binding)} onClick={() => void perform('revoke')}>Revoke opt-in…</Button>}
@@ -273,12 +276,13 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
       {shown.map(({ runId, runs, delivery: d }) => {
         const lead = runs.find(r => r.member === 'supervisor');
         // A lead's launch closed as missing leaves the run without one: the way on is said, and shown open
-        const leadless = !!latest.get(runId + '/supervisor')?.closed && !d?.merged;
+        const past = runs.some(r => r.past);
+        const leadless = !past && !!latest.get(runId + '/supervisor')?.closed && !d?.merged;
         // What the engineers recorded as built and tested; nothing is said of a commit where the answer holds no such list
         const tested = status.delivery?.find(x => x.runId === runId)?.ready;
         const head = heads[runId] ?? '';
         const open = Object.entries(d?.open ?? {});
-        const tools = runs.map(run => {
+        const tools = past ? [] : runs.map(run => {
           const available = ready && latest.get(run.runId + '/' + run.member) === run && !uncertain.has(run.runId);
           const current = run.digest === status.charter;
           const launch = pending || !!unavailable;
@@ -328,6 +332,7 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
               {!run.confirmed && !run.closed && <span className="units-gap"> · Launch unconfirmed</span>}
             </li>)}
           </ul>
+          {past && <p className="units-hint">An earlier build saved this run with another name of its base branch. It is here to read: nothing starts or changes in it.</p>}
           {leadless && <p className="units-gap" role="status">This run has no lead: its launch was closed as missing. {ready
             ? 'To continue its task, use Replace ended lead… under Recovery.'
             : binding.local ? 'Replace ended lead… under Recovery continues its task once nothing blocks.'

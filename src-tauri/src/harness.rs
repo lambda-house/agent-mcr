@@ -10033,6 +10033,9 @@ impl Harness {
         if let Origin::Unit(sent) = origin {
             self.reserve_unit_conversation(agent_session.as_deref())?;
             self.check_unit_spawn(req, &declared.under)?;
+            if let Some(tree) = &pending {
+                tree.still_at_head()?;
+            }
             meta["unitRun"] = req["unitRun"].clone();
             meta["unitMember"] = req["role"].clone();
             sent.set(true);

@@ -1578,7 +1578,11 @@ fn main() {
     let app = app.expect("error while building tauri application");
     app
         // Files handed over by the system ("Open with") are not opened: the app shows agent documents only
-        .run(|_app, _event| {});
+        .run(|_app, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                git::stop_fetches();
+            }
+        });
 }
 
 #[cfg(test)]

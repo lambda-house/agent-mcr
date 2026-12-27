@@ -51,10 +51,17 @@ fn valid(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// `<per-user cache folder>/amcr`, the folder as macOS gives it to this
-/// user (`confstr`), by that path (`/var/folders/..`) to keep it short
+/// `<per-user cache folder>/amcr`
 #[cfg(target_os = "macos")]
 pub fn root() -> io::Result<PathBuf> {
+    Ok(cache()?.join(ROOT))
+}
+
+/// The per-user cache folder as macOS gives it to this user (`confstr`), by
+/// that path (`/var/folders/..`) to keep it short. The fetch of a Work unit's
+/// base has its folder there too (`git::fetch_branch`), beside `amcr`
+#[cfg(target_os = "macos")]
+pub fn cache() -> io::Result<PathBuf> {
     use std::os::unix::ffi::OsStringExt;
     let mut buf = vec![0u8; 1024];
     // SAFETY: the buffer's length is passed; confstr writes at most that
@@ -67,7 +74,30 @@ pub fn root() -> io::Result<PathBuf> {
     if !cache.is_absolute() || cache.components().any(|c| c == std::path::Component::ParentDir) || !cache.is_dir() {
         return Err(io::Error::other("the per-user cache folder is not an absolute folder"));
     }
-    Ok(cache.join(ROOT))
+    Ok(cache)
+}
+
+/// Makes `folder` if it is missing, 0700. Refuses a link and a folder of
+/// another user or that others may enter
+#[cfg(unix)]
+pub fn private_folder(folder: &Path) -> io::Result<()> {
+    held_folder(folder).map(drop)
+}
+
+/// Windows: below the app's own folder, which the user's profile protects
+#[cfg(not(unix))]
+pub fn private_folder(folder: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(folder)
+}
+
+#[cfg(unix)]
+fn held_folder(folder: &Path) -> io::Result<std::os::fd::OwnedFd> {
+    use std::os::unix::fs::DirBuilderExt;
+    match std::fs::DirBuilder::new().mode(0o700).create(folder) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+        _ => {}
+    }
+    at::open_root(folder)
 }
 
 /// A session folder just made, held open; dropping it closes the handle and
@@ -87,15 +117,10 @@ impl Made {
     /// already there.
     pub fn create(root: &Path, id: &str) -> io::Result<Self> {
         use std::os::fd::AsRawFd;
-        use std::os::unix::fs::DirBuilderExt;
         if !valid(id) || !root.is_absolute() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        match std::fs::DirBuilder::new().mode(0o700).create(root) {
-            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
-            _ => {}
-        }
-        let held = at::open_root(root)?;
+        let held = held_folder(root)?;
         let name = at::name(id)?;
         at::make_dir(held.as_raw_fd(), &name)?;
         let made = Self { folder: at::open_dir(held.as_raw_fd(), &name)?, path: root.join(id) };
@@ -163,7 +188,7 @@ mod at {
         st.st_mode & libc::S_IFMT == libc::S_IFDIR && st.st_uid == me && st.st_mode & 0o077 == 0
     }
 
-    /// The sessions' root, opened without following a link and checked
+    /// The sessions' root or the fetch's, opened without following a link and checked
     pub fn open_root(path: &Path) -> io::Result<OwnedFd> {
         use std::os::unix::ffi::OsStrExt;
         let not_private = || io::Error::new(io::ErrorKind::PermissionDenied, format!("{} is not a private folder of this user", path.display()));

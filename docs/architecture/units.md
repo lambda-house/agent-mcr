@@ -21,4 +21,4 @@ Revoking damaged history blocks the project. Restore only a receipt-matching bac
 
 A click on Live's + starts the saved revision's Local lead wherever a session may start. At a checkout's top on a branch the app reads, members get worktrees. Elsewhere all share the folder: one engineer at a time, no commits, a manual-mode validator; overlapping units and edits under review are not held (MCR-682). Git missing or silent starts nothing. No start is sent twice.
 
-A Work unit starts from an opened [Work pane](work.md) item, at a granted checkout's top. Members start from `origin`'s base branch, [fetched by the app](backend.md). An item's next run needs the last one ended with no recorded merge.
+A Work unit starts from an opened [Work pane](work.md) item, at a granted checkout's top. Members start at one commit of `origin`'s base, [fetched by the app](backend.md). An item's next run needs the last one ended with no recorded merge.

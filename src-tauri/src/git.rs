@@ -57,7 +57,7 @@ use std::time::{Duration, Instant};
 mod fetch;
 #[cfg(all(test, unix))]
 pub use fetch::testing;
-pub use fetch::{fetch_branch, tracking, Base};
+pub use fetch::{fetch_branch, stop_fetches, tracking, Base};
 
 #[derive(Debug)]
 pub enum Error {

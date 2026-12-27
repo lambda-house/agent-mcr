@@ -383,6 +383,27 @@ it.each([
   expect(text()).not.toContain('Starts from');
 });
 
+it('fetches for its check alone, and a later check that could not fetch names no earlier commit', async () => {
+  result = { ...checked, base: { ...BASE, own: 'trunk' } };
+  await filled();
+  expect(asked()).toEqual([]);
+  await click('Check project');
+  expect(text()).toContain('The remote calls trunk its own branch now, not main.');
+  result = { ...checked, optedIn: true };
+  await click('Opt in…');
+  expect(asked().map(r => [r.action, r.fetch])).toEqual([['status', true], ['optIn', undefined]]);
+  expect(text()).toContain('Starts from');
+  // Something else blocks, with the commit on show: the next check is another one
+  await type('CI environment', 'other');
+  result = { ...ready, base: BASE, blockers: ['The item is taken'] };
+  await click('Check project');
+  expect(text()).toContain('Starts from');
+  result = { ...ready, blockers: ['The remote did not answer'] };
+  await click('Check project');
+  expect(text()).toContain('The remote did not answer');
+  expect(text()).not.toContain('Starts from');
+});
+
 it('starts nothing where the base could not be fetched', async () => {
   const why = 'The remote did not answer within the time limit';
   result = { ...ready, blockers: [why] };

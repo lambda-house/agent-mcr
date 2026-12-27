@@ -122,6 +122,7 @@ function Form({ at, item, onDone, onStarted }: { at: string; item: WorkSource; o
         action, binding, revision: saved.revision, digest: status?.digest,
         ...(names ? { issue: item.id, issueKey: issueKey || undefined } : {}),
         earlier: action === 'start' ? start?.earlier : undefined,
+        fetch: action === 'status',
       });
       if (action === 'start') {
         // Said whatever became of the row meanwhile
@@ -138,7 +139,7 @@ function Form({ at, item, onDone, onStarted }: { at: string; item: WorkSource; o
         setNotice('The saved unit changed. Check the project again: a changed charter needs a new approval.');
       } else if ('recovery' in next) setRecovery(next.recovery);
       // Only a check says whether a run can start for the item, and from which commit: the steps after it keep its answer
-      else if ('digest' in next) setStatus({ ...next, start: next.start ?? start, remote: next.remote ?? status?.remote, base: next.base ?? status?.base });
+      else if ('digest' in next) setStatus({ ...next, start: next.start ?? start, remote: next.remote ?? status?.remote, base: action === 'status' ? next.base : next.base ?? status?.base });
     } catch (reason) {
       if (cancelled(reason)) {
         // A no in the app's dialog changes nothing: what was checked stays

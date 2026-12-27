@@ -74,9 +74,16 @@ impl Remote {
 }
 
 fn fetch(remote: &Remote, branch: &str) -> Result<Base, String> {
-    fetch_branch(&remote.checkout, ADDRESS, branch, LIMIT)
+    fetch_from(remote, &remote.checkout, ADDRESS, branch, LIMIT)
 }
 
+fn fetch_from(remote: &Remote, checkout: &Path, address: &str, branch: &str, limit: Duration) -> Result<Base, String> {
+    fetch_branch(checkout, address, branch, &remote.root().join("fetches"), false, limit)
+}
+
+fn private(remote: &Remote) -> Private {
+    Private::new("sha1", remote.checkout.join(".git/objects"), &remote.root().join("fetches"), Instant::now() + LIMIT).unwrap()
+}
 
 #[test]
 fn a_stale_tracking_branch_moves_to_the_remotes_commit() {
@@ -117,7 +124,7 @@ fn a_branch_the_checkout_never_had_is_fetched() {
     let linked = remote.root().join("linked");
     git(&remote.checkout, &["worktree", "add", "-q", "--detach", linked.to_str().unwrap()]);
     let newer = remote.commits("release/2", "more");
-    assert_eq!(fetch_branch(&linked, ADDRESS, "release/2", LIMIT).unwrap().commit, newer);
+    assert_eq!(fetch_from(&remote, &linked, ADDRESS, "release/2", LIMIT).unwrap().commit, newer);
 }
 
 #[test]
@@ -144,7 +151,7 @@ fn a_refused_sign_in_says_no_address() {
     // The remote's side repeats what it was asked with
     remote.serves("echo \"denied: $@\" >&2; exit 128");
     let address = "ssh://me:hunter2@github.com/acme/app";
-    let refused = fetch_branch(&remote.checkout, address, "main", LIMIT).unwrap_err();
+    let refused = fetch_from(&remote, &remote.checkout, address, "main", LIMIT).unwrap_err();
     assert_eq!(refused, UNREACHABLE);
     assert!(std::fs::read_to_string(remote.root().join("asked")).unwrap().contains("hunter2"));
     assert_eq!(remote.tracked("main"), old);
@@ -158,7 +165,7 @@ fn a_remote_that_does_not_answer_is_stopped_with_its_helpers() {
     let pid = remote.root().join("pid");
     remote.serves(&format!("echo $$ > '{0}.new'; mv '{0}.new' '{0}'; sleep 600", pid.display()));
     let started = Instant::now();
-    assert_eq!(fetch_branch(&remote.checkout, ADDRESS, "main", Duration::from_secs(8)).unwrap_err(), TIME);
+    assert_eq!(fetch_from(&remote, &remote.checkout, ADDRESS, "main", Duration::from_secs(8)).unwrap_err(), TIME);
     assert!(started.elapsed() < Duration::from_secs(60));
     assert_eq!(remote.tracked("main"), old);
     assert_ended(&pid);
@@ -243,15 +250,17 @@ fn only_https_and_ssh_have_the_network() {
     let old = remote.tracked("main");
     // A real repository, so that only the protocol refuses it
     for address in [format!("file://{}", remote.upstream.display()), remote.upstream.display().to_string(), format!("ext::git upload-pack {}", remote.upstream.display())] {
-        assert_eq!(fetch_branch(&remote.checkout, &address, "main", LIMIT).unwrap_err(), UNREACHABLE, "{address}");
+        assert_eq!(fetch_from(&remote, &remote.checkout, &address, "main", LIMIT).unwrap_err(), UNREACHABLE, "{address}");
     }
     assert_eq!(remote.tracked("main"), old);
 
-    let private = Private::new("sha1", remote.checkout.join(".git/objects"), Instant::now() + LIMIT).unwrap();
+    let private = private(&remote);
     let command = private.networked();
     let env = |name: &str| command.get_envs().find(|(key, _)| *key == name).and_then(|(_, value)| value).unwrap().to_owned();
     assert_eq!(env("GIT_ALLOW_PROTOCOL"), "https:ssh");
     assert_eq!(env("GIT_TERMINAL_PROMPT"), "0");
+    assert_eq!(env("GCM_INTERACTIVE"), "never");
+    assert!(command.get_args().any(|arg| arg == "credential.interactive=false"));
     assert_eq!(env("GIT_ASKPASS"), "");
     assert_eq!(env("SSH_ASKPASS_REQUIRE"), "never");
     // The operator's credential helper stays on here, and only here
@@ -265,7 +274,7 @@ fn a_shallow_a_partial_and_a_symbolic_one_are_refused_before_the_remote_is_asked
     remote.commits("main", "second");
     let shallow = remote.root().join("shallow");
     git(&remote.root(), &["clone", "-q", "--depth=1", &format!("file://{}", remote.upstream.display()), "shallow"]);
-    assert_eq!(fetch_branch(&shallow, ADDRESS, "main", LIMIT).unwrap_err(), SHALLOW);
+    assert_eq!(fetch_from(&remote, &shallow, ADDRESS, "main", LIMIT).unwrap_err(), SHALLOW);
 
     git(&remote.checkout, &["symbolic-ref", "refs/remotes/origin/alias", "refs/remotes/origin/main"]);
     let old = remote.tracked("main");
@@ -296,12 +305,125 @@ fn a_ref_another_git_moved_meanwhile_is_not_overwritten() {
 #[test]
 fn the_temporary_repository_is_private_and_removed() {
     let remote = Remote::new();
+    let place = remote.root().join("fetches");
+    let mode = |dir: &Path| std::fs::metadata(dir).unwrap().permissions().mode() & 0o777;
     let dir = {
-        let private = Private::new("sha1", remote.checkout.join(".git/objects"), Instant::now() + LIMIT).unwrap();
+        let private = private(&remote);
         let dir = private.dir.path().to_path_buf();
-        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!((dir.parent().unwrap(), mode(&place), mode(&dir)), (place.as_path(), 0o700, 0o700));
         assert!(!dir.join("hooks").exists());
         dir
     };
     assert!(!dir.exists());
+}
+
+#[test]
+fn a_folder_others_can_enter_or_a_link_is_not_used() {
+    let remote = Remote::new();
+    let place = remote.root().join("fetches");
+    std::fs::create_dir(&place).unwrap();
+    std::fs::set_permissions(&place, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(fetch(&remote, "main").unwrap_err(), PLACE);
+    std::fs::remove_dir(&place).unwrap();
+    let own = remote.root().join("own");
+    std::fs::create_dir(&own).unwrap();
+    std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::os::unix::fs::symlink(&own, &place).unwrap();
+    assert_eq!(fetch(&remote, "main").unwrap_err(), PLACE);
+    assert_eq!(remote.asked(), 0);
+}
+
+#[test]
+fn only_old_folders_of_a_fetch_are_swept() {
+    let remote = Remote::new();
+    let place = remote.root().join("fetches");
+    crate::session_tmp::private_folder(&place).unwrap();
+    let kept = remote.root().join("kept");
+    for dir in [place.join("fetch-old"), place.join("fetch-new"), place.join("other-old"), kept.clone()] {
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("file"), "x").unwrap();
+    }
+    std::os::unix::fs::symlink(&kept, place.join("fetch-link")).unwrap();
+    let old = std::time::SystemTime::now() - 2 * LEFT;
+    for dir in [place.join("fetch-old"), place.join("other-old"), kept.clone()] {
+        std::fs::File::open(dir).unwrap().set_modified(old).unwrap();
+    }
+    fetch(&remote, "main").unwrap();
+    assert!(!place.join("fetch-old").exists());
+    for dir in [place.join("fetch-new"), place.join("other-old"), place.join("fetch-link"), kept] {
+        assert!(dir.join("file").exists(), "{dir:?}");
+    }
+}
+
+#[test]
+fn the_remotes_own_branch_is_asked_for_and_only_a_plain_name_is_said() {
+    let remote = Remote::new();
+    let private = private(&remote);
+    assert_eq!(private.own(ADDRESS).as_deref(), Some("main"));
+    remote.commits("release/2", "second");
+    assert_eq!(private.own(ADDRESS).as_deref(), Some("release/2"));
+    remote.commits("odd\u{202e}name", "third");
+    assert_eq!(private.own(ADDRESS), None);
+    git(&remote.upstream, &["checkout", "-q", "--detach"]);
+    assert_eq!(private.own(ADDRESS), None);
+    // A remote that does not say is no error
+    remote.serves("exit 128");
+    assert_eq!(private.own(ADDRESS), None);
+}
+
+#[test]
+fn one_fetch_of_a_repository_runs_at_a_time() {
+    let remote = Remote::new();
+    let objects = remote.checkout.join(".git/objects");
+    let first = Only::enter(&objects).unwrap();
+    assert_eq!(fetch(&remote, "main").unwrap_err(), BUSY);
+    assert!(Only::enter(&remote.root().join("another")).is_some());
+    drop(first);
+    fetch(&remote, "main").unwrap();
+    fetch(&remote, "gone").unwrap_err();
+    fetch(&remote, "main").unwrap();
+}
+
+/// A shell in a group of its own that notes its end, and a child of it that ignores the request.
+fn stubborn(remote: &Remote) -> (Command, PathBuf, PathBuf) {
+    use std::os::unix::process::CommandExt;
+    let (pid, asked_to_end) = (remote.root().join("pid"), remote.root().join("ended"));
+    let mut command = Command::new("/bin/sh");
+    let script = format!(
+        "trap \"echo > '{}'; exit 1\" TERM; (trap '' TERM; exec sleep 600) & echo $! > '{1}.new'; mv '{1}.new' '{1}'; wait",
+        asked_to_end.display(),
+        pid.display()
+    );
+    command.args(["-c", &script]).process_group(0);
+    (command, pid, asked_to_end)
+}
+
+#[test]
+fn a_group_is_asked_to_end_and_then_stopped() {
+    let remote = Remote::new();
+    let (command, pid, asked_to_end) = stubborn(&remote);
+    let stopped = to_the_end(command, Instant::now() + Duration::from_secs(5), &Running::new());
+    assert_eq!(stopped.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    assert!(asked_to_end.exists());
+    assert_ended(&pid);
+}
+
+#[test]
+fn an_app_that_quits_stops_its_fetches_and_starts_none() {
+    let remote = Remote::new();
+    let (command, pid, _) = stubborn(&remote);
+    // Not the app's own list: other tests fetch meanwhile
+    let running: &'static Running = Box::leak(Box::new(Running::new()));
+    let fetch = thread::spawn(move || to_the_end(command, Instant::now() + LIMIT, running).unwrap().0);
+    let until = Instant::now() + LIMIT;
+    while !pid.exists() {
+        assert!(Instant::now() < until);
+        thread::sleep(Duration::from_millis(20));
+    }
+    running.quit();
+    assert_ended(&pid);
+    assert!(!fetch.join().unwrap());
+    assert!(running.groups().ids.is_empty());
+    let (command, ..) = stubborn(&remote);
+    assert!(to_the_end(command, Instant::now() + LIMIT, running).is_err());
 }
