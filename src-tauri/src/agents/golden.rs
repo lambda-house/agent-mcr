@@ -51,7 +51,7 @@ fn facts(out: &mut String, a: &dyn Adapter) {
     let _ = writeln!(out, "profile: id={} label={:?} command={:?} can_supervise={} task_tracking={} plan_first={}", p.id, p.label, p.command, p.can_supervise, p.task_tracking, p.plan_first);
     let _ = writeln!(
         out,
-        "signals: is_agent={} plain_terminal={} names_conversation={} reports_from_start={} silent_until_first_turn={} detects_prompt={} sees_prompt={} shows_empty_input_box={} faint_placeholder={} child_dialogs_outlive_turn={}",
+        "signals: is_agent={} plain_terminal={} names_conversation={} reports_from_start={} silent_until_first_turn={} detects_prompt={} sees_prompt={} shows_empty_input_box={} faint_placeholder={} child_dialogs_outlive_turn={} hook_adds_context={}",
         a.is_agent(),
         a.is_plain_terminal(),
         a.names_conversation(),
@@ -61,7 +61,8 @@ fn facts(out: &mut String, a: &dyn Adapter) {
         a.sees_prompt(),
         a.shows_empty_input_box(),
         a.faint_placeholder(),
-        a.child_dialogs_outlive_turn()
+        a.child_dialogs_outlive_turn(),
+        a.hook_adds_context()
     );
     let _ = writeln!(
         out,

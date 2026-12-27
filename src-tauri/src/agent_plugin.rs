@@ -16,7 +16,7 @@
 //! does not host.
 //!
 //! No `PreToolUse` hook: that event decides whether a tool runs, and
-//! `--harness-hook` prints nothing and never decides a request (D6). No
+//! `--harness-hook` prints nothing here and never decides a request (D6). No
 //! memory server: a file installed once cannot follow the memory switch
 //! (MCR-246). No rules file: it would tell every unhosted `agy` that Agent
 //! MCR hosts it.
@@ -334,7 +334,7 @@ mod tests {
         assert!(NAME.split('-').all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())));
     }
 
-    /// D6: `--harness-hook` prints nothing and never decides a request, and
+    /// D6: `--harness-hook` prints nothing here and never decides a request, and
     /// Antigravity's `PreToolUse` must print a decision, so it is never asked for
     #[test]
     fn the_hooks_report_four_events_and_never_decide() {
