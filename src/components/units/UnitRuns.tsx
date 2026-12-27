@@ -48,7 +48,7 @@ const UNREAD_BASE = 'Not read: check the project';
  * A project's unit runs (MCR-670): what its members recorded, links to their sessions, and
  * under Recovery what the lead normally does itself. It needs no task and no live member:
  * a first launch that went missing is closed here and completed work is read here. A Local
- * project has no opt-in and no approval (MCR-676): only a Work project's are given and
+ * project has no opt-in and no approval (MCR-676): only a Work unit's are given and
  * revoked here. Every action but the check is asked again in the app's own dialog.
  */
 export default function UnitRuns({ binding: given, run: asked, bases = [], fresh = 0, unread = '', onReread, home = '', unavailable: why, isLive, onOpenSession, onLaunched, onUnconfirmed }: UnitRunsProps) {
@@ -234,7 +234,7 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
         <span>Mode</span>
         <span role="group" aria-label="Run mode" className="units-launch-mode">
           {[true, false].map(mode => <Button key={String(mode)} size="xs" variant={binding.local === mode ? 'primary' : undefined} aria-pressed={binding.local === mode}
-            onClick={() => setMode(mode)}>{mode ? 'Local' : 'Work project'}</Button>)}
+            onClick={() => setMode(mode)}>{mode ? 'Local' : 'Work unit'}</Button>)}
         </span>
       </>}
       {(Object.keys(WORK_FIELDS) as (keyof typeof WORK_FIELDS)[]).filter(field => !binding.local || field === 'base').map(field => [
@@ -252,7 +252,7 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
       <Button size="sm" disabled={pending || !bound(binding)} onClick={() => void check(binding, true)}>Check project</Button>
       {!binding.local && status && !status.optedIn && <Button size="sm" disabled={pending} onClick={() => void perform('optIn')}>Opt in…</Button>}
       {!binding.local && status?.optedIn && !status.approved && <Button size="sm" disabled={pending || status.blockers.length > 0} onClick={() => void perform('approve')}>Review charter…</Button>}
-      {!binding.local && !recovery && (status?.optedIn || error) && <Button size="sm" disabled={pending || !bound(binding)} onClick={() => void perform('revoke')}>Revoke opt-in…</Button>}
+      {!binding.local && !recovery && (status?.optedIn || status?.consent || error) && <Button size="sm" disabled={pending || !bound(binding)} onClick={() => void perform('revoke')}>Revoke opt-in…</Button>}
       {/* A Local project has no opt-in to revoke: the same request is only the way to a restore, for a history that cannot be read */}
       {binding.local && !recovery && error && <Button size="sm" disabled={pending || !bound(binding)} title="Only for a history the service says is missing or damaged: one it can read is not blocked" onClick={() => void perform('revoke')}>Block and restore history…</Button>}
     </div>
@@ -333,7 +333,7 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
               {!run.confirmed && !run.closed && <span className="units-gap"> · Launch unconfirmed</span>}
             </li>)}
           </ul>
-          {past && <p className="units-hint">This run was saved with another base branch or another name of it. It is here to read: nothing starts in it.{uncertain.has(runId) && ' Its unconfirmed launch holds the task until you close it under Recovery. While its session is listed, also after it ended, close it in Live or choose Settings → Harnesses → Forget ended sessions first.'}</p>}
+          {past && <p className="units-hint">This run was saved with another base branch, remote, build or CI setting. It is here to read: nothing starts in it.{uncertain.has(runId) && ' Its unconfirmed launch holds the task until you close it under Recovery. While its session is listed, also after it ended, close it in Live or choose Settings → Harnesses → Forget ended sessions first.'}</p>}
           {leadless && <p className="units-gap" role="status">This run has no lead: its launch was closed as missing. {ready
             ? 'To continue its task, use Replace ended lead… under Recovery.'
             : binding.local ? 'Replace ended lead… under Recovery continues its task once nothing blocks.'

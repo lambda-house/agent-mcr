@@ -1942,7 +1942,7 @@ pub struct Tracked {
     /// Immutable seat from launch. The visible role can change via set_status.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_foreign")]
     unit_member: Option<String>,
-    /// The Work project of its run: where the `unit` tool finds the run's records (MCR-666)
+    /// The history of its run: where the `unit` tool finds the run's records (MCR-666). An earlier build has a Work project here
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_foreign")]
     unit_project: Option<String>,
     /// Final report for this Unit turn. Another assignment or prompt cancels cleanup.
@@ -9999,7 +9999,7 @@ impl Harness {
             #[cfg(test)]
             self.pause("may spawn");
             pending.as_ref().map_or(Ok(()), |tree| tree.still_at_head())?;
-            self.check_unit_spawn(req, &declared.under)
+            self.check_unit_spawn(req)
         };
         // Folder trust goes into the person's own Claude Code config only for
         // a launch that reads it: an endpoint session's config is its own
@@ -10153,7 +10153,7 @@ impl Harness {
             let mut row = Tracked {
                 unit_member: if matches!(origin, Origin::Unit(_)) { req["role"].as_str().map(str::to_owned) } else { None },
                 unit_run: if matches!(origin, Origin::Unit(_)) { req["unitRun"].as_str().map(str::to_owned) } else { None },
-                unit_project: if matches!(origin, Origin::Unit(_)) { req["unitRequest"]["project"].as_str().map(str::to_owned) } else { None },
+                unit_project: if matches!(origin, Origin::Unit(_)) { req["unitHistory"].as_str().map(str::to_owned) } else { None },
                 name,
                 former_ids,
                 profile: profile.clone(),
@@ -15654,7 +15654,7 @@ fn agent_tools() -> Value {
             "findings": {"type": "array", "description": "verdict: what this head still has wrong. The harness numbers them", "items": {"type": "object", "properties": {"severity": {"type": "string", "enum": ["P1", "P2", "P3"]}, "title": {"type": "string", "description": "One plain line"}, "where": {"type": "string", "description": "File and line, or the place, in one line"}}, "required": ["severity", "title", "where"], "additionalProperties": false}},
             "resolved": {"type": "array", "items": {"type": "string"}, "description": "verdict: the ids of earlier findings this head fixes"},
             "finding": {"type": "string", "description": "followup: the finding's id"},
-            "issue": {"type": "string", "description": "followup: the Jira key or Work item you filed"},
+            "issue": {"type": "string", "description": "followup: what you filed, as jira:MCR-12 or demo/w-12"},
             "commit": {"type": "string", "description": "merged: the merge commit's full id"},
             "task": {"type": "string", "description": "task: what the operator asked for, in one line, without secrets"},
         }), &["action"], false),

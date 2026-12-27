@@ -51,7 +51,7 @@ it('configures the saved unit and never asks the runtime: Live starts it and hol
   await act(async () => root.render(<UnitsView/>));
   expect(host.textContent).toContain('Start a saved unit from Live → +. Saved revision r.');
   // No repository, task, approval, run history or session control stands in the editor
-  for (const label of ['Choose repository…', 'Check project', 'Opt in…', 'Review charter…', 'Start unit…', 'Unit runs…', 'Revoke opt-in…', 'Local', 'Work project']) expect(button(label)).toBeUndefined();
+  for (const label of ['Choose repository…', 'Check project', 'Opt in…', 'Review charter…', 'Start unit…', 'Unit runs…', 'Revoke opt-in…', 'Local', 'Work unit']) expect(button(label)).toBeUndefined();
   expect(host.querySelector('.units-launch, .units-runs, .units-delivery, .units-recovery')).toBeNull();
   expect(host.querySelector('input')).toBeNull();
   // Every tab and every button of the editor that changes nothing outside it

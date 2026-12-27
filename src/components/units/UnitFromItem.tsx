@@ -66,12 +66,12 @@ export default function UnitFromItem({ item, onStarted }: UnitFromItemProps) {
 
 /**
  * One step at a click, each asked again in the app's own dialog; no answer starts the next step. The service checks
- * the item, the sign-in, the checkout, the charter and the opt-in at each of them, whatever is shown here.
+ * the item, the checkout, the charter and the opt-in at each of them, whatever is shown here.
  */
 function Form({ at, item, onDone, onStarted }: { at: string; item: WorkSource; onDone: () => void; onStarted: () => void }) {
   const id = useId();
   const own = jiraKey(item.labels);
-  const [binding, setBinding] = useState<Binding>(() => typed.get(item.project) ?? { local: false, project: item.project, repository: '', base: '', localBuild: '', ciEnvironment: '' });
+  const [binding, setBinding] = useState<Binding>(() => typed.get(item.project) ?? { local: false, repository: '', base: '', localBuild: '', ciEnvironment: '' });
   const { offer, gap: baseGap } = useRemoteBase(binding, setBinding);
   const [key, setKey] = useState(own ?? '');
   const [saved, setSaved] = useState<SavedUnit>();
@@ -120,7 +120,8 @@ function Form({ at, item, onDone, onStarted }: { at: string; item: WorkSource; o
     try {
       const next = await unitRuntime({
         action, binding, revision: saved.revision, digest: status?.digest, covered: status?.covered,
-        ...(names ? { issue: item.id, issueKey: issueKey || undefined } : {}),
+        ...(names ? { source: { kind: 'workItem', project: item.project, id: item.id, jiraKey: issueKey || undefined } } : {}),
+        readUnder: action === 'start' ? status?.source?.signIn : item.signIn,
         earlier: action === 'start' ? start?.earlier : undefined,
         fetch: action === 'status',
       });
@@ -139,7 +140,7 @@ function Form({ at, item, onDone, onStarted }: { at: string; item: WorkSource; o
         setNotice('The saved unit changed. Check the project again: a changed charter needs a new approval.');
       } else if ('recovery' in next) setRecovery(next.recovery);
       // Only a check says whether a run can start for the item, and from which commit: the steps after it keep its answer
-      else if ('digest' in next) setStatus({ ...next, start: next.start ?? start, remote: next.remote ?? status?.remote, base: action === 'status' ? next.base : next.base ?? status?.base });
+      else if ('digest' in next) setStatus({ ...next, start: next.start ?? start, source: next.source ?? status?.source, remote: next.remote ?? status?.remote, base: action === 'status' ? next.base : next.base ?? status?.base });
     } catch (reason) {
       if (cancelled(reason)) {
         // A no in the app's dialog starts nothing: what was checked stays. The start's question came after a fetch,
