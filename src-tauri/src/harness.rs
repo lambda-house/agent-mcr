@@ -12862,10 +12862,15 @@ impl Harness {
             lock(&self.store).may_end(me, &id)?;
             let writer = self.writer(&id);
             let _typing = lock(&writer);
+            // A key the app has not told of yet may begin the operator's next line
+            self.keys_so_far(&id)?;
             let mut retain = false;
             // A draft, assignment or change of supervisor invalidates the review.
             self.hang_up_checked(&id, |store| {
                 store.may_end(me, &id)?;
+                if store.sessions.get(&id).is_some_and(|t| held(t, now_ms())) {
+                    return Err(HELD_LINE.into());
+                }
                 store.check_supervision(me, &id, args)?;
                 // As reviewed: the exit itself closes its waits
                 retain = store.keeps_for_handover(&id);
@@ -24602,6 +24607,50 @@ mod tests {
         stop_test_runner(&dir, server);
     }
 
+    /// A line the operator has just begun is not lost to an end: neither one
+    /// only the runner has seen, nor one that ended a moment ago (MCR-170).
+    #[test]
+    #[cfg(unix)]
+    fn an_executor_is_not_ended_while_the_operator_may_be_typing_in_it() {
+        let base = crate::ipc::test_socket_dir("mcr807");
+        std::fs::create_dir_all(&base).unwrap();
+        let fixture = tempfile::tempdir_in(base).unwrap();
+        let dir = dunce::canonicalize(fixture.path()).unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let (_, server) = codex_root_runner(&dir, events.clone());
+        let mut h = Harness::open(&dir);
+        h.launch_home = Some(dir.join("home"));
+        let lead = h.tool("session_create", &json!({"profile": "claude", "cwd": dir})).unwrap();
+        let lead = lead["id"].as_str().unwrap();
+        let ex = h.agent_tool(lead, "executor_create", &json!({"profile": "claude"})).unwrap();
+        let ex = ex["id"].as_str().unwrap();
+        h.agent_tool(ex, "read_inbox", &json!({})).unwrap();
+        h.update(|s| s.set_state(ex, "idle"));
+        let end = || {
+            let review = h.agent_tool(lead, "supervision_status", &json!({"session": ex})).unwrap();
+            h.agent_tool(lead, "executor_end", &review)
+        };
+        let signals = || lock(&events).iter().filter(|e| e.starts_with("signal")).count();
+        let keys = |set: Value| h.runner(json!({"op": "test-set", "id": ex, "set": set})).unwrap();
+        for (set, why) in [
+            (json!({"viewInputs": 1, "inputPending": 0, "viewQuiet": 100}), HELD_LINE),
+            (json!({"viewQuiet": 60_000, "inputPending": 1}), HELD_LINE),
+            (json!({"viewQuiet": null, "inputPending": 0}), UNREAD_LINE),
+        ] {
+            keys(set.clone());
+            assert_eq!(end().unwrap_err(), why, "{set}");
+        }
+        keys(json!({"viewQuiet": 60_000}));
+        h.update(|s| s.sessions.get_mut(ex).unwrap().typed = now_ms());
+        assert_eq!(end().unwrap_err(), HELD_LINE);
+        assert_eq!(signals(), 0);
+        assert!(lock(&h.store).sessions[ex].end_asked.is_none());
+        h.update(|s| s.sessions.get_mut(ex).unwrap().typed = 0);
+        end().unwrap();
+        assert_eq!(signals(), 1);
+        stop_test_runner(&dir, server);
+    }
+
     /// A handover keeps the checkout for the work it took over, not for good:
     /// once nothing is unfinished the next end checks it as any other. What is
     /// unread in an ended session is no work, and a dirty checkout still stays.
@@ -24974,6 +25023,7 @@ mod tests {
         let listener = Listener::bind(runner_socket(dir.path())).unwrap();
         let server = std::thread::spawn(move || {
             for (request, response) in [
+                (json!({"op": "list"}), json!({"sessions": [{"id": "ex", "viewInputs": 0, "inputPending": 0}]})),
                 (json!({"op": "hello"}), json!({"protocol": runner::PROTOCOL})),
                 (json!({"op": "signal", "id": "ex", "signal": "HUP"}), json!({})),
             ] {

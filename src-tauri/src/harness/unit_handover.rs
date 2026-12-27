@@ -1,6 +1,6 @@
 //! When the operator replaces a lead under a different charter, the former
 //! members cannot do more work. Save the evidence before exit clears it.
-use super::{Harness, Message, Store, ENDED};
+use super::{held, now_ms, Harness, Message, Store, ENDED, HELD_LINE};
 use serde::{Deserialize, Serialize};
 
 /// The track keeps this part of the inbox message even when the harness's
@@ -35,6 +35,9 @@ impl Store {
             || (seat == "engineer" && member.supervisor.as_deref() != Some(lead))
         {
             return Err(missing.into());
+        }
+        if !member.draft && held(member, now_ms()) {
+            return Err(HELD_LINE.into());
         }
         if member.draft
             || member.unsent.is_some()
@@ -97,6 +100,8 @@ impl Harness {
         id: &str,
         seat: &str,
     ) -> Result<serde_json::Value, String> {
+        // A key the app has not told of yet may begin the operator's next line
+        self.keys_so_far(id)?;
         let message = self.record_retirement(lead, run, id, seat)?;
         self.hang_up_checked(id, |store| {
             if !store.messages.contains_key(&message.id)
@@ -214,5 +219,60 @@ mod tests {
             "{history}"
         );
         assert_eq!(lock(&h.store).sessions["worker"].state, "working");
+    }
+
+    #[cfg(unix)]
+    fn member(run: &str, seat: &str, up: Option<&str>) -> Tracked {
+        Tracked {
+            state: "working".into(),
+            profile: "claude".into(),
+            unit_run: Some(run.into()),
+            unit_member: Some(seat.into()),
+            supervisor: up.map(str::to_owned),
+            ..Tracked::default()
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_member_is_not_retired_while_the_operator_may_be_typing_in_it() {
+        use std::sync::{Arc, Mutex};
+        let base = crate::ipc::test_socket_dir("unitretire");
+        std::fs::create_dir_all(&base).unwrap();
+        let dir = tempfile::tempdir_in(base).unwrap();
+        crate::runner::set_consent(dir.path(), true).unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let (_, server) = crate::harness::tests::recording_runner(
+            dir.path(),
+            events.clone(),
+            std::time::Duration::ZERO,
+            false,
+        );
+        let h = Harness::open(dir.path());
+        let run = "a".repeat(32);
+        h.update(|s| {
+            s.sessions
+                .insert("lead".into(), member(&run, "supervisor", None));
+            s.sessions
+                .insert("worker".into(), member(&run, "engineer", Some("lead")));
+        });
+        h.runner(json!({"op":"spawn","id":"worker"})).unwrap();
+        let retire = || h.retire_member("lead", &run, "worker", "engineer");
+        let keys = |set| {
+            h.runner(json!({"op":"test-set","id":"worker","set":set}))
+                .unwrap()
+        };
+        keys(json!({"viewInputs":1,"inputPending":0,"viewQuiet":100}));
+        assert_eq!(retire().unwrap_err(), HELD_LINE);
+        keys(json!({"viewQuiet":60_000}));
+        h.update(|s| s.sessions.get_mut("worker").unwrap().typed = now_ms());
+        assert_eq!(retire().unwrap_err(), HELD_LINE);
+        // Nobody is told of a shutdown that did not begin
+        assert!(lock(&h.store).messages.is_empty());
+        assert!(!lock(&events).iter().any(|e| e.starts_with("signal")));
+        h.update(|s| s.sessions.get_mut("worker").unwrap().typed = 0);
+        retire().unwrap();
+        assert_eq!(lock(&events).last().unwrap(), "signal worker");
+        crate::harness::tests::stop_test_runner(dir.path(), server);
     }
 }
