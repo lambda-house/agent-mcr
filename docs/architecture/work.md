@@ -64,14 +64,14 @@ The runner hosts some sessions the service never registered, because the spawn's
 **Dated events, never state.** Other installs write to memory too, replies come late and the pane's rows are up to 30 s old. So the harness never says who holds an item; memory's own row says that. It keeps what can't go stale: "session X called claim on demo/w-5 at T".
 
 **Rules**
-- Recording never changes, delays or fails the agent's call. It runs after the reply was written to the agent, and a record that can't be made is dropped and counted, never waited for.
-- Kept: session, item, verb, time and order, never arguments or text, for at most `MAX_ITEMS` items and in memory only. A write that succeeded on the default memory is also in the journal of the session's [track](tracker.md).
-- The latest call is the one sent last by the service's own counter (`next_seq`), never by the clock or by the order of the replies.
-- The sign-in number is read under the store's lock, both to record and to read. A number read before the lock could clear another sign-in's records.
-- Records leave the service with the Work read (`Harness::bound`), a track's events with the Timeline and `track_read`; none with the session list, which the CLI, Slack and many views read. If the answer's sign-in isn't the one the records are of, or is no longer the current one, the answer is `changed` without any row.
+- Recording never changes, delays or fails the agent's call. It runs after the reply went to the agent, and a record that can't be made is dropped and counted, never waited for.
+- Kept: session, item, verb, time and order, never arguments or text; at most `MAX_ITEMS` items, in memory only. A write that succeeded on the default memory is also in the session's [track](tracker.md).
+- The latest call is the one sent last by the service's own counter (`next_seq`), never by the clock or the order of the replies.
+- The sign-in number is read under the store's lock, both to record and to read. One read earlier could clear another sign-in's records.
+- Records leave the service with the Work read (`Harness::bound`), a track's events with the Timeline and `track_read`; not with the session list, which the CLI, Slack and many views read. If the answer's sign-in isn't the records' own, or no longer the current one, the answer is `changed` without any row.
 - They are shown as text only: a row is a button and holds no other link.
 
-**Known limits:** the session's row shows no last call. A call that a later one on the same item replaced, or one on a project not open in the pane, is shown nowhere.
+**Known limits:** the session's row shows no last call. The Work pane shows no call that a later one on the same item replaced, and none on a project not open in it.
 
 ## The agents' guide
 
