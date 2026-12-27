@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { describe, expect, it } from 'vitest';
 import type { ReferenceRules } from './terminalLinks';
-import { boundText, jiraKey, jiraUrl, keepChoice, keptChoice, waitsFor, workGroups, type WorkProject, type WorkRow } from './work';
+import { boundText, filterWords, forgetDropped, inProgressInJira, jiraKey, jiraUrl, keepChoice, keepDropped, keptChoice, matchesFilter, offeredProject, waitsFor, workGroups, type WorkProject, type WorkRow } from './work';
 
 const row = (id: string, extra: Partial<WorkRow> = {}): WorkRow => ({ id, title: `Title ${id}`, kind: 'task', status: 'open', priority: 2, labels: [], created: 1, ...extra });
 const why = (id: string, extra = {}) => ({ id, parked: false, waitingFor: [], claim: null, gates: [], failed: [], ...extra });
@@ -28,6 +28,69 @@ describe('work groups', () => {
     expect(waitsFor(why('w-3', { waitingFor: ['w-1', 'w-2'], gates: [{ id: 'w-3:1', type: 'Approval' }], failed: ['w-3:2 timed out'] })))
       .toBe('waits for w-1, w-2 · gate w-3:1 (approval) · failed gate w-3:2 timed out');
     expect(waitsFor(why('w-3'))).toBe('not ready');
+  });
+});
+
+// MCR-777
+describe('work filter', () => {
+  const item = row('w-12', { title: 'Rotate the backup Key', labels: ['jira:DEMO-7', 'jira-status:in-progress', 'storage'] });
+  const matches = (text: string, of = item) => matchesFilter(of, filterWords(text));
+
+  it('finds a row by its id, Jira key, title or label, in any case', () => {
+    for (const text of ['w-12', 'W-12', 'demo-7', 'DEMO-7', 'backup key', 'stor', 'in-progress', '  key  ']) expect(matches(text), text).toBe(true);
+    for (const text of ['w-13', 'DEMO-8', 'network']) expect(matches(text), text).toBe(false);
+  });
+
+  it('takes every word, each found anywhere in the row, and nothing else of it', () => {
+    expect(matches('storage rotate demo-7')).toBe(true);
+    expect(matches('storage network')).toBe(false);
+    // The kind, the source and the outcome are not searched: the field names what is
+    expect(matches('task')).toBe(false);
+    expect(matches('elsewhere', row('w-1', { source: 'elsewhere', outcome: 'elsewhere' }))).toBe(false);
+    // A word is text, never a pattern, and never found across two fields
+    expect(matches('.*')).toBe(false);
+    expect(matches('w-12rotate')).toBe(false);
+    expect(matches('x', { id: 'w-1', labels: [] })).toBe(false);
+  });
+
+  it('is none while it holds no word', () => {
+    expect(filterWords('  ')).toEqual([]);
+    expect(matches('')).toBe(true);
+  });
+});
+
+describe('Jira\'s own state', () => {
+  it('is in progress only by the exact label', () => {
+    expect(inProgressInJira(['harness', 'jira-status:in-progress'])).toBe(true);
+    for (const label of ['jira-status:done', 'jira-status:in-progress-2', 'in-progress', 'jira:in-progress']) expect(inProgressInJira([label]), label).toBe(false);
+  });
+});
+
+describe('the name of a dropped project', () => {
+  it('is offered on another run of the service only, until it is forgotten', () => {
+    localStorage.clear();
+    expect(offeredProject('run-b:0')).toBeUndefined();
+    keepDropped('demo', 'run-a:1');
+    expect(offeredProject('run-b:0')).toBe('demo');
+    expect(offeredProject('run-b:0')).toBe('demo');
+    forgetDropped();
+    expect(offeredProject('run-b:0')).toBeUndefined();
+  });
+
+  it('is forgotten at another sign-in on the same run, also for a later run', () => {
+    keepDropped('demo', 'run-a:1');
+    expect(offeredProject('run-a:2')).toBeUndefined();
+    expect(offeredProject('run-b:0')).toBeUndefined();
+  });
+
+  it('is not offered when what was kept cannot be read, is no name, or names no run', () => {
+    for (const kept of ['{', 'null', '[]', '{"project":"../x","signIn":"run-a:1"}', '{"project":"demo"}', '{"project":"demo","signIn":"run-a"}']) {
+      localStorage.setItem('hs-work-dropped', kept);
+      expect(offeredProject('run-b:0'), kept).toBeUndefined();
+    }
+    keepDropped('demo', 'run-a:1');
+    expect(offeredProject('no-run')).toBeUndefined();
+    localStorage.clear();
   });
 });
 

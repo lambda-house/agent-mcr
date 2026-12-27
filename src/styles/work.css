@@ -2,6 +2,10 @@
    Colours, type and spacing are @lambda-house/tokens variables */
 .hs-work-project { display: flex; gap: var(--sp-1); margin-bottom: var(--sp-2); }
 .hs-work-project input { flex: 1; min-width: 0; height: var(--sp-5); padding: 0 var(--sp-2); border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--surface-1); color: var(--text); font: inherit; font-size: var(--fs-12); }
+/* MCR-777: the filter over the rows read, with how many of them show */
+.hs-work-filter { display: flex; align-items: center; gap: var(--sp-2); margin-bottom: var(--sp-2); }
+.hs-work-filter input { flex: 1; min-width: 0; height: var(--sp-5); padding: 0 var(--sp-2); border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--surface-1); color: var(--text); font: inherit; font-size: var(--fs-12); }
+.hs-work-count { flex-shrink: 0; color: var(--text-muted); font-size: var(--fs-11); font-variant-numeric: tabular-nums; }
 .hs-work-row { display: flex; align-items: flex-start; gap: var(--sp-1); }
 .session-cockpit .hs-work-toggle { display: flex; align-items: flex-start; gap: var(--sp-1); flex: 1; min-width: 0; padding: var(--sp-1); border: 0; background: transparent; color: inherit; text-align: left; cursor: pointer; }
 .hs-work-toggle:hover { background: var(--surface-1); }
@@ -11,6 +15,8 @@
 .hs-work-toggle strong { font-size: var(--fs-12); font-weight: 500; overflow-wrap: anywhere; }
 .hs-work-id { color: var(--text-muted); font-variant-numeric: tabular-nums; }
 .hs-work-why { color: var(--text-muted); font-size: var(--fs-11); overflow-wrap: anywhere; }
+/* MCR-777: Jira's state by its label, beside memory's own */
+.hs-work-jira-state { color: var(--text-muted); font-size: var(--fs-11); }
 /* MCR-427: this app's sessions behind an item */
 .hs-work-bound { color: var(--text-muted); font-size: var(--fs-11); overflow-wrap: anywhere; }
 /* Around the Board's link (.hs-row-ref), which takes this font; the width bounds the text of a click that failed */

@@ -985,6 +985,71 @@ mod tests {
         assert!(read_now(&rig.memory, &json!({"project": "main"})).unwrap_err().contains("more than this version shows"));
     }
 
+    /// MCR-777: the size of project the pane must carry, 310 items as an import
+    /// from a tracker makes them. Both remote answers bring every body and say
+    /// each item again in words (`content`), as the memory service does
+    #[test]
+    fn a_project_of_310_items_is_read_whole_within_the_limits() {
+        let rig = Rig::new();
+        rig.sign_in();
+        let now = crate::runner::now_ms();
+        let fill = |start: String, chars: usize| start.chars().chain("Zeile \"zwei\" – größer\n".chars().cycle()).take(chars).collect::<String>();
+        let items: Vec<Value> = (0..310u64)
+            .map(|n| {
+                let closed = match n {
+                    0..=209 => None,
+                    210..=308 => Some(now - (n - 210) * 6 * DAY / 99),
+                    _ => Some(now - 30 * DAY),
+                };
+                let mut labels = vec![format!("jira:DEMO-{n}"), format!("jira-status:{}", if closed.is_some() { "done" } else { "in-progress" })];
+                labels.extend((0..4 + n % 5).map(|l| format!("component-{l}-of-the-demo")));
+                json!({
+                    "id": format!("w-{n}"), "title": fill(format!("Title {n} "), 40 + (n as usize * 7) % 161), "kind": "task", "priority": n % 5,
+                    "status": if closed.is_some() { "closed" } else { "open" }, "labels": labels, "source": format!("jira:DEMO-{n}"),
+                    "body": fill(format!("Body {n} "), if n % 40 == 7 { 12 * 1024 } else { 2800 }),
+                    "closeReason": closed.map(|_| "done, at length"), "createdAt": iso(now - 40 * DAY), "closedAt": closed.map(iso),
+                })
+            })
+            .collect();
+        // Two of three open items are not ready: they wait for others, are held, or stand at a gate
+        let blocked: Vec<Value> = (0..210usize)
+            .filter(|n| n % 3 != 0)
+            .map(|n| {
+                let held = (n % 15 == 1).then(|| json!({"holder": "Claude Code (demo)", "since": iso(now - 3_600_000), "until": iso(now + 1_800_000)}));
+                let gates = if n % 10 == 2 { json!([{"id": format!("w-{n}:1"), "condition": {"type": "Approval", "approvers": []}, "openedAt": iso(now), "deadline": null}]) } else { json!([]) };
+                json!({"item": items[n], "waitingFor": [format!("w-{}", n - 1), format!("w-{}", (n + 9) % 210)], "claimedBy": held, "gates": gates, "failed": []})
+            })
+            .collect();
+        let words = |items: &mut dyn Iterator<Item = &Value>| items.map(|i| format!("{} P{} task: {} {}", i["id"], i["priority"], i["title"], i["labels"])).collect::<Vec<_>>().join("\n");
+        let said = |text: String, content: Value| json!({"content": [{"type": "text", "text": text}], "structuredContent": content, "isError": false});
+        let list = said(words(&mut items.iter()), json!({"items": items, "matched": 310, "omitted": 0}));
+        let waits = said(words(&mut blocked.iter().map(|b| &b["item"])), json!({"blocked": blocked}));
+        // The project is as large as it should be, and leaves half of what one remote answer may have
+        let (list_bytes, waits_bytes) = (list.to_string().len(), waits.to_string().len());
+        assert!(list_bytes > 900 * 1024 && waits_bytes > 400 * 1024, "{list_bytes} {waits_bytes}");
+        assert!(list_bytes.max(waits_bytes) < crate::memory::MAX_ANSWER as usize / 2, "{list_bytes} {waits_bytes}");
+        rig.answer("work_list", list);
+        rig.answer("work_blocked", waits);
+        let start = Instant::now();
+        let answer = read_now(&rig.memory, &json!({"project": "demo"})).unwrap();
+        assert!(start.elapsed() < WAIT, "{:?}", start.elapsed());
+        // Every row and every reason, none cut
+        let rows = answer["items"].as_array().unwrap();
+        assert_eq!((rows.len(), answer["matched"].as_u64(), answer["omitted"].as_u64(), answer["closedEarlier"].as_u64()), (309, Some(310), Some(0), Some(1)));
+        for (row, item) in rows.iter().zip(&items) {
+            assert_eq!((&row["id"], &row["title"], &row["labels"]), (&item["id"], &item["title"], &item["labels"]));
+        }
+        let why = answer["blocked"].as_array().unwrap();
+        assert_eq!(why.len(), blocked.len());
+        for (why, of) in why.iter().zip(&blocked) {
+            assert_eq!((&why["id"], &why["waitingFor"], why["claim"].is_null()), (&of["item"]["id"], &of["waitingFor"], of["claimedBy"].is_null()));
+        }
+        // With no body, and with half of the budget to the app left
+        let sent = answer.to_string();
+        assert!(!sent.contains("Body ") && sent.len() < ANSWER_BYTES / 2, "{}", sent.len());
+        assert_eq!((rig.calls("work_list").len(), rig.calls("work_blocked").len(), rig.calls("work_show").len()), (1, 1, 0));
+    }
+
     #[test]
     fn a_kept_answer_is_given_while_a_renewal_is_out() {
         let rig = connected();
