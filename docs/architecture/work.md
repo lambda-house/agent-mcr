@@ -34,6 +34,7 @@ Related: [memory.md](memory.md) (the Memory server: sign-ins, deadlines, locks),
 - A typed name is bound to the sign-in the pane held at the submit, never to one looked up after it. Show is off until the pane holds one.
 - On `changed` the pane drops the project, its rows and the opened row, and reads nothing until the person chooses again. It also drops its rows when a read fails.
 - Accepted: after any reconnect, even of the same account, and after a restart of the service the project must be chosen again. The pane can't tell one account from another across those, so it fails closed.
+- After a restart of the service only, the box offers the dropped project's name (MCR-777). It is text, kept apart from the choice: nothing reads it before Show. After a reconnect on the same run it is forgotten.
 
 **Not built:** a list of projects to choose from. Memory has none (MEM-756), so the person types the name. Memory's list answers carry every item's body (MEM-753); we drop them after the fact.
 
