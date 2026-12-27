@@ -11,10 +11,10 @@ Maintain the regression and pre-release suite in `docs/TESTING_PLAN.md`.
 ```bash
 npm install
 npm run build  # tsc + Vite build
-npm test  # Frontend tests (Vitest)
-npm run build:app  # release, ad-hoc signed
+npm test  # Vitest
+npm run build:app  # ad-hoc signed
 scripts/rebuild.sh  # macOS: pull, build, restart service, window
-scripts/release-version.sh 202612.12.1  # set the versions
+scripts/release-version.sh 202612.12.1  # set versions
 ```
 
 - Full gate (G1–G3): version checks, `npm run build`, `npm test`, then in `src-tauri` `cargo clippy --all-targets -- -D warnings` and `cargo test`. Branches run affected checks. Merges run all.
@@ -34,13 +34,13 @@ scripts/release-version.sh 202612.12.1  # set the versions
 - Never trust an id or path a caller sends: socket identity comes from the kernel (`peer.rs`); paths are granted only from Rust on a user action. These checks fail closed and are no wall between same-user programs; don't describe them as one.
 - Change the runner `PROTOCOL` only additively: the app speaks N−1.
 - Never hold the store's lock in an `if let` or `match` scrutinee around `update`: the mutex is not re-entrant and the service hangs.
-- Never ask the file system (is a folder there?) or the tracker (only `push`) with the store locked: a share that went away hangs the service.
+- Never ask the file system or the tracker (only `push`) with the store locked: a share that went away hangs the service.
 - Never write the state file over what was not read (MCR-99): add each new store part to `read_store`; raise `STORE_SCHEMA` when an earlier build would misread. Never discard session history when directory enumeration fails.
 - Never type into an input box while the operator has an unsent line (MCR-85): go through `pump` or ask `held`, and add no time limit that types anyway. `terminal_write` skips only `pump`/`held` (each call approved) and is refused while a session has a draft, asked under the writer's lock. A cockpit click never adds Enter.
 - Only the app whose key count started a hold may count it clear; a cockpit placement owns no hold (MCR-148).
 - What the harness types into an agent passes `plain_prompt`; note, message and Slack text is never typed into a terminal or added to a prompt.
 - Never put a blocking service call into `terminal_input`.
-- D6: `task_assign`, `terminal_write` and `session_interrupt` stay refused at a `permission` prompt. `--harness-hook` prints nothing, always succeeds and never decides a request.
+- D6: `task_assign`, `terminal_write` and `session_interrupt` stay refused at a `permission` prompt. `--harness-hook` always succeeds, never decides a request and prints nothing but the fixed line with the unread count (MCR-779).
 - Never pass `--dangerously-bypass-hook-trust`: it would run a project's untrusted hooks.
 - `terminal_write` is never pre-approved (MCR-76): only a hosted Supervisor whose agent asks the operator at each call may use it, over MCP, never through the CLI or as an outside agent. Keep any tool that can run a command out of the pre-approved list.
 - Keep any mark that may hold a command line `unsaved`; its text never goes into a store, message, report or log (owner, 18 Nov).

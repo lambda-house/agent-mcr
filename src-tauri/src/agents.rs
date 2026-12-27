@@ -1154,7 +1154,7 @@ pub static CLAUDE_ENVELOPE: Envelope = Envelope {
     screen: Screen::Own,
     install: Install { docs: Some(crate::agent_install::CLAUDE_DOCS), version: true },
     channel: Channel::Stable,
-    signals: Signals { state: State::HooksFromStart, prompt: Prompt::Hooks, conversation: Conversation::AtLaunch, empty_box: true, faint_placeholder: false, child_dialogs_outlive_turn: false, nested: None, title_prefix: None },
+    signals: Signals { state: State::HooksFromStart, prompt: Prompt::Hooks, conversation: Conversation::AtLaunch, empty_box: true, faint_placeholder: false, child_dialogs_outlive_turn: false, hook_adds_context: true, nested: None, title_prefix: None },
     intake: Intake { mcp: Mcp::File, note: Note::SystemPrompt },
     surface: Surface {
         expresses: Expresses { model: true, fallback_model: true, efforts: &["low", "medium", "high", "xhigh", "max"], plan_first: true },
@@ -1192,7 +1192,7 @@ pub static CODEX_ENVELOPE: Envelope = Envelope {
     screen: Screen::Own,
     install: Install { docs: Some(crate::agent_install::CODEX_DOCS), version: true },
     channel: Channel::Stable,
-    signals: Signals { state: State::AfterFirstTurn, prompt: Prompt::Screen, conversation: Conversation::Reported, empty_box: true, faint_placeholder: true, child_dialogs_outlive_turn: false, nested: None, title_prefix: None },
+    signals: Signals { state: State::AfterFirstTurn, prompt: Prompt::Screen, conversation: Conversation::Reported, empty_box: true, faint_placeholder: true, child_dialogs_outlive_turn: false, hook_adds_context: false, nested: None, title_prefix: None },
     intake: Intake { mcp: Mcp::Flags, note: Note::Developer },
     surface: Surface {
         expresses: Expresses { model: true, fallback_model: false, efforts: &["low", "medium", "high", "xhigh"], plan_first: false },
@@ -1236,7 +1236,7 @@ pub static QWEN_ENVELOPE: Envelope = Envelope {
     screen: Screen::Own,
     install: Install { docs: Some(crate::agent_install::QWEN_DOCS), version: true },
     channel: Channel::Beta,
-    signals: Signals { state: State::HooksFromStart, prompt: Prompt::Hooks, conversation: Conversation::AtLaunch, empty_box: false, faint_placeholder: false, child_dialogs_outlive_turn: true, nested: Some(QWEN_NESTED), title_prefix: Some("Qwen - ") },
+    signals: Signals { state: State::HooksFromStart, prompt: Prompt::Hooks, conversation: Conversation::AtLaunch, empty_box: false, faint_placeholder: false, child_dialogs_outlive_turn: true, hook_adds_context: false, nested: Some(QWEN_NESTED), title_prefix: Some("Qwen - ") },
     intake: Intake { mcp: Mcp::File, note: Note::SystemPrompt },
     surface: Surface {
         expresses: Expresses { model: true, fallback_model: true, efforts: &[], plan_first: false },
@@ -1273,7 +1273,7 @@ pub static SHELL_ENVELOPE: Envelope = Envelope {
     screen: Screen::Shell,
     install: Install { docs: None, version: false },
     channel: Channel::Stable,
-    signals: Signals { state: State::None, prompt: Prompt::None, conversation: Conversation::None, empty_box: false, faint_placeholder: false, child_dialogs_outlive_turn: false, nested: None, title_prefix: None },
+    signals: Signals { state: State::None, prompt: Prompt::None, conversation: Conversation::None, empty_box: false, faint_placeholder: false, child_dialogs_outlive_turn: false, hook_adds_context: false, nested: None, title_prefix: None },
     intake: Intake { mcp: Mcp::None, note: Note::Prompt },
     surface: envelope::NO_SURFACE,
     inference: &[],

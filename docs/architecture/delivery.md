@@ -12,6 +12,7 @@ Related: [typing-holds.md](typing-holds.md) (when nothing is typed), [tools.md](
 - A task ends with its own turn. One typed while another turn began waits for the next (`behind_turn`). Some agents take the text into the running turn and start none, so after `UNSURE_MS` without a start it ends with that turn's answer; no notice is typed in that time.
 - An unread message to a session that runs is never dropped, also above `MAX_MESSAGES`: a session's sends are limited (40 in ten minutes), the harness's own notices and Slack messages are not. One just read stays for `JUST_READ_MS`, as it may be given back.
 - What `read_inbox` marked read is unread again when its answer could not be written or the call was cancelled (MCR-479).
+- The line a hook adds after a tool call (D6, MCR-779) has its own mark, `Message::told`, and never sets `notified`: it may be lost on its way, so what stays unread still gets its typed notice.
 - Text that looks like a token is refused to the sender of a message, task or status. Where there is no sender to refuse (Slack, the result of a task) a fixed line takes its place.
 
 **Known limits**
