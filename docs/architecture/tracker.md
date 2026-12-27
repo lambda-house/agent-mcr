@@ -1,27 +1,23 @@
 # Session tracker
 
-The session tracker (D20, MCR-721). Code: `tracker/` (`host.rs` the engine), `harness_tracks.rs`. Decision: [AGENT_HARNESS_DESIGN.md](../AGENT_HARNESS_DESIGN.md).
+[D20](../AGENT_HARNESS_DESIGN.md), MCR-721. See `tracker/` and `harness_tracks.rs`.
 
 ## What it does
 
-- Each session with none above it has a *track*: an event-sourced record of that session and all below it, its members.
-- It records joins, ends, restarts, states with their source, who is above whom, reports, waits, needs, messages, tasks, [flags](watchdog.md), unit runs, that the owner typed (not each line) and which work item a member wrote in memory. Nothing decides by a track.
-- *Track* in code, ids `trk-…`; on screen *Timeline*. *Cockpit tracks* are something else.
-- The journal is `tracker/journal.sqlite` in the config directory. Only the harness service opens it.
-- The Timeline pane (flag `track`) reads it; so does `track_read`, only for its top session and who has supervisor tools.
-- The numbers (`tally.rs`, `runs.rs`) are counted in the state. A track of an earlier build says from when; a run's unknown measure is null with a reason, never 0.
+- A top session and its descendants share a track (`trk-…`), shown as Timeline, distinct from cockpit tracks.
+- It records membership, state and source, reports, waits, needs, messages, tasks, [flags](watchdog.md), unit runs, owner input activity and memory work ids. It decides nothing.
+- Only the harness service opens `tracker/journal.sqlite` in the config directory. Timeline (flag `track`) reads through it. Only the top session and Supervisor tools may use `track_read`.
+- State counts measures from a known date. Unknown run measures are null with a reason.
 
 ## Rules
 
 **The aggregate**
-- `track.rs` reads no clock, file, store or screen: time comes in the command.
-- Every writing command has an id the service made (`Id` in `host.rs`). A repeat gets the first answer; the id with another command is refused.
+- `track.rs` reads no clock, file, store or screen. Commands supply time. Writes carry service ids. Repeats get the first answer. Reuse for another command fails.
 
 **Facts and their numbers**
-- `Store::facts`, the last step of `update` before the write, compares the live members with the update before.
-- Each track counts its own facts, in its root's record (`Tracked.track`, `Ended.track`), raised under the store's lock in the write of the change. A skipped number becomes a `gap` event: loss is recorded, not hidden.
-- Facts are queued under the lock, in the store's order, and one thread writes them. **With the store locked only `push` is called**, which waits for nothing; `terminal_input` never waits for the journal.
-- Joins and changes are numbered before ends, or replacing a track's last member would end and reopen it.
+- Before each write `Store::facts` compares live members and increments the root's counter under lock. A skipped number yields a `gap`.
+- **With the store locked only call nonblocking `push`**. One thread writes facts in order. Never delay `terminal_input` for the journal.
+- Number joins and changes before ends so replacing the last member keeps the track open.
 
 **A failed append**
 - It is tried again under the same id, then counted (`failed` in `stats`). Waiting facts above 10,000 are dropped and counted.
@@ -31,9 +27,13 @@ The session tracker (D20, MCR-721). Code: `tracker/` (`host.rs` the engine), `ha
 - The store decides: each update compares its items with a mirror of the track's (`Items::changes`) and sends what differs. A lost fact is a difference again once the track was read back.
 - At a start the two repair each other: which is later is not known, so what is open in the journal comes back and what is closed in either stays closed.
 - What parts of no session ask (the Supervisor) is in the service's own track.
-- A track's state holds a message or a task only while open. Neither keeps an ended track open.
+- A track's item list holds a message or a task only while open. Neither keeps an ended track open.
 - A message comes back from the journal as it was told and read. **A task comes back failed (`NOT_KNOWN`), never queued:** the journal cannot show that its text was not typed.
 - A plan's text, text that looks like a token, names and the harness's own messages are taken out before a fact exists.
+
+**Short-term work history** (`work.rs`)
+- Check the live tree before and after reading. Hosted `work_status` callers see only themselves and current descendants, including unit members under their lead. Neither shared tracks nor former ids grant access.
+- Assigned and self-linked refs omit sign-ins. Starts record claims that may requeue before delivery. Replay keeps open tasks and up to 32 outcomes and 32 ref changes per member here, without task text, results or assigner ids. Moves, older snapshots and lost or unread data can leave gaps.
 
 **Unit runs** (`unit_runtime/told.rs`)
 - The unit's history decides. After each step the track is shown the run's whole record and takes what it lacks, so a repeat adds nothing. No step waits or fails with it.

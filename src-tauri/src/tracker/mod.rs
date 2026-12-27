@@ -8,6 +8,8 @@ mod runs;
 mod tally;
 mod track;
 pub mod watchdog;
+mod work;
+pub use work::WorkRefs;
 
 pub use host::{Page, Sweep, Tracker};
 pub use items::{Change, End, Items, REPLACED};
