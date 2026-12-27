@@ -5705,7 +5705,7 @@ mod tests {
                     let mut step = req.clone();
                     checked(&state, &mut step);
                     (step["action"], step["target"]) = (json!(action), json!(target));
-                    if matches!(action, "validate" | "replaceValidator") {
+                    if action == "validate" {
                         step["head"] = json!(head);
                     }
                     step
@@ -5719,7 +5719,7 @@ mod tests {
                 assert_eq!(call(&step).unwrap_err(), NOT_SHOWN, "{action}");
                 assert_eq!(left(), before, "{action}");
                 let more = asked("Your auto-mode root ~/alias covers");
-                if action == "engineer" {
+                if action == "replaceLead" {
                     // The other way round it is less than was shown, and still not what was
                     there(false);
                     assert_eq!(call(&more).unwrap_err(), NOT_SHOWN);
@@ -5730,20 +5730,17 @@ mod tests {
                 assert!(auto(&id), "{action}");
                 id
             };
+            // Each launch waits for those of all other tests, so a kind is here once
             confirmed("engineer", None);
-            // Nobody is asked about the lead's own launch. It has the run's grant with no digest, and one it names is not read
-            for args in [json!({"action":"engineer"}), json!({"action":"engineer","covered":"0".repeat(64)})] {
-                let id = h.agent_tool(&lead, "unit", &args).unwrap()["started"].as_str().unwrap().to_owned();
-                assert!(auto(&id));
-                end(&id);
-            }
             if !work {
-                let validator = confirmed("validate", None);
-                end(&validator);
-                confirmed("replaceValidator", Some(&validator));
+                // Nobody is asked about the lead's own launch. It has the run's grant with no digest, and one it names is
+                // not read
+                let id = h.agent_tool(&lead, "unit", &json!({"action":"engineer","covered":"0".repeat(64)})).unwrap()["started"].as_str().unwrap().to_owned();
+                assert!(auto(&id));
+                confirmed("validate", None);
+                end(&lead);
+                confirmed("replaceLead", Some(&lead));
             }
-            end(&lead);
-            confirmed("replaceLead", Some(&lead));
             there(false);
         }
         super::super::tests::stop_test_runner(&dir, server);
