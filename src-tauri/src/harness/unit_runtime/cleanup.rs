@@ -6,6 +6,33 @@ use crate::runner::{lock, now_ms};
 use serde_json::Value;
 
 impl Store {
+    /// Only a reviewed engineer in this lead's run. Validators remain independent.
+    fn reviewed_engineer(&self, me: &str, id: &str, args: &Value) -> Result<(), String> {
+        let refused = "Only the current lead can close an engineer of its own run.";
+        let lead = self.sessions.get(me).ok_or(refused)?;
+        let engineer = self.sessions.get(id).ok_or(refused)?;
+        if lead.state == ENDED || lead.unit_member.as_deref() != Some("supervisor")
+            || lead.unit_run.is_none() || lead.unit_run != engineer.unit_run
+            || engineer.unit_member.as_deref() != Some("engineer") || engineer.supervisor.as_deref() != Some(me)
+        {
+            return Err(refused.into());
+        }
+        self.check_supervision(me, id, args)
+    }
+
+    fn unit_candidates(&self, now: u64, request: Option<(&str, &str, &Value)>) -> Vec<(String, String, String, String)> {
+        let candidate = |id: &String| {
+            let (run, member, report) = self.closable_unit(id, now)?;
+            Some((id.clone(), run.to_owned(), member.to_owned(), report.to_owned()))
+        };
+        match request {
+            None => self.sessions.keys().filter_map(candidate).collect(),
+            Some((me, id, args)) => self.sessions.get_key_value(id)
+                .filter(|_| self.reviewed_engineer(me, id, args).is_ok())
+                .and_then(|(id, _)| candidate(id)).into_iter().collect(),
+        }
+    }
+
     fn finished_unit(&self, id: &str) -> Option<(&str, &str, &str)> {
         let t = self.sessions.get(id)?;
         let run = t.unit_run.as_deref().filter(|run| super::hex(run, 32))?;
@@ -148,27 +175,27 @@ impl Harness {
     }
 
     pub(super) fn close_units_with(&self, now: u64, processes: impl Fn() -> Vec<Process>) {
-        let candidates: Vec<_> = {
-            let store = lock(&self.store);
-            store
-                .sessions
-                .keys()
-                .filter_map(|id| {
-                    let (run, member, report) = store.closable_unit(id, now)?;
-                    Some((id.clone(), run.to_owned(), member.to_owned(), report.to_owned()))
-                })
-                .collect()
-        };
+        self.close_members(now, processes, None);
+    }
+
+    pub(in crate::harness) fn end_reviewed_engineer(&self, me: &str, id: &str, args: &Value) -> Result<Value, String> {
+        lock(&self.store).reviewed_engineer(me, id, args)?;
+        self.close_members(now_ms(), crate::harness::process_table, Some((me, id, args)))
+            .ok_or_else(|| "No closure confirmed. Check supervision_status again. The unit requires a final handoff, an idle member and no running work.".into())
+    }
+
+    fn close_members(&self, now: u64, processes: impl Fn() -> Vec<Process>, request: Option<(&str, &str, &Value)>) -> Option<Value> {
+        let candidates = lock(&self.store).unit_candidates(now, request);
         if candidates.is_empty() || self.frozen {
-            return;
+            return None;
         }
         // Same order as a Unit launch. Defer to launches and manual closes.
-        let Ok(_serial) = SERIAL.try_lock() else { return };
+        let Ok(_serial) = SERIAL.try_lock() else { return None };
         let Ok(_lifecycle) = self.worktree_lifecycle.try_lock() else {
-            return;
+            return None;
         };
         for (id, run, member, report) in candidates {
-            let Ok(rows) = self.session_rows(false) else { return };
+            let Ok(rows) = self.session_rows(false) else { return None };
             if !matches_member(&rows, &id, &run, &member, &processes) {
                 continue;
             }
@@ -182,7 +209,7 @@ impl Harness {
                 }
                 (agent, t.transcript.clone(), t.agent_session.clone())
             };
-            let Ok(home) = self.launch_home() else { return };
+            let Ok(home) = self.launch_home() else { return None };
             if agent
                 .subagents(
                     &home,
@@ -203,6 +230,9 @@ impl Harness {
                 }
                 {
                     let store = lock(&self.store);
+                    if request.is_some_and(|(me, _, args)| store.reviewed_engineer(me, &id, args).is_err()) {
+                        continue;
+                    }
                     if store.finished_unit(&id) != Some((&run, &member, &report)) {
                         continue;
                     }
@@ -215,10 +245,13 @@ impl Harness {
                     continue;
                 }
             }
-            let cleanup = self
-                .finish_worktree(&id)
-                .map(|(_, summary)| summary)
-                .unwrap_or_default();
+            let keep = lock(&self.store).sessions.get(&id).is_some_and(|t| t.handover_keeps_tree);
+            let cleanup = if keep {
+                "Worktree kept for handover.".to_string()
+            } else {
+                self.finish_worktree(&id).map(|(_, summary)| summary).unwrap_or_default()
+            };
+            let by = request.map(|(me, _, _)| format!(" Lead mcr:{me} requested the end.")).unwrap_or_default();
             self.update(|store| {
                 if let Some(t) = store.sessions.get_mut(&id) {
                     if t.unit_handoff.as_ref() != Some(&report) {
@@ -238,7 +271,7 @@ impl Harness {
                         name: crate::harness::label(t),
                         cwd: t.cwd.clone(),
                         kind: "done".into(),
-                        text: format!("Unit {run} requested closure of its {member} after final handoff. {cleanup}"),
+                        text: format!("Unit {run} requested closure of its {member} after final handoff.{by} {cleanup}"),
                         created: now_ms(),
                         supervisor: t.supervisor.clone(),
                         closed: crate::harness::Report::recorded(now_ms()),
@@ -246,7 +279,11 @@ impl Harness {
                     });
                 }
             });
+            if request.is_some() {
+                return Some(serde_json::json!({"ended": id, "note": cleanup}));
+            }
         }
+        None
     }
 }
 
@@ -355,6 +392,30 @@ mod tests {
         );
         let r = s.report(id, "done", "handoff").unwrap();
         s.sessions.get_mut(id).unwrap().turn_ended = r.created;
+    }
+
+    #[test]
+    fn supervision_covers_only_the_reviewed_engineer_of_this_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = Harness::open(dir.path());
+        h.update(|s| {
+            handoff(s, "lead", "supervisor");
+            for id in ["first", "second", "other"] {
+                handoff(s, id, "engineer");
+                s.sessions.get_mut(id).unwrap().supervisor = Some("lead".into());
+            }
+            s.sessions.get_mut("other").unwrap().unit_run = Some("b".repeat(32));
+        });
+        let first = h.supervision_status("lead", &json!({"session":"first"})).unwrap();
+        let other = h.supervision_status("lead", &json!({"session":"other"})).unwrap();
+        let s = lock(&h.store);
+        let later = now_ms() + 6000;
+        let candidates = |id, args| s.unit_candidates(later, Some(("lead", id, args)));
+        assert_eq!(s.unit_candidates(later, None).len(), 3);
+        assert_eq!(candidates("first", &first).iter().map(|row| row.0.as_str()).collect::<Vec<_>>(), ["first"]);
+        assert!(candidates("second", &first).is_empty());
+        assert!(candidates("other", &other).is_empty());
+        assert!(s.reviewed_engineer("lead", "first", &json!({})).is_err());
     }
 
     #[test]

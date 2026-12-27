@@ -519,6 +519,15 @@ impl Harness {
                 sessions.push(row);
             }
         }
+        // A nested lead may never read siblings, including those that already left.
+        let mut previous = Vec::new();
+        if let (Some(key), None) = (key, asked) {
+            for state in tracks.values() {
+                if me.is_none_or(|id| state.members.get(&state.root).is_some_and(|root| root.session() == Some(id) && root.left.is_none())) {
+                    previous.extend(state.previous_work(key));
+                }
+            }
+        }
         if me.is_some() {
             let current = lock(&self.store).work_scope(me, asked)?;
             if targets.iter().any(|t| !current.iter().any(|c| c.member == t.member && c.session == t.session && c.track == t.track)) {
@@ -526,7 +535,7 @@ impl Harness {
             }
         }
         Ok(json!({
-            "sessions": sessions,
+            "sessions": sessions, "previous": previous,
             "note": "Recorded work in the current track. Times are milliseconds. A gap means history may be incomplete. A ref link alone does not establish a task start. Truncated histories keep open tasks and up to 32 outcomes and 32 ref changes."
         }))
     }
@@ -634,6 +643,10 @@ mod tests {
         assert_eq!(ask(json!({"session":"deep"})).unwrap_err(), denied);
         assert!(h.work_status(Some("sibling"), &json!({"session":"deep"})).is_ok());
         close(&h, "deep");
+        let filter = json!({"ref":"demo/w-9"});
+        h.update(|s| s.sessions.get_mut("sibling").unwrap().state = ENDED.into());
+        assert_eq!(h.work_status(Some("root"), &filter).unwrap()["previous"][0]["session"], "sibling");
+        assert_eq!(ask(filter).unwrap()["previous"], json!([]));
         assert!(h.work_status(Some("root"), &json!({"session":"deep"})).is_err());
         assert!(h.work_status(Some("deep"), &json!({})).is_err());
         assert!(h.work_status(None, &json!({"session":"unrelated"})).is_ok());

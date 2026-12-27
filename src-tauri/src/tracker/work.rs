@@ -146,6 +146,22 @@ impl State {
     /// historical relationships, run participants or the track's other members.
     pub fn work_status(&self, member: &str, session: &str, key: Option<&str>) -> Result<Option<Value>, String> {
         let m = self.live(member).filter(|m| m.session() == Some(session)).ok_or("Session changed, retry work_status")?;
+        Ok(self.work_row(member, m, session, key))
+    }
+
+    /// The caller must have the same whole-track access as track_read.
+    pub fn previous_work(&self, key: &str) -> Vec<Value> {
+        self.members.iter().filter_map(|(id, m)| {
+            let at = m.left?;
+            let mut row = self.work_row(id, m, m.session()?, Some(key))?;
+            row["left"] = json!(at);
+            row["lastState"] = row["state"].take();
+            row["state"] = json!(if m.moved_to.is_some() { "moved" } else { "left" });
+            Some(row)
+        }).collect()
+    }
+
+    fn work_row(&self, member: &str, m: &super::track::Member, session: &str, key: Option<&str>) -> Option<Value> {
         let work = &m.work;
         let mut tasks = work.tasks.clone();
         for given in self.items.tasks.values().filter(|g| g.author == member) {
@@ -162,7 +178,7 @@ impl State {
                 && !work.changes.iter().any(|c| c.refs.has(key))
                 && !issue.is_some_and(|i| i == key || Some(i) == key.strip_prefix("jira:"))
             {
-                return Ok(None);
+                return None;
             }
         }
         let unit = m.run.as_ref().map(|id| {
@@ -171,12 +187,12 @@ impl State {
                 "outcome": run.and_then(|r| r.outcome), "gap": run.is_none_or(|r| r.gap || r.late),
             })
         });
-        Ok(Some(json!({
+        Some(json!({
             "session": session, "state": m.state, "since": m.since, "joined": m.joined,
             "assigned": work.refs.assigned, "linked": work.refs.linked, "changes": work.changes,
             "tasks": tasks, "unit": unit, "truncated": work.truncated,
             "gap": self.lost != 0 || m.came || work.incomplete,
-        })))
+        }))
     }
 }
 

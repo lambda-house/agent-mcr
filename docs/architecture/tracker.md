@@ -32,7 +32,7 @@
 - A plan's text, text that looks like a token, names and the harness's own messages are taken out before a fact exists.
 
 **Short-term work history** (`work.rs`)
-- Check the live tree before and after reading. Hosted `work_status` callers see only themselves and current descendants, including unit members under their lead. Neither shared tracks nor former ids grant access.
+- Check the live tree before and after reading. Hosted `work_status` callers see only themselves and current descendants, including unit members under their lead. A ref query also shows former members to the track root and Supervisor tools. Leaving a track does not imply completion.
 - Assigned and self-linked refs omit sign-ins. Starts record claims that may requeue before delivery. Replay keeps open tasks and up to 32 outcomes and 32 ref changes per member here, without task text, results or assigner ids. Moves, older snapshots and lost or unread data can leave gaps.
 
 **Unit runs** (`unit_runtime/told.rs`)

@@ -18,7 +18,7 @@ Related: [tools.md](tools.md) (callers, messages), [profiles.md](profiles.md) (w
 - `Store::drop_dangling`, at every update, makes executors independent when their supervisor is gone. Nothing restores a relation by itself; a restart carries it to the new id.
 - The task tools ask `Harness::mine` / `Store::under` first: a session reaches its executors and theirs, nobody else. It has no `terminal_write`, and D6 holds for it.
 - `Task.by` comes from the caller's process, never from a tool argument: it decides whose inbox gets the outcome.
-- A supervisor can end any current descendant, children first. Creation history stays with the launch. Unit members keep their own close path.
+- A supervisor can end any current descendant, children first. Creation history stays with the launch. A unit lead can request the end of a reviewed engineer in its run. Unit cleanup still checks final handoff, processes and pending work. Validators stay independent.
 - Read `supervision_status` before `executor_end`. Pass its review within five minutes. The harness checks it again under the writer lock. A changed assignment, result, wait or draft calls for another look. The journal cannot grant permission.
 - Use `session_handover` with that review and the work left to do. The supervisor takes responsibility in a status report. Use the returned review to end the idle session. Its managed checkout stays for the handover.
 - `canBeEnded` is a hint (MCR-702): never a need, and nothing ends by it.
