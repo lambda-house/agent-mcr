@@ -1481,6 +1481,7 @@ fn main() {
             harness_commands::harness_board,
             harness_commands::harness_work,
             harness_commands::harness_work_sign_in,
+            harness_commands::harness_work_memory,
             harness_commands::harness_work_item,
             harness_commands::harness_cockpit,
             harness_commands::harness_cockpit_act,

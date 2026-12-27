@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Live’s **Work** pane now groups work items by state on a board. Changes, Environments, Pipelines and Releases show what connected memory recorded and link related records. A run ID alone gives no pipeline status (MCR-798).
 - **Agent Units** (experimental): a unit can start from a work item. Open an item in Live's Work pane and choose **Start unit…**: pick the checkout, then opt the project in, approve the charter and start, each confirmed in the app's own dialog. The lead and its members know the item, and the pane shows which run and session work on it. An item gets a further run only after one that ended without a recorded merge (MCR-677)
 - The Work pane (experimental) is easier to use on a large project: a filter finds items by id, Jira key, title or label and says how many of how many it shows, an item that Jira has in progress says so, and after a restart of Agent MCR's service the last project's name waits in the box until you press Show (MCR-777).
 - **Timeline** (experimental): a pane beside a session's terminal with what the session and the agents below it did, asked and waited for, in order, and the same in numbers: turns, time in each state, how long something waited for you. It comes from Agent MCR's own journal, not from the transcript. Switch it on in Settings → Features. A lead can read the same with the new tool `track_read`; the agents below it can't (MCR-727)
