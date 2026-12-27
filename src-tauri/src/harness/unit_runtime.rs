@@ -2595,12 +2595,33 @@ mod tests {
         rig.answer("work_blocked", json!({"content":[],"structuredContent":{"blocked":[]}}));
         let read = h.control(&json!({"op":"work","project":"sample","signIn":h.sign_in()})).unwrap();
         assert!(read["bound"]["w-3"]["named"].to_string().contains(&lead), "{read}");
-        // A replaced lead keeps the issue the first one was started with
+        // A replaced lead keeps the issue the first one was started with, also under a changed charter, which ends the
+        // engineers of the earlier one (MCR-667)
+        let engineers: Vec<String> = lock(&spawned)[1..].iter().map(|row| row["id"].as_str().unwrap().to_owned()).collect();
         h.runner(json!({"op":"signal","id":lead,"signal":"HUP"})).unwrap();
-        engineer["action"] = json!("replaceLead");
-        engineer["target"] = json!(lead);
-        let replaced = call(&engineer).unwrap()["started"]["session"].as_str().unwrap().to_owned();
+        let mut heir = engineer.clone();
+        heir["revision"] = json!(units::save(&dir, with_backlog(), "shipped").unwrap());
+        for action in ["status", "optIn", "approve"] {
+            heir["action"] = json!(action);
+            heir["digest"] = call(&heir).unwrap()["digest"].clone();
+        }
+        (heir["action"], heir["target"]) = (json!("replaceLead"), json!(lead));
+        let replaced = call(&heir).unwrap()["started"]["session"].as_str().unwrap().to_owned();
         assert_eq!(lock(&h.store).sessions[&replaced].refs, ["sample/w-3", "jira:MCR-1"]);
+        let task = lock(&spawned).last().unwrap()["argv"].to_string();
+        for part in ["only sample/w-3. ", "memory tool work_show, project sample, id w-3", "Its Jira issue is MCR-1.", "worked under an earlier charter"] {
+            assert!(task.contains(part), "{part}: {task}");
+        }
+        let rows = h.runner_sessions().unwrap();
+        for id in &engineers {
+            assert!(task.contains(id.as_str()) && !active(&rows, id), "{id}: {task}");
+        }
+        // The run goes on for its item, so no other starts for it
+        show("open");
+        (heir["action"], heir["issueKey"]) = (json!("status"), json!("MCR-1"));
+        heir.as_object_mut().unwrap().remove("runId");
+        heir.as_object_mut().unwrap().remove("target");
+        assert_eq!(call(&heir).unwrap()["start"]["held"], json!({"runId":run,"session":replaced}));
         super::super::tests::stop_test_runner(&dir, server);
     }
 
