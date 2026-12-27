@@ -44,18 +44,30 @@ struct Snapshot {
 }
 
 impl Store {
+    pub(super) fn invalidate_supervision(&mut self, child: &str) {
+        let mut reviews = std::mem::take(&mut self.supervision);
+        reviews
+            .0
+            .retain(|r| r.session != child && !self.under(child, &r.session));
+        self.supervision = reviews;
+    }
+
     fn supervised(&self, me: &str, id: &str) -> Result<&Tracked, String> {
         if me == id || !self.sessions.contains_key(me) || !self.under(me, id) {
             return Err("Refused: the session must currently work for you.".into());
         }
-        self.sessions.get(id).ok_or_else(|| "Unknown session".into())
+        self.sessions
+            .get(id)
+            .ok_or_else(|| "Unknown session".into())
     }
 
     fn supervision_snapshot(&self, me: &str, id: &str) -> Result<Snapshot, String> {
         let t = self.supervised(me, id)?;
         let tasks = self.tasks.values().filter(|task| task.session == id);
         let open: Vec<_> = tasks.clone().filter(|task| task.open()).collect();
-        let last = tasks.filter(|task| !task.open()).max_by_key(|task| (task.finished, task.created));
+        let last = tasks
+            .filter(|task| !task.open())
+            .max_by_key(|task| (task.finished, task.created));
         let waits = self.open_waits(id);
         let questions: Vec<_> = self
             .messages
@@ -76,7 +88,10 @@ impl Store {
             .filter(|r| r.session == id)
             .enumerate()
             .filter(|(index, r)| *index < 5 || r.asks())
-            .map(|(_, r)| json!({"id": r.id, "kind": r.kind, "text": r.text, "created": r.created, "closed": r.closed}))
+             .map(|(_, r)| {
+                let text = if r.kind == "plan" && !super::plan_line(&r.text) { super::PLAN_LISTED } else { &r.text };
+                json!({"id": r.id, "kind": r.kind, "text": text, "created": r.created, "closed": r.closed})
+            })
             .collect();
         let unfinished = !open.is_empty()
             || !waits.is_empty()
@@ -117,14 +132,23 @@ impl Store {
         })
     }
 
-    fn issue_review(&mut self, me: &str, id: &str, review: String, handed_over: bool) -> Result<Value, String> {
+    fn issue_review(
+        &mut self,
+        me: &str,
+        id: &str,
+        review: String,
+        handed_over: bool,
+    ) -> Result<Value, String> {
         let Snapshot {
             mut status,
             digest,
             unfinished,
         } = self.supervision_snapshot(me, id)?;
         let receipts = &mut self.supervision.0;
-        let handover = handed_over || receipts.iter().any(|r| r.belongs_to(me, id) && r.digest == digest && r.handover);
+        let handover = handed_over
+            || receipts
+                .iter()
+                .any(|r| r.belongs_to(me, id) && r.digest == digest && r.handover);
         receipts.retain(|r| !(r.belongs_to(me, id) || handed_over && r.session == id));
         if receipts.len() == CAPACITY {
             receipts.pop_front();
@@ -167,7 +191,10 @@ impl Store {
 
     /// Called under the same store lock as the successful check above.
     pub(super) fn supervision_handover(&self, me: &str, id: &str) -> bool {
-        self.supervision.0.iter().any(|r| r.belongs_to(me, id) && r.handover)
+        self.supervision
+            .0
+            .iter()
+            .any(|r| r.belongs_to(me, id) && r.handover)
     }
 }
 
@@ -192,8 +219,12 @@ impl Harness {
             return Err("Describe the work without a token or key.".into());
         }
         let review = runner::random_id();
-        self.update(|s| {
+        let _lifecycle = lock(&self.worktree_lifecycle);
+        let status = self.update(|s| {
             s.reviewed(me, id, args)?;
+            if s.ending(id) {
+                return Err("The session is already closing".to_string());
+            }
             // A recorded end audit has its text removed by Item::told. File
             // the supervisor's own status so the journal keeps the handover.
             let report = s.report(me, "status", &note)?;
@@ -204,7 +235,12 @@ impl Harness {
             let mut out = s.issue_review(me, id, review, true)?;
             out["report"] = json!(report.id);
             Ok(out)
-        })
+        })?;
+        if self.unrecorded() {
+            lock(&self.store).invalidate_supervision(id);
+            return Err("Handover could not be saved. Check supervision_status again.".into());
+        }
+        Ok(status)
     }
 }
 
@@ -251,6 +287,21 @@ mod tests {
         assert!(s.check_supervision("root", "ex", &status).is_err());
         s.sessions.get_mut("ex").unwrap().supervisor = None;
         assert!(s.issue_review("root", "ex", "d".into(), false).is_err());
+    }
+
+    #[test]
+    fn reviews_hide_plan_text_and_do_not_survive_an_ancestor_moving_back() {
+        let mut s = Store::default();
+        tree(&mut s);
+        s.plan_report("ex", Some("operator-only plan text"), false, false, None);
+        let review = s
+            .issue_review("root", "ex", "review".into(), false)
+            .unwrap();
+        assert_eq!(review["reports"][0]["text"], super::super::PLAN_LISTED);
+        assert!(!review.to_string().contains("operator-only plan text"));
+        s.bind("lead", None).unwrap();
+        s.bind("lead", Some("root")).unwrap();
+        assert!(s.check_supervision("root", "ex", &review).is_err());
     }
 
     #[test]
@@ -390,16 +441,24 @@ mod tests {
             s.track_of("lead").unwrap()
         };
         assert!(h.tracker.get().unwrap().emptied());
-        let journal = h.track_history(&json!({"track":track})).unwrap().to_string();
+        let journal = h
+            .track_history(&json!({"track":track}))
+            .unwrap()
+            .to_string();
         for part in ["mcr:lead", "mcr:ex", "Follow up on the build"] {
             assert!(journal.contains(part));
         }
         assert!(!journal.contains(after["review"].as_str().unwrap()));
         h.update(|s| s.sessions.get_mut("ex").unwrap().last_message = Some("more work".into()));
-        assert!(lock(&h.store).check_supervision("lead", "ex", &after).is_err());
+        assert!(lock(&h.store)
+            .check_supervision("lead", "ex", &after)
+            .is_err());
         args["review"] = after["review"].clone();
         assert!(h.session_handover("lead", &args).is_err());
         assert!(lock(&h.store).sessions["ex"].handover_keeps_tree);
-        assert_eq!(h.supervision_status("lead", &args).unwrap()["handoverRequired"], true);
+        assert_eq!(
+            h.supervision_status("lead", &args).unwrap()["handoverRequired"],
+            true
+        );
     }
 }

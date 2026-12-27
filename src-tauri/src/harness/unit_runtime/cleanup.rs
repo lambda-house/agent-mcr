@@ -228,20 +228,20 @@ impl Harness {
                 if self.keys_so_far(&id).is_err() {
                     continue;
                 }
-                {
-                    let store = lock(&self.store);
-                    if request.is_some_and(|(me, _, args)| store.reviewed_engineer(me, &id, args).is_err()) {
-                        continue;
+                let closed = self.hang_up_checked(&id, |store| {
+                    if let Some((me, _, args)) = request {
+                        store.reviewed_engineer(me, &id, args)?;
                     }
                     if store.finished_unit(&id) != Some((&run, &member, &report)) {
-                        continue;
+                        return Err("The member's handoff changed".into());
                     }
                     let t = &store.sessions[&id];
                     if crate::harness::held(t, now_ms()) || now.saturating_sub(t.turn_ended) < 5000 {
-                        continue;
+                        return Err("The member is no longer idle".into());
                     }
-                }
-                if self.hang_up(&id).is_err() {
+                    Ok(())
+                });
+                if closed.is_err() {
                     continue;
                 }
             }

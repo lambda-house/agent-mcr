@@ -93,6 +93,8 @@ impl Work {
     pub fn task(&mut self, item: &Change, now: u64, items: &Items) {
         let id = match item {
             Change::TaskGiven { task } => {
+                // A member can return to this track with the same open task.
+                self.tasks.retain(|t| t.id != task.id || t.state != "moved");
                 self.tasks.push(Assignment::given(task));
                 return;
             }
@@ -127,7 +129,7 @@ impl Work {
                 // Keep outcomes in completion order, including a long-running first task.
                 let ended = self.tasks.remove(index);
                 self.tasks.push(ended);
-                if let Some((index, _)) = self.tasks.iter().enumerate().rev().filter(|(_, t)| t.finished.is_some()).nth(RECENT) {
+                if let Some((index, _)) = self.tasks.iter().enumerate().rev().filter(|(_, t)| t.finished.is_some() || t.state == "moved").nth(RECENT) {
                     self.tasks.remove(index);
                     self.truncated = true;
                 }
@@ -137,7 +139,14 @@ impl Work {
     }
 
     pub fn moved(&mut self) {
-        self.tasks.retain(|t| t.finished.is_some());
+        // Preserve observed starts in the old track. Movement is not completion.
+        for task in self.tasks.iter_mut().filter(|t| t.finished.is_none()) {
+            task.state = "moved".into();
+        }
+        if self.tasks.len() > RECENT {
+            self.tasks.drain(..self.tasks.len() - RECENT);
+            self.truncated = true;
+        }
     }
 }
 
@@ -199,6 +208,19 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn moved_work_retains_attempts_without_claiming_completion() {
+        let mut work = Work::default();
+        let items = Items::default();
+        let task = Task { id: "t".into(), refs: vec!["demo/w-1".into()], state: "queued".into(), ..Task::default() };
+        work.task(&Change::TaskGiven { task: Box::new(task) }, 1, &items);
+        work.task(&Change::TaskStarted { task: "t".into(), at: 2 }, 2, &items);
+        work.task(&Change::TaskRequeued { task: "t".into() }, 3, &items);
+        work.moved();
+        let t = &work.tasks[0];
+        assert_eq!((t.first_started, t.requeues, t.finished, t.state.as_str()), (Some(2), 1, None, "moved"));
+    }
 
     #[test]
     fn bounded_history_keeps_open_tasks_and_the_latest_completion() {

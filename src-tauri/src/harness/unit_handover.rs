@@ -1,6 +1,6 @@
 //! When the operator replaces a lead under a different charter, the former
 //! members cannot do more work. Save the evidence before exit clears it.
-use super::{lock, Harness, Message, Store, ENDED};
+use super::{Harness, Message, Store, ENDED};
 use serde::{Deserialize, Serialize};
 
 /// The track keeps this part of the inbox message even when the harness's
@@ -90,13 +90,31 @@ impl Store {
 impl Harness {
     /// The caller holds the unit, lifecycle and member writer locks. An
     /// unsuccessful write or a changed snapshot leaves the member running.
-    pub(super) fn record_retirement(
+    pub(super) fn retire_member(
         &self,
         lead: &str,
         run: &str,
         id: &str,
         seat: &str,
-    ) -> Result<(), String> {
+    ) -> Result<serde_json::Value, String> {
+        let message = self.record_retirement(lead, run, id, seat)?;
+        self.hang_up_checked(id, |store| {
+            if !store.messages.contains_key(&message.id)
+                || Some(store.retirement(lead, run, id, seat)?) != message.unit_handover
+            {
+                return Err("The member changed after its handover".into());
+            }
+            Ok(())
+        })
+    }
+
+    fn record_retirement(
+        &self,
+        lead: &str,
+        run: &str,
+        id: &str,
+        seat: &str,
+    ) -> Result<Message, String> {
         let message = self.update(|store| {
             let handover = store.retirement(lead, run, id, seat)?;
             Ok::<_, String>(store.post(Message {
@@ -106,15 +124,10 @@ impl Harness {
                 ..Message::default()
             }))
         })?;
-        let store = lock(&self.store);
-        if self.frozen
-            || store.write_failed
-            || !store.messages.contains_key(&message.id)
-            || Some(store.retirement(lead, run, id, seat)?) != message.unit_handover
-        {
+        if self.unrecorded() {
             return Err("Could not save a current handover".into());
         }
-        Ok(())
+        Ok(message)
     }
 }
 
@@ -122,6 +135,7 @@ impl Harness {
 mod tests {
     use super::*;
     use crate::harness::{Task, Tracked, Wait};
+    use crate::runner::lock;
     use serde_json::json;
 
     #[test]

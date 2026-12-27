@@ -23,6 +23,11 @@ pub(super) fn lenient_acts<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec
 }
 
 impl Store {
+    pub(super) fn ending(&self, id: &str) -> bool {
+        let now = now_ms();
+        self.sessions.get(id).is_some_and(|t| t.state != ENDED && t.end_asked.is_some_and(|at| now.saturating_sub(self.clock.real(at, now)) < END_ASKED_MS))
+    }
+
     pub(super) fn silent_ms(&self) -> u64 {
         let seconds = if self.silent_seconds == 0 { SILENT_DEFAULT_S } else { self.silent_seconds };
         seconds.clamp(*SILENT_RANGE_S.start(), *SILENT_RANGE_S.end()) * 1000
@@ -221,15 +226,25 @@ impl Harness {
     /// Hangs a session up because an agent, or the harness for a finished
     /// unit, asked for its end: said before the signal, which may end it at once.
     pub(super) fn hang_up(&self, id: &str) -> Result<Value, String> {
-        let say = |at: Option<u64>| {
+        self.hang_up_checked(id, |_| Ok(()))
+    }
+
+    /// Check the review and reserve the end in one write. Never wait for the runner under the store lock.
+    pub(super) fn hang_up_checked(&self, id: &str, check: impl FnOnce(&Store) -> Result<(), String>) -> Result<Value, String> {
+        self.update(|s| {
+            check(s)?;
+            if let Some(t) = s.sessions.get_mut(id) {
+                t.end_asked = Some(now_ms());
+            }
+            Ok::<_, String>(())
+        })?;
+        self.runner(json!({"op": "signal", "id": id, "signal": "HUP"})).inspect_err(|_| {
             self.update(|s| {
                 if let Some(t) = s.sessions.get_mut(id) {
-                    t.end_asked = at;
+                    t.end_asked = None;
                 }
-            })
-        };
-        say(Some(now_ms()));
-        self.runner(json!({"op": "signal", "id": id, "signal": "HUP"})).inspect_err(|_| say(None))
+            });
+        })
     }
 }
 
