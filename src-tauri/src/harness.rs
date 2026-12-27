@@ -1938,7 +1938,8 @@ pub struct Tracked {
     /// Final report for this Unit turn. Another assignment or prompt cancels cleanup.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_foreign")]
     unit_handoff: Option<String>,
-    /// A validator's end was looked at, and its lead told if it left no verdict (MCR-667)
+    /// This member's end was looked at, and its lead told of a validator with no verdict and of an engineer of an
+    /// earlier charter (MCR-667)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     unit_end_seen: bool,
     pub name: String,
@@ -3088,6 +3089,10 @@ struct Ended {
     /// A known Unit conversation cannot be resumed as an ordinary session.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient_foreign")]
     unit_run: Option<String>,
+    /// The project of a validator's run while nobody looked at its end (`Tracked.unit_end_seen`): the operator can
+    /// close it before the units' timer does (MCR-667)
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient_foreign")]
+    unit_lost: Option<String>,
     /// A resume from Past can inherit review only from a conversation that
     /// actually ran with it. Missing and expired launch evidence grants nothing.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -3862,6 +3867,9 @@ impl Store {
     fn remember_ended(&mut self, id: &str, now: u64) {
         let Some(t) = self.sessions.get(id) else { return };
         let mut ended = Ended { track: t.track.clone(), unit_run: t.unit_run.clone(), cwd: t.cwd.clone(), conversations: t.conversations(), former_ids: t.former_ids.clone(), at: now, review_bar: self.review_bar(t), ..Ended::default() };
+        if t.unit_member.as_deref() == Some("validator") && !t.unit_end_seen {
+            ended.unit_lost = t.unit_project.clone();
+        }
         if !ended.conversations.is_empty() && registered(t) {
             ended.work = Some(SavedWork {
                 profile: t.profile.clone(), launched: t.launched, refs: t.refs.clone(),
@@ -19299,7 +19307,8 @@ mod tests {
         recording_runner(dir, events, late, false)
     }
 
-    /// A test steers it with ops of its own. `test-set` puts fields on a session's row.
+    /// A test steers it with ops of its own. `test-set` puts fields on a session's row: `signal` is what each signal to
+    /// it answers, and nothing else happens then.
     /// `test-lose-spawn` lets the next spawn run and drops the reply; with `hide` no list shows
     /// that session until `test-show`. `test-late-exit` has each later signal's exit show only
     /// once the session was listed `lists` more times, so that no test waits on a clock for it
@@ -19385,7 +19394,13 @@ mod tests {
                     "signal" => {
                         lock(&events).push(format!("signal {}", req["id"].as_str().unwrap()));
                         let session = sessions.get_mut(req["id"].as_str().unwrap()).unwrap();
-                        if session["exit"].is_null() {
+                        if let Some(answer) = session.get("signal").cloned() {
+                            // It exited by itself just before
+                            if let Some(exit) = answer.get("exit") {
+                                session["exit"] = exit.clone();
+                            }
+                            answer
+                        } else if session["exit"].is_null() {
                             if exit_after > 0 {
                                 closing.insert(req["id"].as_str().unwrap().into(), exit_after);
                             } else if late.is_zero() {
