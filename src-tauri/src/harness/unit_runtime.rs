@@ -2395,8 +2395,11 @@ impl Harness {
         for account in accounts {
             let Some(receipt) = self.roles_known.get(&account).map_err(|e| e.0)? else { continue };
             let journal = Journal { dir: &self.dir, vault: self.roles_known.as_ref(), account };
-            let Ok(book) = journal.read_image(&receipt, "json") else {
-                unread.push(format!("Another Units history is blocked or damaged, so a run of this issue in it would not show: {} in the Agent MCR config folder.", journal.account));
+            // Blocked or damaged, its runs still hold their issues: the backup the receipt names says which. Only its own
+            // checkout goes on from that backup, once the operator recovers it
+            let hash = receipt.strip_prefix("revoked:").unwrap_or(&receipt);
+            let Ok(book) = journal.read_image(hash, "json").or_else(|_| journal.read_image(hash, "backup")) else {
+                unread.push(format!("Another Units history is damaged and has no matching backup, so a run of this issue in it would not show: {} in the Agent MCR config folder.", journal.account));
                 continue;
             };
             let merged: std::collections::BTreeSet<String> = book.facts.iter().filter(|f| matches!(f.what, What::Merged { .. })).map(|f| f.run_id.clone()).collect();
@@ -3537,6 +3540,25 @@ mod tests {
         assert_eq!(step(&other, "status", jira("MCR-1")).unwrap()["start"], json!({}));
         assert_eq!(lock(&spawned).len(), 1);
 
+        // Damaged, and then blocked by the operator: the backup its receipt names still says that the live run has it
+        let damaged = h.unit_journal(&work_history(repo.to_str().unwrap())).unwrap();
+        let receipt = damaged.vault.get(&damaged.account).unwrap().unwrap();
+        let image = dir.join(format!("{}-{receipt}.json", damaged.account));
+        let bytes = std::fs::read(&image).unwrap();
+        std::fs::write(&image, "{}").unwrap();
+        for blocked in [false, true] {
+            if blocked {
+                step(&here, "revoke", Value::Null).unwrap();
+                assert_eq!(damaged.vault.get(&damaged.account).unwrap().unwrap(), format!("revoked:{receipt}"));
+            }
+            let status = step(&there, "status", jira("MCR-1")).unwrap();
+            assert_eq!(status["start"]["held"]["session"], lead, "{status}");
+            assert!(!status["limitations"].to_string().contains(&damaged.account), "{status}");
+            assert!(step(&there, "start", jira("MCR-1")).unwrap_err().contains("already a run for this issue"));
+        }
+        std::fs::write(&image, bytes).unwrap();
+        damaged.vault.set(&damaged.account, &receipt).unwrap();
+
         // Ended: a further attempt starts from the other checkout too, and then the first run is not revived beside it
         h.runner(json!({"op":"signal","id":lead,"signal":"HUP"})).unwrap();
         assert_eq!(step(&there, "status", jira("MCR-1")).unwrap()["start"], json!({"earlier":started["runId"]}));
@@ -3586,7 +3608,7 @@ mod tests {
         // Read and no more
         assert_eq!(json!(saved("sample")), json!(old));
 
-        // Damaged or withdrawn: named where an issue is asked for, and the start goes on
+        // Damaged with its backup: named where an issue is asked for, and the start goes on
         let account = journal("sample").account;
         for path in std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.file_name().unwrap().to_str().unwrap().starts_with(&account)) {
             std::fs::write(path, "{}").unwrap();
