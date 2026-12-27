@@ -475,12 +475,23 @@ impl Request {
         if status["approved"] == true {
             return Ok((standing.into(), format!("The opt-in and the charter are approved already. This asks for the {step} only.")));
         }
-        let mut said = format!("Your yes approves three things: this repository's opt-in, the charter named below, and this {step}. The opt-in and the charter then hold for later starts, also over a restart of the background service, until you revoke them or the repository, its remote, base, build, CI setting or charter changes. The page shows the whole charter.");
-        let loses = status["loses"].as_array().ok_or(STALE)?;
-        if !loses.is_empty() {
-            let runs: Vec<String> = loses.iter().take(5).map(|run| format!("run {} for {}", run["runId"].as_str().unwrap_or("?"), run["issue"].as_str().unwrap_or("?"))).collect();
-            let more = if loses.len() > runs.len() { format!(" and {} more", loses.len() - runs.len()) } else { String::new() };
-            said.push_str(&format!("\n\nStill open here under another base, setting or charter: {}{more}. Their members cannot use the unit tool after this.", runs.join(", ")));
+        let start = self.action == Action::Start;
+        let mut said = format!("Your yes approves three things: this repository's opt-in, the charter named {}, and this {step}. The opt-in and the charter then hold for later starts, also over a restart of the background service, until you revoke them or the repository, its remote, base, build, CI setting or charter changes. The page shows the whole charter.", if start { "below" } else { "above" });
+        // A start's question names role, agent, model and mode from its manifest. A later member's has none, and its charter
+        // may be another than the run started with
+        let members = status[if start { "rights" } else { "roles" }].as_str().filter(|s| !s.is_empty()).ok_or(STALE)?;
+        said.push_str(&format!("\n\nThe charter gives its members this. An owner word is an action only you may allow:\n{members}"));
+        let named = |part: &str| -> Result<Option<String>, String> {
+            let open = status[part].as_array().ok_or(STALE)?;
+            let runs: Vec<String> = open.iter().take(5).map(|run| format!("run {} for {}", run["runId"].as_str().unwrap_or("?"), run["issue"].as_str().unwrap_or("?"))).collect();
+            let more = if open.len() > runs.len() { format!(" and {} more", open.len() - runs.len()) } else { String::new() };
+            Ok((!runs.is_empty()).then(|| format!("{}{more}", runs.join(", "))))
+        };
+        if let Some(runs) = named("loses")? {
+            said.push_str(&format!("\n\nStill open here under another base, setting or charter: {runs}. Their members cannot use the unit tool after this."));
+        }
+        if let Some(runs) = named("regains")? {
+            said.push_str(&format!("\n\nStill open here under this charter: {runs}. Your yes gives their members the unit tool back: their leads can start members and get a merge allowed again."));
         }
         Ok((standing.into(), said))
     }
@@ -522,7 +533,7 @@ impl Request {
             Action::Start if self.local => return None,
             Action::Revoke if self.local => "Block this repository's Units history until it is restored from a verified backup. This does nothing while the history can be read".into(),
             Action::Recover if self.local => "Restore the exact saved history for this repository from its local backup, keeping all runs and limits".into(),
-            Action::Revoke => "Revoke approval for future launches and opt out. Members already running lose the unit tool and keep the rights they started with until you end them. If history cannot be read, block this repository until verified recovery".into(),
+            Action::Revoke => "Revoke approval for future launches and opt out. Members already running lose the unit tool until you approve this charter again, also with a start for another issue. They keep the rights they started with until you end them. If history cannot be read, block this repository until verified recovery".into(),
             Action::Recover => "Restore the exact saved history for this repository from its local backup, keeping all runs and limits. Leave the repository opted out: the next start asks for its approval again".into(),
             Action::Start => {
                 let source = self.source.as_ref()?;
@@ -718,6 +729,8 @@ fn limited(mut role: Launchable, member: &str, skills: &Snapshot, max: u32, loca
 struct Plan {
     charter: String,
     details: String,
+    /// What each role may do that a run's manifest does not say
+    rights: String,
     digest: String,
     blockers: Vec<String>,
     limitations: Vec<String>,
@@ -757,12 +770,14 @@ struct Standing {
     binding: Option<String>,
     approved: Option<String>,
     /// The open runs whose members have no unit tool under the approval this launch would give. Empty where it gives none
-    loses: Vec<Loses>,
+    loses: Vec<OpenRun>,
+    /// The open runs that have none now and get it back by that approval, as after a revoke
+    regains: Vec<OpenRun>,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Loses {
+struct OpenRun {
     run_id: String,
     issue: String,
 }
@@ -847,8 +862,10 @@ fn plan(dir: &Path, r: &Request, unit: Definition) -> Result<Plan, String> {
         roles.insert("engineer".into(), lower);
     }
     let first_role = limitations.len();
+    let mut rights = Vec::new();
     for (member, l) in &roles {
         let p = &l.profile;
+        rights.push(format!("{member}: up to {} executors, owner words {}", p.limits.max_executors.unwrap_or(0), p.owner_words().join(", ")));
         limitations.push(format!(
             "{member} · {} · {} · role's mode {} · up to {} executors · owner words {}",
             p.id,
@@ -882,6 +899,7 @@ fn plan(dir: &Path, r: &Request, unit: Definition) -> Result<Plan, String> {
     Ok(Plan {
         charter,
         details: limitations[first_role..].join("\n"),
+        rights: rights.join("\n"),
         digest,
         blockers,
         limitations,
@@ -2328,17 +2346,24 @@ impl Harness {
 
     /// Read with the history locked, as a launch reads the sessions too
     fn standing(&self, book: &Book, r: &Request, p: &Plan) -> Result<Standing, String> {
-        let mut loses: Vec<Loses> = Vec::new();
+        let (mut loses, mut regains) = (Vec::<OpenRun>::new(), Vec::<OpenRun>::new());
         let approved = book.binding == Some(consent(r, &r.binding())?) && book.approved.as_ref() == Some(&p.digest);
         if !approved && !book.records.is_empty() {
             let live = self.runner_sessions()?;
-            for e in book.records.iter().filter(|e| r.run_id.as_ref() != Some(&e.run_id) && active(&live, &e.session)) {
-                if (e.digest != p.charter || !book.in_scope(e, r)) && !loses.iter().any(|run| run.run_id == e.run_id) {
-                    loses.push(Loses { run_id: e.run_id.clone(), issue: e.issue.clone() });
+            for e in book.records.iter().filter(|e| active(&live, &e.session)) {
+                let runs = if e.digest == p.charter && book.in_scope(e, r) {
+                    &mut regains
+                } else if r.run_id.as_ref() != Some(&e.run_id) {
+                    &mut loses
+                } else {
+                    continue;
+                };
+                if !runs.iter().any(|run| run.run_id == e.run_id) {
+                    runs.push(OpenRun { run_id: e.run_id.clone(), issue: e.issue.clone() });
                 }
             }
         }
-        Ok(Standing { binding: book.binding.clone(), approved: book.approved.clone(), loses })
+        Ok(Standing { binding: book.binding.clone(), approved: book.approved.clone(), loses, regains })
     }
 
     /// One reserved launch of a member, for the operator or for the run's lead.
@@ -3048,7 +3073,7 @@ impl Harness {
             run
         }).collect();
         let mut out = json!({"revision":revision,"digest":p.digest,"charter":p.charter,"optedIn":opted,
-            "approved":opted && book.approved(&p),"blockers":blockers,"limitations":p.limitations,"roles":p.details,"autoMode":auto,"covered":shown,"runs":runs,
+            "approved":opted && book.approved(&p),"blockers":blockers,"limitations":p.limitations,"roles":p.details,"rights":p.rights,"autoMode":auto,"covered":shown,"runs":runs,
             "delivery":delivery});
         if let Some(remote) = &r.remote {
             out["remote"] = json!(remote);
@@ -3056,6 +3081,7 @@ impl Harness {
         if let Some(standing) = standing {
             out["consent"] = json!(standing.digest()?);
             out["loses"] = json!(standing.loses);
+            out["regains"] = json!(standing.regains);
         }
         if let Some(started) = started {
             out["started"] = started;
@@ -3388,19 +3414,40 @@ mod tests {
         (value["action"], value["runId"]) = (json!("engineer"), json!("c".repeat(32)));
         let engineer = Request::parse(value.clone()).unwrap();
         let standing = "5".repeat(64);
-        let mut status = json!({"approved":false,"blockers":[],"consent":standing,"loses":[]});
-        for (r, step) in [(&start, "start"), (&engineer, "step")] {
+        let mut status = json!({"approved":false,"blockers":[],"consent":standing,"loses":[],"regains":[],"roles":"All of each role","rights":"What the manifest leaves out"});
+        for (r, step, charter, says, not) in [
+            (&start, "start", "below", "What the manifest leaves out", "All of each role"),
+            (&engineer, "step", "above", "All of each role", "What the manifest leaves out"),
+        ] {
             let (held, said) = r.approval(&status).unwrap();
             assert_eq!(held, standing);
-            for part in ["this repository's opt-in, the charter named below", &format!("and this {step}."), "also over a restart", "until you revoke them or the repository, its remote, base, build, CI setting or charter changes"] {
+            for part in [&format!("this repository's opt-in, the charter named {charter}"), says, &format!("and this {step}."), "also over a restart", "until you revoke them or the repository, its remote, base, build, CI setting or charter changes"] {
                 assert!(said.contains(part), "{part}: {said}");
             }
-            assert!(!said.contains("Still open"), "{said}");
+            assert!(!said.contains("Still open") && !said.contains(not), "{said}");
+            // No approval of a charter whose members the question cannot name
+            for part in ["roles", "rights"] {
+                let mut status = status.clone();
+                status[part] = json!("");
+                assert_eq!(r.approval(&status).is_err(), (part == "rights") == (step == "start"), "{step} {part}");
+            }
         }
         // Whose members lose the tool by it is named
         status["loses"] = json!((1..=7).map(|n| json!({"runId":format!("r{n}"),"issue":format!("jira:MCR-{n}")})).collect::<Vec<_>>());
         let said = start.approval(&status).unwrap().1;
+        assert!(!said.contains("the unit tool back"));
         assert!(said.contains("run r1 for jira:MCR-1, ") && said.contains("run r5 for jira:MCR-5 and 2 more. Their members cannot use the unit tool") && !said.contains("r6"), "{said}");
+        // And whose members get it back
+        status["regains"] = json!([{"runId":"r9","issue":"jira:MCR-9"}]);
+        for r in [&start, &engineer] {
+            assert!(r.approval(&status).unwrap().1.contains("run r9 for jira:MCR-9. Your yes gives their members the unit tool back"));
+        }
+        let mut old = status.clone();
+        old.as_object_mut().unwrap().remove("regains");
+        assert_eq!(start.approval(&old).unwrap_err(), STALE);
+        let mut revoke = request(dir.path());
+        revoke["action"] = json!("revoke");
+        assert!(Request::parse(revoke).unwrap().question(None).unwrap().contains("until you approve this charter again, also with a start for another issue"));
         // Given already, it asks for no more than the start
         status["approved"] = json!(true);
         let said = start.approval(&status).unwrap().1;
@@ -6017,6 +6064,30 @@ mod tests {
         engineer["action"] = json!("engineer");
         raw(&confirmed(&h, &engineer)).unwrap();
         assert_eq!((given(&req), lock(&spawned).len()), ((true, true), 3));
+        assert!(h.agent_tool(&next, "unit", &json!({"action":"status"})).is_ok());
+
+        // Taken back with the run still open, the approval comes back with another issue's start, and the run's tool with it
+        let for_issue = |key: &str| {
+            let mut req = req.clone();
+            req["source"] = jira(key);
+            req
+        };
+        let back = |keys: &[(&Value, &str)]| json!(keys.iter().map(|(run, issue)| json!({"runId":run,"issue":issue})).collect::<Vec<_>>());
+        assert_eq!(step(&req, "status").unwrap()["regains"], json!([]));
+        step(&req, "revoke").unwrap();
+        let third = for_issue("MCR-3");
+        let status = step(&third, "status").unwrap();
+        assert_eq!((&status["loses"], &status["regains"]), (&json!([]), &back(&[(&run, "jira:MCR-1")])));
+        assert!(h.agent_tool(&next, "unit", &json!({"action":"engineer"})).is_err());
+        // One more such run than the question named, and nothing else is another: the yes was not for that
+        let sent = confirmed(&h, &third);
+        approve(&h, &req);
+        let fourth = raw(&confirmed(&h, &for_issue("MCR-4"))).unwrap()["started"]["runId"].clone();
+        step(&req, "revoke").unwrap();
+        assert_eq!(raw(&sent).unwrap_err(), CONSENT);
+        assert_eq!((given(&req), lock(&spawned).len()), ((false, false), 4));
+        assert_eq!(step(&third, "status").unwrap()["regains"], back(&[(&run, "jira:MCR-1"), (&fourth, "jira:MCR-4")]));
+        raw(&confirmed(&h, &third)).unwrap();
         assert!(h.agent_tool(&next, "unit", &json!({"action":"status"})).is_ok());
         super::super::tests::stop_test_runner(&dir, server);
     }

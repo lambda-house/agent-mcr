@@ -444,7 +444,7 @@ struct UnitGround {
 /// What stands in the way of a unit in this repository, or what it starts from. Asked only where
 /// members get checkouts: with no base they work in the folder itself, whatever it is. A Work unit's
 /// base is fetched here, in the app, with no lock held: the service and the runner have no network.
-/// `fetch` finds the folder for that, None for a check the operator did not ask for: no network then.
+/// `fetch` finds the folder for that, None for a check that asks for no fetch: no network then.
 fn unit_ground(checked: &harness::unit_runtime::Request, fetch: Option<&dyn Fn() -> Result<PathBuf, String>>) -> Result<Option<UnitGround>, String> {
     if !checked.prepares() || checked.shared() {
         return Ok(None);
@@ -596,7 +596,7 @@ pub async fn unit_default_base(repository: String, access: State<'_, AccessState
 }
 
 /// A request as the page sent it, without what only the app may say: the base commit, the manifest and the approval the
-/// operator was shown. And without what is for the app alone: `fetch`, which a check the operator asked for sends (MCR-794).
+/// operator was shown. And without what is for the app alone: `fetch`, which the start form's own check and the button in Unit runs send (MCR-794).
 /// Whether it was there.
 fn unit_request(mut request: Value) -> Result<(harness::unit_runtime::Request, Value, bool), String> {
     let fetch = request.as_object_mut().is_some_and(|fields| {
@@ -609,7 +609,7 @@ fn unit_request(mut request: Value) -> Result<(harness::unit_runtime::Request, V
 }
 
 /// One step of a unit once the folder and the consent are checked: what Git says, the question,
-/// then the service. A start always fetches, a check only when the operator asked for it.
+/// then the service. A start always fetches, a check only when the page asks for it: the start form does by itself once it is filled in.
 fn unit_step(
     checked: &harness::unit_runtime::Request,
     mut request: Value,
@@ -2929,7 +2929,7 @@ mod tests {
             }
             request
         };
-        let good = json!({"digest":digest,"optedIn":true,"approved":true,"blockers":[],"roles":"The roles","autoMode":"Whether a root covers the folder","covered":"f".repeat(64),"consent":"5".repeat(64),"loses":[],"start":{},"remote":"https://github.com/acme/app"});
+        let good = json!({"digest":digest,"optedIn":true,"approved":true,"blockers":[],"roles":"The roles","rights":"The rights","autoMode":"Whether a root covers the folder","covered":"f".repeat(64),"consent":"5".repeat(64),"loses":[],"regains":[],"start":{},"remote":"https://github.com/acme/app"});
         let asked = std::cell::RefCell::new(Vec::new());
         let question = |action: &str, ground: Result<Option<UnitGround>, String>, status: &Value| {
             let mut request = of_a_run(request(action));
@@ -3005,11 +3005,19 @@ mod tests {
         // a run's later member too
         let mut new = good.clone();
         (new["optedIn"], new["approved"], new["loses"]) = (json!(false), json!(false), json!([{"runId":"r1","issue":"jira:MCR-9"}]));
+        new["regains"] = json!([{"runId":"r2","issue":"jira:MCR-8"}]);
         for (action, step) in [("start", "start"), ("engineer", "step"), ("replaceLead", "step")] {
             let known = question(action, remote(), &good).unwrap().unwrap();
             assert!(known.contains(&format!("This asks for the {step} only")) && !known.contains("Your yes approves"), "{known}");
             let all = question(action, remote(), &new).unwrap().unwrap();
             assert!(all.contains("Your yes approves three things: this repository's opt-in, the charter") && all.contains("run r1 for jira:MCR-9. Their members cannot"), "{all}");
+            assert!(all.contains("run r2 for jira:MCR-8. Your yes gives their members the unit tool back"), "{all}");
+            // Whom the charter names, and what it gives them: a start's manifest says the rest of it
+            let (says, not) = if action == "start" { ("The rights", "The roles") } else { ("The roles", "The rights") };
+            assert!(all.contains(says) && !all.contains(not) && !known.contains(says), "{all}");
+            let mut nobody = new.clone();
+            (nobody["roles"], nobody["rights"]) = (json!(""), json!(""));
+            assert!(question(action, remote(), &nobody).unwrap_err().contains("changed"), "{action}");
         }
         // The charter's text stands in the page, and the question names its digest
         let start = question("start", remote(), &new).unwrap().unwrap();
@@ -3186,7 +3194,7 @@ mod tests {
         }
     }
 
-    /// Opening the page and its later reads ask what is known here; the network is for the button and the start
+    /// Unit runs opening and its later reads ask what is known here; the network is for its button, the start form and the start
     #[cfg(unix)]
     #[test]
     fn a_check_nobody_asked_for_fetches_nothing() {
