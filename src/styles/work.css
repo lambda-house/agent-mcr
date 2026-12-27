@@ -27,3 +27,60 @@
 .hs-work-meta { color: var(--text-muted); font-size: var(--fs-11); overflow-wrap: anywhere; }
 .hs-work-comments li { padding: var(--sp-1) 0; }
 .hs-work-comments small { color: var(--text-muted); font-size: var(--fs-11); }
+
+/* The board scrolls as a unit. Give a narrow pane one readable lane and
+   leave the next one in view. Keep the state visible above long lists. */
+.hs-work-board {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(min(88%, 17rem), 1fr);
+  gap: var(--sp-2);
+  overflow: auto;
+  max-height: 65vh;
+  scroll-snap-type: x proximity;
+}
+.hs-work-board .hs-board-group {
+  margin: 0;
+  min-width: 0;
+  padding: 0 var(--sp-1) var(--sp-1);
+  border-radius: var(--r-sm);
+  background: var(--surface-1);
+  scroll-snap-align: start;
+}
+.hs-work-board .hs-board-group-head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--surface-1);
+  justify-content: space-between;
+  padding: var(--sp-2) var(--sp-1);
+}
+.hs-work-board .hs-board-group > ul > li, .hs-work-records > li {
+  margin-top: var(--sp-1);
+  padding: var(--sp-1);
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--canvas);
+  overflow-wrap: anywhere;
+}
+.hs-work-board .hs-item-text strong, .hs-work-board .hs-item-text small { white-space: normal; }
+.hs-work-board .hs-board-group > ul > li.open { border-color: var(--accent); }
+.hs-work-board .hs-work-opened { margin-left: var(--sp-1); min-width: 0; }
+.hs-work-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-1); margin-bottom: var(--sp-2); }
+.hs-work-actions small, .hs-work-records small { color: var(--text-muted); font-size: var(--fs-11); }
+.hs-work-records > li { padding: var(--sp-2); }
+.hs-work .hs-board-help { overflow-wrap: anywhere; }
+.hs-work-records { display: grid; gap: var(--sp-2); }
+.hs-work-records.hs-work-environment { grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr)); }
+.hs-work .hs-work-records > li { background: var(--surface-1); min-width: 0; padding: var(--sp-3); }
+.hs-work-records h3 { margin: var(--sp-2) 0; font-size: var(--fs-13); }
+.hs-work-summary { display: flex; align-items: baseline; justify-content: space-between; gap: var(--sp-2); }
+.hs-work-status { color: var(--accent); font-size: var(--fs-12); text-align: right; }
+.hs-work-related + .hs-work-meta { margin-top: var(--sp-2); }
+.hs-work-records dl { margin: var(--sp-2) 0; font-size: var(--fs-12); }
+.hs-work-records dl > div { display: grid; grid-template-columns: min(38%, 9rem) 1fr; gap: var(--sp-2); }
+.hs-work-records dt { color: var(--text-muted); }
+.hs-work-records dd { margin: 0; }
+.hs-work-related { display: flex; flex-wrap: wrap; gap: var(--sp-1); border-top: 1px solid var(--line); padding-top: var(--sp-2); margin-top: var(--sp-2); }
+.session-cockpit .hs-work-related button { max-width: 100%; text-align: left; white-space: normal; overflow-wrap: anywhere; color: var(--accent); background: transparent; border: 1px solid var(--line); border-radius: var(--r-sm); padding: var(--sp-1); font-size: var(--fs-11); cursor: pointer; }
+.session-cockpit .hs-work-related button:hover { border-color: var(--accent); }
