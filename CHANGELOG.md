@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The Work pane (experimental) is easier to use on a large project: a filter finds items by id, Jira key, title or label and says how many of how many it shows, an item that Jira has in progress says so, and after a restart of Agent MCR's service the last project's name waits in the box until you press Show (MCR-777).
 - **Timeline** (experimental): a pane beside a session's terminal with what the session and the agents below it did, asked and waited for, in order, and the same in numbers: turns, time in each state, how long something waited for you. It comes from Agent MCR's own journal, not from the transcript. Switch it on in Settings → Features. A lead can read the same with the new tool `track_read`; the agents below it can't (MCR-727)
 - **Timeline** also shows each unit run: how long it took, how long and in which session it waited for you, the time to the first verdict, how many review rounds, and what it ended with. Its steps are in the list, with the work items agents changed in memory and when you typed in a session, never what you typed. `track_read` gives a lead the same. A number that can't be known says why (MCR-727, MCR-712)
 - The journal of a session is now deleted 90 days after the last thing recorded in it, once the session and all agents below it have ended and nothing of theirs is still open. For journals from before this version the 90 days start at the first start of this version (MCR-727).
