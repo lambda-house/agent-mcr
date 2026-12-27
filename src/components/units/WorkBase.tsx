@@ -1,5 +1,5 @@
 import { useRef, useState, type Dispatch, type SetStateAction } from 'react';
-import { remoteBase, type Base, type Binding } from './runtime';
+import { remoteBase, type Base, type Binding, type SavedUnit, type Status } from './runtime';
 
 const WRITE = 'Write the base branch as the remote names it, such as main.';
 
@@ -34,4 +34,13 @@ const behind = (n: number | null, name: string) => n === null ? `This checkout h
 export function BaseCommit({ base, name }: { base: Base; name: string }) {
   return <span className="units-wrap"><code title={base.commit}>{base.commit.slice(0, 12)}</code> of {base.date}: {base.subject}. {behind(base.behind, name)}
     {base.own && base.own !== name && <span role="status"> The remote calls {base.own} its own branch now, not {name}.</span>}</span>;
+}
+
+/** The charter the approval is held to, with its digest: the app's question names the digest and holds no long text */
+export function Charter({ status, unit }: { status: Status; unit?: SavedUnit }) {
+  return <div className="units-charter">
+    <p className="units-hint">Charter <code>{status.digest.slice(0, 12)}</code>. Your approval holds for exactly this text. If the charter changes, you are asked again.{unit && <> The members’ roles come first, then the unit {unit.label} as saved in revision {unit.revision}.</>}</p>
+    {status.roles && <pre>{status.roles}</pre>}
+    {unit && <pre>{unit.text}</pre>}
+  </div>;
 }

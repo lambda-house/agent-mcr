@@ -61,18 +61,16 @@ it('reads a project without a task, and offers each recovery only where the reco
   await show();
   // Opening is the request to see the runs: one check, which asks the person nothing
   expect(asked()).toEqual([expect.objectContaining({ action: 'status', repository: '/repo', base: 'main', localBuild: 'build', ciEnvironment: 'test', revision: 'r', digest: undefined, source: undefined })]);
-  expect(host.textContent).toContain("A project's runs are listed while it is opted in.");
+  expect(host.textContent).toContain('Opt-in required · Approval required');
+  expect(host.textContent).toContain('A start or a recovery launch asks for the opt-in and the charter too, in the app’s own question.');
+  expect(host.textContent).toContain('No run is recorded for this project.');
   // Said, and nothing is held back for it (MCR-669)
   expect(host.textContent).toContain('For a new run: Whether a root covers the folder');
   expect(host.querySelector('input[placeholder*="Describe"]')).toBeNull();
-  expect(button('Review charter…')).toBeUndefined();
-  result = { ...status, optedIn: true };
-  await click('Opt in…');
-  expect(last()).toEqual(expect.objectContaining({ action: 'optIn', digest: 'abc' }));
-  expect(host.textContent).toContain('No run is recorded for this project.');
+  // The approval is given with a launch, and nowhere by itself (MCR-795)
+  for (const label of ['Opt in…', 'Review charter…']) expect(button(label)).toBeUndefined();
   result = { ...status, optedIn: true, approved: true, blockers: ['Missing role'], runs: [lead] };
-  await click('Review charter…');
-  expect(last()).toEqual(expect.objectContaining({ action: 'approve', digest: 'abc' }));
+  await click('Check project');
   expect(host.textContent).toContain('Missing role');
   // Nothing is started while something blocks
   expect(button('Replace ended lead…')).toBeUndefined();
@@ -213,7 +211,6 @@ it('keeps launches unavailable across revocation, failed recovery and verified r
   await click('Revoke opt-in…');
   expect(last()).toEqual(expect.objectContaining({ action: 'revoke', digest: undefined }));
   expect(host.textContent).toContain('unit-test.backup');
-  expect(button('Opt in…')).toBeUndefined();
   expect(button('Revoke opt-in…')).toBeUndefined();
   vi.mocked(invoke).mockRejectedValueOnce('Wrong backup');
   await click('Restore verified history…');
@@ -223,11 +220,26 @@ it('keeps launches unavailable across revocation, failed recovery and verified r
   vi.mocked(invoke).mockResolvedValueOnce({ revision: 'r', restored: true });
   await click('Restore verified history…');
   expect(last()).toEqual(expect.objectContaining({ action: 'recover', digest: 'receipt', repository: '/repo' }));
-  expect(host.textContent).toContain('History restored. Check the project and opt in again before approving the charter.');
-  expect(button('Review charter…')).toBeUndefined();
-  vi.mocked(invoke).mockImplementation(async command => command === 'unit_runtime' ? status : { shipped, yaml: shipped, revision, runtime: true });
+  expect(host.textContent).toContain('History restored. Check the project again: the next launch asks for the opt-in and the charter.');
+  expect(button('Replace ended lead…')).toBeUndefined();
+  vi.mocked(invoke).mockImplementation(async command => command === 'unit_runtime' ? { ...status, runs: [lead] } : { shipped, yaml: shipped, revision, runtime: true });
   await click('Check project');
-  expect(button('Opt in…')).toBeDefined();
+  expect(button('Replace ended lead…')).toBeDefined();
+});
+
+// MCR-795: a run keeps its way on when the approval is gone, and the app's question names what it gives
+it('offers a recovery launch without an approval, says that its question asks for it, and names who loses the tool', async () => {
+  result = { ...status, runs: [{ ...lead, digest: status.charter }], loses: [{ runId: 'd'.repeat(32), issue: 'jira:MCR-7' }] };
+  await show();
+  expect(host.textContent).toContain('Still open under another base, setting or charter: run dddddddd for jira:MCR-7.');
+  await click('Replace ended lead…');
+  expect(last()).toEqual(expect.objectContaining({ action: 'replaceLead', runId: 'old', digest: 'abc' }));
+  // Nothing in the request claims an approval
+  expect(Object.keys(last()).filter(part => ['consent', 'approved', 'optedIn'].includes(part))).toEqual([]);
+  result = { ...status, optedIn: true, runs: [] };
+  await click('Check project');
+  expect(host.textContent).toContain('A start or a recovery launch asks for the charter too');
+  expect(host.textContent).not.toContain('Still open under another');
 });
 
 // MCR-663: the receipt offered belongs to one project's history. Any other project named here has its own
@@ -303,7 +315,7 @@ it('acts on nothing of a success under another saved revision, which the service
   revision = 'newer';
   result = { ...status, revision: 'newer', optedIn: true, approved: true, runs: [{ ...lead, digest: status.charter }] };
   await click('Start engineer…');
-  expect(host.textContent).toContain('The saved unit changed. Check the project again: a changed charter needs a new approval.');
+  expect(host.textContent).toContain('The saved unit changed. Check the project again: the next launch asks for the approval of the changed charter.');
   expect(host.querySelector('.units-run')).toBeNull();
   expect(onLaunched).not.toHaveBeenCalled();
   await click('Check project');
@@ -367,8 +379,10 @@ it('shows the commit a Work unit’s check fetched, and names none in a request'
   result = { ...status, base };
   await click('Check project');
   expect(host.textContent).toContain('A new run starts froma1b2c3d4e5f6 of 2026-12-27T10:00:00+01:00: <b>Merge</b> one. This checkout’s own main is 3 commits behind it.');
-  result = { ...status, optedIn: true };
-  await click('Opt in…');
+  // A step's answer names no commit: the check's stays
+  result = { ...status, runs: [{ ...lead, confirmed: false }] };
+  await show({ fresh: 1 }); await settle();
+  await click('Check unconfirmed launch…');
   expect(host.textContent).toContain('a1b2c3d4e5f6');
   expect(JSON.stringify(asked())).not.toContain('a1b2c3d4e5f6');
 });
@@ -602,9 +616,9 @@ it('points to Replace ended lead once a lead\'s missing launch is closed, and to
   expect(recovery.contains(button('Replace ended lead…')!)).toBe(true);
   expect(button('Replace ended lead…')!.disabled).toBe(false);
   // While something still stands in the way of a launch, it says what the replacement waits for
-  result = { ...approved, approved: false, runs: [{ ...missing, closed: true }] };
+  result = { ...approved, blockers: ['Missing role'], runs: [{ ...missing, closed: true }] };
   await click('Check project');
-  expect(hint()).toBe('This run has no lead: its launch was closed as missing. Replace ended lead… under Recovery continues its task once the project is opted in, its charter approved and nothing blocks.');
+  expect(hint()).toBe('This run has no lead: its launch was closed as missing. Replace ended lead… under Recovery continues its task once nothing blocks.');
   expect(button('Replace ended lead…')).toBeUndefined();
   // A replacement is the run's lead: nothing points anywhere, and Recovery is closed again
   const next: Run = { ...lead, digest: status.charter, session: 'next', replaces: 'previous' };
@@ -940,7 +954,7 @@ it('for a folder nobody read a base for shows what the service said, asks nothin
 
 // MCR-674: a preset nobody can read keeps no history from its restore, as it keeps no opt-in from its withdrawal
 it.each([
-  ['a Work unit', work, 'Revoke opt-in…', 'History restored. Check the project and opt in again before approving the charter.'],
+  ['a Work unit', work, 'Revoke opt-in…', 'History restored. Check the project again: the next launch asks for the opt-in and the charter.'],
   ['a Local project', localBinding('/repo', 'main'), 'Block and restore history…', 'History restored. Check the project again.'],
 ])('restores the history of %s while the saved unit cannot be read, and keeps the way there after a no', async (_, binding, block, restored) => {
   const unreadable = 'The preset file is locked';

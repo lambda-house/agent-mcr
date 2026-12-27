@@ -1,0 +1,392 @@
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { create } from 'zustand';
+import { Button, Dialog } from '@lambda-house/ui';
+import { incident, useIncidentState } from '../../utils/incidents';
+import { pickDirectory } from '../../utils/tauri';
+import { harnessApi } from '../../utils/harness';
+import { FEATURE, useFeature } from '../../utils/features';
+import { JIRA_KEY, jiraKey } from '../../utils/work';
+import { useSessionsView } from '../../sessionsView';
+import { bound, cancelled, loadSavedUnit, roleGaps, unitRuntime, type Binding, type Manifest, type Recovery, type RunSource, type SavedUnit, type Started, type Status } from './runtime';
+import UnitRuns from './UnitRuns';
+import { BaseCommit, Charter, useRemoteBase } from './WorkBase';
+import './units.css';
+
+/** A Work item as the pane read it from memory: all of it is text to show, and nothing here is proof to the service */
+export interface WorkSource { memory: string; project: string; id: string; title?: string; labels: string[]; status?: string | null; signIn?: string }
+
+/** The last start of each item, and of a Jira issue, kept outside the form: an answer that comes after it closed is still said, and no second start is offered meanwhile */
+type LastStart = { issue: string } & ({ state: 'starting' } | { state: 'started'; run: Started } | { state: 'failed'; said: string });
+const useStarts = create<Record<string, LastStart | undefined>>(() => ({}));
+const slot = (item?: WorkSource) => item ? `${item.signIn ?? ''}\n${item.project}/${item.id}` : 'jira';
+export const useLastStart = (item?: WorkSource) => useStarts(all => all[slot(item)]);
+
+/**
+ * What was typed last for a memory project, or for a Jira project, until the window closes. A suggestion: the app and
+ * the service check it each time. Not kept longer: a folder is granted by the person's own choice, in this window
+ */
+const typed = new Map<string, Binding>();
+const EMPTY: Binding = { local: false, repository: '', base: '', localBuild: '', ciEnvironment: '' };
+const jiraProject = (key: string) => `jira:${key.split('-')[0]}`;
+
+/** The one form that is open: for an item, or for a Jira issue. Kept outside the rows, which a poll draws again */
+const useForm = create<{ open?: { item?: WorkSource } }>(() => ({}));
+export function openUnitStart(item?: WorkSource) {
+  // The check the form makes at once says what a failed start came to
+  if (useStarts.getState()[slot(item)]?.state === 'failed') useStarts.setState({ [slot(item)]: undefined });
+  useForm.setState({ open: { item } });
+}
+const close = () => useForm.setState({ open: undefined });
+export function forgetUnitStarts() { useStarts.setState({}, true); typed.clear(); close(); }
+
+/** The sessions Live lists now, asked again whenever `about` changes: a link goes only to one it can show */
+function useListed(about: unknown): (session: string) => boolean {
+  const [listed, setListed] = useState<Set<string>>(new Set());
+  useEffect(() => {
+    if (!about) return;
+    let current = true;
+    harnessApi.list().then(all => { if (current) setListed(new Set(all.map(h => h.id))); }, () => { /* No link is offered */ });
+    return () => { current = false; };
+  }, [about]);
+  return session => listed.has(session);
+}
+const openLead = (session: string) => useSessionsView.getState().openLive(session);
+
+/** What the last start of an item, or of a Jira issue, came to. Its failure is counted where it is kept, below */
+export function LastStartSaid({ item }: { item?: WorkSource }) {
+  const last = useLastStart(item);
+  const isLive = useListed(last?.state === 'started' ? last : undefined);
+  if (last?.state === 'started') return <p role="status">Run {last.run.runId.slice(0, 8)} works on {last.issue}. Its lead is session {last.run.session}.
+    {isLive(last.run.session) && <> <Button size="xs" onClick={() => openLead(last.run.session)}>Show its lead</Button></>}</p>;
+  if (last?.state === 'failed') return <p role="alert" className="units-error">{last.said}</p>;
+  if (last?.state === 'starting') return <p role="status">A start for {last.issue} is on its way: answer the app’s question, or wait for the service.</p>;
+  return null;
+}
+
+/** Where the form shows, once for the Work pane. `onStarted`: a start was confirmed, so the rows are read again */
+export function UnitStartHost({ onStarted }: { onStarted: () => void }) {
+  const on = useFeature(FEATURE.workUnits);
+  const open = useForm(form => form.open);
+  useEffect(() => close, []);
+  return on && open ? <StartForm key={slot(open.item)} item={open.item} onStarted={onStarted}/> : null;
+}
+
+type StepNumber = 1 | 2 | 3;
+const STEPS: [StepNumber, string][] = [[1, 'Work'], [2, 'What it may do'], [3, 'Start']];
+const count = (n: number, one: string) => `${n} ${one}${n === 1 ? '' : 's'}`;
+/** How long the typing rests before a check goes out: each one fetches the branch */
+export const TYPING = 700;
+
+/** An item may have no Jira issue; a start from Jira is one */
+const keyFits = (item: WorkSource | undefined, key: string) => key.trim() ? JIRA_KEY.test(key.trim()) : !!item;
+const missingOf = (item: WorkSource | undefined, b: Binding, key: string) => [
+  !keyFits(item, key) && 'Jira issue', !b.repository && 'checkout', !b.base.trim() && 'branch',
+  !b.localBuild.trim() && 'tests', !b.ciEnvironment.trim() && 'where CI deploys',
+].filter((part): part is string => !!part);
+
+/** What a check said, and of what: it holds for these values and no others */
+interface Told { want: string; values: string; status?: Status; recovery?: Recovery; error?: string }
+
+/**
+ * A Work unit's start (MCR-795): what it works on, what it may do, and the start, one step open at a time. The check
+ * runs by itself. The one approval is the app's own question after the form: a click here proves nothing, as plugins
+ * run in this page. The service and the app take each fact again, whatever is shown here.
+ */
+function StartForm({ item, onStarted }: { item?: WorkSource; onStarted: () => void }) {
+  const id = useId();
+  const at = slot(item);
+  const own = item && jiraKey(item.labels);
+  const [binding, setBinding] = useState<Binding>(() => (item && typed.get(item.project)) ?? EMPTY);
+  const { offer, gap: baseGap } = useRemoteBase(binding, setBinding);
+  const [key, setKey] = useState(own ?? '');
+  const [saved, setSaved] = useState<SavedUnit>();
+  /** The last answer for each set of values: values typed again fetch nothing again */
+  const [told, setTold] = useState<Told[]>([]);
+  const [busy, setBusy] = useState<'' | 'check' | 'start'>('');
+  const [again, setAgain] = useState(0);
+  const [step, setStep] = useState<StepNumber>(1);
+  /** The furthest step that was gone on to: a finished one opens again */
+  const [reached, setReached] = useState<StepNumber>(1);
+  const [done, setDone] = useState<Started>();
+  /** What the person read in step 2: another charter or other rights are read again before a start */
+  const [read, setRead] = useState('');
+  const [charter, setCharter] = useState(false);
+  const [notice, setNotice] = useState('');
+  const [runs, setRuns] = useState(false);
+  const [error, setError] = useIncidentState('units.project.failed', '');
+  const [unread, setUnread] = useIncidentState('units.read.failed', '');
+  const last = useStarts(all => all[at]);
+  // Set at the click, not at the render: two clicks in one frame send one request
+  const sending = useRef(false);
+  const mounted = useRef(true);
+  const quick = useRef(!missingOf(item, binding, key).length);
+  const heads = useRef<Partial<Record<StepNumber, HTMLButtonElement | null>>>({});
+  const body = useRef<HTMLFormElement>(null);
+
+  // The saved revision: never what an editor holds unsaved
+  const load = () => {
+    setUnread('');
+    loadSavedUnit().then(unit => { if (mounted.current) setSaved(unit); }, reason => { if (mounted.current) { setSaved(undefined); setUnread(String(reason)); } });
+  };
+  useEffect(() => {
+    mounted.current = true;
+    load();
+    // Modal: the app's shortcuts listen on the window, the dialog's own keys on the document
+    const stop = (e: KeyboardEvent) => e.stopPropagation();
+    document.addEventListener('keydown', stop);
+    return () => { mounted.current = false; document.removeEventListener('keydown', stop); };
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (item) typed.set(item.project, binding); }, [item, binding]);
+
+  const issueKey = key.trim();
+  const keyOk = keyFits(item, key);
+  const source: RunSource = item ? { kind: 'workItem', project: item.project, id: item.id, jiraKey: issueKey || undefined } : { kind: 'jira', key: issueKey };
+  const issue = item ? `${item.project}/${item.id}` : issueKey;
+  const gaps = saved ? roleGaps(saved) : [];
+  const missing = missingOf(item, binding, key);
+
+  const values = JSON.stringify([binding, issueKey]);
+  const want = saved && !gaps.length && !missing.length && bound(binding) ? JSON.stringify([saved.revision, values, again]) : '';
+  // An answer for other values says nothing of these. While the same ones are checked again it stays on show
+  const answer = told.find(one => one.values === values);
+  const fresh = !!want && answer?.want === want;
+  const status = answer?.status;
+  const manifest: Manifest | undefined = status?.manifest && 'approved' in status.manifest ? status.manifest : undefined;
+  const refused = status?.manifest && 'refused' in status.manifest ? status.manifest.refused : '';
+  const start = status?.start;
+  const ready = !!status && !!manifest && !status.blockers.length && !start?.refused;
+  const rights = manifest && status ? JSON.stringify([status.digest, status.autoMode, manifest.approved.members, manifest.approved.limits, manifest.approved.may, manifest.approved.operatorOnly]) : '';
+  const now: StepNumber = !ready ? 1 : step === 3 && read !== rights ? 2 : step;
+  const isLive = useListed(runs || start?.held || done);
+
+  useEffect(() => {
+    // Unit runs is in the form's place: the way back checks again
+    if (!want || fresh || busy || runs) return;
+    const check = async () => {
+      setBusy('check');
+      const said = (patch: Partial<Told>) => { if (mounted.current) setTold(all => [{ want, values, ...patch }, ...all.filter(one => one.values !== values)]); };
+      try {
+        const next = await unitRuntime({ action: 'status', binding, revision: saved!.revision, source, fetch: true });
+        if (next.revision !== saved!.revision) {
+          said({ error: 'The saved unit changed. The project is checked again with the new one.' });
+          if (mounted.current) load();
+        } else if ('recovery' in next) said({ recovery: next.recovery });
+        else if ('digest' in next) said({ status: next });
+        else said({ error: 'The service did not answer the check.' });
+      } catch (reason) {
+        const why = reason instanceof Error ? reason.message : String(reason);
+        said({ error: incident('units.project.failed', why) });
+      } finally { if (mounted.current) setBusy(''); }
+    };
+    // At once for what was there or chosen, after a rest for what is typed
+    const wait = setTimeout(() => void check(), quick.current ? 0 : TYPING);
+    quick.current = false;
+    return () => clearTimeout(wait);
+  }, [want, fresh, busy, runs]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // A step that closed by itself is gone on to again by the person: it never opens under their typing
+  useEffect(() => { if (now < step) setStep(now); }, [now, step]);
+  // The focus follows the open step. Where the page has it, as after a button that was disabled, Tab would leave the dialog
+  const shown = useRef<StepNumber | 0>(0);
+  useEffect(() => {
+    if (runs || done) return;
+    if (!shown.current) [...body.current?.querySelectorAll('input') ?? []].find(input => !input.value)?.focus();
+    else if (shown.current !== now || document.activeElement === document.body) heads.current[now]?.focus();
+    shown.current = now;
+  });
+
+  const recheck = () => { quick.current = true; setAgain(n => n + 1); };
+  const change = () => { setNotice(''); setError(''); };
+  const rebind = (patch: Partial<Binding>) => { change(); quick.current = false; setBinding(b => ({ ...b, ...patch })); };
+  const rekey = (next: string) => {
+    change(); quick.current = false; setKey(next);
+    // What a Jira project's last form had, never over a checkout chosen here
+    const before = !item && JIRA_KEY.test(next.trim()) && !binding.repository && typed.get(jiraProject(next.trim()));
+    if (before) setBinding(before);
+  };
+  const choose = async () => {
+    if (sending.current) return;
+    sending.current = true;
+    try {
+      const repository = await pickDirectory();
+      if (repository && mounted.current) {
+        // A base named for another checkout is not this one's
+        const base = !binding.repository || binding.repository === repository ? binding.base : '';
+        rebind({ repository, base });
+        quick.current = true;
+        if (!base) void offer(repository);
+      }
+    } catch (reason) { if (mounted.current) setError(String(reason)); }
+    finally { sending.current = false; }
+  };
+
+  const launch = async () => {
+    if (sending.current || busy || !fresh || !ready || !saved || !status || useStarts.getState()[at]?.state === 'starting') return;
+    sending.current = true;
+    const note = (value?: LastStart) => useStarts.setState({ [at]: value });
+    note({ issue, state: 'starting' });
+    setBusy('start'); change();
+    try {
+      const next = await unitRuntime({ action: 'start', binding, revision: saved.revision, digest: status.digest, covered: status.covered, source, earlier: start?.earlier });
+      if (!('started' in next) || !next.started) throw new Error('The service did not name the run it started.');
+      // Said whatever became of the form meanwhile
+      note({ issue, state: 'started', run: next.started });
+      onStarted();
+      if (mounted.current) setDone(next.started);
+    } catch (reason) {
+      const no = cancelled(reason);
+      const why = reason instanceof Error ? reason.message : String(reason);
+      note(no ? undefined : { issue, state: 'failed', said: incident('units.project.failed', `${why} Nothing is started twice: check the project again, it names a run that did start.`) });
+      if (!mounted.current) return;
+      if (no) setNotice('Cancelled. No unit was started and nothing was approved.');
+      // The question came after a fetch, which may have brought another commit or other rights than the check named
+      load(); recheck();
+    } finally {
+      sending.current = false;
+      if (mounted.current) setBusy('');
+    }
+  };
+  const go = () => {
+    if (now === 3) void launch();
+    else if (now === 2) { setRead(rights); setStep(3); setReached(3); }
+    else if (ready && fresh) {
+      if (!item) typed.set(jiraProject(issueKey), binding);
+      setStep(2);
+      if (reached < 2) setReached(2);
+    }
+  };
+
+  const title = 'Start a unit';
+  if (done) return <Dialog open size="lg" title={title} onClose={close} footer={<>
+    {isLive(done.session) && <Button onClick={() => { close(); openLead(done.session); }}>Show its lead</Button>}
+    <Button variant="primary" onClick={close}>Close</Button>
+  </>}>
+    <div className="units-start" role="status">
+      <h2 className="units-start-done">The unit works on {issue}</h2>
+      <p>Nothing more is asked. Live shows its lead, session {done.session}, in run {done.runId.slice(0, 8)}.</p>
+    </div>
+  </Dialog>;
+  if (runs) return <Dialog open size="lg" title="Unit runs" onClose={close} footer={
+    /* What was done there may have changed the project: it is checked again */
+    <Button onClick={() => { setRuns(false); recheck(); }}>Back to the start</Button>}>
+    <UnitRuns binding={binding} isLive={isLive} onOpenSession={session => { close(); openLead(session); }} onLaunched={onStarted}
+      onUnconfirmed={said => useStarts.setState({ [at]: { issue, state: 'failed', said: incident('units.project.failed', said) } })}/>
+  </Dialog>;
+
+  const { approved } = manifest ?? {};
+  const sha = approved?.base.commit.slice(0, 7);
+  const folder = binding.repository.split(/[\\/]/).filter(Boolean).pop() ?? '';
+  const ci = approved?.checks.pullRequestCi;
+  const pending = busy === 'start';
+  const checking = !!want && !fresh;
+  const summary: Record<StepNumber, string> = {
+    1: ready ? `${issue}, ${folder}, ${binding.base} at ${sha}` : '',
+    2: ready && reached > 1 && approved ? `Up to ${count(approved.limits.engineersAtOnce, 'engineer')}, merges on its own` : '',
+    3: '',
+  };
+  const locked = (n: StepNumber) => pending || (n > 1 && (!ready || n > reached)) || (n === 3 && read !== rights);
+  const row = (field: 'base' | 'localBuild' | 'ciEnvironment', label: string, placeholder: string | undefined, below?: ReactNode) => <>
+    <label htmlFor={`${id}-${field}`}>{label}</label>
+    <span className="units-start-field">
+      <input id={`${id}-${field}`} value={binding[field]} disabled={pending} spellCheck={false} placeholder={placeholder} onChange={e => rebind({ [field]: e.target.value })}/>
+      {below}
+    </span>
+  </>;
+
+  const work = <>
+    <div className="units-launch-grid units-start-grid">
+      <label htmlFor={`${id}-key`}>Jira issue</label>
+      <span className="units-start-field">
+        <input id={`${id}-key`} value={key} disabled={pending} spellCheck={false} placeholder={item ? 'None' : 'For example MCR-1'} onChange={e => rekey(e.target.value)}/>
+        {issueKey && !keyOk && <span className="units-gap" role="status">A Jira key looks like MCR-1.{item ? ' Leave the field empty for none.' : ''}</span>}
+        {item && keyOk && issueKey !== (own ?? '') && <span className="units-gap" role="status">{issueKey
+          ? `${issueKey} differs from the item, ${own ? `whose label names ${own}` : 'which has no Jira label'}. The unit gets ${issueKey}.`
+          : `The item’s label names ${own}. The unit gets no Jira issue.`}</span>}
+        {start?.refused && <span className="units-gap" role="status">{start.refused}{start.held && <>{' '}(Run {start.held.runId.slice(0, 8)}, lead session {start.held.session}.)
+          {isLive(start.held.session) && <> <Button size="xs" onClick={() => { close(); openLead(start.held!.session); }}>Show its lead</Button></>}</>}</span>}
+      </span>
+      <span>Checkout</span>
+      <span className="units-start-field">
+        <span className="units-launch-value">{binding.repository ? <code title={binding.repository}>{folder}</code> : <span className="units-gap">None chosen for this project yet</span>}
+          <Button size="xs" disabled={pending} onClick={() => void choose()}>{binding.repository ? 'Change…' : 'Choose…'}</Button></span>
+        {!binding.repository && <span className="units-hint">The top folder of a checkout with a remote named origin.</span>}
+        {status?.remote && <span className="units-hint units-wrap">The unit pushes to {status.remote}</span>}
+      </span>
+      {row('base', 'Start from', undefined, !binding.repository ? <span className="units-hint">The branch’s newest commit on the remote shows once a checkout is chosen.</span>
+        : baseGap ? <span className="units-gap" role="status">{baseGap}</span>
+        : status?.base ? <span className="units-hint">Newest on the remote: <BaseCommit base={status.base} name={binding.base}/></span>
+        : <span className="units-hint">The newest commit of this branch is read from the remote.</span>)}
+      {row('localBuild', 'Tests to pass', 'What must pass before a push')}
+      {row('ciEnvironment', 'CI deploys to', 'An environment, or none')}
+    </div>
+    {gaps.length > 0 && <p className="units-gap">This installation lacks roles the unit needs: {gaps.join('; ')}</p>}
+    {status?.blockers.map(line => <p key={line} className="units-gap" role="status">{line}</p>)}
+    {refused && <p className="units-gap" role="status">{refused}</p>}
+    {status && !status.manifest && !status.blockers.length && !start?.refused && <p className="units-gap" role="status">The check did not say what the unit may do. Check the project again.</p>}
+    {answer?.recovery && <p className="units-gap" role="status">This project’s opt-in is revoked and its history waits for a restore. Open Unit runs to restore it.</p>}
+    {answer?.error && <p role="alert" className="units-error">{answer.error}</p>}
+    <div className="units-start-go">
+      <Button type="submit" variant="primary" disabled={!ready || !fresh || pending}>Continue</Button>
+      {fresh && !ready && <Button disabled={!!busy} onClick={recheck}>Check again</Button>}
+    </div>
+  </>;
+
+  const rows = approved && status && <>
+    <dl className="units-start-facts">
+      <dt>Members</dt>
+      <dd>1 lead, up to {count(approved.limits.engineersAtOnce, 'engineer')} at once, a new validator for each commit
+        <span className="units-hint">{Object.entries(approved.members).map(([name, m]) => `${name}: ${[`role ${m.role}`, m.agent, m.model ?? 'its default model', m.mode && `mode ${m.mode}`].filter(Boolean).join(', ')}`).join(' · ')}</span></dd>
+      <dt>On its own</dt>
+      <dd><ul>{approved.may.map(line => <li key={line}>{line}</li>)}</ul></dd>
+      <dt>Limits</dt>
+      <dd>{count(approved.limits.engineers, 'engineer')} in all, {count(approved.limits.reviewRounds, 'review round')}, {count(approved.limits.validatorsWithoutVerdict, 'validator')} without a verdict</dd>
+      <dt>Stays with you</dt>
+      <dd>{approved.operatorOnly.join(', ')}</dd>
+    </dl>
+    {status.autoMode && <p className="units-hint">{status.autoMode}</p>}
+    <p className="units-hint">Claude Code’s own prompts are apart from this: outside your auto-mode roots only the lead’s push and merge are allowed beforehand, so opening the pull request and other steps can still ask you in its session. Under a root its auto mode decides, and can still stop a command.</p>
+    {status.limitations.filter(line => !status.roles?.includes(line)).map(line => <p key={line} className="units-hint">{line}</p>)}
+    <div><Button size="sm" variant="ghost" aria-expanded={charter} onClick={() => setCharter(c => !c)}>{charter ? 'Hide the full charter' : 'Read the full charter'}</Button></div>
+    {charter && <Charter status={status} unit={saved}/>}
+    <div className="units-start-go"><Button type="submit" variant="primary">Continue</Button></div>
+  </>;
+
+  const last3 = approved && status && <>
+    <p>The unit works on {issue} in {approved.repository.name}, from {approved.base.branch} at <code title={approved.base.commit}>{sha}</code>, and merges its own pull request.</p>
+    {ci?.found === 'none' && <p className="units-start-warn"><strong>No CI on pull requests here.</strong> No workflow in .github/workflows at this commit names a pull request as a trigger. The unit merges on its own tests and the validator’s approval. {status.approved ? 'Starting' : 'Approving'} accepts that.</p>}
+    {ci?.found === 'unread' && <p className="units-start-warn"><strong>The workflows at this commit could not be read.</strong> Nobody knows whether one runs on a pull request.</p>}
+    {ci?.found === 'named' && <p className="units-hint">Pull request checks named in {ci.files.join(', ')}. Whether one runs for this base, is required or passes was not checked.</p>}
+    {start?.earlier && <p className="units-gap">This will be a further attempt: run {start.earlier.slice(0, 8)} for this issue ended with no merge recorded. If it opened a pull request, look at that first.</p>}
+    {!status.approved && !!status.loses?.length && <p className="units-gap">Still open here under another base, setting or charter: {status.loses.map(run => `run ${run.runId.slice(0, 8)} for ${run.issue}`).join(', ')}. Their members cannot use the unit tool after this start.</p>}
+    <p className="units-hint">{status.approved
+      ? 'The app asks once more, in its own window, for this start only: the opt-in and the charter are approved already.'
+      : 'The app asks once more, in its own window: for this project’s opt-in, this charter and this start together.'} Cancel there changes nothing.</p>
+    <div className="units-start-go"><Button type="submit" variant="primary" disabled={!fresh || !!busy}>{status.approved ? 'Start…' : 'Approve and start…'}</Button></div>
+  </>;
+
+  const line = pending ? 'Waiting for your answer in the app’s own window, then for the service…'
+    : missing.length ? `Still needed: ${missing.join(', ')}` : checking && !unread && !gaps.length ? 'Checking the project…' : '';
+  return <Dialog open size="lg" title={title} onClose={close} footerLayout="spread" footer={<>
+    <span role="status" className={missing.length && !pending ? 'units-gap' : 'units-hint'}>{line}</span>
+    <span className="units-start-end">
+      <Button disabled={!bound(binding) || pending} title="Runs, recovery and this project’s opt-in" onClick={() => { shown.current = 0; setRuns(true); }}>Unit runs…</Button>
+      <Button onClick={close}>Cancel</Button>
+    </span>
+  </>}>
+    <form ref={body} className="units-start" aria-label={`Start a unit${item ? ` for ${issue}` : ' from a Jira issue'}`} onSubmit={e => { e.preventDefault(); go(); }}>
+      {item ? <p className="units-wrap"><code title={`From memory ${item.memory}, not checked`}>{issue}</code> {item.title}</p>
+        : <p>From a Jira issue. The app does not check it: the lead reads it first, and stops with a report if it is done.</p>}
+      {notice && <p role="status">{notice}</p>}
+      {last?.state === 'failed' && <p role="alert" className="units-error">{last.said}</p>}
+      {error && <p role="alert" className="units-error">{error}</p>}
+      {unread && <p role="alert" className="units-error">{unread} <Button size="xs" onClick={load}>Retry</Button></p>}
+      {now === 2 && reached === 3 && read !== rights && <p role="status" className="units-gap">What the unit may do changed since you read it. Read it again before the start.</p>}
+      {STEPS.map(([n, name]) => <section key={n} className="units-start-step">
+        <h2><button ref={el => { heads.current[n] = el; }} type="button" aria-expanded={now === n} aria-controls={now === n ? `${id}-step-${n}` : undefined} disabled={locked(n) && now !== n} onClick={() => setStep(n)}>
+          <span className="units-start-number">{n}</span><span className="units-start-name">{name}</span><span className="units-start-summary">{now === n ? '' : summary[n]}</span>
+        </button></h2>
+        {now === n && <div id={`${id}-step-${n}`} className="units-start-body">{n === 1 ? work : n === 2 ? rows : last3}</div>}
+      </section>)}
+    </form>
+  </Dialog>;
+}
