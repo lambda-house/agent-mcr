@@ -2,9 +2,9 @@
 
 ## What it does
 
-- A session can work for another: `Tracked.supervisor` names the session it works for. The supervising session gives tasks, waits for results and starts executors (D15, MCR-41).
-- An executor, or a session the operator starts, can get a Git worktree of its own that the harness makes and later removes (`worktrees.rs`, MCR-174, MCR-233).
-- The harness and the Changes pane run Git only through `git.rs`, whose module and function docs hold most of its reasons.
+- A session can work for another: `Tracked.supervisor` names that supervisor, which gives tasks, waits for results and starts executors.
+- An executor, or a session the operator starts, can get its own Git worktree, which the harness makes and later removes (`worktrees.rs`).
+- The harness and the Changes pane run Git only through `git.rs`; its docs hold the reasons.
 
 Related: [tools.md](tools.md) (callers, messages), [profiles.md](profiles.md) (what a role may start), [agent-contract.md](agent-contract.md) (delivery denies, `bind` and the launches' lock), [auto-mode.md](auto-mode.md).
 
@@ -15,28 +15,29 @@ Related: [tools.md](tools.md) (callers, messages), [profiles.md](profiles.md) (w
 **Rules**
 - `Store::bind` sets the relation of a session that exists: no self, no circle, at most `MAX_DEPTH` levels and `MAX_EXECUTORS` each. A launch sets it in the new record and repeats the depth and width checks, and a restart carries the relation over to the new id: change the checks in both places.
 - Only three can ask for one: the operator (`harness_spawn`, or `harness_bind` after a native dialog, because it gives one session tools over another), the root Supervisor for a session it creates, and a hosted agent for an executor it starts in its own folder or below (`executor_folder`).
-- `Store::drop_dangling`, at every update, makes executors independent when their supervisor is gone. Nothing restores a relation by itself; a restart carries it to the new id.
+- `Store::drop_dangling`, at every update, makes executors independent when their supervisor is gone. Nothing restores a relation by itself.
 - The task tools ask `Harness::mine` / `Store::under` first: a session reaches its executors and theirs, nobody else. It has no `terminal_write`, and D6 holds for it.
 - `Task.by` comes from the caller's process, never from a tool argument: it decides whose inbox gets the outcome.
-- A supervisor can end any current descendant, children first. Creation history stays with the launch. A unit lead can request the end of a reviewed engineer in its run. Unit cleanup still checks final handoff, processes and pending work. Validators stay independent. On a charter change the harness saves outgoing task, wait, question and report IDs in the incoming lead’s inbox and queues them for the journal before requesting exit. A failed save keeps the member running.
-- Read `supervision_status` before `executor_end`. Pass its review within five minutes. The harness checks it again under the writer lock. A changed assignment, result, wait or draft calls for another look. The journal cannot grant permission. A fresh review also covers cleanup after a natural exit.
-- Use `session_handover` with that review and the work left to do. The supervisor takes responsibility in a status report. Use the returned review to end the idle session. Its managed checkout stays for the handover.
+- `executor_end` reaches executors and theirs, children first, and tells the direct supervisor. A worker whose supervisor has ended is independent: nobody above may review, hand over or end it (`Store::supervises`).
+- It takes a `supervision_status` review, at most 5 minutes old, checked again under the writer lock; a changed task, result, wait or draft needs a new one.
+- `session_handover` moves unfinished work to the supervisor. The checkout stays only while something is unfinished.
+- A unit lead may ask to end a reviewed engineer; unit cleanup decides. After a charter change the harness saves a member's open work to the new lead's inbox before the hangup; a failed save keeps it running.
 - `canBeEnded` is a hint (MCR-702): never a need, and nothing ends by it.
 - A wait past its time goes to the supervisor, or to the root Supervisor, and after as long again to the operator (`escalate_waits`). `wait_resolve` is for a supervisor above the waiting session; the root Supervisor may end any.
 
 **To know**
-- An interrupted turn can leave a task open, and then `may_end` refuses. Either the executor finishes a turn that closes the task, or the operator closes the session in Live, which fails the task.
-- An executor's `done` report stays in Reports when it ends; only its mark goes.
+- An interrupted turn can leave a task open, and `may_end` refuses. A finished turn closes the task; the operator's close in Live fails it.
+- An ended executor's `done` report stays; only its mark goes.
 
 ### Making a worktree
 
 **Rules**
 - `worktrees::create` is the one way to make one, for agents and for the operator. A scratch profile takes `{repo, commit}` and starts detached; any other takes `{repo, branch, base}`. An executor's paths stay within its creator's folder.
-- Every step that writes a ref or the index runs a Git that can start no other program (`runs_alone`). So the branch comes from `update-ref`, not `worktree add -b`, and the files from `read-tree` and `checkout-index`, not from the add: those start child processes.
-- A branch name that is a symbolic ref is refused, because the checkout would follow it. A new branch needs Git 2.52: an older one replaces a dangling symbolic ref instead of refusing it (`REFUSES_DANGLING`). An unreadable version fails closed. An existing branch works on any version.
-- The harness never deletes a branch it made: another checkout can take it at any moment, and no Git command deletes a branch only if nobody else has it. So a refused start can leave a branch, and the refusal says so (`kept_branch_note`, `Pending::created_branch`). That holds for a launch that fails after `create` too.
+- Every step that writes a ref or the index runs a Git that can start no other program (`runs_alone`). So the branch comes from `update-ref` and the files from `read-tree` and `checkout-index`: `worktree add` starts child processes.
+- A branch name that is a symbolic ref is refused, because the checkout would follow it. A new branch needs Git 2.52: an older one replaces a dangling symbolic ref (`REFUSES_DANGLING`). An unreadable version fails closed. An existing branch works on any version.
+- The harness never deletes a branch it made: another checkout can take it at any moment, and Git has no safe conditional delete. So a refused or failed start can leave a branch, and says so (`kept_branch_note`, `Pending::created_branch`).
 - A note gives a command only as a template; the branch name and paths stand in its text.
-- A note suggests a forced removal only for a checkout still verified as the harness's with an empty folder and index (`Kept::Empty`). Anywhere else it could delete another checkout put at that path, or staged work.
+- A note suggests a forced removal only for a verified checkout of the harness with an empty folder and index (`Kept::Empty`). Elsewhere it could delete another checkout or staged work.
 
 ### Removing a worktree
 
@@ -44,8 +45,8 @@ Related: [tools.md](tools.md) (callers, messages), [profiles.md](profiles.md) (w
 - The session's record and Git's own metadata (`OWNER_FILE`) are all that say a checkout is the harness's. Never drop the record of a checkout that wasn't checked.
 - Cleanup comes after the runner accepted the hangup and shows the exit. Git removes the checkout, never by force, and only when it is clean, its HEAD is in its base or in the local `refs/remotes/origin/<branch>`, and no running session uses the folder. A scratch checkout must still be detached at its first commit. Git keeps the branch.
 - Ignored files often are local configuration. Only `target`, `node_modules`, `dist` and the request's `disposable` paths may go with the checkout.
-- `Fault::unread` (something could not be read, or the time ran out) is no finding about the content. A finding lets a close go on; an unread checkout keeps its record, and the close is refused and can be asked again.
-- A folder that is gone while Git still lists the checkout may be on a volume that is away. `executor_end` and `session_end` then keep the record (`Managed::unregistered`).
+- `Fault::unread` (unreadable, or out of time) is no finding about the content. A finding lets a close go on; an unread checkout keeps its record, and the refused close can be asked again.
+- A missing folder Git still lists may be on an absent volume. `executor_end` and `session_end` then keep the record (`Managed::unregistered`).
 
 ### A session on a branch from New agent (MCR-233)
 
