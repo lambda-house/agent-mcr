@@ -411,6 +411,12 @@ pub struct Launch<'a> {
     /// session is as without this once the operator leaves plan. Set by the
     /// harness alone; no other adapter reads it
     pub plan_first: bool,
+    /// A unit's validator in the operator's own folder (MCR-669), set by the
+    /// harness alone. Its profile leaves it reading tools and no configured
+    /// MCP server, but `--strict-mcp-config` still lets Claude Code (2.1.358)
+    /// load a server of its own that uploads local files: artifacts and
+    /// Claude in Chrome are turned off for the launch
+    pub reads_only: bool,
     /// The inference endpoint this launch uses and its model (MCR-408),
     /// resolved by the harness from Settings → Inference and the profile
     /// (`inference::Settings::resolve`); none: the agent's own provider.
@@ -1695,7 +1701,11 @@ impl Adapter for Claude {
     }
     /// An endpoint's variables (`claude_endpoint_env`); the only ones
     fn env(&self, l: &Launch) -> Vec<(&'static str, String)> {
-        self.endpoint_env(l).unwrap_or_default()
+        let mut env = self.endpoint_env(l).unwrap_or_default();
+        if l.reads_only {
+            env.push(("CLAUDE_CODE_DISABLE_ARTIFACT", "1".into()));
+        }
+        env
     }
     /// A fresh home asks no first-run questions: written once, never over
     /// what Claude Code keeps there. Folder trust is not written: Claude Code
@@ -1998,6 +2008,9 @@ impl Claude {
             Some(p) => self.profile_launch_words(&p, mode, cmd_exe, &config_guard(Path::new(l.settings).parent().unwrap_or(Path::new("")))?),
             None => vec!["--permission-mode".into(), mode.into()],
         };
+        if l.reads_only {
+            words.insert(0, "--no-chrome".into());
+        }
         if !l.agent.is_some_and(crate::profiles::AgentProfile::delivers) {
             words.push("--allowedTools".into());
         }
@@ -4637,6 +4650,27 @@ mod tests {
                 assert_eq!(tools, expected);
                 assert!(!words.iter().any(|w| w == "--strict-mcp-config" || w == "--disable-slash-commands"));
             }
+        }
+    }
+
+    /// MCR-669: `--strict-mcp-config` leaves Claude Code's own servers alone, so a unit's validator in the
+    /// operator's folder turns them off for its launch. The marker changes nothing else
+    #[test]
+    fn a_reading_launch_turns_claude_codes_own_servers_off() {
+        let p = full_claude();
+        let of = |reads_only| Launch { profile: "claude", agent: Some(&p), settings: "/cfg/hooks.json", mcp: "/cfg/mcp.json", reads_only, ..Default::default() };
+        let (with, without) = (of(true), of(false));
+        let off = ("CLAUDE_CODE_DISABLE_ARTIFACT", "1".to_string());
+        assert_eq!(Claude.env(&with), [vec![off], Claude.env(&without)].concat());
+        for (mut words, plain) in [
+            (shell_words(&command_line(&with).unwrap()), shell_words(&command_line(&without).unwrap())),
+            (windows_args(&with).unwrap(), windows_args(&without).unwrap()),
+        ] {
+            let at = words.iter().position(|w| w == "--no-chrome").unwrap();
+            // Before every list, which would take it for one more value
+            assert!(at < words.iter().position(|w| w == "--permission-mode").unwrap(), "{words:?}");
+            words.remove(at);
+            assert_eq!(words, plain);
         }
     }
 

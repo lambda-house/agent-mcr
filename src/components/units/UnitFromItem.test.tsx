@@ -18,7 +18,7 @@ vi.mock('../../utils/harness', async importOriginal => ({ ...await importOrigina
 const RUN = 'c'.repeat(32);
 const EARLIER = 'd'.repeat(32);
 const item: WorkSource = { memory: 'mcr-agents', project: 'main', id: 'w-1', title: '<b>Ready</b> one', labels: ['jira:MCR-426'], status: 'open', signIn: 'run-a:1' };
-const checked: Status = { revision: 'saved1', digest: 'abc', charter: 'abc', optedIn: false, approved: false, blockers: [], limitations: ['A named limit'], runs: [], remote: 'https://github.com/acme/app', start: {} };
+const checked: Status = { revision: 'saved1', digest: 'abc', charter: 'abc', optedIn: false, approved: false, blockers: [], limitations: ['A named limit'], autoMode: 'Whether a root covers the folder', runs: [], remote: 'https://github.com/acme/app', start: {} };
 const ready: Status = { ...checked, optedIn: true, approved: true };
 const started: Status = { ...ready, start: undefined, started: { runId: RUN, member: 'supervisor', session: '0123456789ab' } };
 
@@ -91,6 +91,8 @@ it('names the item, where its title comes from, the saved unit and the key of it
   expect(text()).toContain('<b>Ready</b> one');
   expect(host.querySelector('form b')).toBeNull();
   expect(text()).toContain('The title comes from memory');
+  // What asks, and what no longer does after it (MCR-669)
+  expect(text()).toContain('asks you before the opt-in, the charter approval and the start. After that the lead pushes unit branches, opens one pull request and merges it without asking.');
   expect(text()).toContain('Feature delivery, saved revision saved1');
   expect(field('Jira issue').value).toBe('MCR-426');
   expect(text()).not.toContain('differs');
@@ -130,6 +132,7 @@ it('goes one step at a click: check, opt in, charter, start', async () => {
   expect(text()).toContain('https://github.com/acme/app');
   expect(text()).toContain('Opt-in required · Approval required');
   expect(text()).toContain('A named limit');
+  expect(text()).toContain('Whether a root covers the folder');
   // Neither later answer repeats what the check said of the item and the remote
   result = { ...checked, optedIn: true, start: undefined, remote: undefined };
   await click('Opt in…');

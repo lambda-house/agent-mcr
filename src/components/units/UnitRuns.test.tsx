@@ -20,7 +20,7 @@ let live: string[];
 const onOpenSession = vi.fn();
 const onLaunched = vi.fn();
 const onUnconfirmed = vi.fn();
-const status: Status = { revision: 'r', digest: 'abc', charter: 'stable', optedIn: false, approved: false, blockers: [], limitations: ['Local only'], runs: [] };
+const status: Status = { revision: 'r', digest: 'abc', charter: 'stable', optedIn: false, approved: false, blockers: [], limitations: ['Local only'], autoMode: 'Whether a root covers the folder', runs: [] };
 const work: Binding = { local: false, project: 'demo', repository: '/repo', base: 'main', localBuild: 'build', ciEnvironment: 'test' };
 const lead: Run = { confirmed: true, runId: 'old', digest: 'before', issue: 'w-2', member: 'supervisor', session: 'previous', head: null };
 
@@ -60,6 +60,8 @@ it('reads a project without a task, and offers each recovery only where the reco
   // Opening is the request to see the runs: one check, which asks the person nothing
   expect(asked()).toEqual([expect.objectContaining({ action: 'status', project: 'demo', repository: '/repo', base: 'main', localBuild: 'build', ciEnvironment: 'test', revision: 'r', digest: undefined, issue: undefined })]);
   expect(host.textContent).toContain("A project's runs are listed while it is opted in.");
+  // Said, and nothing is held back for it (MCR-669)
+  expect(host.textContent).toContain('Whether a root covers the folder');
   expect(host.querySelector('input[placeholder*="Describe"]')).toBeNull();
   expect(button('Review charter…')).toBeUndefined();
   result = { ...status, optedIn: true };

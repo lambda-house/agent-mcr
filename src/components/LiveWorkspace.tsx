@@ -505,13 +505,15 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
   const [lead, setLead] = useState<{ session: string; pane: string } | null>(null);
   /** Why a unit's start or a member's launch failed. Kept apart from `error`, which the next list read clears */
   const [unitFailures, setUnitFailures] = useState<string[]>([]);
+  /** Whether an auto-mode root covers the members of the unit last started with one click (MCR-669): it holds nothing back, so it stands with the other notes of the list */
+  const [unitAuto, setUnitAuto] = useState('');
   /** The folders a unit's start is on its way for: a second click there sends nothing. Read at the click, not at the render */
   const unitStarts = useRef(new Set<string>());
   const [unitsStarting, setUnitsStarting] = useState<string[]>([]);
   const unitsLive = useRef(unitsOn);
   unitsLive.current = unitsOn;
   // Turned off, nothing of a unit stays behind to come back when it is turned on again
-  useEffect(() => { if (!unitsOn) { showUnit(null); setLead(null); setAsUnit(false); } }, [unitsOn]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (!unitsOn) { showUnit(null); setLead(null); setAsUnit(false); setUnitAuto(''); } }, [unitsOn]); // eslint-disable-line react-hooks/exhaustive-deps
   // Each New agent dialog starts with it on: turning it off is for the one session
   useEffect(() => { if (newAgentOpen) setPlanFirst(planFirstOn); }, [newAgentOpen, planFirstOn]);
   /** New agent dialog: the session works on a branch, in a worktree the harness makes (MCR-233). Off in every new dialog */
@@ -858,6 +860,7 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
       const checked = await unitRuntime({ action: 'status', binding, revision: saved.revision });
       if (!('digest' in checked)) { stopped('Its Units history waits for a verified restore: open Unit runs from this folder\'s + to restore it.'); return; }
       if (checked.blockers.length) { stopped(checked.blockers.join(' ')); return; }
+      if (unitsLive.current) setUnitAuto(checked.autoMode ? `Unit in ${where}: ${checked.autoMode}` : '');
       let started;
       try { started = await unitRuntime({ action: 'start', binding, revision: saved.revision, digest: checked.digest }); }
       // A start that failed may have left a launch to check: nothing here sends it again
@@ -1728,6 +1731,7 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
       <div className="hs-list-body">
       {error && <div className="hs-error" role="alert">{error}</div>}
       {unitFailures.map(said => <div key={said} className="hs-error" role="alert">{said} <Button variant="ghost" size="xs" onClick={() => setUnitFailures(all => all.filter(one => one !== said))}>Dismiss</Button></div>)}
+      {unitAuto && <div className="hs-modal-hint" role="status">{unitAuto} <Button variant="ghost" size="xs" onClick={() => setUnitAuto('')}>Dismiss</Button></div>}
       {bannerNote && <div className="hs-error" role="status">{bannerNote}</div>}
       {worktreeNote && <div className="hs-error" role="status">{worktreeNote}</div>}
       {status?.storeNotice && (() => {

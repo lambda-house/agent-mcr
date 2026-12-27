@@ -9861,9 +9861,12 @@ impl Harness {
                 },
             };
         let above_refuses = (!codex_review_ceiling_allows).then(|| self.review_refused_above(above.as_deref(), replacing, &sessions)).flatten();
+        // The seat comes from the unit's own reservation, as the folder does above: no caller names either
+        let reads_only = matches!(origin, Origin::Unit(_)) && local_unit && req["worktree"].is_null() && req["role"] == "validator";
         let mut launch = Launch {
             supervisor,
             plan_first,
+            reads_only,
             plugin: &plugin.display().to_string(),
             // Codex's own `developer_instructions`, in the home it reads (review of f45eabb)
             note: agent.takes_note(&agent_home),

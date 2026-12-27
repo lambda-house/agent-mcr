@@ -465,6 +465,11 @@ fn unit_question(
         } else {
             checked.may_start(&status)?;
         }
+        // Whether an auto-mode root covers the members' folder now, as the check says it (MCR-669)
+        if let Some(line) = status["autoMode"].as_str() {
+            message.push_str("\n\n");
+            message.push_str(line);
+        }
     }
     Ok(Some(message))
 }
@@ -2810,7 +2815,7 @@ mod tests {
         let repo = dunce::canonicalize(tmp.path()).unwrap();
         let digest = "a".repeat(64);
         let request = |action: &str| json!({"action":action,"project":"sample","repository":repo,"base":"main","localBuild":"local","ciEnvironment":"test","revision":"shipped","digest":digest,"issue":"w-3"});
-        let good = json!({"digest":digest,"optedIn":true,"approved":true,"blockers":[],"roles":"The roles","start":{}});
+        let good = json!({"digest":digest,"optedIn":true,"approved":true,"blockers":[],"roles":"The roles","autoMode":"Whether a root covers the folder","start":{}});
         let asked = std::cell::RefCell::new(Vec::new());
         let question = |action: &str, ground: Result<Option<String>, String>, status: &Value| {
             let request = request(action);
@@ -2823,6 +2828,10 @@ mod tests {
         let remote = || Ok(Some("https://github.com/acme/app".to_string()));
         assert!(question("start", remote(), &good).unwrap().unwrap().contains("sample/w-3"));
         assert_eq!(*asked.borrow(), [json!("status")], "the service checks a start before the question");
+        // The questions that let members start say whether a root covers them (MCR-669)
+        for (action, says) in [("optIn", false), ("approve", true), ("start", true)] {
+            assert_eq!(question(action, remote(), &good).unwrap().unwrap().contains("Whether a root covers the folder"), says, "{action}");
+        }
         for action in ["optIn", "approve", "start"] {
             asked.borrow_mut().clear();
             assert_eq!(question(action, Err("No remote".into()), &good).unwrap_err(), "No remote");

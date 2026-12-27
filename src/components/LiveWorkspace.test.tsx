@@ -3445,6 +3445,19 @@ describe('a unit from + (MCR-670, MCR-676)', () => {
     expect(requests().map(r => [r.action, r.base])).toEqual([['status', 'feature/x'], ['start', 'feature/x']]);
   });
 
+  it('says in the list whether an auto-mode root covers the unit it starts, and asks and holds back nothing for it (MCR-669)', async () => {
+    vi.mocked(harnessApi.list).mockResolvedValue([ended, running, lead]);
+    answer = request => ({ status: { ...ready, autoMode: 'Your auto-mode root /work covers /work/wt' }, start: started } as Record<string, unknown>)[request.action as string];
+    await show();
+    await startUnit();
+    expect(requests().map(r => r.action)).toEqual(['status', 'start']);
+    expect(shown()).toEqual(['lead-1']);
+    expect(document.querySelector('[role="dialog"], [role="alert"]')).toBeNull();
+    const note = [...host.querySelectorAll('[role="status"]')].find(e => e.textContent!.includes('Unit in /work/repo: Your auto-mode root /work covers /work/wt'))!;
+    await act(async () => note.querySelector('button')!.click());
+    expect(host.textContent).not.toContain('auto-mode root');
+  });
+
   it('starts in any folder, as a session does (owner, 20 Dec 2026): with no branch to start from, with no base, and the members work in the folder itself', async () => {
     const earlier = { local: true, project: '', repository: '/work/repo', base: 'develop', localBuild: 'local', ciEnvironment: 'none' };
     vi.mocked(harnessApi.list).mockResolvedValue([ended, running, lead]);

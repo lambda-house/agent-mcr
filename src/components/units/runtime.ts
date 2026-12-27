@@ -21,6 +21,8 @@ export interface Status {
   approved: boolean;
   blockers: string[];
   limitations: string[];
+  /** Whether an auto-mode root of the operator covers the members' folder now, and what follows (MCR-669). It blocks nothing */
+  autoMode?: string | null;
   runs: Run[];
   delivery?: Delivery[];
   started?: Started;
