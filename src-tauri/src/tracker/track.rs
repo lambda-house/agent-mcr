@@ -2,6 +2,7 @@
 //! the sessions below it, as events. Pure: no clock, file, store or screen.
 //! Every time in it comes with a command.
 use super::items::{Change, Items};
+use super::runs::{self, Noted, Record, Run, Step};
 use super::tally::{self, Tally};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -100,13 +101,30 @@ pub enum Fact {
         author: String,
         item: Box<Change>,
     },
+    /// The operator typed a line into its terminal: that, never what
+    Typed { member: String },
+    /// It wrote to a work item of memory
+    Memory { member: String, call: Call },
+    /// A unit run as its own record has it now
+    Run { record: Box<Record> },
+    /// A step the run's record does not hold: a check its gate refused
+    Refused { run: String, refused: Noted },
+}
+
+/// A work call of memory: which tool, on which item of which class. Never its
+/// arguments or its answer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Call {
+    pub tool: String,
+    pub item: String,
+    pub class: String,
 }
 
 impl Fact {
-    /// It changes the items: the store looks at the track's after it, and tells
-    /// again what is not there.
+    /// It changes the items or a run: the store looks at the track's after it,
+    /// and tells again what is not there.
     pub fn of_item(&self) -> bool {
-        matches!(self, Fact::Item { .. } | Fact::Left { leaving: Leaving::Moved { .. }, .. })
+        matches!(self, Fact::Item { .. } | Fact::Run { .. } | Fact::Left { leaving: Leaving::Moved { .. }, .. })
     }
 }
 
@@ -165,6 +183,20 @@ pub enum What {
     PromptRaised { member: String, prompt: Prompt },
     PromptAnswered { member: String },
     Item { author: String, item: Box<Change> },
+    Typed { member: String },
+    Memory {
+        member: String,
+        #[serde(flatten)]
+        call: Call,
+    },
+    /// A step of a unit run. `when`: the time its record has, before `at` for one told again
+    Run {
+        run: String,
+        member: String,
+        when: u64,
+        #[serde(flatten)]
+        step: Step,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -196,6 +228,9 @@ pub struct Member {
     /// The track it went to when it left
     #[serde(skip_serializing_if = "Option::is_none")]
     pub moved_to: Option<String>,
+    /// It was in another track before
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub came: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt: Option<Prompt>,
     pub restarts: u64,
@@ -240,10 +275,15 @@ pub struct State {
     /// The numbers of each author of items (`tally.rs`), and since when they are counted
     pub tallies: BTreeMap<String, Tally>,
     pub counted: Option<u64>,
+    /// The unit runs (`runs.rs`), and when facts were last found missing
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub runs: BTreeMap<String, Run>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gapped: Option<u64>,
 }
 
 impl State {
-    fn live(&self, member: &str) -> Option<&Member> {
+    pub(super) fn live(&self, member: &str) -> Option<&Member> {
         self.members.get(member).filter(|m| m.left.is_none())
     }
 
@@ -336,7 +376,8 @@ impl Turn {
         if self.state.live(member).is_none() {
             return false;
         }
-        self.push(What::Left { member: member.to_owned(), leaving });
+        self.push(What::Left { member: member.to_owned(), leaving: leaving.clone() });
+        self.left_run(member, &leaving);
         self.end_or_reopen();
         true
     }
@@ -365,7 +406,16 @@ impl Turn {
         self.state(&seen.member, &seen.state, None) || restarted || placed || prompt
     }
 
+    fn told(&mut self, member: &str, what: What) -> bool {
+        let live = self.state.live(member).is_some();
+        if live {
+            self.push(what);
+        }
+        live
+    }
+
     fn fact(&mut self, fact: &Fact) {
+        let root = self.state.root.clone();
         let (member, changed) = match fact {
             Fact::Joined { seen, from } => (&seen.member, self.settle(seen, from.clone())),
             Fact::Left { member, leaving } => (member, self.leave(member, leaving.clone())),
@@ -374,6 +424,10 @@ impl Turn {
             Fact::State { member, to, evidence } => (member, self.state(member, to, evidence.clone())),
             Fact::Prompt { member, prompt } => (member, self.prompt(member, prompt.as_ref())),
             Fact::Item { author, item } => (author, self.item(author, item)),
+            Fact::Typed { member } => (member, self.told(member, What::Typed { member: member.clone() })),
+            Fact::Memory { member, call } => (member, self.told(member, What::Memory { member: member.clone(), call: call.clone() })),
+            Fact::Run { record } => (&root, self.run(record)),
+            Fact::Refused { run, refused } => (&root, self.refused(run, refused)),
         };
         if !changed {
             self.push(What::Same { member: member.clone() });
@@ -414,7 +468,7 @@ fn apply(state: &mut State, event: &Event) {
             state.root = root.clone();
             state.opened = Some(at);
         }
-        What::Joined { seen, .. } => {
+        What::Joined { seen, from } => {
             let m = state.members.entry(seen.member.clone()).or_insert_with(|| Member { joined: at, ..Member::default() });
             if m.session() != Some(&seen.session) {
                 m.sessions.push(seen.session.clone());
@@ -425,8 +479,10 @@ fn apply(state: &mut State, event: &Event) {
             m.run = seen.run.clone();
             m.left = None;
             m.moved_to = None;
+            m.came |= from.is_some();
             m.prompt = seen.prompt.clone();
             m.enter(&seen.state, at);
+            runs::joined(state, seen.run.as_ref());
         }
         What::Left { member, leaving } => {
             if let Some(m) = state.members.get_mut(member) {
@@ -459,10 +515,14 @@ fn apply(state: &mut State, event: &Event) {
                 m.enter(to, at);
             }
         }
-        What::Gap { first, last } => state.lost += last.saturating_sub(*first) + 1,
+        What::Gap { first, last } => {
+            state.lost += last.saturating_sub(*first) + 1;
+            state.gapped = Some(at);
+            state.runs.values_mut().filter(|r| r.ended.is_none()).for_each(|r| r.gap = true);
+        }
         What::Ended => state.ended = Some(at),
         What::Reopened => state.ended = None,
-        What::Unread | What::Same { .. } => {}
+        What::Unread | What::Same { .. } | What::Typed { .. } | What::Memory { .. } => {}
         What::PromptRaised { member, prompt } => {
             if let Some(m) = state.members.get_mut(member) {
                 m.prompt = Some(prompt.clone());
@@ -474,6 +534,7 @@ fn apply(state: &mut State, event: &Event) {
             }
         }
         What::Item { author, item } => state.items.apply(author, item, at),
+        What::Run { run, member, when, step } => runs::apply(state, at, run, member, *when, step),
     }
     tally::count(state, event);
 }
@@ -729,21 +790,37 @@ pub(super) mod tests {
     fn any_command(seed: &mut u64, number: &mut u64, at: u64) -> Command {
         let pick = |seed: &mut u64, of: &[&str]| of[(random(seed) % of.len() as u64) as usize].to_string();
         let member = pick(seed, &["m1", "m2", "m3"]);
-        let one = Seen { member: member.clone(), ..seen("", &pick(seed, &["a", "b", "c", "d"]), &pick(seed, &["idle", "working"])) };
+        let run = (random(seed) % 2 == 0).then(|| "r1".to_string());
+        let one = Seen { member: member.clone(), seat: run.as_ref().map(|_| "validator".into()), run, ..seen("", &pick(seed, &["a", "b", "c", "d"]), &pick(seed, &["idle", "working"])) };
         if random(seed) % 9 == 0 {
             return sweep(at, *number, vec![one], random(seed) % 3 == 0);
         }
         *number += 1 + u64::from(random(seed) % 11 == 0);
-        let f = match random(seed) % 20 {
+        let f = match random(seed) % 26 {
+            20 | 21 => Fact::Typed { member },
+            22.. => Fact::Run { record: Box::new(any_record(seed, at)) },
             6 => Fact::Prompt { member, prompt: (random(seed) % 2 == 0).then(|| Prompt { kind: "permission".into(), since: at }) },
             7 => Fact::Left { member, leaving: Leaving::Moved { to: "trk-other".into() } },
-            8.. => Fact::Item { author: member, item: Box::new(any_change(seed, at)) },
+            8..=19 => Fact::Item { author: member, item: Box::new(any_change(seed, at)) },
             0 | 1 => Fact::State { member, to: one.state, evidence: None },
             2 => Fact::Joined { seen: one, from: None },
             3 => Fact::Restarted { member, old: "a".into(), new: one.session },
             4 | 5 => Fact::Left { member, leaving: Leaving::Ended },
         };
         fact(*number, at, f)
+    }
+
+    /// A run's record grows in no order here, and can shrink: a turn takes what it gets.
+    fn any_record(seed: &mut u64, at: u64) -> Record {
+        let launches = (0..1 + random(seed) % 3).map(|n| runs::tests::launch(at / 2 + n, ["a", "b", "c"][n as usize], ["supervisor", "engineer", "validator"][n as usize]));
+        let launches = launches.collect();
+        let steps = [
+            Step::Ready { head: None },
+            Step::Verdict { round: 1, verdict: "approve".into(), p1: 0, p2: 1, p3: 2 },
+            Step::Merged { head: "h".into(), pr: 1, commit: "c".into() },
+        ];
+        let facts = steps.into_iter().take((random(seed) % 4) as usize).map(|step| runs::tests::noted(at, "c", step)).collect();
+        runs::tests::record(launches, facts)
     }
 
     fn any_change(seed: &mut u64, at: u64) -> Change {

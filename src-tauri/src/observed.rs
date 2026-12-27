@@ -21,8 +21,10 @@
 //! events only of the sign-in there is then, named in the `Snapshot`.
 //! Nothing samples the number before the lock and uses it after.
 //!
-//! **One door** (review r2): what is kept leaves the service only through
-//! the Work read (`join`, `Harness::bound`), never with the session list.
+//! **Two doors** (review r2, MCR-727): what is kept leaves the service only
+//! through the Work read (`join`, `Harness::bound`), never with the session
+//! list; and each call goes to the session's track as `tracker::Call`, which
+//! tool on which item, and stays there as the track does.
 //!
 //! - **Where.** `Harness::memory_mcp`, around `Memory::handle`, which is
 //!   unchanged: `Seen::of` looks at the request before it is handled,
@@ -40,6 +42,7 @@
 //!   would show.
 
 use crate::memory::DEFAULT_MEMORY;
+use crate::tracker;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -166,12 +169,13 @@ impl Observed {
     /// Record `seen` if `reply` says it succeeded and the sign-in, read with
     /// `sign_in_now` under the lock this writes with, is still the one it was
     /// sent under. Never fails, never waits: a busy lock drops the record and
-    /// counts it.
-    pub fn record(&self, seen: Seen, reply: &Value, sign_in_now: impl Fn() -> u64) {
+    /// counts it. Gives the call for the session's track, also when only the
+    /// lock was busy: the track is no read of one sign-in.
+    pub fn record(&self, seen: Seen, reply: &Value, sign_in_now: impl Fn() -> u64) -> Option<tracker::Call> {
         let result = &reply["result"];
         // A refusal, of the passthrough or of memory, is no record
         if !result.is_object() || result["isError"] == true {
-            return;
+            return None;
         }
         let item = match seen.item {
             Some(item) => item,
@@ -179,15 +183,19 @@ impl Observed {
                 Some(id) => id.to_string(),
                 None => {
                     self.drop_one();
-                    return;
+                    return None;
                 }
             },
         };
         // Kept only as a declared ref would be (review r4, P3-3): a project
         // with a credential's shape is not kept, and not counted either
-        if !crate::refs::ok(&format!("{}/{item}", seen.project)) {
-            return;
+        let named = format!("{}/{item}", seen.project);
+        if !crate::refs::ok(&named) {
+            return None;
         }
+        // A release is an argument of the claim: the tool alone is told
+        let tool = if seen.verb == "release" { "work_claim".into() } else { format!("work_{}", seen.verb) };
+        let call = tracker::Call { tool, item: named, class: DEFAULT_MEMORY.into() };
         #[cfg(test)]
         {
             let run = self.before_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
@@ -200,14 +208,14 @@ impl Observed {
             Err(TryLockError::Poisoned(p)) => p.into_inner(),
             Err(TryLockError::WouldBlock) => {
                 self.drop_one();
-                return;
+                return Some(call);
             }
         };
         // Under the lock: the sign-in there is now, never one read before it
         if sign_in_now() != seen.sign_in {
             drop(inner);
             self.drop_one();
-            return;
+            return None;
         }
         let identity = crate::work::identity(seen.sign_in);
         if inner.sign_in != identity {
@@ -219,6 +227,7 @@ impl Observed {
             inner.items.insert(key, Call { session: seen.session, verb: seen.verb, at: seen.at, seq: seen.seq });
             bound(&mut inner.items);
         }
+        Some(call)
     }
 
     fn drop_one(&self) {

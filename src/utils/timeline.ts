@@ -22,14 +22,27 @@ export interface TrackMember {
   state: string | null;
   time: Record<string, number>; counts: Tally;
 }
+/** A unit run in numbers (`tracker/runs.rs`). A measure that is not known is null, and `unknown` has the reason by its name */
+export interface RunStats {
+  run: string; issue: string | null; local: boolean; started: number; ended: number | null; outcome: string | null; pr: number | null;
+  took: number | null; firstVerdict: number | null; readyToVerdict: number | null; verdictToMerge: number | null;
+  /** Verdicts recorded, how many may be, and the last round that began */
+  rounds: number; maxRounds: number | null; round: number;
+  lost: number | null; refused: number | null;
+  findings: { P1: number; P2: number; P3: number } | null;
+  waited: number | null; waits: { member: string; ms: number; stops: number }[] | null;
+  unknown: Record<string, string>;
+}
 export interface TrackStats {
   root: string; opened: number; ended: number | null; lost: number;
   /** Set when an earlier build recorded the start of the track without counting */
   countedFrom: number | null;
   members: TrackMember[]; time: Record<string, number>; counts: Tally;
+  runs?: RunStats[];
 }
 export interface TimelinePage { track: string; events: TrackEvent[]; head: number; prev: number | null }
-export type Timeline = TimelinePage & { stats: TrackStats };
+/** With the numbers, or `statsNote`: why there are none now */
+export type Timeline = TimelinePage & { stats?: TrackStats; statsNote?: string };
 
 export const timelineApi = {
   /** The newest events and the numbers; nothing polls it (MCR-139) */
@@ -121,6 +134,63 @@ function item(who: string, i: Record<string, unknown>): TimelineLine | null {
   }
 }
 
+const OUTCOMES: Record<string, string> = {
+  merged: 'merged', approved: 'approved', roundLimit: 'its review rounds were used up', abandoned: 'ended without a merge', elsewhere: 'went on in another timeline',
+};
+const outcomeName = (outcome: string) => OUTCOMES[outcome] ?? outcome;
+const SEATS: Record<string, string> = { supervisor: 'lead' };
+const seatName = (seat: string) => SEATS[seat] ?? seat;
+const VERDICTS: Record<string, string> = { approve: 'approved', 'request-changes': 'changes asked for', reject: 'rejected' };
+const count = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+const findings = (f: { P1: number; P2: number; P3: number }) => f.P1 + f.P2 + f.P3 ? `P1 ${f.P1}, P2 ${f.P2}, P3 ${f.P3}` : 'no findings';
+
+/** What a unit run's own record says happened */
+function step(who: string, s: Record<string, unknown>): TimelineLine {
+  const n = (v: unknown) => typeof v === 'number' ? v : 0;
+  const line = (what: string, tone?: TimelineLine['tone']): TimelineLine => ({ who, what, ...(tone ? { tone } : {}) });
+  const head = text(s.head) && ` at ${text(s.head).slice(0, 8)}`;
+  switch (s.step) {
+    case 'started': return line(`Unit run started${text(s.issue) && `: ${text(s.issue)}`}`);
+    case 'launched': return line(`Launched as the run's ${seatName(text(s.seat))}${s.replaces ? ', in place of one that ended' : ''}`);
+    case 'roundStarted': return line(`Review round ${n(s.round)} began${head}`);
+    case 'ready': return line(`Reported its work built and tested${head}`);
+    case 'pullRequest': return line(`Pull request ${n(s.pr)}${head}`);
+    case 'verdict': return line(`Verdict of round ${n(s.round)}: ${VERDICTS[text(s.verdict)] ?? text(s.verdict)}, ${findings({ P1: n(s.p1), P2: n(s.p2), P3: n(s.p3) })}`, s.verdict === 'approve' ? undefined : 'warn');
+    case 'followUp': return line(`Finding ${text(s.finding)} goes on as ${text(s.issue)}`);
+    case 'checkAllowed': return line(`Merge check passed for pull request ${n(s.pr)}`);
+    case 'checkRefused': return line(`Merge check refused: ${count(n(s.blockers), 'reason')}`, 'warn');
+    case 'merged': return line(`Merge of pull request ${n(s.pr)} recorded`);
+    case 'memberEnded': return s.lost ? line(`Ended as ${seatName(text(s.seat))} without a verdict`, 'warn') : line(`Ended as ${seatName(text(s.seat))}`);
+    case 'ended': return line(`Unit run ended: ${outcomeName(text(s.outcome))}`, s.outcome === 'roundLimit' || s.outcome === 'abandoned' ? 'warn' : undefined);
+    default: return line(`Unit run: ${text(s.step)}`);
+  }
+}
+
+/** A run in numbers, by label. What is not known says why, and is never a 0 */
+export function runFigures(run: RunStats, name: (member: string) => string): [string, string][] {
+  const or = <T,>(key: string, value: T | null, say: (value: T) => string) => value === null ? `Not known: ${run.unknown[key] ?? 'no reason was given'}` : say(value);
+  const under = run.ended === null && run.round > run.rounds ? `, round ${run.round} under way` : '';
+  const waits = run.waits?.filter(w => w.stops > 0 || w.ms > 0) ?? [];
+  return [
+    ['Outcome', run.outcome ? outcomeName(run.outcome) : 'still running'],
+    [run.ended === null ? 'Running for' : 'Took', or('took', run.took, duration)],
+    ['Review rounds', `${run.rounds}${run.maxRounds === null ? '' : ` of at most ${run.maxRounds}`}${under}`],
+    ['Time to the first verdict', or('firstVerdict', run.firstVerdict, duration)],
+    ['From work reported ready to it', or('readyToVerdict', run.readyToVerdict, duration)],
+    ['From the first verdict to the merge', or('verdictToMerge', run.verdictToMerge, duration)],
+    ['Findings', or('findings', run.findings, findings)],
+    ['Validators without a verdict', or('lost', run.lost, String)],
+    ['Merge checks refused', or('refused', run.refused, String)],
+    // Two that waited at once count twice
+    ['Waited for you, all its sessions', or('waited', run.waited, duration)],
+    ...waits.map((w): [string, string] => [`Waited in ${name(w.member)}`, `${duration(w.ms)}, ${count(w.stops, 'time')}`]),
+  ];
+}
+
+const MEMORY: Record<string, string> = {
+  work_claim: 'Claimed or released', work_close: 'Closed', work_comment: 'Commented on', work_create: 'Created', work_update: 'Changed',
+};
+
 /** The line of an event, null for one that says nothing to a reader */
 export function line(event: TrackEvent, root: string): TimelineLine | null {
   const w = event.what;
@@ -139,6 +209,9 @@ export function line(event: TrackEvent, root: string): TimelineLine | null {
     case 'ended': return { who, what: 'Nobody is at work' };
     case 'reopened': return { who, what: 'At work again' };
     case 'item': return item(text(w.author), part(w.item));
+    case 'run': return step(who, w);
+    case 'typed': return { who, what: 'You typed in its terminal' };
+    case 'memory': return { who, what: `${MEMORY[text(w.tool)] ?? text(w.tool)} ${text(w.item)} in memory ${text(w.class)}`.trimEnd() };
     case 'same': return null;
     default: return { who, what: w.kind };
   }
