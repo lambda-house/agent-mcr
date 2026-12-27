@@ -22,7 +22,7 @@ pub static ENVELOPE: Envelope = Envelope {
     screen: Screen::Own,
     install: Install { docs: Some("https://github.com/earendil-works/pi/tree/main/packages/coding-agent"), version: true },
     channel: Channel::Alpha,
-    signals: Signals { state: State::None, prompt: Prompt::None, conversation: Conversation::None, empty_box: false, faint_placeholder: false, child_dialogs_outlive_turn: false, nested: None, title_prefix: None },
+    signals: Signals { state: State::None, prompt: Prompt::None, conversation: Conversation::None, empty_box: false, faint_placeholder: false, child_dialogs_outlive_turn: false, hook_adds_context: false, nested: None, title_prefix: None },
     intake: Intake { mcp: Mcp::None, note: Note::SystemPrompt },
     surface: NO_SURFACE,
     inference: &[],

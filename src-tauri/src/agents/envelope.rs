@@ -111,6 +111,9 @@ pub struct Signals {
     /// A subagent's permission dialog can stay open while the session's own
     /// next turn runs (MCR-285 review 18040)
     pub child_dialogs_outlive_turn: bool,
+    /// What its hook prints after a tool call reaches the agent as context,
+    /// and the harness uses that for the line on unread messages (D6, MCR-779)
+    pub hook_adds_context: bool,
     /// A variable the agent sets for the commands it runs itself, when its
     /// hooks reach it through the environment: `--harness-hook` says nothing
     /// while it is set (MCR-285)
@@ -435,6 +438,7 @@ pub trait Facts {
     fn shows_empty_input_box(&self) -> bool;
     fn faint_placeholder(&self) -> bool;
     fn child_dialogs_outlive_turn(&self) -> bool;
+    fn hook_adds_context(&self) -> bool;
     fn asks_before_terminal_write(&self) -> bool;
     fn takes_mcp(&self) -> bool;
     /// A launch with `Launch::memory` really gets the `mcr-memory` server
@@ -499,6 +503,9 @@ impl<T: Adapter + ?Sized> Facts for T {
     }
     fn child_dialogs_outlive_turn(&self) -> bool {
         self.envelope().signals.child_dialogs_outlive_turn
+    }
+    fn hook_adds_context(&self) -> bool {
+        self.envelope().signals.hook_adds_context
     }
     fn asks_before_terminal_write(&self) -> bool {
         self.envelope().surface.supervision

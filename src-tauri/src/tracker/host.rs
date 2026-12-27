@@ -336,15 +336,15 @@ impl Tracker {
     }
 
     /// The track in numbers. Not through `read`: only the feeder fills `fresh`.
-    /// Nor is a track that rests asked, or it would never come back.
+    /// Nor is a track that rests asked, or it would never come back; and one
+    /// that fails here is not put to rest, which would cost it facts.
     pub fn numbers(&self, track: &str, now: u64) -> Result<Value, String> {
         let engine = self.shared.engine()?;
         if self.shared.rests(track) {
             return Err("The journal failed this track a moment ago. Try again in a minute".into());
         }
         let answer = engine.wait(engine.tracks.ask(track, Command::Read, ASK)).and_then(|answer| answer.map_err(|_| "The journal could not be read".into()));
-        let answer = answer.inspect_err(|_| self.shared.rest(track))?;
-        let state = answer.reply.and_then(|ack| ack.state).ok_or("The journal gave no answer")?;
+        let state = answer?.reply.and_then(|ack| ack.state).ok_or("The journal gave no answer")?;
         if state.rev == 0 {
             return Err("There is no such track".into());
         }
@@ -365,6 +365,12 @@ impl Tracker {
             "waiting": n(&c.waiting),
             "longestQueue": n(&c.longest_queue),
         })
+    }
+
+    /// As after a write that failed.
+    #[cfg(test)]
+    pub fn rest(&self, track: &str) {
+        self.shared.rest(track);
     }
 
     #[cfg(test)]
@@ -644,6 +650,35 @@ mod tests {
         numbered("t", number, Fact::Item { author: "a".into(), item: Box::new(Change::ReportFiled { report: Box::new(report) }) })
     }
 
+    fn sql(dir: &Path, text: &'static str) {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            use sqlx::Connection;
+            let mut db = sqlx::SqliteConnection::connect(&url(&dir.join("tracker/journal.sqlite")).unwrap()).await.unwrap();
+            sqlx::query(text).execute(&mut db).await.unwrap();
+            db.close().await.unwrap();
+        })
+    }
+
+    #[test]
+    fn numbers_that_fail_never_put_a_track_to_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let tracker = Tracker::open(dir.path());
+        tracker.push(vec![joined("t"), joined("u")]);
+        assert!(tracker.emptied());
+        drop(tracker);
+        let tracker = Tracker::open(dir.path());
+        assert!(tracker.numbers("u", 9).is_ok());
+        sql(dir.path(), "ALTER TABLE teob_flow_batches RENAME TO away");
+        let why = tracker.numbers("t", 9).unwrap_err();
+        assert!(!why.contains("no such track"), "{why}");
+        // A rest would cost it the facts of the next minute
+        assert!(!tracker.shared.rests("t"));
+        // One the feeder started is kept
+        tracker.shared.rest("u");
+        assert!(tracker.numbers("u", 9).unwrap_err().contains("a moment ago"));
+    }
+
     #[test]
     fn a_fact_the_journal_does_not_take_is_recorded_when_it_comes_again() {
         let dir = tempfile::tempdir().unwrap();
@@ -651,15 +686,7 @@ mod tests {
         tracker.push(vec![joined("t"), joined("u")]);
         assert!(tracker.emptied());
         assert!(tracker.fresh().is_empty(), "only a change of an item is told back");
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let sql = |text: &'static str| {
-            runtime.block_on(async {
-                use sqlx::Connection;
-                let mut db = sqlx::SqliteConnection::connect(&url(&dir.path().join("tracker/journal.sqlite")).unwrap()).await.unwrap();
-                sqlx::query(text).execute(&mut db).await.unwrap();
-                db.close().await.unwrap();
-            })
-        };
+        let sql = |text| sql(dir.path(), text);
         sql("CREATE TRIGGER full BEFORE INSERT ON teob_flow_batches BEGIN SELECT RAISE(ABORT, 'the disk is full'); END");
         tracker.push(vec![filed(2)]);
         assert!(tracker.emptied());

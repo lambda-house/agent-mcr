@@ -1,65 +1,71 @@
 # Session tracker
 
-The session tracker (D20, MCR-721). Code: `tracker/` (`track.rs` the aggregate, `host.rs` the engine) and `harness_tracks.rs`. Decision: [AGENT_HARNESS_DESIGN.md](../AGENT_HARNESS_DESIGN.md).
+The session tracker (D20, MCR-721). Code: `tracker/` (`host.rs` the engine), `harness_tracks.rs`. Decision: [AGENT_HARNESS_DESIGN.md](../AGENT_HARNESS_DESIGN.md).
 
 ## What it does
 
-- Each session with none above it has a *track*: an event-sourced entity whose journal records the lifecycle of that session and of all below it. Executors and unit members are members of their root's track.
-- It records joins, ends, restarts, states with their source, who is above whom, reports, waits, needs, messages, tasks and [flags](watchdog.md). Nothing decides by a track.
-- **Names.** *Track* in code, ids `trk-…`. *Cockpit tracks* are something else. On screen: *Timeline*.
-- The journal is `tracker/journal.sqlite` in the config directory. Only the harness service opens it: one process a file.
-- The Timeline pane (flag `track`) reads it, and `track_read`: for the session at its top and who has the supervisor tools.
-- The numbers (`tally.rs`) are counted in the state. A track of an earlier build says from when.
+- Each session with none above it has a *track*: an event-sourced record of that session and all below it, its members.
+- It records joins, ends, restarts, states with their source, who is above whom, reports, waits, needs, messages, tasks, [flags](watchdog.md), unit runs, that the owner typed (not each line) and which work item a member wrote in memory. Nothing decides by a track.
+- *Track* in code, ids `trk-…`; on screen *Timeline*. *Cockpit tracks* are something else.
+- The journal is `tracker/journal.sqlite` in the config directory. Only the harness service opens it.
+- The Timeline pane (flag `track`) and `track_read` read it, for the session at its top and who has the supervisor tools.
+- The numbers (`tally.rs`, `runs.rs`) are counted in the state. A track of an earlier build says from when; a run's unknown measure is null with a reason, never 0.
 
 ## Rules
 
 **The aggregate**
 - `track.rs` reads no clock, file, store or screen: time comes in the command.
-- Every command that writes has an id the service made (`Id` in `host.rs`). A repeat gets the first answer; the same id with another command is refused.
+- Every writing command has an id the service made (`Id` in `host.rs`). A repeat gets the first answer; the id with another command is refused.
 
 **Facts and their numbers**
-- `Store::facts` is the last step of `update` before the write: it compares the live members with those of the update before.
-- Each track counts its own facts. The count is in the record of the track's root (`Tracked.track`, and `Ended.track` when the session is gone) and is raised under the store's lock, in the write that makes the change. A number the track skips becomes a `gap` event: loss is recorded, not hidden.
-- Facts are queued in memory under the lock, so the journal has the store's order, and one thread writes them. **With the store locked only `push` is called**, which waits for nothing; nor is the journal waited for from `terminal_input`.
-- Joins and changes are numbered before the ends of an update, or a track whose last member is replaced would end and open again.
+- `Store::facts`, the last step of `update` before the write, compares the live members with the update before.
+- Each track counts its own facts, in its root's record (`Tracked.track`, `Ended.track`), raised under the store's lock in the write of the change. A skipped number becomes a `gap` event: loss is recorded, not hidden.
+- Facts are queued under the lock, in the store's order, and one thread writes them. **With the store locked only `push` is called**, which waits for nothing; `terminal_input` never waits for the journal.
+- Joins and changes are numbered before ends, or replacing a track's last member would end and reopen it.
 
 **A failed append**
-- It is tried again under the same id, then counted (`failed` in `stats`) and never taken for a success. More than 10,000 waiting facts are dropped and counted.
-- A journal the engine cannot open or refuses (a later schema) is left as it is; the service runs without it.
+- It is tried again under the same id, then counted (`failed` in `stats`). Waiting facts above 10,000 are dropped and counted.
+- A journal the engine cannot open or refuses (a later schema) is left alone; the service runs without it.
 
 **Items: reports, waits, needs, messages, tasks** (`harness_items.rs`)
-- The store decides, the track records: each update compares the store's items with a mirror of the track's (`Items::changes`) and sends what differs. A lost fact is a difference again once the track was read back.
+- The store decides: each update compares its items with a mirror of the track's (`Items::changes`) and sends what differs. A lost fact is a difference again once the track was read back.
 - At a start the two repair each other: which is later is not known, so what is open in the journal comes back and what is closed in either stays closed.
 - What parts of no session ask (the Supervisor) is in the service's own track.
-- A track's state holds a message or a task only while it is open. Neither keeps an ended track open.
+- A track's state holds a message or a task only while open. Neither keeps an ended track open.
 - A message comes back from the journal as it was told and read. **A task comes back failed (`NOT_KNOWN`), never queued:** the journal cannot show that its text was not typed.
-- A plan's text, any text that looks like a token, names, and the text of the harness's own messages are taken out before a fact exists.
+- A plan's text, text that looks like a token, names and the harness's own messages are taken out before a fact exists.
+
+**Unit runs** (`unit_runtime/told.rs`)
+- The unit's history decides. After each step the track is shown the run's whole record and takes what it lacks, so a repeat adds nothing. No step waits or fails with it.
+- After a start or a failed step the units' timer reads a live lead's run again. Refused checks are in no history: a lost one stays lost.
+- A Local run's task and a shared folder's head stay out.
 
 **The start**
-- Each track gets what the store holds (`Sweep`), and each difference is an event marked `swept`. The service waits 2 s for this, then serves. The count goes on from the larger of the two: only the journal is synced to the disk.
-- When sessions of the state file could not be read (MCR-99) the track records `unread` and takes no absent member for ended.
+- Each track gets what the store holds (`Sweep`), and each difference is an event marked `swept`. The service waits 2 s for this, then serves. The count goes on from the larger of the two.
+- When the state file's sessions could not be read (MCR-99) the track records `unread` and ends no absent member.
 
 **Members**
-- A member has a stable key; its session ids are aliases. A restart and a resume from History keep both (`Store::mark_for`); a resume opens an ended track again. A fork, and a second session on a conversation that already runs, are new members.
-- A session is a member of the lead of its unit run, else of the session its supervisor chain ends at. When its lead is removed it goes on in its own track, and both journals name the move.
+- A member has a stable key; its session ids are aliases. A restart and a resume keep both (`Store::mark_for`); a resume opens an ended track again. A fork, and a second session on a running conversation, are new members.
+- A session is a member of its unit run's lead's track, else of the one its supervisor chain ends at. When its lead is removed it goes on in its own track, and both journals name the move.
 
 **The end of a track**
 - Deleted 90 days after its last fact (`delete_old_tracks`). `Store::ended_tracks` dates it, the start dates the rest from now. A date never goes back. An open item keeps it while a record names it.
-- First no record names it, so nothing more is told to it; then the journal deletes it, at each look until done. A later resume gets a new track.
+- First no record names it, so nothing more is told; then the journal deletes it. A later resume gets a new track.
 
-**What the journal never holds:** an unsent line, plan text, terminal output, a token, a session's name, folder or status text.
+**The journal never holds** an unsent line, plan text, terminal output, memory content, a token, a session's name, folder or status text.
 
 ## The engine
 
-- `teob` and `teob-local` come from the public mirror `teob-cc/teob-rs`, pinned by commit. An earlier build refuses a later schema.
-- The journal's address is `sqlite:` with the path percent-encoded. `sqlite://` reads a Windows drive letter as a host (CORE-1038).
+- `teob` and `teob-local` come from the mirror `teob-cc/teob-rs`, pinned by commit.
+- The journal's address is `sqlite:` and the percent-encoded path: `sqlite://` takes a Windows drive for a host (CORE-1038).
 - The engine keeps the last 256 answers per track. Only the feeder repeats an id, right after it failed.
 
 ## Known limits
 
-- An input that never arrives (a lost hook, a dialog only the screen shows) is not in the journal either.
-- On macOS an append may not outlive a power cut.
-- An earlier build drops the marks when it writes the state file. A session that ran through it starts a new track; the old one stays.
+- Input that never arrives (a lost hook) is not in it.
+- On macOS a power cut can undo an append.
+- A session that ran through an earlier build gets a new track; the old stays.
+- Going back to 202612.26.1, a track with newer events is refused (a gap later); a long one can lose run numbers.
 - A track is swept only while a session names it, or one ended in the last seven days.
-- Never deleted: the service's own track, and one no record or date names. Freed pages keep old text until used again.
-- A wrong clock can delete early or late.
+- Never deleted: the service's own track, and one no record or date names. Freed pages keep text until reused.
+- A wrong clock deletes early or late.

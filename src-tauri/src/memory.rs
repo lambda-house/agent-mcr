@@ -136,7 +136,7 @@ const CALL: Duration = Duration::from_secs(180);
 /// Once this many requests whose callers gave up still run, no other is
 /// started (`Link::ask`, MCR-434)
 const MOST_ORPHANS: usize = 8;
-const MAX_ANSWER: u64 = 4 * 1024 * 1024;
+pub(crate) const MAX_ANSWER: u64 = 4 * 1024 * 1024;
 /// The longest `initialize` result line this server writes: the memory
 /// service's instructions are passed on only while they take at most
 /// `MAX_ANSWER` bytes written, the request's id at most `MOST_ID`, and its

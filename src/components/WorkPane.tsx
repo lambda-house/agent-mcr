@@ -10,7 +10,7 @@ import { isTauri } from '../utils/tauri';
 import { formatAge } from '../utils/agent';
 import { sharedPoll } from '../utils/sharedPoll';
 import { FEATURE, featureOn, useFeature, useFeatures } from '../utils/features';
-import { WORK_GROUPS, boundText, jiraKey, jiraLabel, jiraUrl, keepChoice, keptChoice, projectNameOk, waitsFor, workGroups, type WorkAway, type WorkBound, type WorkItem, type WorkLine, type WorkProject } from '../utils/work';
+import { IN_PROGRESS_LABEL, WORK_GROUPS, boundText, filterWords, forgetDropped, inProgressInJira, jiraKey, jiraLabel, jiraUrl, keepChoice, keepDropped, keptChoice, matchesFilter, offeredProject, projectNameOk, waitsFor, workGroups, type WorkAway, type WorkBound, type WorkItem, type WorkLine, type WorkProject } from '../utils/work';
 import { FeatureGate } from './FeaturesSettings';
 import { ReferenceLink } from './RowReferences';
 import '../styles/harness.css';
@@ -36,7 +36,9 @@ import '../styles/work.css';
 // At a change, seen by a read or by an opened row, the choice, the rows and
 // the opened row go, the pane looks up the sign-in there is now, and no
 // project is read until one is chosen again. The service keeps answers per
-// sign-in (`work.rs`).
+// sign-in (`work.rs`). After a restart of the service the name of the dropped
+// project is offered in the box (`offeredProject`, MCR-777): text the person
+// may submit, not a choice, so nothing reads it before Show.
 //
 // MCR-427: `bound` names this app's sessions behind an item (the last work
 // call one of them made, the sessions whose refs name it). This answer is the
@@ -55,6 +57,8 @@ interface WorkFeed {
   chosenUnder?: string;
   /** The project was dropped: read under another sign-in, which a restart of the service makes too (MCR-466) */
   dropped: boolean;
+  /** The dropped project's name, offered in the box after a restart of the service (MCR-777) */
+  offered?: string;
   answer: WorkProject | WorkAway | null;
   error: string;
 }
@@ -77,7 +81,7 @@ async function lookUp(project: string | null, mine: number): Promise<string | un
   if (mine !== asked) return undefined;
   if (now.state !== 'ok') { useWork.setState({ answer: now, error: '' }); return undefined; }
   if (project) keepChoice({ project, signIn: now.signIn });
-  useWork.setState(held => ({ chosenUnder: now.signIn, answer: held.answer?.state === 'ok' ? held.answer : null, error: '' }));
+  useWork.setState(held => ({ chosenUnder: now.signIn, offered: project ? undefined : offeredProject(now.signIn), answer: held.answer?.state === 'ok' ? held.answer : null, error: '' }));
   return now.signIn;
 }
 
@@ -116,15 +120,18 @@ const stopReading = () => { asked++; };
  */
 export async function showProject(name: string, under: string): Promise<void> {
   keepChoice({ project: name, signIn: under });
-  useWork.setState({ project: name, chosenUnder: under, dropped: false, answer: null, error: '' });
+  forgetDropped();
+  useWork.setState({ project: name, chosenUnder: under, dropped: false, offered: undefined, answer: null, error: '' });
   await refreshWork();
 }
 
 /** Memory's sign-in changed: the choice, the rows and the opened row go, no read is answered or asked until a project is chosen, and the sign-in there is now is looked up for the next choice */
 export function dropProject(): void {
   asked++;
+  const { project, chosenUnder } = useWork.getState();
+  if (project && chosenUnder) keepDropped(project, chosenUnder);
   keepChoice({ project: null });
-  useWork.setState({ project: null, chosenUnder: undefined, dropped: true, answer: null, error: '' });
+  useWork.setState({ project: null, chosenUnder: undefined, dropped: true, offered: undefined, answer: null, error: '' });
   void refreshWork();
 }
 
@@ -183,7 +190,7 @@ function Opened({ project, id, signIn }: { project: string; id: string; signIn?:
   </div>;
 }
 
-function Row({ line, group, project, signIn, bound, open, onToggle }: { line: WorkLine; group: string; project: string; signIn?: string; bound?: WorkBound; open: boolean; onToggle: () => void }) {
+function Row({ line, group, project, signIn, bound, open, hidden, onToggle }: { line: WorkLine; group: string; project: string; signIn?: string; bound?: WorkBound; open: boolean; hidden: boolean; onToggle: () => void }) {
   const { row, why } = line;
   const age = group === 'closed' ? (row.closed ? `closed ${formatAge(row.closed)}` : 'closed') : (row.created ? `created ${formatAge(row.created)}` : '');
   const detail = group === 'inWork' && why?.claim
@@ -192,7 +199,7 @@ function Row({ line, group, project, signIn, bound, open, onToggle }: { line: Wo
     : group === 'closed' && row.outcome ? row.outcome : '';
   // This app's sessions behind it, recorded under the sign-in these rows were read with: text only
   const sessions = boundText(bound, formatAge);
-  return <li className={open ? 'open' : undefined}>
+  return <li className={open ? 'open' : undefined} hidden={hidden}>
     <div className="hs-work-row">
       <button type="button" className="hs-work-toggle" aria-expanded={open} title={open ? 'Close' : 'Show its text, comments and links'} onClick={onToggle}>
         {open ? <ChevronDown size={12}/> : <ChevronRight size={12}/>}
@@ -200,6 +207,7 @@ function Row({ line, group, project, signIn, bound, open, onToggle }: { line: Wo
           <strong><span className="hs-work-id">{row.id}</span> {row.title}</strong>
           {detail && <span className="hs-work-why">{detail}</span>}
           {sessions && <span className="hs-work-bound" title="This app's sessions, as the service saw their work calls and refs">{sessions}</span>}
+          {inProgressInJira(row.labels) && <span className="hs-work-jira-state" title={`From the label ${IN_PROGRESS_LABEL}, as it was when the item was imported or last updated. It does not say that anyone holds the item in memory.`}>In progress in Jira</span>}
           <small>{[row.kind, row.priority != null ? `P${row.priority}` : '', age].filter(Boolean).join(' · ')}</small>
         </span>
       </button>
@@ -209,8 +217,14 @@ function Row({ line, group, project, signIn, bound, open, onToggle }: { line: Wo
   </li>;
 }
 
-function Project({ answer }: { answer: WorkProject }) {
+function Project({ answer, filter, onFilter }: { answer: WorkProject; filter: string; onFilter: (text: string) => void }) {
   const groups = useMemo(() => workGroups(answer), [answer]);
+  // Over the rows already read only (MCR-777): a filter asks memory nothing
+  const words = useMemo(() => filterWords(filter), [filter]);
+  const found = useMemo(() => new Set(answer.items.filter(row => matchesFilter(row, words)).map(row => row.id)), [answer, words]);
+  const matching = (lines: WorkLine[]) => lines.filter(l => found.has(l.row.id)).length;
+  const total = WORK_GROUPS.reduce((n, g) => n + groups[g.key].length, 0);
+  const matched = WORK_GROUPS.reduce((n, g) => n + matching(groups[g.key]), 0);
   const [open, setOpen] = useState<Set<string>>(new Set());
   const toggle = (id: string) => setOpen(o => { const next = new Set(o); if (!next.delete(id)) next.add(id); return next; });
   const shown = WORK_GROUPS.filter(g => groups[g.key].length);
@@ -218,13 +232,23 @@ function Project({ answer }: { answer: WorkProject }) {
     {!shown.length && <p className="hs-empty">{answer.closedEarlier
       ? `Project ${answer.project} has no open items and none closed in the last 7 days.`
       : `Project ${answer.project} of ${answer.memory} has no items. Memory has no list of its projects yet, so check the name.`}</p>}
-    {shown.map(g => <div key={g.key} className="hs-board-group" role="group" aria-label={g.title}>
-      <h3 className="hs-board-group-head"><strong>{g.title}</strong><small>{groups[g.key].length}</small></h3>
-      <ul>{groups[g.key].map(line => <Row key={line.row.id} line={line} group={g.key} project={answer.project} signIn={answer.signIn} bound={answer.bound?.[line.row.id]} open={open.has(line.row.id)} onToggle={() => toggle(line.row.id)}/>)}</ul>
-    </div>)}
+    {total > 0 && <div className="hs-work-filter">
+      <input value={filter} maxLength={200} spellCheck={false} aria-label="Filter items" placeholder="Filter by id, Jira key, title or label" onChange={e => onFilter(e.target.value)}/>
+      <small className="hs-work-count" role="status">{words.length ? `${matched} of ${total} items` : `${total} items`}</small>
+    </div>}
+    {shown.map(g => {
+      const lines = groups[g.key];
+      const n = matching(lines);
+      return <div key={g.key} className="hs-board-group" role="group" aria-label={g.title} hidden={!n}>
+        <h3 className="hs-board-group-head"><strong>{g.title}</strong><small>{words.length ? `${n} of ${lines.length}` : lines.length}</small></h3>
+        {/* An opened row the filter leaves out is hidden, not taken away: shown again, it would be read again */}
+        <ul>{lines.filter(l => found.has(l.row.id) || open.has(l.row.id)).map(line => <Row key={line.row.id} line={line} group={g.key} project={answer.project} signIn={answer.signIn} bound={answer.bound?.[line.row.id]} open={open.has(line.row.id)} hidden={!found.has(line.row.id)} onToggle={() => toggle(line.row.id)}/>)}</ul>
+      </div>;
+    })}
     {(answer.omitted > 0 || answer.closedEarlier > 0) && <p className="hs-board-help">
       {answer.omitted > 0 ? `${answer.omitted} more items matched than were read. ` : ''}
       {answer.closedEarlier > 0 ? `${answer.closedEarlier} items closed earlier are not shown.` : ''}
+      {words.length > 0 && ' The filter looks only at the items read.'}
     </p>}
   </>;
 }
@@ -240,10 +264,14 @@ export function WorkPanel() {
   useEffect(() => { if (!isTauri()) useWork.setState({ error: 'Open the desktop app to see the work graph.' }); }, []);
   useWorkPoll(on && shown && isTauri());
   useEffect(() => { if (!on) stopReading(); }, [on]);
-  const { project, chosenUnder, dropped, answer, error } = useWork();
+  const { project, chosenUnder, dropped, offered, answer, error } = useWork();
   const [draft, setDraft] = useState(project ?? '');
   const [typo, setTypo] = useState('');
-  useEffect(() => setDraft(project ?? ''), [project]);
+  // Held here: a failed read takes the rows away, not what the person typed
+  const [filter, setFilter] = useState('');
+  useEffect(() => { setDraft(project ?? ''); setFilter(''); }, [project]);
+  // Into an empty box only: the sign-in may come after the person began to type
+  useEffect(() => { if (offered) setDraft(typed => typed.trim() ? typed : offered); }, [offered]);
   const show = () => {
     const name = draft.trim();
     if (!projectNameOk(name)) { setTypo(incident('work.project.invalid', 'A project’s name has lower-case letters, digits and . _ - only, at most 40')); return; }
@@ -271,9 +299,9 @@ export function WorkPanel() {
         {typo && <div className="hs-error" role="alert">{typo}</div>}
         {error && <div className="hs-error" role="alert">{error}</div>}
         {/* Keyed by its sign-in: rows opened under another sign-in close */}
-        {answer?.state === 'ok' ? <Project key={answer.signIn ?? ''} answer={answer}/>
+        {answer?.state === 'ok' ? <Project key={answer.signIn ?? ''} answer={answer} filter={filter} onFilter={setFilter}/>
           : answer ? <p className="hs-empty">{AWAY[answer.state]}</p>
-          : !project ? <p className="hs-empty">{dropped ? 'The harness service was started again, or memory was connected again, since the project was chosen. The account may be another one, so the project is no longer read. Type it again to read it.' : 'Type a project to read.'}</p>
+          : !project ? <p className="hs-empty">{dropped ? `The harness service was started again, or memory was connected again, since the project was chosen. The account may be another one, so the project is no longer read. ${offered && draft.trim() === offered ? 'Its name is still in the box: press Show to read it.' : 'Type it again to read it.'}` : 'Type a project to read.'}</p>
           : !error && <p className="hs-empty">Reading {project}…</p>}
       </>}
     </div>

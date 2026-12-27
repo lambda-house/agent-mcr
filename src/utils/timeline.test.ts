@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { duration, line, newest, withOlder, type TimelinePage, type TrackEvent } from './timeline';
+import { duration, line, newest, runFigures, withOlder, type RunStats, type TimelinePage, type TrackEvent } from './timeline';
 
 const event = (seq: number, what: TrackEvent['what'] = { kind: 'ended' }): TrackEvent => ({ seq, at: seq * 1000, what });
 const page = (from: number, to: number, prev: number | null, track = 'trk-1'): TimelinePage =>
@@ -51,10 +51,54 @@ describe('the lines of a timeline', () => {
     expect(said({ change: 'needAsked', need: { text: 'Merge?' } })).toBeNull();
   });
 
+  it('says each step of a unit run', () => {
+    const step = (step: string, over: Record<string, unknown> = {}) => line(event(1, { kind: 'run', run: 'r', member: 'b', when: 1, step, ...over }), 'root');
+    expect(step('started', { issue: 'AB-1', local: false })?.what).toBe('Unit run started: AB-1');
+    expect(step('started', { issue: null, local: true })?.what).toBe('Unit run started');
+    expect(step('launched', { seat: 'supervisor', session: 's', replaces: 'x' })?.what).toBe("Launched as the run's lead, in place of one that ended");
+    expect(step('ready', { head: null })?.what).toBe('Reported its work built and tested');
+    expect(step('roundStarted', { round: 2, head: 'abcdef0123456789' })?.what).toBe('Review round 2 began at abcdef01');
+    expect(step('verdict', { round: 1, verdict: 'request-changes', p1: 1, p2: 0, p3: 2 })).toEqual({ who: 'b', what: 'Verdict of round 1: changes asked for, P1 1, P2 0, P3 2', tone: 'warn' });
+    expect(step('verdict', { round: 2, verdict: 'approve', p1: 0, p2: 0, p3: 0 })).toEqual({ who: 'b', what: 'Verdict of round 2: approved, no findings' });
+    expect(step('checkRefused', { head: 'a', pr: 7, blockers: 1 })).toEqual({ who: 'b', what: 'Merge check refused: 1 reason', tone: 'warn' });
+    expect(step('memberEnded', { seat: 'validator', lost: true })).toEqual({ who: 'b', what: 'Ended as validator without a verdict', tone: 'warn' });
+    expect(step('ended', { outcome: 'merged' })).toEqual({ who: 'b', what: 'Unit run ended: merged' });
+    expect(step('ended', { outcome: 'abandoned' })?.what).toBe('Unit run ended: ended with no merge recorded');
+    expect(step('fromLater')?.what).toBe('Unit run: fromLater');
+  });
+
+  it('says that you typed, and which work item memory was told of', () => {
+    expect(line(event(1, { kind: 'typed', member: 'b' }), 'root')).toEqual({ who: 'b', what: 'You typed in its terminal' });
+    expect(line(event(1, { kind: 'memory', member: 'b', tool: 'work_close', item: 'p/w-1', class: 'c' }), 'root')).toEqual({ who: 'b', what: 'Closed p/w-1 in memory c' });
+    expect(line(event(1, { kind: 'memory', member: 'b', tool: 'work_later', item: 'p/w-1', class: 'c' }), 'root')?.what).toBe('work_later p/w-1 in memory c');
+  });
+
   it('names an event or a rule of a later build instead of failing on it', () => {
     expect(line(event(1, { kind: 'slackPosted', member: 'b' }), 'root')).toEqual({ who: 'b', what: 'slackPosted' });
     expect(said({ change: 'flagged', rule: 'new-rule' })?.what).toBe('Flagged: new-rule');
     expect(said({ change: 'reportFiled' })?.what).toBe('Report ');
+  });
+});
+
+const run = (over: Partial<RunStats> = {}): RunStats => ({
+  run: 'r', issue: 'AB-1', local: false, started: 1, ended: 7_200_001, outcome: 'merged', pr: 7, took: 7_200_000, firstVerdict: 3_600_000, readyToVerdict: 600_000, verdictToMerge: 3_600_000,
+  rounds: 2, maxRounds: 4, round: 2, lost: 0, refused: 1, findings: { P1: 1, P2: 0, P3: 0 }, waited: 300_000, waits: [{ member: 'b', ms: 300_000, stops: 2 }], unknown: {}, ...over,
+});
+const figures = (over?: Partial<RunStats>) => Object.fromEntries(runFigures(run(over), m => m.toUpperCase()));
+
+describe('a unit run in numbers', () => {
+  it('says how long it took, where it waited, how many rounds and what it ended with', () => {
+    expect(figures()).toMatchObject({ Outcome: 'merged', Took: '2 h', 'Review rounds': '2 of at most 4', 'Waited for you, all its sessions': '5 min', 'Waited in B': '5 min, 2 times', 'Merge checks refused': '1', Findings: 'P1 1, P2 0, P3 0' });
+  });
+
+  it('gives the reason for what is not known, never a 0', () => {
+    const open = figures({ ended: null, outcome: null, rounds: 0, round: 1, firstVerdict: null, readyToVerdict: null, verdictToMerge: null, findings: null, lost: null, refused: null, waited: null, waits: null,
+      unknown: { firstVerdict: 'No verdict yet', readyToVerdict: 'No verdict yet', verdictToMerge: 'No merge yet', findings: 'No verdict yet', lost: 'A part is not here', refused: 'Taken up later', waited: 'Events were lost' } });
+    expect(open).toEqual({
+      Outcome: 'still running', 'Running for': '2 h', 'Review rounds': '0 of at most 4, round 1 under way', 'Time to the first verdict': 'Not known: No verdict yet', 'From work reported ready to it': 'Not known: No verdict yet',
+      'From the first verdict to the merge': 'Not known: No merge yet', Findings: 'Not known: No verdict yet', 'Validators without a verdict': 'Not known: A part is not here', 'Merge checks refused': 'Not known: Taken up later',
+      'Waited for you, all its sessions': 'Not known: Events were lost',
+    });
   });
 });
 

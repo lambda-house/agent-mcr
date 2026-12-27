@@ -34,6 +34,7 @@ Related: [memory.md](memory.md) (the Memory server: sign-ins, deadlines, locks),
 - A typed name is bound to the sign-in the pane held at the submit, never to one looked up after it. Show is off until the pane holds one.
 - On `changed` the pane drops the project, its rows and the opened row, and reads nothing until the person chooses again. It also drops its rows when a read fails.
 - Accepted: after any reconnect, even of the same account, and after a restart of the service the project must be chosen again. The pane can't tell one account from another across those, so it fails closed.
+- After a restart of the service only, the box offers the dropped project's name (MCR-777). It is text, kept apart from the choice: nothing reads it before Show. After a reconnect on the same run it is forgotten.
 
 **Not built:** a list of projects to choose from. Memory has none (MEM-756), so the person types the name. Memory's list answers carry every item's body (MEM-753); we drop them after the fact.
 
@@ -64,10 +65,10 @@ The runner hosts some sessions the service never registered, because the spawn's
 
 **Rules**
 - Recording never changes, delays or fails the agent's call. It runs after the reply was written to the agent, and a record that can't be made is dropped and counted, never waited for.
-- Kept: session, item, verb, time and order, never arguments or text. In memory only, for at most `MAX_ITEMS` items.
+- Kept: session, item, verb, time and order, never arguments or text, for at most `MAX_ITEMS` items and in memory only. A write that succeeded on the default memory is also in the journal of the session's [track](tracker.md).
 - The latest call is the one sent last by the service's own counter (`next_seq`), never by the clock or by the order of the replies.
 - The sign-in number is read under the store's lock, both to record and to read. A number read before the lock could clear another sign-in's records.
-- Records leave the service only with the Work read (`Harness::bound`), never with the session list, which the CLI, Slack and many views read. If the answer's sign-in isn't the one the records are of, or is no longer the current one, the answer is `changed` without any row.
+- Records leave the service with the Work read (`Harness::bound`), a track's events with the Timeline and `track_read`; none with the session list, which the CLI, Slack and many views read. If the answer's sign-in isn't the one the records are of, or is no longer the current one, the answer is `changed` without any row.
 - They are shown as text only: a row is a button and holds no other link.
 
 **Known limits:** the session's row shows no last call. A call that a later one on the same item replaced, or one on a project not open in the pane, is shown nowhere.
