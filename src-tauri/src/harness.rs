@@ -1944,7 +1944,7 @@ pub struct Tracked {
     /// Immutable seat from launch. The visible role can change via set_status.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_foreign")]
     unit_member: Option<String>,
-    /// The Work project of its run: where the `unit` tool finds the run's records (MCR-666)
+    /// The history of its run: where the `unit` tool finds the run's records (MCR-666). An earlier build has a Work project here
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_foreign")]
     unit_project: Option<String>,
     /// Final report for this Unit turn. Another assignment or prompt cancels cleanup.
@@ -9607,6 +9607,8 @@ impl Harness {
         let exe = crate::peer::current_exe().map_err(|e| e.to_string())?.display().to_string();
         // Asked once for the launch: the files and the command line agree (MCR-246)
         let local_unit = matches!(origin, Origin::Unit(_)) && req["unitRequest"]["local"] == true;
+        // The seat comes from the unit's own reservation, as its folder does: no caller names either
+        let reads_only = local_unit && req["worktree"].is_null() && req["role"] == "validator";
         let memory = !local_unit && self.memory.on();
         for (name, content) in agent.files(&exe, supervisor, memory) {
             let path = self.dir.join(name);
@@ -9620,7 +9622,7 @@ impl Harness {
         let mcp = self.dir.join(mcp);
         // Claude reads --settings after spawn. Concurrent roles, restarts and
         // changes to memory must never replace a different launch's settings.
-        let settings = match chosen.as_ref().and_then(|c| agent.role_settings(&exe, supervisor, memory, &c.profile.context.inventory)) {
+        let settings = match chosen.as_ref().and_then(|c| agent.role_settings(&exe, supervisor, memory, reads_only, &c.profile.context.inventory)) {
             Some(value) => {
                 let bytes = serde_json::to_vec_pretty(&value).map_err(|e| e.to_string())?;
                 let path = self.dir.join(format!("role-settings-{}.json", crate::profiles::digest(&bytes)));
@@ -9702,10 +9704,14 @@ impl Harness {
             if original_dir.as_deref() != Some(Path::new(folder)) {
                 return Err("The folder does not match the Unit's".into());
             }
-        } else if matches!(origin, Origin::Unit(_)) {
+        } else if let Origin::Unit(unit) = origin {
             let repo = req["worktree"]["repo"].as_str().ok_or("Missing Unit repository")?;
             if !pending.as_ref().is_some_and(|tree| tree.matches_unit(Path::new(repo), req["worktree"]["commit"].as_str())) {
                 return Err("The checkout does not match the Unit repository, new branch or exact head".into());
+            }
+            // The checkout as it was made: Git may name another repository by now than at the run's start (MCR-669)
+            if unit.members.is_some() && unit.members.as_deref() != pending.as_ref().and_then(|tree| tree.worktree().path.parent()) {
+                return Err(unit_runtime::ELSEWHERE.into());
             }
         }
         let dir = match &pending {
@@ -9797,31 +9803,36 @@ impl Harness {
         // keeps its plain line when the roots cannot be read; for the others
         // an unreadable file refuses the start (MCR-418)
         let mut roots_unread = false;
-        let (root, mut rejected, allowed_servers) = match agent.envelope().surface.under_root {
-            crate::agents::envelope::UnderRoot::Sockets if !codex_could && !review_candidate => (None, Vec::new(), Vec::new()),
+        let (matched, mut rejected) = match agent.envelope().surface.under_root {
+            crate::agents::envelope::UnderRoot::Sockets if !codex_could && !review_candidate => Default::default(),
             crate::agents::envelope::UnderRoot::Sockets => match auto_mode::matching_root(&self.dir, &home, &dir, &profile, supervisor) {
-                Ok(m) => (m.root, m.rejected, Vec::new()),
+                Ok(mut m) => {
+                    m.allowed_servers.clear();
+                    let notes = std::mem::take(&mut m.rejected);
+                    (m, notes)
+                }
                 Err(e) => {
                     let note = format!("auto-mode roots not used: {e}");
                     eprintln!("harness: {note}");
                     roots_unread = true;
-                    (None, vec![note], Vec::new())
+                    (Default::default(), vec![note])
                 }
             },
             _ => {
-                let m = auto_mode::matching_root(&self.dir, &home, &dir, &profile, supervisor)?;
-                (m.root, m.rejected, m.allowed_servers)
+                let mut m = auto_mode::matching_root(&self.dir, &home, &dir, &profile, supervisor)?;
+                if let Origin::Unit(unit) = origin {
+                    m = m.within(&unit.shown);
+                }
+                let notes = std::mem::take(&mut m.rejected);
+                (m, notes)
             }
         };
-        // A Unit approval never delegates auto-mode or an endpoint.
-        let (root, allowed_servers) = if matches!(origin, Origin::Unit(_)) {
-            if inference.is_some() {
-                return Err("Unit members require the agent's own provider".into());
-            }
-            (None, Vec::new())
-        } else {
-            (root, allowed_servers)
-        };
+        let auto_mode::RootMatch { root, folder: root_folder, allowed_servers, .. } = matched;
+        // A Unit approval never delegates an endpoint. A member's root is the operator's own, matched
+        // above as any session's (owner, 27 Dec 2026, MCR-669): the unit's request names none
+        if matches!(origin, Origin::Unit(_)) && inference.is_some() {
+            return Err("Unit members require the agent's own provider".into());
+        }
         // MCR-243: a Codex session on macOS gets a temporary folder of its
         // own as TMPDIR, so its sandbox no longer writes the per-user one
         // (xcrun's cache); made before the socket check, which runs with it.
@@ -9891,6 +9902,7 @@ impl Harness {
         let mut launch = Launch {
             supervisor,
             plan_first,
+            reads_only,
             plugin: &plugin.display().to_string(),
             // Codex's own `developer_instructions`, in the home it reads (review of f45eabb)
             note: agent.takes_note(&agent_home),
@@ -10000,11 +10012,24 @@ impl Harness {
         }
         // The runner's independent endpoint for `restart_route`, empty for none.
         meta["endpointHome"] = json!(endpoint_home.as_ref().and_then(|h| h.file_name()).and_then(|n| n.to_str()).unwrap_or(""));
+        // Before the trust below, so that a launch refused here records none (MCR-669)
+        if let Origin::Unit(_) = origin {
+            self.reserve_unit_conversation(agent_session.as_deref())?;
+        }
+        // All that can refuse a unit's member, asked before the trust below and once more right before the spawn. Every
+        // question to Git comes before what the operator can withdraw, as Git can wait (MCR-669, MCR-794)
+        let may_spawn = || {
+            #[cfg(test)]
+            self.pause("may spawn");
+            pending.as_ref().map_or(Ok(()), |tree| tree.still_at_head())?;
+            self.check_unit_spawn(req)
+        };
         // Folder trust goes into the person's own Claude Code config only for
         // a launch that reads it: an endpoint session's config is its own
         // home's, where nothing is written (owner, 10 Dec 2026; review of f45eabb)
         let mut trust_failed = false;
-        if launch.claude_uses_auto() && launch.inference.is_none() {
+        let trusts = launch.claude_uses_auto() && launch.inference.is_none();
+        if trusts {
             #[cfg(not(test))]
             let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|dir| !dir.is_empty()).map(PathBuf::from);
             #[cfg(test)]
@@ -10014,8 +10039,28 @@ impl Harness {
                 }
                 None
             };
-            let trust = auto_mode::claude_config(&home, config_dir.as_deref())
-                .and_then(|config| auto_mode::trust_cwd(&config, &dir));
+            let mut folders = vec![dir.clone()];
+            // Claude Code looks a worktree's trust up at the main checkout, so a unit's member gets that too, under the
+            // same root only and if the unit's start showed it (MCR-669). Others keep to their own folder
+            if let Origin::Unit(unit) = origin {
+                use crate::worktrees::MainCheckout;
+                match crate::worktrees::main_checkout(&dir) {
+                    // Recorded as the member's own folder already, also where a member made a repository of it
+                    Ok(MainCheckout::At(main)) if main == dir => {}
+                    Ok(MainCheckout::At(main)) if Some(&main) == unit.main.as_ref() && root_folder.as_ref().is_some_and(|root| main.starts_with(root)) => folders.push(main),
+                    // Outside Git the folder's own record is the one Claude Code looks up
+                    Ok(MainCheckout::NoRepository) if req["worktree"].is_null() => {}
+                    _ => {
+                        rejected.push("no Claude folder trust recorded for the repository's main checkout: Claude Code may ask".into());
+                        trust_failed = true;
+                    }
+                }
+                may_spawn()?;
+                #[cfg(test)]
+                self.pause("trusting");
+            }
+            let folders: Vec<&Path> = folders.iter().map(PathBuf::as_path).collect();
+            let trust = auto_mode::claude_config(&home, config_dir.as_deref()).and_then(|config| auto_mode::trust_cwd(&config, &folders));
             if let Err(reason) = trust {
                 if replacing.is_some() {
                     return Err(format!("Restart refused before ending the session: {reason}"));
@@ -10031,7 +10076,6 @@ impl Harness {
             Some(_) => Vec::new(),
             None => launch.will_ask(&crate::agents::AskFacts {
                 os: self.launch_os(),
-                unit: matches!(origin, Origin::Unit(_)),
                 review_open: review_closed.is_none(),
                 trust_failed,
                 roots_unread,
@@ -10058,15 +10102,11 @@ impl Harness {
         if let Some(made) = &tmp {
             made.still_named().map_err(|e| format!("Codex's temporary folder changed before its launch: {e}"))?;
         }
-        if let Origin::Unit(sent) = origin {
-            self.reserve_unit_conversation(agent_session.as_deref())?;
-            self.check_unit_spawn(req, &declared.under)?;
-            if let Some(tree) = &pending {
-                tree.still_at_head()?;
-            }
+        if let Origin::Unit(unit) = origin {
+            may_spawn().map_err(|e| if trusts { format!("{}. {}", e.trim_end_matches('.'), unit_runtime::TRUST_LEFT) } else { e })?;
             meta["unitRun"] = req["unitRun"].clone();
             meta["unitMember"] = req["role"].clone();
-            sent.set(true);
+            unit.sent.set(true);
         }
         // Before the process exists: any conversation it creates is younger (MCR-179)
         let launched = now_ms();
@@ -10136,7 +10176,7 @@ impl Harness {
             let mut row = Tracked {
                 unit_member: if matches!(origin, Origin::Unit(_)) { req["role"].as_str().map(str::to_owned) } else { None },
                 unit_run: if matches!(origin, Origin::Unit(_)) { req["unitRun"].as_str().map(str::to_owned) } else { None },
-                unit_project: if matches!(origin, Origin::Unit(_)) { req["unitRequest"]["project"].as_str().map(str::to_owned) } else { None },
+                unit_project: if matches!(origin, Origin::Unit(_)) { req["unitHistory"].as_str().map(str::to_owned) } else { None },
                 name,
                 former_ids,
                 profile: profile.clone(),
@@ -15212,14 +15252,26 @@ impl Harness {
     }
 }
 
+/// A unit's launch, made by `unit_launch` alone: no request holds a part of it
+#[derive(PartialEq, Eq, Debug)]
+struct UnitLaunch {
+    /// Set only once the runner might have received a spawn. A refusal
+    /// before this point can safely release the journal reservation.
+    sent: std::cell::Cell<bool>,
+    /// The operator's root as it is now, held to what the run's start showed: the member gets no more (MCR-669)
+    shown: auto_mode::RootMatch,
+    /// The main checkout whose trust the launch records, held to the same
+    main: Option<PathBuf>,
+    /// Where the run's start said that members work: no checkout is taken elsewhere. None for a run from before MCR-669
+    members: Option<PathBuf>,
+}
+
 /// A request to create a session as the app or a supervisor sent it, without
 /// the field that names an assigning session.
 /// Who asked for a launch: the operator in the app, or an agent over MCP.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Origin<'a> {
-    /// Set only once the runner might have received a spawn. A refusal
-    /// before this point can safely release the journal reservation.
-    Unit(&'a std::cell::Cell<bool>),
+    Unit(&'a UnitLaunch),
     Operator,
     Agent,
 }
@@ -15669,7 +15721,7 @@ fn agent_tools() -> Value {
             "findings": {"type": "array", "description": "verdict: what this head still has wrong. The harness numbers them", "items": {"type": "object", "properties": {"severity": {"type": "string", "enum": ["P1", "P2", "P3"]}, "title": {"type": "string", "description": "One plain line"}, "where": {"type": "string", "description": "File and line, or the place, in one line"}}, "required": ["severity", "title", "where"], "additionalProperties": false}},
             "resolved": {"type": "array", "items": {"type": "string"}, "description": "verdict: the ids of earlier findings this head fixes"},
             "finding": {"type": "string", "description": "followup: the finding's id"},
-            "issue": {"type": "string", "description": "followup: the Jira key or Work item you filed"},
+            "issue": {"type": "string", "description": "followup: what you filed, as jira:MCR-12 or demo/w-12"},
             "commit": {"type": "string", "description": "merged: the merge commit's full id"},
             "task": {"type": "string", "description": "task: what the operator asked for, in one line, without secrets"},
         }), &["action"], false),
@@ -19490,12 +19542,14 @@ mod tests {
     /// it answers, and nothing else happens then.
     /// `test-lose-spawn` lets the next spawn run and drops the reply; with `hide` no list shows
     /// that session until `test-show`. `test-late-exit` has each later signal's exit show only
-    /// once the session was listed `lists` more times, so that no test waits on a clock for it
+    /// once the session was listed `lists` more times, so that no test waits on a clock for it.
+    /// `test-read-at-spawn` keeps what the file `path` holds at each later spawn in its record, as `held`
     #[cfg(unix)]
     pub(super) fn recording_runner(dir: &Path, events: Arc<Mutex<Vec<String>>>, late: Duration, mut lose_spawn: bool) -> (Arc<Mutex<Vec<Value>>>, std::thread::JoinHandle<()>) {
         let mut lose_list = false;
         let (mut lose_next, mut hidden, mut exit_after) = (None::<bool>, BTreeSet::<String>::new(), 0);
         let mut closing = BTreeMap::<String, u64>::new();
+        let mut read_at_spawn = None::<PathBuf>;
         let unit_exit = || json!(runner::Exit { code: 0, signal: None, at: now_ms() });
         let listener = Listener::bind(dir.join("runner.sock")).unwrap();
         let spawned = Arc::new(Mutex::new(Vec::<Value>::new()));
@@ -19537,6 +19591,10 @@ mod tests {
                         hidden.clear();
                         json!({})
                     }
+                    "test-read-at-spawn" => {
+                        read_at_spawn = Some(req["path"].as_str().unwrap().into());
+                        json!({})
+                    }
                     "test-late-exit" => {
                         exit_after = req["lists"].as_u64().unwrap();
                         json!({})
@@ -19555,7 +19613,11 @@ mod tests {
                     }
                     "spawn" => {
                         lock(&events).push(format!("spawn {}", req["id"].as_str().unwrap()));
-                        lock(&seen).push(req.clone());
+                        let mut record = req.clone();
+                        if let Some(path) = &read_at_spawn {
+                            record["held"] = json!(std::fs::read_to_string(path).unwrap_or_default());
+                        }
+                        lock(&seen).push(record);
                         let id = req["id"].as_str().unwrap().to_string();
                         sessions.insert(id.clone(), req);
                         if let Some(hide) = lose_next.take() {

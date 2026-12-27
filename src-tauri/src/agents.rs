@@ -411,6 +411,12 @@ pub struct Launch<'a> {
     /// session is as without this once the operator leaves plan. Set by the
     /// harness alone; no other adapter reads it
     pub plan_first: bool,
+    /// A unit's validator in the operator's own folder (MCR-669), set by the
+    /// harness alone. Its profile leaves it reading tools and no configured
+    /// MCP server, but `--strict-mcp-config` still lets Claude Code (2.1.358)
+    /// load a server of its own that uploads local files: artifacts and
+    /// Claude in Chrome are turned off for the launch
+    pub reads_only: bool,
     /// The inference endpoint this launch uses and its model (MCR-408),
     /// resolved by the harness from Settings → Inference and the profile
     /// (`inference::Settings::resolve`); none: the agent's own provider.
@@ -446,8 +452,6 @@ pub const WILL_ASK: [&str; 4] = ["no_root", "trust", "operator_reviews", "sandbo
 /// What `Launch::will_ask` needs to know besides the launch itself
 pub struct AskFacts<'a> {
     pub os: &'a str,
-    /// A Unit's member
-    pub unit: bool,
     /// Its role, ceiling and record would let it have automatic review
     pub review_open: bool,
     /// The harness could not record Claude's folder trust for it
@@ -838,8 +842,8 @@ impl Launch<'_> {
     /// of `WILL_ASK` in its order. Only from what the launch decided: this
     /// asks no program and reads no file. Empty promises nothing
     pub fn will_ask(&self, known: &AskFacts) -> Vec<&'static str> {
-        // A Unit's approval never brings a root, and the root Supervisor never has one
-        let may_have_root = !known.unit && !self.supervisor;
+        // The root Supervisor never has a root
+        let may_have_root = !self.supervisor;
         let no_root = self.auto_root.is_none()
             && !known.roots_unread
             && may_have_root
@@ -964,7 +968,7 @@ pub trait Adapter: Sync {
     }
     /// A role-specific replacement for the shared settings file. Keep the
     /// same directory so the file-tool guard still covers all launch files.
-    fn role_settings(&self, _exe: &str, _supervisor: bool, _memory: bool, _inventory: &crate::profiles::Inventory) -> Option<serde_json::Value> {
+    fn role_settings(&self, _exe: &str, _supervisor: bool, _memory: bool, _reads_only: bool, _inventory: &crate::profiles::Inventory) -> Option<serde_json::Value> {
         None
     }
     /// The two of its files a launch names on its command line, as `files`
@@ -1308,6 +1312,21 @@ pub static SHELL_ENVELOPE: Envelope = Envelope {
 };
 
 pub struct Claude;
+
+/// Claude Code's own servers, which `--strict-mcp-config` may still load, and the tool that publishes a file: denied to
+/// a `reads_only` launch besides its profile's list, which has a limit. Never `mcp__*`: that takes `mcp__mcr` too
+const OWN_SERVERS: [&str; 9] = [
+    "Artifact",
+    "mcp__claude-artifacts",
+    "mcp__claude-in-chrome",
+    "mcp__claude-code-remote",
+    "mcp__computer-use",
+    "mcp__ide",
+    // Reserved names in Claude Code's docs; in a rule a space becomes `_`
+    "mcp__workspace",
+    "mcp__Claude_Preview",
+    "mcp__Claude_Browser",
+];
 pub struct Codex;
 pub struct Qwen;
 pub struct Shell;
@@ -1667,11 +1686,15 @@ impl Adapter for Claude {
         files.extend(claude_plugin().into_iter().map(|(name, content)| (format!("claude-plugin/{name}"), content)));
         files
     }
-    fn role_settings(&self, exe: &str, supervisor: bool, memory: bool, inventory: &crate::profiles::Inventory) -> Option<serde_json::Value> {
-        if inventory.skills_off.is_empty() && inventory.plugins_off.is_empty() {
+    fn role_settings(&self, exe: &str, supervisor: bool, memory: bool, reads_only: bool, inventory: &crate::profiles::Inventory) -> Option<serde_json::Value> {
+        if !reads_only && inventory.skills_off.is_empty() && inventory.plugins_off.is_empty() {
             return None;
         }
         let mut settings = claude_settings(exe, supervisor, memory);
+        // Beside the variable of `env`, which a settings file's own `env` could set again
+        if reads_only {
+            settings["enableArtifact"] = false.into();
+        }
         for skill in &inventory.skills_off {
             settings["skillOverrides"][skill] = "off".into();
         }
@@ -1697,7 +1720,11 @@ impl Adapter for Claude {
     }
     /// An endpoint's variables (`claude_endpoint_env`); the only ones
     fn env(&self, l: &Launch) -> Vec<(&'static str, String)> {
-        self.endpoint_env(l).unwrap_or_default()
+        let mut env = self.endpoint_env(l).unwrap_or_default();
+        if l.reads_only {
+            env.push(("CLAUDE_CODE_DISABLE_ARTIFACT", "1".into()));
+        }
+        env
     }
     /// A fresh home asks no first-run questions: written once, never over
     /// what Claude Code keeps there. Folder trust is not written: Claude Code
@@ -1997,9 +2024,18 @@ impl Claude {
         let mode = l.claude_mode();
         // Always a profile: the launch's own, or the bare one (`line_profile`)
         let mut words = match l.line_profile() {
-            Some(p) => self.profile_launch_words(&p, mode, cmd_exe, &config_guard(Path::new(l.settings).parent().unwrap_or(Path::new("")))?),
+            Some(p) => {
+                let mut guard = config_guard(Path::new(l.settings).parent().unwrap_or(Path::new("")))?;
+                if l.reads_only {
+                    guard.extend(OWN_SERVERS.map(String::from));
+                }
+                self.profile_launch_words(&p, mode, cmd_exe, &guard)
+            }
             None => vec!["--permission-mode".into(), mode.into()],
         };
+        if l.reads_only {
+            words.insert(0, "--no-chrome".into());
+        }
         if !l.agent.is_some_and(crate::profiles::AgentProfile::delivers) {
             words.push("--allowedTools".into());
         }
@@ -4099,8 +4135,8 @@ mod tests {
             assert!(json(&Claude, supervisor, false).get("autoMemoryEnabled").is_none());
             // A role's own settings file replaces that one
             let inventory = crate::profiles::Inventory { skills_off: vec!["loop".into()], ..Default::default() };
-            assert_eq!(Claude.role_settings("/x", supervisor, true, &inventory).unwrap()["autoMemoryEnabled"], false);
-            assert!(Claude.role_settings("/x", supervisor, false, &inventory).unwrap().get("autoMemoryEnabled").is_none());
+            assert_eq!(Claude.role_settings("/x", supervisor, true, false, &inventory).unwrap()["autoMemoryEnabled"], false);
+            assert!(Claude.role_settings("/x", supervisor, false, false, &inventory).unwrap().get("autoMemoryEnabled").is_none());
         }
         // Only these two: the other `memory` settings stay the person's
         assert_eq!(json(&Qwen, false, true)["memory"], serde_json::json!({ "enableManagedAutoMemory": false, "enableManagedAutoDream": false }));
@@ -4642,6 +4678,43 @@ mod tests {
         }
     }
 
+    /// MCR-669: `--strict-mcp-config` leaves Claude Code's own servers alone, so a unit's validator in the
+    /// operator's folder turns them off for its launch. The marker changes nothing else
+    #[test]
+    fn a_reading_launch_turns_claude_codes_own_servers_off() {
+        let mut p = full_claude();
+        // The longest list a profile may hold, one of them a rule the launch adds too: every rule is on the line, once
+        p.tools.deny = (0..31).map(|n| format!("Bash(own{n} *)")).chain(["mcp__ide".into()]).collect();
+        // Written out here, so that a name lost from the launch's own list fails
+        let servers = ["Artifact", "mcp__claude-artifacts", "mcp__claude-in-chrome", "mcp__claude-code-remote", "mcp__computer-use", "mcp__ide", "mcp__workspace", "mcp__Claude_Preview", "mcp__Claude_Browser"];
+        let of = |reads_only| Launch { profile: "claude", agent: Some(&p), settings: "/cfg/hooks.json", mcp: "/cfg/mcp.json", reads_only, ..Default::default() };
+        let (with, without) = (of(true), of(false));
+        let off = ("CLAUDE_CODE_DISABLE_ARTIFACT", "1".to_string());
+        assert_eq!(Claude.env(&with), [vec![off], Claude.env(&without)].concat());
+        for (mut words, plain) in [
+            (shell_words(&command_line(&with).unwrap()), shell_words(&command_line(&without).unwrap())),
+            (windows_args(&with).unwrap(), windows_args(&without).unwrap()),
+        ] {
+            let at = words.iter().position(|w| w == "--no-chrome").unwrap();
+            // Before every list, which would take it for one more value
+            assert!(at < words.iter().position(|w| w == "--permission-mode").unwrap(), "{words:?}");
+            words.remove(at);
+            let list = |words: &[String]| words.iter().skip_while(|w| *w != "--disallowedTools").skip(1).take_while(|w| !w.starts_with("--")).cloned().collect::<Vec<_>>();
+            let denied = list(&words);
+            assert!(p.tools.deny.iter().map(String::as_str).chain(servers).all(|rule| denied.iter().filter(|d| *d == rule).count() == 1), "{denied:?}");
+            words.retain(|w| w == "mcp__ide" || !servers.contains(&w.as_str()));
+            assert_eq!(words, plain);
+        }
+        // Its settings file says the same, with and without a role's own overrides, and nothing else changes in it
+        let mut inventory = crate::profiles::Inventory::default();
+        let mut own = Claude.role_settings("/x", false, false, true, &inventory).unwrap();
+        assert_eq!(own.as_object_mut().unwrap().remove("enableArtifact"), Some(json!(false)));
+        assert_eq!(own, claude_settings("/x", false, false));
+        inventory.skills_off = vec!["old".into()];
+        assert_eq!(Claude.role_settings("/x", false, false, true, &inventory).unwrap()["enableArtifact"], false);
+        assert!(Claude.role_settings("/x", false, false, false, &inventory).unwrap().get("enableArtifact").is_none());
+    }
+
     #[test]
     fn claude_inventory_changes_discovery_without_granting_external_servers() {
         let mut p = full_claude();
@@ -4677,11 +4750,11 @@ mod tests {
     #[test]
     fn claude_inventory_preserves_hooks_and_supervisor_permissions() {
         let mut inventory = crate::profiles::Inventory::default();
-        assert!(Claude.role_settings("/x", false, false, &inventory).is_none());
+        assert!(Claude.role_settings("/x", false, false, false, &inventory).is_none());
         inventory.skills_off = vec!["old".into()];
         inventory.plugins_off = vec!["unused@market".into()];
         for (supervisor, memory) in [(true, true), (false, false)] {
-            let mut settings = Claude.role_settings("/x", supervisor, memory, &inventory).unwrap();
+            let mut settings = Claude.role_settings("/x", supervisor, memory, false, &inventory).unwrap();
             let map = settings.as_object_mut().unwrap();
             assert_eq!(map.remove("skillOverrides"), Some(json!({"old":"off"})));
             assert_eq!(map.remove("enabledPlugins"), Some(json!({"unused@market":false})));
@@ -4860,7 +4933,7 @@ mod tests {
     /// not change
     #[test]
     fn will_ask_names_only_what_the_launch_knows() {
-        let known = |os| AskFacts { os, unit: false, review_open: true, trust_failed: false, roots_unread: false };
+        let known = |os| AskFacts { os, review_open: true, trust_failed: false, roots_unread: false };
         let mac = known("macos");
         let none: [&str; 0] = [];
         let bare = |id: &str| crate::profiles::bare(id).unwrap().profile;
@@ -4881,7 +4954,6 @@ mod tests {
         // A root changes nothing for these
         assert_eq!(Launch { agent: Some(&with_mode("claude", "plan")), ..claude }.will_ask(&mac), none);
         assert_eq!(Launch { supervisor: true, ..claude }.will_ask(&mac), none);
-        assert_eq!(claude.will_ask(&AskFacts { unit: true, ..known("macos") }), none);
         for a in adapters().filter(|a| !a.envelope().surface.uses_auto_root()) {
             assert_eq!(Launch { profile: a.id(), ..Default::default() }.will_ask(&mac), none, "{}", a.id());
         }
@@ -4905,7 +4977,6 @@ mod tests {
         assert_eq!(Launch { below_delivering_lead: true, ..codex }.will_ask(&known("linux")), ["operator_reviews"]);
         assert_eq!(Launch { agent: Some(&with_mode("codex", "read-only")), ..codex }.will_ask(&mac), ["operator_reviews"]);
         assert_eq!(Launch { supervisor: true, ..codex }.will_ask(&mac), ["operator_reviews"]);
-        assert_eq!(codex.will_ask(&AskFacts { unit: true, ..known("macos") }), ["operator_reviews"]);
 
         // Under a root the launch's own checks decide
         let rooted = Launch { auto_root: Some("~/work"), codex_socket_granted: true, codex_review: Some(Ok(())), ..codex };

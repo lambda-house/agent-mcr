@@ -62,7 +62,7 @@ fn ask<'a>(config_dir: &Path, dir: &Path, id: &str, os: &str, root: &dyn Fn(&str
         ..Default::default()
     };
     let review_open = chosen.as_ref().is_none_or(|c| c.profile.role != crate::profiles::Role::Implementer && c.reference().allows_auto_review());
-    let known = launch.will_ask(&AskFacts { os, unit: false, review_open, trust_failed: false, roots_unread: false });
+    let known = launch.will_ask(&AskFacts { os, review_open, trust_failed: false, roots_unread: false });
     let may = [("operator_reviews", known.contains(&"operator_reviews")), ("sandbox_plain", root.is_some() && launch.codex_could_take_sockets(os))];
     Some(json!({
         "willAsk": known.into_iter().filter(|code| *code == WILL_ASK[0]).collect::<Vec<_>>(),

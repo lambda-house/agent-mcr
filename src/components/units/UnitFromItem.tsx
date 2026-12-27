@@ -66,12 +66,12 @@ export default function UnitFromItem({ item, onStarted }: UnitFromItemProps) {
 
 /**
  * One step at a click, each asked again in the app's own dialog; no answer starts the next step. The service checks
- * the item, the sign-in, the checkout, the charter and the opt-in at each of them, whatever is shown here.
+ * the item, the checkout, the charter and the opt-in at each of them, whatever is shown here.
  */
 function Form({ at, item, onDone, onStarted }: { at: string; item: WorkSource; onDone: () => void; onStarted: () => void }) {
   const id = useId();
   const own = jiraKey(item.labels);
-  const [binding, setBinding] = useState<Binding>(() => typed.get(item.project) ?? { local: false, project: item.project, repository: '', base: '', localBuild: '', ciEnvironment: '' });
+  const [binding, setBinding] = useState<Binding>(() => typed.get(item.project) ?? { local: false, repository: '', base: '', localBuild: '', ciEnvironment: '' });
   const { offer, gap: baseGap } = useRemoteBase(binding, setBinding);
   const [key, setKey] = useState(own ?? '');
   const [saved, setSaved] = useState<SavedUnit>();
@@ -119,8 +119,9 @@ function Form({ at, item, onDone, onStarted }: { at: string; item: WorkSource; o
     setPending(true); setNotice(''); setError('');
     try {
       const next = await unitRuntime({
-        action, binding, revision: saved.revision, digest: status?.digest,
-        ...(names ? { issue: item.id, issueKey: issueKey || undefined } : {}),
+        action, binding, revision: saved.revision, digest: status?.digest, covered: status?.covered,
+        ...(names ? { source: { kind: 'workItem', project: item.project, id: item.id, jiraKey: issueKey || undefined } } : {}),
+        readUnder: action === 'start' ? status?.source?.signIn : item.signIn,
         earlier: action === 'start' ? start?.earlier : undefined,
         fetch: action === 'status',
       });
@@ -139,14 +140,14 @@ function Form({ at, item, onDone, onStarted }: { at: string; item: WorkSource; o
         setNotice('The saved unit changed. Check the project again: a changed charter needs a new approval.');
       } else if ('recovery' in next) setRecovery(next.recovery);
       // Only a check says whether a run can start for the item, and from which commit: the steps after it keep its answer
-      else if ('digest' in next) setStatus({ ...next, start: next.start ?? start, remote: next.remote ?? status?.remote, base: action === 'status' ? next.base : next.base ?? status?.base });
+      else if ('digest' in next) setStatus({ ...next, start: next.start ?? start, source: next.source ?? status?.source, remote: next.remote ?? status?.remote, base: action === 'status' ? next.base : next.base ?? status?.base });
     } catch (reason) {
       if (cancelled(reason)) {
         // A no in the app's dialog starts nothing: what was checked stays. The start's question came after a fetch,
-        // which may have brought another commit than the check named
+        // which may have brought another commit than the check named, and may have named other rights
         if (action === 'start') note();
         if (!mounted.current) return;
-        if (action === 'start') setStatus(checked => checked && { ...checked, base: undefined });
+        if (action === 'start') setStatus(checked => checked && { ...checked, base: undefined, autoMode: undefined, covered: undefined });
         setNotice(action === 'start' ? `Cancelled. No unit was started. origin/${binding.base} in the checkout is as the app fetched it for the question.` : 'Cancelled. Nothing was changed.');
         return;
       }
@@ -205,7 +206,7 @@ function Form({ at, item, onDone, onStarted }: { at: string; item: WorkSource; o
     {keyOk && issueKey !== (own ?? '') && <p className="units-gap" role="status">{issueKey
       ? `${issueKey} differs from the item, ${own ? `whose label names ${own}` : 'which has no Jira label'}. The unit gets ${issueKey}.`
       : `The item’s label names ${own}. The unit gets no Jira issue.`}</p>}
-    <p className="units-hint">The title comes from memory and is not checked. An approved charter lets the lead push unit branches, open one pull request and merge it. The app asks you before each step.</p>
+    <p className="units-hint">The title comes from memory and is not checked. The app asks you before the opt-in, the charter approval and the start. After that the lead may push unit branches, open one pull request and merge it, and the app asks nothing more. Claude Code’s own prompts are apart from that: outside your auto-mode roots only the lead’s push and merge are allowed beforehand, so opening the pull request and other steps can still ask you in its session. Under a root its auto mode decides, and can still stop a command.</p>
     {!binding.repository && <p className="units-gap" role="status">Choose the top folder of the checkout the unit works in. It needs a remote named origin.</p>}
     {baseGap && <p className="units-gap" role="status">{baseGap}</p>}
     {gaps.length > 0 && <p className="units-gap">This installation lacks roles the unit needs: {gaps.join('; ')}</p>}
@@ -215,6 +216,7 @@ function Form({ at, item, onDone, onStarted }: { at: string; item: WorkSource; o
         {isLive(start.held.session) && <> <Button size="xs" onClick={() => openLead(start.held!.session)}>Show its lead</Button></>}</>}</p>}
       {status.blockers.map(line => <p key={line} className="units-gap">{line}</p>)}
       {!start?.refused && start?.earlier && <p className="units-gap" role="status">This will be a further attempt: run {start.earlier.slice(0, 8)} for this item ended with no merge recorded. If it opened a pull request, look at that first.</p>}
+      {status.autoMode && <p className="units-hint">{status.autoMode}</p>}
       {status.limitations.map(line => <p key={line} className="units-hint">{line}</p>)}
     </>}
     {recovery && <p className="units-gap">This project’s opt-in is revoked and its history waits for a restore. Open Unit runs to restore it.</p>}

@@ -23,7 +23,7 @@ Related: [agent-contract.md](agent-contract.md) (rungs), [profiles.md](profiles.
 ## Claude Code under a root
 
 **Rules**
-- A root promotes the rungs in `Surface::promotes_under_root`, Ask and Edit, to `auto` (MCR-407). Bare sessions too.
+- A root turns the rungs Ask and Edit (`Surface::promotes_under_root`) into `auto` (MCR-407), in units and bare sessions.
 - A `plan` profile keeps its mode. A session that plans first starts in `plan` with the allowed servers and folder trust in place, for the mode picked after the plan.
 - Profile validation, pins, tool denies, delivery rules and owner words still apply.
 - A promoted line also allows the MCP servers named in `allowedMcpServers`, none by default (MCR-25). A rule goes by name, whoever configured the server.
@@ -31,11 +31,11 @@ Related: [agent-contract.md](agent-contract.md) (rungs), [profiles.md](profiles.
 
 **Accepted:** an SRE session under a root runs `kubectl` without asking. Besides the denies the role itself names (best-effort), only Kubernetes RBAC and Claude's classifier limit it.
 
-**The trust record** (`trust_cwd`): `projects.<canonical folder>.hasTrustDialogAccepted` in `~/.claude.json`, or in `.claude.json` below an absolute `CLAUDE_CONFIG_DIR` the service sees.
-- Only for a session the root promotes, never on an inference endpoint (owner, 10 Dec 2026).
-- The file is Claude's. Write it only under Claude's own lock (the folder `<config>.lock`, waited for up to 2 s, never stolen), read again under the lock, and install it atomically.
-- A restart prepares trust before it hangs up the old process; if that fails, the old one keeps running. A fresh launch goes on without it, and Claude may ask.
-- The record stays after the root is removed.
+**The trust record** (`trust_cwd`): `projects.<canonical folder>.hasTrustDialogAccepted` in `~/.claude.json`, or `.claude.json` below an absolute `CLAUDE_CONFIG_DIR` the service sees.
+- Only for a session the root promotes, never on an inference endpoint (owner, 10 Dec 2026). A unit member's launch also records the main checkout, where Claude looks for a worktree's, if the run's start showed it.
+- Write Claude's file only under its lock (`<config>.lock`, up to 2 s, never stolen), re-read there, installed atomically.
+- A restart records trust before it ends the old process, or keeps it. A new launch goes on; Claude may ask.
+- The record outlives the root.
 
 ## Codex: Unix sockets under a root (`codex_sockets.rs`, MCR-162)
 

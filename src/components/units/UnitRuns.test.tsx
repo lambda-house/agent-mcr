@@ -20,10 +20,10 @@ let live: string[];
 const onOpenSession = vi.fn();
 const onLaunched = vi.fn();
 const onUnconfirmed = vi.fn();
-const status: Status = { revision: 'r', digest: 'abc', charter: 'stable', optedIn: false, approved: false, blockers: [], limitations: ['Local only'], runs: [] };
+const status: Status = { revision: 'r', digest: 'abc', charter: 'stable', optedIn: false, approved: false, blockers: [], limitations: ['Local only'], autoMode: 'Whether a root covers the folder', runs: [] };
 let remoteBase: string | null;
-const work: Binding = { local: false, project: 'demo', repository: '/repo', base: 'main', localBuild: 'build', ciEnvironment: 'test' };
-const lead: Run = { confirmed: true, runId: 'old', digest: 'before', issue: 'w-2', member: 'supervisor', session: 'previous', head: null };
+const work: Binding = { local: false, repository: '/repo', base: 'main', localBuild: 'build', ciEnvironment: 'test' };
+const lead: Run = { confirmed: true, runId: 'old', digest: 'before', issue: 'demo/w-2', member: 'supervisor', session: 'previous', head: null };
 
 const button = (label: string) => [...host.querySelectorAll('button')].find(b => b.textContent === label);
 const click = (label: string) => act(async () => button(label)!.click());
@@ -60,8 +60,10 @@ afterEach(async () => { await act(async () => root.unmount()); host.remove(); })
 it('reads a project without a task, and offers each recovery only where the records allow it', async () => {
   await show();
   // Opening is the request to see the runs: one check, which asks the person nothing
-  expect(asked()).toEqual([expect.objectContaining({ action: 'status', project: 'demo', repository: '/repo', base: 'main', localBuild: 'build', ciEnvironment: 'test', revision: 'r', digest: undefined, issue: undefined })]);
+  expect(asked()).toEqual([expect.objectContaining({ action: 'status', repository: '/repo', base: 'main', localBuild: 'build', ciEnvironment: 'test', revision: 'r', digest: undefined, source: undefined })]);
   expect(host.textContent).toContain("A project's runs are listed while it is opted in.");
+  // Said, and nothing is held back for it (MCR-669)
+  expect(host.textContent).toContain('For a new run: Whether a root covers the folder');
   expect(host.querySelector('input[placeholder*="Describe"]')).toBeNull();
   expect(button('Review charter…')).toBeUndefined();
   result = { ...status, optedIn: true };
@@ -76,7 +78,7 @@ it('reads a project without a task, and offers each recovery only where the reco
   expect(button('Replace ended lead…')).toBeUndefined();
   result = { ...status, optedIn: true, approved: true, runs: [lead] };
   await click('Check project');
-  expect(host.querySelector('.units-run h4')!.textContent).toBe('Run old · w-2');
+  expect(host.querySelector('.units-run h4')!.textContent).toBe('Run old · demo/w-2');
   expect(host.textContent).toContain('Earlier charter');
   // A lead of an earlier charter is replaced, and starts no one under it
   expect(button('Start engineer…')).toBeUndefined();
@@ -185,7 +187,7 @@ it('shows a local run\'s tested branch and commit after its sessions are gone', 
     rounds: [{ round: 1, validator: 'v1', head: 'a'.repeat(40), verdict: 'approve', resolved: [], findings: [] }],
   }] };
   await show({ binding: localBinding('/repo', 'main') });
-  expect(asked()[0]).toEqual(expect.objectContaining({ action: 'status', local: true, project: '', repository: '/repo', base: 'main' }));
+  expect(asked()[0]).toEqual(expect.objectContaining({ action: 'status', local: true, repository: '/repo', base: 'main' }));
   const text = host.querySelector('.units-run')!.textContent!;
   expect(text).toContain('Run local-ru · Fix addition');
   expect(text).toContain('Run local-ru · Local review · as the members recorded it');
@@ -220,7 +222,7 @@ it('keeps launches unavailable across revocation, failed recovery and verified r
   // The receipt stays: the restore is offered again
   vi.mocked(invoke).mockResolvedValueOnce({ revision: 'r', restored: true });
   await click('Restore verified history…');
-  expect(last()).toEqual(expect.objectContaining({ action: 'recover', digest: 'receipt', project: 'demo' }));
+  expect(last()).toEqual(expect.objectContaining({ action: 'recover', digest: 'receipt', repository: '/repo' }));
   expect(host.textContent).toContain('History restored. Check the project and opt in again before approving the charter.');
   expect(button('Review charter…')).toBeUndefined();
   vi.mocked(invoke).mockImplementation(async command => command === 'unit_runtime' ? status : { shipped, yaml: shipped, revision, runtime: true });
@@ -247,7 +249,6 @@ describe('a recovery offer (MCR-663)', () => {
   });
 
   it.each([
-    ['the Work project', () => type(field('Work project')!, 'other')],
     ['the base branch', () => type(field('Base branch')!, 'release')],
     ['the local build', () => type(field('Local build')!, 'make')],
     ['the CI environment', () => type(field('CI environment')!, 'staging')],
@@ -278,12 +279,24 @@ describe('a recovery offer (MCR-663)', () => {
   });
 });
 
+it('offers to revoke a consent that was given for other settings', async () => {
+  result = { ...status, consent: true };
+  await show();
+  expect(button('Opt in…')).toBeDefined();
+  result = status;
+  await click('Revoke opt-in…');
+  expect(last()).toEqual(expect.objectContaining({ action: 'revoke', repository: '/repo' }));
+  // With nothing saved there is nothing to withdraw
+  await click('Check project');
+  expect(button('Revoke opt-in…')).toBeUndefined();
+});
+
 it('revokes a project\'s opt-in with no live member and no task', async () => {
   result = { ...status, optedIn: true, approved: true, runs: [{ ...lead, digest: status.charter }] };
   await show();
   result = status;
   await click('Revoke opt-in…');
-  expect(last()).toEqual(expect.objectContaining({ action: 'revoke', project: 'demo', repository: '/repo', digest: undefined }));
+  expect(last()).toEqual(expect.objectContaining({ action: 'revoke', repository: '/repo', digest: undefined }));
   expect(host.textContent).toContain('Project opt-in revoked.');
   expect(host.querySelector('.units-run')).toBeNull();
   // A no changes nothing
@@ -317,7 +330,7 @@ it('shows a member\'s run with the binding the service recorded, and takes the p
   // The binding is read, not edited
   expect(host.querySelector('input:not([aria-label^="Commit"])')).toBeNull();
   expect(host.querySelector('[aria-label="Run mode"]')).toBeNull();
-  expect(host.textContent).toContain('demo');
+  expect(host.textContent).toContain('demo/w-2');
   // Its own run alone, until the rest is asked for
   expect([...host.querySelectorAll('.units-run')].map(run => run.getAttribute('aria-label'))).toEqual(['Run old']);
   await click('All runs of this project (2)');
@@ -330,23 +343,23 @@ it('shows a member\'s run with the binding the service recorded, and takes the p
   const before = asked().length;
   await click('Change…');
   expect(asked().length).toBe(before + 1);
-  expect(last()).toEqual(expect.objectContaining({ action: 'status', project: 'demo', repository: '/repo' }));
+  expect(last()).toEqual(expect.objectContaining({ action: 'status', repository: '/repo' }));
 });
 
-it('asks for a Work project explicitly when a folder alone is known', async () => {
+it('asks for a Work unit explicitly when a folder alone is known', async () => {
   await show({ binding: localBinding('/repo', 'main') });
   expect(host.querySelector('[aria-pressed=true]')!.textContent).toBe('Local');
-  await click('Work project');
+  await click('Work unit');
   // Nothing is asked with half a binding
   expect(button('Check project')!.disabled).toBe(true);
   const fields = [...host.querySelectorAll('label')].map(l => l.textContent);
-  expect(fields).toEqual(['Work project', 'Base branch', 'Local build', 'CI environment']);
+  expect(fields).toEqual(['Base branch', 'Local build', 'CI environment']);
 });
 
 // MCR-794
-it('offers a Work project the remote’s own branch, never the one the folder is on, which Local has again', async () => {
+it('offers a Work unit the remote’s own branch, never the one the folder is on, which Local has again', async () => {
   await show({ binding: localBinding('/repo', 'feature/x') });
-  await click('Work project'); await settle();
+  await click('Work unit'); await settle();
   expect(field('Base branch')!.value).toBe('trunk');
   await click('Local');
   expect(field('Base')!.value).toBe('feature/x');
@@ -355,12 +368,12 @@ it('offers a Work project the remote’s own branch, never the one the folder is
 it('says to write the base where the checkout does not name the remote’s own', async () => {
   remoteBase = null;
   await show({ binding: localBinding('/repo', 'feature/x') });
-  await click('Work project'); await settle();
+  await click('Work unit'); await settle();
   expect(field('Base branch')!.value).toBe('');
   expect(host.textContent).toContain('This checkout does not say which branch its remote calls its own.');
 });
 
-it('shows the commit a Work project’s check fetched, and names none in a request', async () => {
+it('shows the commit a Work unit’s check fetched, and names none in a request', async () => {
   const base = { commit: 'a1b2c3d4e5f6'.padEnd(40, '0'), date: '2026-12-27T10:00:00+01:00', subject: '<b>Merge</b> one', behind: 3 };
   await show();
   result = { ...status, base };
@@ -423,7 +436,7 @@ it('takes no late answer for the base after Work, Local and Work again (MCR-794)
   vi.mocked(invoke).mockImplementation((command, args) => command === 'unit_default_base'
     ? new Promise(give => answers.push(give as (base: string) => void)) : usual(command, args));
   await show({ binding: localBinding('/repo', 'feature/x') });
-  await click('Work project'); await click('Local'); await click('Work project');
+  await click('Work unit'); await click('Local'); await click('Work unit');
   await act(async () => answers[0]('stale')); await settle();
   expect(field('Base branch')!.value).toBe('');
   await act(async () => answers[1]('trunk')); await settle();
@@ -432,7 +445,7 @@ it('takes no late answer for the base after Work, Local and Work again (MCR-794)
 
 it('gives Local no branch of a repository chosen before (MCR-794)', async () => {
   await show({ binding: localBinding('/repo', 'feature/x') });
-  await click('Work project'); await settle();
+  await click('Work unit'); await settle();
   vi.mocked(pickDirectory).mockResolvedValueOnce('/other');
   await click('Change…'); await settle();
   await click('Local');
@@ -467,9 +480,9 @@ it('reads the saved unit again after a refusal, so the next check names the revi
   await show();
   // Saved again elsewhere: the service refuses the old revision, and never answers under the new one
   revision = 'newer';
-  vi.mocked(invoke).mockImplementationOnce(async () => { throw 'The project, preset, sign-in or roles changed. Review the current charter again.'; });
+  vi.mocked(invoke).mockImplementationOnce(async () => { throw 'The repository, its remote, the preset or the roles changed. Review the current charter again.'; });
   await click('Start engineer…');
-  expect(host.querySelector('[role=alert]')!.textContent).toContain('The project, preset, sign-in or roles changed.');
+  expect(host.querySelector('[role=alert]')!.textContent).toContain('The repository, its remote, the preset or the roles changed.');
   expect(host.querySelector('.units-run')).toBeNull();
   expect(onLaunched).not.toHaveBeenCalled();
   result = { ...status, revision: 'newer', optedIn: true, approved: true, runs: [{ ...lead, digest: status.charter }] };
@@ -570,13 +583,13 @@ it.each([
   expect(alerts()).toEqual([why]);
   // Nothing was asked of the runtime, and nothing that needs the unit is offered
   expect(asked()).toEqual([]);
-  expect([...host.querySelectorAll('button')].map(b => b.textContent)).toEqual(['Change…', 'Local', 'Work project', 'Check project', 'Revoke opt-in…']);
+  expect([...host.querySelectorAll('button')].map(b => b.textContent)).toEqual(['Change…', 'Local', 'Work unit', 'Check project', 'Revoke opt-in…']);
   expect(button('Revoke opt-in…')!.disabled).toBe(false);
   // The service decides whether there is an opt-in to withdraw, and its refusal is said
-  result = 'No matching opt-in under this sign-in';
+  result = 'Units state unavailable';
   await click('Revoke opt-in…');
-  expect(asked()).toEqual([expect.objectContaining({ action: 'revoke', project: 'demo', repository: '/repo', revision: '', digest: undefined })]);
-  expect(alerts()).toEqual(['No matching opt-in under this sign-in']);
+  expect(asked()).toEqual([expect.objectContaining({ action: 'revoke', repository: '/repo', revision: '', digest: undefined })]);
+  expect(alerts()).toEqual(['Units state unavailable']);
   // As the service answers a withdrawal: under the revision the request named
   result = { revision: '', optedIn: false, approved: false, runs: [] };
   await click('Revoke opt-in…');
@@ -743,7 +756,7 @@ it('offers no other base for a run a member row asked for', async () => {
   expect(host.querySelector('.units-runs-bases')).toBeNull();
 });
 
-it('offers no other base for a Work project', async () => {
+it('offers no other base for a Work unit', async () => {
   await show({ bases: ['main', 'develop'] });
   expect(host.querySelector('.units-runs-bases')).toBeNull();
 });
@@ -883,7 +896,7 @@ it('blocks a Local project\'s history only as the way to its restore, and names 
     switch (command) {
       case 'units_load': return { shipped, yaml: shipped, revision, runtime: true };
       case 'units_preview': return { definition, gaps: [] };
-      default: throw 'Units history is missing or damaged. Block the project and recover from a verified backup.';
+      default: throw 'Units history is missing or damaged. Block it and recover from a verified backup.';
     }
   });
   await show({ binding: here });
@@ -902,7 +915,7 @@ it('blocks a Local project\'s history only as the way to its restore, and names 
 
 // PR 197 review: Live opens this for a folder the service refused, with what it said and no base read
 it('for a folder nobody read a base for shows what the service said, asks nothing with a base, and blocks and restores the folder\'s history', async () => {
-  const damaged = 'Units history is missing or damaged. Block the project and recover from a verified backup.';
+  const damaged = 'Units history is missing or damaged. Block it and recover from a verified backup.';
   const onReread = vi.fn();
   const here = localBinding('/repo', '');
   // Mounted twice, as React's strict mode does: the reason is said once and nothing is asked either time
@@ -939,7 +952,7 @@ it('for a folder nobody read a base for shows what the service said, asks nothin
 
 // MCR-674: a preset nobody can read keeps no history from its restore, as it keeps no opt-in from its withdrawal
 it.each([
-  ['a Work project', work, 'Revoke opt-in…', 'History restored. Check the project and opt in again before approving the charter.'],
+  ['a Work unit', work, 'Revoke opt-in…', 'History restored. Check the project and opt in again before approving the charter.'],
   ['a Local project', localBinding('/repo', 'main'), 'Block and restore history…', 'History restored. Check the project again.'],
 ])('restores the history of %s while the saved unit cannot be read, and keeps the way there after a no', async (_, binding, block, restored) => {
   const unreadable = 'The preset file is locked';

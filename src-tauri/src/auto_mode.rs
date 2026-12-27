@@ -105,7 +105,11 @@ pub(crate) fn root_state(home: &Path, canonical_home: &Path, canonical_config: &
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(RootState::Missing),
         Err(e) => return Err(told(UNRESOLVED_ROOT, &e)),
     };
-    Ok(if canonical_home.starts_with(&path) {
+    Ok(judged(path, canonical_home, canonical_config))
+}
+
+fn judged(path: PathBuf, canonical_home: &Path, canonical_config: &Path) -> RootState {
+    if canonical_home.starts_with(&path) {
         RootState::Ignored("it is the home folder or an ancestor")
     } else if canonical_config.starts_with(&path) {
         RootState::Ignored("it contains the Agent MCR config directory")
@@ -114,15 +118,48 @@ pub(crate) fn root_state(home: &Path, canonical_home: &Path, canonical_config: &
         RootState::Ignored("it is inside the Agent MCR config directory")
     } else {
         RootState::Used(path)
-    })
+    }
 }
 
-#[derive(Default)]
+/// Whether `root`, which leads nowhere now, will lead to `new` once that folder is made: by its own name, or as a link
+/// to it. Where the file system may ignore case so does this: better a check that says too much than a launch that
+/// gets more than the check said
+fn will_be(root: PathBuf, new: &Path) -> bool {
+    let mut root = root;
+    for _ in 0..16 {
+        let (Some(name), Some(Ok(parent))) = (root.file_name(), root.parent().map(dunce::canonicalize)) else { return false };
+        let same = new.file_name().is_some_and(|new| if cfg!(target_os = "linux") { new == name } else { new.eq_ignore_ascii_case(name) });
+        if same && new.parent() == Some(&parent) {
+            return true;
+        }
+        let Ok(target) = fs::read_link(parent.join(name)) else { return false };
+        root = parent.join(target);
+    }
+    false
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RootMatch {
     pub root: Option<String>,
+    /// The matched root's own folder, resolved
+    pub folder: Option<PathBuf>,
     pub rejected: Vec<String>,
     /// The operator's `allowedMcpServers`, only with a matched root
     pub allowed_servers: Vec<String>,
+}
+
+impl RootMatch {
+    /// This match held to what a check found before: another root, or a server it did not name, is not used
+    pub fn within(mut self, shown: &RootMatch) -> Self {
+        if self.root.is_some() && (&self.root, &self.folder) != (&shown.root, &shown.folder) {
+            let note = format!("auto-mode root {:?} not used: the start of this unit did not show it. A new run can use it", self.root.take().unwrap_or_default());
+            eprintln!("harness: {note}");
+            self.rejected.push(note);
+            (self.folder, self.allowed_servers) = (None, Vec::new());
+        }
+        self.allowed_servers.retain(|name| shown.allowed_servers.contains(name));
+        self
+    }
 }
 
 /// `cwd` is the canonical path given to the runner. Keep the operator's
@@ -136,6 +173,17 @@ pub fn matching_root(
     adapter: &str,
     supervisor: bool,
 ) -> Result<RootMatch, String> {
+    matching(config_dir, home, cwd, adapter, supervisor, None)
+}
+
+/// What `matching_root` finds for a Claude session in or below `folder` once that is made, asked before it is: a root
+/// that names a folder still missing is skipped otherwise, and counts at the launch that makes it (MCR-669). `folder`
+/// is the canonical path it will have. It makes nothing
+pub fn prospective_root(config_dir: &Path, home: &Path, folder: &Path) -> Result<RootMatch, String> {
+    matching(config_dir, home, folder, "claude", false, Some(folder))
+}
+
+fn matching(config_dir: &Path, home: &Path, cwd: &Path, adapter: &str, supervisor: bool, new: Option<&Path>) -> Result<RootMatch, String> {
     let mut matched = RootMatch::default();
     // Only an agent whose envelope says what a root does to it (MCR-405):
     // a rung it promotes (MCR-407) or its sandbox
@@ -157,8 +205,16 @@ pub fn matching_root(
     let canonical_home = dunce::canonicalize(home).map_err(|e| format!("Cannot resolve home for auto-mode roots: {e}"))?;
     let canonical_config = dunce::canonicalize(config_dir).map_err(|e| format!("Cannot resolve Agent MCR config directory for auto-mode roots: {e}"))?;
     for root in settings.roots {
-        match root_state(home, &canonical_home, &canonical_config, &root)? {
-            RootState::Used(path) if matched.root.is_none() && cwd.starts_with(&path) => matched.root = Some(root),
+        let mut state = root_state(home, &canonical_home, &canonical_config, &root)?;
+        if let Some(new) = new.filter(|_| state == RootState::Missing) {
+            if will_be(expand(home, &root)?, new) {
+                state = judged(new.to_path_buf(), &canonical_home, &canonical_config);
+            }
+        }
+        match state {
+            RootState::Used(path) if matched.root.is_none() && cwd.starts_with(&path) => {
+                (matched.root, matched.folder) = (Some(root), Some(path));
+            }
             RootState::Used(_) | RootState::Missing | RootState::NotAFolder => {}
             RootState::Ignored(reason) => {
                 let note = format!("ignored auto-mode root {root:?} because {reason}");
@@ -192,11 +248,15 @@ pub fn claude_config(home: &Path, config_dir: Option<&Path>) -> Result<PathBuf, 
     }
 }
 
-pub fn trust_cwd(config: &Path, cwd: &Path) -> Result<(), String> {
-    let key = cwd.to_str().ok_or("Claude workspace path is not UTF-8")?;
-    // Claude uses slash-separated project keys on Windows.
-    let key = if cfg!(windows) { key.replace('\\', "/") } else { key.to_owned() };
-    update_trust(config, &key).map_err(|e| format!("Cannot record Claude folder trust in {}: {e}", config.display()))
+/// Every folder in one write: all of them are recorded, or none
+pub fn trust_cwd(config: &Path, folders: &[&Path]) -> Result<(), String> {
+    let mut keys = Vec::new();
+    for folder in folders {
+        let key = folder.to_str().ok_or("Claude workspace path is not UTF-8")?;
+        // Claude uses slash-separated project keys on Windows.
+        keys.push(if cfg!(windows) { key.replace('\\', "/") } else { key.to_owned() });
+    }
+    update_trust(config, &keys).map_err(|e| format!("Cannot record Claude folder trust in {}: {e}", config.display()))
 }
 
 // Windows refuses a file or folder for a moment while another handle holds it
@@ -323,23 +383,15 @@ pub(crate) fn read_config(config: &Path) -> io::Result<Option<Vec<u8>>> {
     })
 }
 
-fn update_trust(config: &Path, key: &str) -> io::Result<()> {
-    // An atomic read is enough when the exact cwd is already trusted.
+fn update_trust(config: &Path, keys: &[String]) -> io::Result<()> {
+    // An atomic read is enough when each exact folder is already trusted.
     // A new entry still requires a fresh read under Claude's lock.
-    if read_config(config).is_ok_and(|bytes| {
-        trust_fields(bytes.as_deref(), key).is_ok_and(|(_, _, project)| trust_is_set(&project))
-    }) {
+    if read_config(config).is_ok_and(|bytes| with_trust(bytes.as_deref(), keys).is_ok_and(|new| new.is_none())) {
         return Ok(());
     }
     let lock = ConfigLock::acquire(config)?;
     let before = read_config(config)?;
-    let (mut all, mut projects, mut project) = trust_fields(before.as_deref(), key)?;
-    if trust_is_set(&project) {
-        return Ok(());
-    }
-    project.insert(ACCEPTED.into(), to_raw_value(&true)?);
-    projects.insert(key.into(), to_raw_value(&project)?);
-    all.insert("projects".into(), to_raw_value(&projects)?);
+    let Some(all) = with_trust(before.as_deref(), keys)? else { return Ok(()) };
 
     let parent = config.parent().ok_or_else(|| io::Error::other("missing config directory"))?;
     let mut tmp = tempfile::Builder::new().prefix(".claude-trust-").tempfile_in(parent)?;
@@ -367,12 +419,22 @@ fn update_trust(config: &Path, key: &str) -> io::Result<()> {
 
 type Fields = BTreeMap<String, Box<RawValue>>;
 
-fn trust_fields(bytes: Option<&[u8]>, key: &str) -> serde_json::Result<(Fields, Fields, Fields)> {
+/// The config with each of `keys` trusted. None when it says so already
+fn with_trust(bytes: Option<&[u8]>, keys: &[String]) -> serde_json::Result<Option<Fields>> {
     // Raw values preserve unknown fields and large numbers from Claude.
-    let all = serde_json::from_slice(bytes.unwrap_or(b"{}"))?;
-    let projects = fields(&all, "projects")?;
-    let project = fields(&projects, key)?;
-    Ok((all, projects, project))
+    let mut all: Fields = serde_json::from_slice(bytes.unwrap_or(b"{}"))?;
+    let mut projects = fields(&all, "projects")?;
+    let mut changed = false;
+    for key in keys {
+        let mut project = fields(&projects, key)?;
+        if !trust_is_set(&project) {
+            project.insert(ACCEPTED.into(), to_raw_value(&true)?);
+            projects.insert(key.clone(), to_raw_value(&project)?);
+            changed = true;
+        }
+    }
+    all.insert("projects".into(), to_raw_value(&projects)?);
+    Ok(changed.then_some(all))
 }
 
 fn trust_is_set(project: &Fields) -> bool {
@@ -420,6 +482,58 @@ mod tests {
             assert_eq!(root(&cwd).as_deref(), Some("~/root-link"));
             assert_eq!(root(&dunce::canonicalize(home.join("work/escape")).unwrap()), None);
         }
+    }
+
+    /// MCR-669: a unit's check comes before the folder of its checkouts is there, and says what a launch finds after
+    #[test]
+    fn a_root_that_will_be_the_new_folder_counts_before_it_is_made() {
+        let home = tempfile::tempdir().unwrap();
+        let home = dunce::canonicalize(home.path()).unwrap();
+        let config = home.join("config");
+        fs::create_dir_all(&config).unwrap();
+        fs::create_dir_all(home.join("track/repo")).unwrap();
+        let wt = home.join("track/wt");
+        let plain = [("~/track/wt", true), ("~/track/wt/", true), ("~/track", true), ("~/track/w", false), ("~/track/wt/one", false), ("~/gone/wt", false), ("~/track/repo", false)];
+        let links: &[(&str, bool)] = if cfg!(unix) { &[("~/by-parent/wt", true), ("~/by-link", true), ("~/by-two", true)] } else { &[] };
+        let cases: Vec<_> = plain.iter().chain(links).copied().collect();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(home.join("track"), home.join("by-parent")).unwrap();
+            symlink("track/wt", home.join("by-link")).unwrap();
+            symlink("by-link", home.join("by-two")).unwrap();
+            symlink("loop", home.join("loop")).unwrap();
+        }
+        let set = |root: &str| fs::write(config.join(CONFIG), serde_json::json!({"roots":[root],"allowedMcpServers":["atlassian"]}).to_string()).unwrap();
+        let before: Vec<_> = cases.iter().map(|(root, covers)| {
+            set(root);
+            let found = prospective_root(&config, &home, &wt).unwrap();
+            assert_eq!((found.root.as_deref(), found.allowed_servers.len()), (covers.then_some(*root), *covers as usize), "{root}");
+            // Only this question looks ahead
+            assert_eq!(matching_root(&config, &home, &wt, "claude", false).unwrap().root.is_some(), *root == "~/track", "{root}");
+            found
+        }).collect();
+        assert!(!wt.exists(), "it makes nothing");
+        fs::create_dir(&wt).unwrap();
+        for ((root, _), before) in cases.iter().zip(before) {
+            set(root);
+            assert_eq!(prospective_root(&config, &home, &wt).unwrap(), before, "{root}");
+            assert_eq!(matching_root(&config, &home, &wt.join("new"), "claude", false).unwrap(), before, "{root}");
+        }
+        // A launch gets no more than a check before it showed
+        let found = |root: &str, servers: &[&str]| RootMatch {
+            root: Some(root.into()), folder: Some(wt.clone()), allowed_servers: servers.iter().map(|s| s.to_string()).collect(), ..Default::default()
+        };
+        let (one, two) = (found("~/track/wt", &["a"]), found("~/track/wt", &["a", "b"]));
+        assert_eq!((two.clone().within(&one), one.clone().within(&two)), (one.clone(), one.clone()));
+        for shown in [RootMatch::default(), found("~/by-link", &["a"]), RootMatch { folder: Some(home.join("track")), ..one.clone() }] {
+            let left = one.clone().within(&shown);
+            assert!(left.root.is_none() && left.folder.is_none() && left.allowed_servers.is_empty() && left.rejected.len() == 1, "{left:?}");
+        }
+        // The normal checks hold for it too
+        fs::write(config.join(CONFIG), br#"{"roots":["~/config/wt"]}"#).unwrap();
+        let found = prospective_root(&config, &home, &config.join("wt")).unwrap();
+        assert!(found.root.is_none() && found.rejected[0].contains("inside the Agent MCR config directory"), "{found:?}");
     }
 
     #[test]
@@ -699,8 +813,8 @@ mod tests {
         let config = home.path().join(".claude.json");
         let lock = ConfigLock::acquire(&config).unwrap();
         std::thread::scope(|scope| {
-            let first = scope.spawn(|| update_trust(&config, "/work/lead").unwrap());
-            let second = scope.spawn(|| update_trust(&config, "/work/executor").unwrap());
+            let first = scope.spawn(|| update_trust(&config, &["/work/lead".into()]).unwrap());
+            let second = scope.spawn(|| update_trust(&config, &["/work/executor".into()]).unwrap());
             fs::write(&config, br#"{"other":123456789012345678901234567890,"projects":{"/work/executor":{"hasTrustDialogAccepted":false,"someFutureField":[1,2]},"/other":{"existing":true}}}"#).unwrap();
             drop(lock);
             first.join().unwrap();
@@ -716,9 +830,16 @@ mod tests {
         assert_eq!(executor[ACCEPTED].get(), "true");
         assert_eq!(fields(&projects, "/work/lead").unwrap()[ACCEPTED].get(), "true");
         let lock = ConfigLock::acquire(&config).unwrap();
-        update_trust(&config, "/work/executor").unwrap();
+        update_trust(&config, &["/work/executor".into()]).unwrap();
         assert_eq!(fs::read(&config).unwrap(), bytes);
         drop(lock);
+        // Two folders are one write: with either unreadable, neither is recorded
+        update_trust(&config, &["/work/one".into(), "/work/two".into()]).unwrap();
+        let read = |name: &str| fields(&fields(&serde_json::from_slice(&fs::read(&config).unwrap()).unwrap(), "projects").unwrap(), name).unwrap();
+        assert!(trust_is_set(&read("/work/one")) && trust_is_set(&read("/work/two")));
+        fs::write(&config, r#"{"projects":{"/work/two":false}}"#).unwrap();
+        assert!(update_trust(&config, &["/work/one".into(), "/work/two".into()]).is_err());
+        assert_eq!(fs::read_to_string(&config).unwrap(), r#"{"projects":{"/work/two":false}}"#);
         assert_eq!(fs::read_dir(home.path()).unwrap().count(), 1);
     }
 
@@ -753,12 +874,12 @@ mod tests {
     fn trust_leaves_an_unreadable_shape_in_place_and_creates_a_missing_config() {
         let home = tempfile::tempdir().unwrap();
         let config = claude_config(home.path(), None).unwrap();
-        update_trust(&config, "/work").unwrap();
+        update_trust(&config, &["/work".into()]).unwrap();
         let contents: serde_json::Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
         assert_eq!(contents, serde_json::json!({"projects":{"/work":{ACCEPTED:true}}}));
         for damaged in [r#"{"projects":["new-format"]}"#, r#"{"projects":{"/work":false}}"#, "{truncated", "[]"] {
             fs::write(&config, damaged).unwrap();
-            assert!(update_trust(&config, "/work").is_err(), "{damaged}");
+            assert!(update_trust(&config, &["/work".into()]).is_err(), "{damaged}");
             assert_eq!(fs::read_to_string(&config).unwrap(), damaged);
             assert_eq!(fs::read_dir(home.path()).unwrap().count(), 1);
         }

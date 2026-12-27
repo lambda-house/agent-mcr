@@ -6,8 +6,8 @@
 import { invoke } from '@tauri-apps/api/core';
 import type { UnitActivation, UnitRead } from './unit';
 
-/** `past`: an earlier build saved it with another name of its base branch. It is listed to read: only a launch that never came up can be closed in it (MCR-794) */
-export interface Run { past?: boolean; confirmed: boolean; closed?: boolean; replaces?: string; runId: string; digest: string; issue: string; member: string; session: string; head: string | null }
+/** `past`: saved with another base branch, remote, build or CI setting than asked for. It is listed to read: only a launch that never came up can be closed in it (MCR-794) */
+export interface Run { past?: boolean; confirmed: boolean; closed?: boolean; replaces?: string; runId: string; digest: string; /** `jira:MCR-1` or `demo/w-3`, or a Local run's task */ issue: string; jiraKey?: string | null; member: string; session: string; head: string | null }
 export interface Finding { id: string; severity: string; title: string; where: string }
 export interface Round { round: number; validator: string; head: string; verdict: string; findings: Finding[]; resolved: string[] }
 /** What a run's members recorded with the `unit` tool: their word, not checked against git or GitHub. */
@@ -19,9 +19,15 @@ export interface Status {
   digest: string;
   charter: string;
   optedIn: boolean;
+  /** An opt-in or approval is saved for this repository, perhaps for other settings than asked for: a revoke takes it */
+  consent?: boolean;
   approved: boolean;
   blockers: string[];
   limitations: string[];
+  /** Whether an auto-mode root of the operator covers the members' folder now, and what follows (MCR-669). It blocks nothing */
+  autoMode?: string | null;
+  /** The digest of the members' folder and what a start then gets of that. The start sends it back, and is refused if it would get something else. For a run's later member the app's own question does that */
+  covered?: string | null;
   runs: Run[];
   delivery?: Delivery[];
   started?: Started;
@@ -29,7 +35,9 @@ export interface Status {
   remote?: string;
   /** Only in the answer to a Work unit's check that asked for a fetch: the commit its members start from (MCR-794) */
   base?: Base;
-  /** Only in the answer to a check that names an issue (MCR-677) */
+  /** The issue a check or a start named, as the service took it (MCR-797) */
+  source?: SourceStatus;
+  /** Only in the answer to a check that names a source (MCR-677) */
   start?: StartCheck;
 }
 /**
@@ -37,20 +45,26 @@ export interface Status {
  * for none. `own` is the branch the remote calls its own now, where it says one
  */
 export interface Base { commit: string; date: string; subject: string; behind: number | null; own?: string | null }
-/** Whether a run can start for a Work item now: why not, with the run that holds it, or the ended run a further attempt follows */
+/** What a Work unit's run is for: a Jira issue, or a workgraph item with the Jira issue it may have (MCR-797) */
+export type RunSource = { kind: 'jira'; key: string } | { kind: 'workItem'; project: string; id: string; jiraKey?: string };
+/** `state` is null where nobody read it, as for every Jira issue: only the lead reads that one, with its own tools */
+export interface SourceStatus { kind: RunSource['kind']; reference: string; jiraKey?: string; state: 'open' | 'closed' | null; readWith: 'jira' | 'memory';
+  /** The memory sign-in a Work item was read under. The start sends it back, and is refused under another one */
+  signIn?: string }
+/** Whether a run can start for a source now: why not, with the run that holds it, or the ended run a further attempt follows */
 export interface StartCheck { refused?: string; held?: { runId: string; session: string } | null; earlier?: string }
 export interface Recovery { digest: string; backup: string }
 export type Answer = Status | { revision: string; recovery: Recovery } | { revision: string; restored: true };
 export type Action = 'recover' | 'status' | 'optIn' | 'revoke' | 'approve' | 'start' | 'engineer' | 'validate' | 'replaceLead' | 'replaceValidator' | 'reconcile' | 'closeMissing';
 
-/** What a project is bound to. A local run names no Work project, build or environment. */
-export interface Binding { local: boolean; project: string; repository: string; base: string; localBuild: string; ciEnvironment: string }
+/** What a repository is bound to. A local run names no build or environment. */
+export interface Binding { local: boolean; repository: string; base: string; localBuild: string; ciEnvironment: string }
 /** A binding the service recorded, and for a member session its run and seat. */
 export interface Context extends Binding { runId?: string; member?: string }
 
-export const WORK_FIELDS = { project: 'Work project', base: 'Base branch', localBuild: 'Local build', ciEnvironment: 'CI environment' } as const;
+export const WORK_FIELDS = { base: 'Base branch', localBuild: 'Local build', ciEnvironment: 'CI environment' } as const;
 /** A Local unit's binding. `base` is the branch its members' checkouts start from, or '' for none: they work in the folder itself */
-export const localBinding = (repository: string, base: string): Binding => ({ local: true, project: '', repository, base, localBuild: '', ciEnvironment: '' });
+export const localBinding = (repository: string, base: string): Binding => ({ local: true, repository, base, localBuild: '', ciEnvironment: '' });
 /**
  * A unit whose members all work in the repository folder itself (owner, 20 Dec 2026, MCR-676): a Local one with no
  * base, as a folder outside Git, below a checkout's top or on a detached head has none. It has no commits to name:
@@ -58,7 +72,7 @@ export const localBinding = (repository: string, base: string): Binding => ({ lo
  */
 export const shared = (b: Binding) => b.local && !b.base;
 /** Whether a binding names all the runtime needs to check it */
-export const bound = (b: Binding) => !!b.repository && (b.local || [b.project, b.base, b.localBuild, b.ciEnvironment].every(v => v.trim()));
+export const bound = (b: Binding) => !!b.repository && (b.local || [b.base, b.localBuild, b.ciEnvironment].every(v => v.trim()));
 
 export interface SavedMember { id: string; role: string; activation: UnitActivation; sessions: number }
 /** The one saved unit, as `units_load` and `units_preview` give it. An editor's unsaved text is never here. */
@@ -89,28 +103,33 @@ export type Unavailable = (agent?: string) => string;
 /** The roles a start needs and this installation lacks. The inactive member's role is not asked for. */
 export const roleGaps = (unit: SavedUnit) => (unit.gaps ?? []).filter(g => !unit.members.some(m => m.activation === 'run-end' && g.startsWith(`members.${m.id}.`)));
 
-export interface Ask { action: Action; binding: Binding; revision: string; digest?: string; run?: Run; issue?: string; head?: string;
-  /** A Work item's Jira issue, beside `issue` */
-  issueKey?: string;
-  /** The ended run of this item, as the check named it, that a start is a further attempt after */
+export interface Ask { action: Action; binding: Binding; revision: string; digest?: string; run?: Run; head?: string;
+  /** For a Work unit's check or start */
+  source?: RunSource;
+  /** From the check that was shown before a start */
+  covered?: string | null;
+  /** The memory sign-in a Work item was read under: the row's for a check, the check's for a start */
+  readUnder?: string;
+  /** The ended run of this source, as the check named it, that a start is a further attempt after */
   earlier?: string;
   /** The person asked for this check: the app fetches a Work unit's base for it. Without it a check asks no network (MCR-794) */
   fetch?: boolean }
 
 /** One request to the runtime. The app checks the folder and asks the person; the service checks the rest. */
-export function unitRuntime({ action, binding, revision, digest, run, issue, head, issueKey, earlier, fetch }: Ask): Promise<Answer> {
+export function unitRuntime({ action, binding, revision, digest, run, source, head, earlier, covered, readUnder, fetch }: Ask): Promise<Answer> {
   const { local, ...work } = binding;
   const request = {
     ...work,
-    ...(local ? { local: true, project: '', localBuild: 'local', ciEnvironment: 'none' } : {}),
+    ...(local ? { local: true, localBuild: 'local', ciEnvironment: 'none' } : {}),
     ...(fetch && !local && action === 'status' ? { fetch } : {}),
     revision, action, runId: action === 'start' ? earlier : run?.runId,
     target: ['replaceLead', 'replaceValidator', 'reconcile', 'closeMissing'].includes(action) ? run?.session : undefined,
     // A check and a revocation depend on no charter: they are asked whatever was last read
     digest: action === 'status' || action === 'revoke' ? undefined : digest,
-    // A check that names an issue is told whether a run can start for it
-    issue: action === 'start' || action === 'status' ? issue?.trim() : undefined,
-    issueKey: action === 'start' || action === 'status' ? issueKey : undefined,
+    // A check that names a source is told whether a run can start for it
+    source: action === 'start' || action === 'status' ? source : undefined,
+    covered: action === 'start' ? covered ?? undefined : undefined,
+    readUnder: source?.kind === 'workItem' && (action === 'start' || action === 'status') ? readUnder : undefined,
     // Where the members share the folder nobody names a commit: the service names the review
     head: shared(binding) ? undefined : action === 'validate' ? head : action === 'replaceValidator' ? run?.head ?? undefined : undefined,
   };

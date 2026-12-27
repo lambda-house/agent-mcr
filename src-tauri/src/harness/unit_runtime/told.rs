@@ -33,7 +33,7 @@ impl Book {
     fn shown(&self, run: &str) -> Record {
         let (shared, pin) = (self.shared(run), self.records.iter().find(|e| e.run_id == run).and_then(|e| self.pins.get(&e.digest)));
         // Not known is taken as Local: its task's words stay out
-        let local = pin.is_none_or(|pin| pin["project"].as_str().is_some_and(|p| p.starts_with("local:")));
+        let local = pin.is_none_or(|pin| pin["project"].as_str().is_some_and(|p| p.starts_with(super::LOCAL)));
         let commit = |head: &String| (!shared).then(|| head.clone());
         let launches = self.records.iter().filter(|e| e.run_id == run && e.confirmed).map(|e| Launch {
             at: e.at,
@@ -247,17 +247,21 @@ mod tests {
             if tracked {
                 h.track(Tracker::open(&dir));
             }
-            let mut request = json!({"action":"status","project":"sample","repository":repo,"base":"main","localBuild":"local","ciEnvironment":"test","revision":"shipped"});
+            let mut request = json!({"action":"status","repository":repo,"base":"main","localBuild":"local","ciEnvironment":"test","revision":"shipped"});
             if local {
-                (request["local"], request["project"]) = (json!(true), json!(""));
+                request["local"] = json!(true);
             }
             let mut rig = Rig { h, dir, repo, request, run: String::new(), lead: String::new(), server, _temp: temp, _memory: memory };
-            rig.request["digest"] = rig.operator("status")["digest"].clone();
+            super::super::tests::checked(&rig.operator("status"), &mut rig.request);
             if !local {
                 rig.operator("optIn");
                 rig.operator("approve");
             }
-            rig.request["issue"] = json!(if local { "Correct the words of the operator" } else { "MCR-1234" });
+            if local {
+                rig.request["task"] = json!("Correct the words of the operator");
+            } else {
+                rig.request["source"] = super::super::tests::jira("MCR-1234");
+            }
             let started = rig.operator("start")["started"].clone();
             (rig.run, rig.lead) = (started["runId"].as_str().unwrap().into(), started["session"].as_str().unwrap().into());
             rig
@@ -368,13 +372,13 @@ mod tests {
         rig.unit(&engineer, json!({"action":"ready","head":second})).unwrap();
         let last = rig.review(&second);
         rig.unit(&last, json!({"action":"verdict","verdict":"approve","resolved":["1.1"]})).unwrap();
-        rig.unit(&lead, json!({"action":"followup","finding":"1.2","issue":"MCR-1235"})).unwrap();
+        rig.unit(&lead, json!({"action":"followup","finding":"1.2","issue":"jira:MCR-1235"})).unwrap();
         assert_eq!([check(&second), check(&second)], [true, true]);
         tick();
         rig.unit(&lead, json!({"action":"merged","commit":"e".repeat(40)})).unwrap();
 
         let run = rig.numbers();
-        assert_eq!((&run["run"], &run["issue"], &run["pr"], &run["outcome"]), (&json!(rig.run), &json!("MCR-1234"), &json!(7), &json!("merged")));
+        assert_eq!((&run["run"], &run["issue"], &run["pr"], &run["outcome"]), (&json!(rig.run), &json!("jira:MCR-1234"), &json!(7), &json!("merged")));
         assert_eq!((&run["rounds"], &run["maxRounds"], &run["lost"], &run["refused"]), (&json!(2), &json!(4), &json!(1), &json!(1)));
         assert_eq!(run["findings"], json!({"P1":1,"P2":0,"P3":1}));
         assert_eq!(run["unknown"], json!({}));
@@ -468,7 +472,7 @@ mod tests {
 
         // A step failed after it recorded the pull request: the timer's look finds it
         assert!(rig.unit(&rig.lead, json!({"action":"review","head":rig.commit(),"pr":7})).is_err());
-        let journal = rig.h.unit_journal("sample").unwrap();
+        let journal = rig.h.unit_journal(&super::super::work_history(rig.repo.to_str().unwrap())).unwrap();
         let Ok(Opened::Ready(mut book)) = journal.open_for(Action::Status, None, "") else { panic!("no history") };
         book.note(&rig.run, &rig.lead, What::Opened { head: rig.commit(), pr: 7 });
         journal.save(&book).unwrap();
@@ -501,7 +505,7 @@ mod tests {
         let charter = crate::units::definition::FEATURE_DELIVERY.replace("role: evaluator-claude", "role: backlog");
         rig.request["revision"] = json!(crate::units::save(&rig.dir, charter, "shipped").unwrap());
         rig.request.as_object_mut().unwrap().remove("digest");
-        rig.request["digest"] = rig.operator("status")["digest"].clone();
+        super::super::tests::checked(&rig.operator("status"), &mut rig.request);
         rig.operator("optIn");
         rig.operator("approve");
         (rig.request["target"], rig.request["runId"]) = (json!(old), json!(rig.run));
