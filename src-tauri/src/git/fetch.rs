@@ -15,7 +15,10 @@
 //! The address can hold a password, and Git's stderr repeats it: every error here is a fixed
 //! sentence.
 //!
-//! Known limits: a condition on the folder in the global configuration (`includeIf "gitdir:…"`)
+//! Known limits: the address is the checkout's, so whoever can change `origin` there chooses which
+//! host is asked, before the operator sees its name in the check's answer or the start's question.
+//! That host learns that it was asked, and SSH or the credential helper signs in to it as they do
+//! for a `git fetch` in a terminal; nothing starts without the question. A condition on the folder in the global configuration (`includeIf "gitdir:…"`)
 //! sees the temporary folder, not the checkout. A fetch stopped half-way can leave a `tmp_pack_*`
 //! in the checkout's object folder, as one stopped in a terminal does; `git gc` removes it.
 //! Windows has no process group, so Git's helpers would outlive the time limit with the operator's
@@ -43,8 +46,9 @@ const NETWORK: &str = "https:ssh";
 /// The branch's name inside the temporary repository.
 const FETCHED: &str = "refs/agent-mcr/base";
 
-/// The temporary repositories' names in their folder.
+/// The temporary repositories' names in their folder, and the file in each that says it is one.
 const PREFIX: &str = "fetch-";
+const MARK: &str = "agent-mcr-fetch";
 /// One this old was left by an app that ended: a fetch takes no longer than its time limit.
 const LEFT: Duration = Duration::from_secs(60 * 60);
 /// What Git and its helpers have to end by themselves.
@@ -55,12 +59,13 @@ const BUSY: &str = "The base branch of this repository is being fetched already.
 const PLACE: &str = "No private folder could be made for the fetch";
 const TIME: &str = "The remote did not answer in time. Check the network connection, then check again";
 const MISSING: &str = "The remote has no branch of that name. Correct the base branch, then check again";
-const UNREACHABLE: &str = "The remote cannot be reached, or Git is not signed in to it. Run git fetch origin in Terminal in this folder to see why, then check again";
+const UNREACHABLE: &str = "The remote cannot be reached, or Git is not signed in to it. Check the network connection and your sign-in to its host, then check again";
 const UNREAD: &str = "Git could not read this repository";
-const SHALLOW: &str = "This checkout is shallow: its history is cut off. Run git fetch --unshallow origin in Terminal in this folder, then check again";
+const SHALLOW: &str = "This checkout is shallow: its history is cut off. Use a full clone for a Work unit";
 const PARTIAL: &str = "This checkout is a partial clone: Git left objects out of it. Use a full clone for a Work unit";
 const SYMBOLIC: &str = "The remote-tracking branch of the base points at another branch. Name the branch it points at";
-const MOVED: &str = "The remote-tracking branch of the base could not be moved: another Git changed it, or it is in the way of another branch. Run git fetch --prune origin in Terminal in this folder, then check again";
+const MOVED: &str = "The remote-tracking branch of the base could not be moved: another Git changed it, or it is in the way of another branch. Check again. If this stays, use a new clone for a Work unit";
+const REWRITTEN: &str = "Your Git configuration rewrites the address of the remote a second time (url.<base>.insteadOf), so another one would be fetched than this checkout names. Correct that setting, then check again";
 
 /// The full name of the checkout's remote-tracking branch for `branch`.
 pub fn tracking(branch: &str) -> String {
@@ -115,6 +120,11 @@ pub fn fetch_branch(checkout: &Path, address: &str, branch: &str, place: &Path, 
     // What the checkout has already, so that only what is new is sent
     if let Some(known) = old.as_ref().or(local_branch.as_ref()) {
         private.line(&["update-ref", FETCHED, known])?;
+    }
+    // `address` has the operator's `insteadOf` applied once, by the Git that read it. The one that
+    // fetches applies it again, and the caller checked the first
+    if private.line(&["ls-remote", "--get-url", "--", address])? != address {
+        return Err(REWRITTEN.into());
     }
     if let Err(why) = private.fetch(address, &head) {
         let named = if own && why == MISSING { private.own(address) } else { None };
@@ -202,6 +212,7 @@ impl Private {
             builder.permissions(std::fs::Permissions::from_mode(0o700));
         }
         let dir = builder.tempdir_in(place).map_err(|_| PLACE)?;
+        std::fs::write(dir.path().join(MARK), "").map_err(|_| PLACE)?;
         let mut private = Self { git, dir, objects, hooks: Vec::new(), deadline };
         // Before the first Git that writes a ref, which `init` does for HEAD
         private.hooks = private.registered_hooks()?;
@@ -308,6 +319,7 @@ impl Private {
             .env("GIT_ASKPASS", "")
             .env("SSH_ASKPASS_REQUIRE", "never")
             .env("GIT_NO_LAZY_FETCH", "1")
+            .env(NO_REPLACE.0, NO_REPLACE.1)
             .env(OPTIONAL_LOCKS.0, OPTIONAL_LOCKS.1)
             // `fetch` reads one of Git's messages
             .env("LC_ALL", "C")
@@ -334,14 +346,15 @@ impl Private {
     }
 }
 
-/// Removes what an app that ended during a fetch left in `place`: only folders named as `Private`
-/// names them, long past any time limit.
+/// Removes what an app that ended during a fetch left in `place`: only folders named and
+/// marked as `Private` does it, long past any time limit.
 fn sweep(place: &Path) {
     for entry in std::fs::read_dir(place).into_iter().flatten().flatten() {
         let ours = entry.file_name().to_str().is_some_and(|name| name.starts_with(PREFIX));
         // Of the entry itself: a link is not followed
         let old = entry.metadata().is_ok_and(|m| m.is_dir() && m.modified().is_ok_and(|at| at.elapsed().is_ok_and(|age| age > LEFT)));
-        if ours && old {
+        let marked = || std::fs::symlink_metadata(entry.path().join(MARK)).is_ok_and(|m| m.is_file());
+        if ours && old && marked() {
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }

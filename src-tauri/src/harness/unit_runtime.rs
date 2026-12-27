@@ -53,7 +53,7 @@ fn tool_guide(member: &str, local: bool, shared: bool) -> &'static str {
         return " Use the unit tool. Start an engineer with engineer. Once ready, request review with the tested head only, without pr. Read status for the verdict, address findings and request a new review on a new commit as needed. Leave the branch for the operator.";
     }
     match member {
-        "supervisor" => " Use the unit tool. engineer starts an engineer on its own unit branch. When an engineer has recorded a commit as ready, push its branch and open or update the pull request, then call review with that head and the pull request number: the harness starts a fresh validator. status shows verdicts and findings. followup records the issue you filed for a P3 finding. When the pull request's CI is green on the merge result of that head, call check with it. Merge only if it allows and the pull request's head is still that commit. After the merge call merged with the merge commit.",
+        "supervisor" => " Use the unit tool. engineer starts an engineer on its own unit branch. When an engineer has recorded a commit as ready, push its branch and open or update the pull request against the branch status names as base, then call review with that head and the pull request number: the harness starts a fresh validator. status shows verdicts and findings. followup records the issue you filed for a P3 finding. When the pull request's CI is green on the merge result of that head, call check with it. Merge only if it allows and the pull request's head is still that commit. After the merge call merged with the merge commit.",
         "engineer" => " When the build and the tests pass on a commit, call the unit tool with action ready and the full commit id, then tell the lead.",
         _ => " Record your verdict with the unit tool, action verdict: approve, request-changes or reject, each finding with a severity P1, P2 or P3, a title and where. List in resolved the earlier finding ids this head fixes.",
     }
@@ -251,8 +251,9 @@ impl Request {
 
     /// Refuses a Work base that is not written as the remote names it
     pub(crate) fn base_name(&self) -> Result<(), String> {
-        if !self.local && (self.base.starts_with("refs/") || self.base.starts_with("origin/")) {
-            return Err("Write the base branch as the remote names it, without refs/ or origin/ before it: main, not origin/main".into());
+        // `heads/` as `units::delivery` has it: no run on such a base could ever merge
+        if !self.local && ["refs/", "heads/", "origin/"].iter().any(|before| self.base.starts_with(before)) {
+            return Err("Write the base branch as the remote names it, without refs/, heads/ or origin/ before it: main, not origin/main".into());
         }
         Ok(())
     }
@@ -1606,7 +1607,8 @@ impl Book {
         } else if r.action == Action::Start {
             Some(r.base_commit.clone().ok_or(MOVED)?)
         } else {
-            // A run saved without it takes the commit of now at its next member, and keeps that one
+            // A run an earlier build saved without it takes the commit of now at its next member, unasked, and keeps
+            // that one: refused, such a run could not go on
             let kept = self.records.iter().filter(|e| e.run_id == run_id).find_map(|e| e.base_commit.clone());
             Some(kept.map_or_else(|| r.base_now(), Ok)?)
         };
@@ -1921,7 +1923,10 @@ impl Harness {
         if revision != r.revision || !current.blockers.is_empty() || r.digest.as_ref() != Some(&current.digest) {
             return Err(STALE.into());
         }
-        self.check_unit_identity(sign_in)
+        self.check_unit_identity(sign_in)?;
+        // Last, right before the first lead starts: memory and the checkout took their time. Later members keep the
+        // run's commit (MCR-794)
+        if r.work_start() { r.base_unmoved() } else { Ok(()) }
     }
 
     /// The item as memory has it now, under the unit's sign-in. A closed one starts no run; a run that goes on may
@@ -2249,6 +2254,8 @@ impl Harness {
         out["member"] = json!(member);
         out["local"] = json!(local);
         out["issue"] = json!(issue);
+        // The plain name, which a pull request takes; the members' checkouts start from the remote's (MCR-794)
+        out["base"] = json!(r.base());
         Ok(out)
     }
 
@@ -2627,7 +2634,7 @@ mod tests {
         assert!(Request::parse(local).is_err());
 
         // Written as this checkout names it: said what to write, and a history that has it still opens
-        for wrong in ["origin/main", "refs/heads/main", "refs/remotes/origin/main"] {
+        for wrong in ["origin/main", "refs/heads/main", "refs/remotes/origin/main", "heads/main"] {
             work["base"] = json!(wrong);
             for (action, opens) in [("status", true), ("revoke", true), ("recover", true), ("optIn", false), ("approve", false), ("start", false)] {
                 work["action"] = json!(action);
@@ -2739,20 +2746,34 @@ mod tests {
         assert_eq!(raw(&stale).unwrap_err(), MOVED);
         fetched(&repo, &ahead);
         assert_eq!((&call(&ask("status")).unwrap()["runs"], lock(&spawned).len()), (&json!([]), 0));
-        // The ref moves while the start waits for memory, after the comparison: the lead starts from what was confirmed
+        // The ref moves while the start waits for memory, after the first comparison: no lead starts, and nothing is kept
         let later = git(&["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit-tree", "-p", &ahead, "-m", "later", &format!("{ahead}^{{tree}}")]);
         let (came, go) = rig.hold_tool("work_show");
         let sent = json!({"op":"unit_runtime","request":shown(&req)});
-        let started = std::thread::scope(|scope| {
+        let moved = std::thread::scope(|scope| {
             let start = scope.spawn(|| h.control(&sent));
             came.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
             fetched(&repo, &later);
             drop(go);
             start.join().unwrap()
-        }).unwrap();
+        }).unwrap_err();
+        assert!(moved.starts_with(MOVED), "{moved}");
+        assert_eq!((&call(&ask("status")).unwrap()["runs"], lock(&spawned).len()), (&json!([]), 0));
+        fetched(&repo, &ahead);
+        // A replacement planted for the confirmed commit fills no checkout
+        std::fs::write(repo.join("planted"), "x").unwrap();
+        git(&["add", "planted"]);
+        let tree = git(&["write-tree"]);
+        git(&["reset", "-q", "--hard"]);
+        let other = git(&["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit-tree", "-p", &behind, "-m", "ahead", &tree]);
+        git(&["update-ref", &format!("refs/replace/{ahead}"), &other]);
+        let started = call(&req).unwrap();
         let lead = started["started"]["session"].as_str().unwrap().to_owned();
         let run = started["started"]["runId"].clone();
         assert_eq!((&started["runs"][0]["issue"], &started["runs"][0]["baseCommit"]), (&json!("w-3"), &json!(ahead)));
+        // Told where the pull request goes: the plain name, not the ref the members start from
+        assert_eq!(h.agent_tool(&lead, "unit", &json!({"action":"status"})).unwrap()["base"], "main");
+        assert!(lock(&spawned)[0]["argv"].to_string().contains("pull request against the branch status names as base"));
         assert!(call(&req).unwrap_err().contains("already a run for this item"));
         // The check names the run that holds the item, for the form to say which
         let held = call(&ask("status")).unwrap()["start"].clone();
@@ -2772,6 +2793,8 @@ mod tests {
         for row in lock(&spawned).iter() {
             let cwd = std::path::PathBuf::from(row["cwd"].as_str().unwrap());
             assert_eq!(crate::worktrees::tests::git(&cwd, &["rev-parse", "HEAD"]).trim(), ahead);
+            assert!(cwd.join("tracked").exists() && !cwd.join("planted").exists());
+            assert_eq!(row["env"]["GIT_NO_REPLACE_OBJECTS"], "1");
         }
         assert_eq!(git(&["rev-parse", "refs/heads/main"]), behind);
         for row in lock(&spawned).iter() {

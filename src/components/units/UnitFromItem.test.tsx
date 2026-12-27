@@ -216,7 +216,7 @@ it('keeps what was checked after a no in the app’s dialog', async () => {
   await click('Check project');
   vi.mocked(invoke).mockImplementationOnce(async () => { throw 'Cancelled'; });
   await act(async () => primary().click());
-  expect(text()).toContain('Cancelled. Nothing was changed.');
+  expect(text()).toContain('Cancelled. No unit was started. origin/main in the checkout is as the app fetched it for the question.');
   expect(host.querySelector('[role=alert]')).toBeNull();
   expect(primary().textContent).toBe('Start unit…');
   expect(primary().disabled).toBe(false);

@@ -846,6 +846,9 @@ pub(crate) fn parse_version(text: &str) -> Option<(u32, u32)> {
     Some((major, minor))
 }
 
+/// A commit id means that commit, whatever `refs/replace` puts in its place.
+pub(crate) const NO_REPLACE: (&str, &str) = ("GIT_NO_REPLACE_OBJECTS", "1");
+
 fn local_command(executable: &Path, cwd: &Path) -> Command {
     let no_hooks = if cfg!(windows) {
         "core.hooksPath=NUL"
@@ -884,6 +887,9 @@ fn local_command(executable: &Path, cwd: &Path) -> Command {
         // Every Git start checks it (`capture_git`).
         .env(OPTIONAL_LOCKS.0, OPTIONAL_LOCKS.1)
         .env("GIT_LFS_SKIP_SMUDGE", "1")
+        // A planted refs/replace/<commit> would fill a checkout with other files while its HEAD
+        // and its status look right (MCR-794).
+        .env(NO_REPLACE.0, NO_REPLACE.1)
         .current_dir(cwd);
     // Last, so a test can also replace a setting above.
     #[cfg(test)]

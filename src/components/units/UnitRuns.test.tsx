@@ -365,7 +365,7 @@ it('shows the commit a Work project’s check fetched, and names none in a reque
   await show();
   result = { ...status, base };
   await click('Check project');
-  expect(host.textContent).toContain('Starts froma1b2c3d4e5f6 of 2026-12-27T10:00:00+01:00: <b>Merge</b> one. This checkout’s own main is 3 commits behind it.');
+  expect(host.textContent).toContain('A new run starts froma1b2c3d4e5f6 of 2026-12-27T10:00:00+01:00: <b>Merge</b> one. This checkout’s own main is 3 commits behind it.');
   result = { ...status, optedIn: true };
   await click('Opt in…');
   expect(host.textContent).toContain('a1b2c3d4e5f6');
@@ -374,7 +374,7 @@ it('shows the commit a Work project’s check fetched, and names none in a reque
 
 it('fetches only for the button: not when it opens, and not when it reads the runs again (MCR-794)', async () => {
   const base = { commit: 'a1b2c3d4e5f6'.padEnd(40, '0'), date: '2026-12-27T10:00:00+01:00', subject: 'One', behind: 0 };
-  const unchecked = 'Starts fromNot checked yet. Check project asks the remote for main.';
+  const unchecked = 'A new run starts fromNot checked yet. Check project asks the remote for main.';
   await show(); await settle();
   await show({ fresh: 1 }); await settle();
   expect(asked().map(r => [r.action, r.fetch])).toEqual([['status', undefined], ['status', undefined]]);
@@ -392,7 +392,7 @@ it('fetches only for the button: not when it opens, and not when it reads the ru
   result = { ...status, blockers: ['The remote did not answer'] };
   await click('Check project');
   expect(host.textContent).toContain('The remote did not answer');
-  expect(host.textContent).not.toContain('Starts from');
+  expect(host.textContent).not.toContain('starts from');
   expect(asked().filter(r => r.fetch)).toHaveLength(2);
 });
 
@@ -400,7 +400,7 @@ it('asks for no fetch in a Local project (MCR-794)', async () => {
   await show({ binding: localBinding('/repo', 'main') });
   await click('Check project');
   expect(asked().map(r => [r.action, 'fetch' in r])).toEqual([['status', false], ['status', false]]);
-  expect(host.textContent).not.toContain('Starts from');
+  expect(host.textContent).not.toContain('starts from');
 });
 
 it('names the branch the remote calls its own now only where it is another one (MCR-794)', async () => {

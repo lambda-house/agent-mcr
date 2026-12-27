@@ -242,8 +242,8 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
         fixed ? <code key={field} id={`${id}-${field}`}>{field === 'base' && inFolder ? NO_BASE : binding[field]}</code>
           : <input key={field} id={`${id}-${field}`} value={binding[field]} spellCheck={false} placeholder={field === 'base' && binding.local ? unknown ? UNREAD_BASE : NO_BASE : undefined} onChange={e => rebind({ [field]: e.target.value })}/>,
       ])}
-      {!binding.local && status?.base && <><span>Starts from</span><BaseCommit base={status.base} name={binding.base}/></>}
-      {!binding.local && status && !status.asked && <><span>Starts from</span><span className="units-wrap">Not checked yet. Check project asks the remote for {binding.base}.</span></>}
+      {!binding.local && status?.base && <><span>A new run starts from</span><BaseCommit base={status.base} name={binding.base}/></>}
+      {!binding.local && status && !status.asked && <><span>A new run starts from</span><span className="units-wrap">Not checked yet. Check project asks the remote for {binding.base}.</span></>}
     </fieldset>
     {baseGap && <p className="units-gap" role="status">{baseGap}</p>}
     {elsewhere.length > 0 && <p className="units-hint units-runs-bases">Runs from another base: {elsewhere.map(base =>

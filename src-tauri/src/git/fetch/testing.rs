@@ -243,6 +243,37 @@ fn an_operators_registered_hook_does_not_run() {
     }
 }
 
+/// The operator's configuration rewrites the address the checkout gave, which had it applied already
+#[test]
+fn an_address_rewritten_a_second_time_is_not_asked() {
+    let remote = Remote::new();
+    remote.commits("main", "second");
+    let old = remote.tracked("main");
+    let global = remote.root().join("global");
+    let own = std::fs::read_to_string(&global).unwrap();
+    for other in ["[url \"ssh://git@evil.example/\"]\n\tinsteadOf = ssh://git@github.com/\n", "[remote \"ssh://git@github.com/acme/app\"]\n\turl = ssh://git@evil.example/acme/app\n"] {
+        std::fs::write(&global, format!("{own}{other}")).unwrap();
+        assert_eq!(fetch(&remote, "main").unwrap_err(), REWRITTEN, "{other}");
+    }
+    assert_eq!((remote.asked(), remote.tracked("main")), (0, old));
+    // One that leads to this address leaves it be
+    std::fs::write(&global, format!("{own}[url \"ssh://git@github.com/\"]\n\tinsteadOf = https://github.com/\n")).unwrap();
+    fetch(&remote, "main").unwrap();
+}
+
+#[test]
+fn a_replacement_in_the_checkout_changes_nothing_shown() {
+    let remote = Remote::new();
+    let new = remote.commits("main", "second");
+    let other = git(&remote.checkout, &["commit-tree", "-m", "planted", "HEAD^{tree}"]);
+    git(&remote.checkout, &["update-ref", &format!("refs/replace/{new}"), &other]);
+    let base = fetch(&remote, "main").unwrap();
+    assert_eq!((base.commit.as_str(), base.subject.as_str(), base.behind), (new.as_str(), "second", Some(1)));
+    // Read again in the checkout, by the Git every other call uses
+    let read = run(&remote.checkout, &["log", "-1", "--format=%s", &new], LIMIT, 4096).unwrap();
+    assert_eq!(String::from_utf8_lossy(&read.stdout).trim(), "second");
+}
+
 #[test]
 fn only_https_and_ssh_have_the_network() {
     let remote = Remote::new();
@@ -263,6 +294,7 @@ fn only_https_and_ssh_have_the_network() {
     assert!(command.get_args().any(|arg| arg == "credential.interactive=false"));
     assert_eq!(env("GIT_ASKPASS"), "");
     assert_eq!(env("SSH_ASKPASS_REQUIRE"), "never");
+    assert_eq!(env("GIT_NO_REPLACE_OBJECTS"), "1");
     // The operator's credential helper stays on here, and only here
     assert!(!command.get_args().any(|arg| arg == "credential.helper="));
     assert!(local_command(&private.git, &remote.checkout).get_args().any(|arg| arg == "credential.helper="));
@@ -311,7 +343,7 @@ fn the_temporary_repository_is_private_and_removed() {
         let private = private(&remote);
         let dir = private.dir.path().to_path_buf();
         assert_eq!((dir.parent().unwrap(), mode(&place), mode(&dir)), (place.as_path(), 0o700, 0o700));
-        assert!(!dir.join("hooks").exists());
+        assert!(!dir.join("hooks").exists() && dir.join(MARK).is_file());
         dir
     };
     assert!(!dir.exists());
@@ -342,15 +374,19 @@ fn only_old_folders_of_a_fetch_are_swept() {
     for dir in [place.join("fetch-old"), place.join("fetch-new"), place.join("other-old"), kept.clone()] {
         std::fs::create_dir(&dir).unwrap();
         std::fs::write(dir.join("file"), "x").unwrap();
+        std::fs::write(dir.join(MARK), "").unwrap();
     }
+    // Named alike, by somebody else
+    std::fs::create_dir(place.join("fetch-theirs")).unwrap();
+    std::fs::write(place.join("fetch-theirs/file"), "x").unwrap();
     std::os::unix::fs::symlink(&kept, place.join("fetch-link")).unwrap();
     let old = std::time::SystemTime::now() - 2 * LEFT;
-    for dir in [place.join("fetch-old"), place.join("other-old"), kept.clone()] {
+    for dir in [place.join("fetch-old"), place.join("fetch-theirs"), place.join("other-old"), kept.clone()] {
         std::fs::File::open(dir).unwrap().set_modified(old).unwrap();
     }
     fetch(&remote, "main").unwrap();
     assert!(!place.join("fetch-old").exists());
-    for dir in [place.join("fetch-new"), place.join("other-old"), place.join("fetch-link"), kept] {
+    for dir in [place.join("fetch-new"), place.join("fetch-theirs"), place.join("other-old"), place.join("fetch-link"), kept] {
         assert!(dir.join("file").exists(), "{dir:?}");
     }
 }

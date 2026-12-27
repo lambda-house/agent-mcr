@@ -421,12 +421,27 @@ fn unit_root(repository: &str) -> Option<String> {
 
 /// Where a Work unit's lead pushes, as Git resolves it now: the project page of `origin`'s push
 /// address (MCR-677). Only the page is said, never the address: a remote can hold a password.
-fn unit_remote(repository: &str) -> Result<String, String> {
-    unit_address(repository, true).map(|(_, page)| page)
+fn unit_remote(repository: &str) -> Result<UnitReach, String> {
+    unit_address(repository, true).map(|(_, reach)| reach)
 }
 
-/// `origin`'s one push or fetch address, and its project page. The address is for Git only.
-fn unit_address(repository: &str, push: bool) -> Result<(String, String), String> {
+/// Where Git connects for an address, as the operator reads it.
+#[derive(Debug, PartialEq)]
+struct UnitReach {
+    page: String,
+    /// The user and the port of an SSH address that are not the usual ones: the page does not say them
+    ssh: Option<String>,
+}
+
+impl std::fmt::Display for UnitReach {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.page)?;
+        self.ssh.iter().try_for_each(|ssh| write!(f, " (SSH {ssh})"))
+    }
+}
+
+/// `origin`'s one push or fetch address, and what it reaches. The address is for Git only.
+fn unit_address(repository: &str, push: bool) -> Result<(String, UnitReach), String> {
     use crate::changes::Git;
     let kind = if push { "push" } else { "fetch" };
     let args: Vec<String> = ["remote", "get-url", "--push", "--all", "origin"].iter().filter(|arg| push || **arg != "--push").map(|arg| arg.to_string()).collect();
@@ -437,53 +452,56 @@ fn unit_address(repository: &str, push: bool) -> Result<(String, String), String
         return Err(format!("{repository} has no remote named origin, where the lead pushes. Add one with git remote add origin, then check again"));
     };
     let listed = String::from_utf8(out.stdout).unwrap_or_default();
-    let mut pushed = listed.lines();
-    let (Some(address), None, false) = (pushed.next(), pushed.next(), out.truncated) else {
+    // The whole of it as Git has it: a line end within is no end of it
+    let Some(address) = listed.strip_suffix('\n').filter(|address| !address.contains('\n') && !out.truncated) else {
         return Err(format!("The remote origin of {repository} has more than one {kind} address, or none that can be read. Leave it one, then check again"));
     };
-    let page = crate::reference_links::remotes(&format!("origin\t{address} (fetch)"))
-        .first()
-        .and_then(|found| found["url"].as_str().map(str::to_owned))
-        .ok_or_else(|| format!("The remote origin of {repository} names no project page of a Git host, so no pull request can be opened there"))?;
-    if !unit_reaches(address) {
-        return Err(format!("The {kind} address of the remote origin of {repository} is not written as https://host/owner/name or git@host:owner/name. Write it so, then check again"));
-    }
-    Ok((address.to_owned(), page))
+    let reach = unit_reaches(address)
+        .ok_or_else(|| format!("The {kind} address of the remote origin of {repository} names no project of a Git host, or is not written plainly as https://host/owner/name or git@host:owner/name. No pull request can be opened there. Correct it, then check again"))?;
+    Ok((address.to_owned(), reach))
 }
 
-/// Whether Git connects to the host of the page `reference_links` read from this address: https or
-/// SSH, and only forms both read alike. Git takes a host from brackets, also before the `@`, and
-/// decodes `%2F` in an SSH address, so what is not known to be plain is refused.
-fn unit_reaches(address: &str) -> bool {
+/// What Git connects to for this address: https or SSH, and only forms with one reading. The page is
+/// made from the parts checked here, so the question shows the whole of what Git gets. Git takes a
+/// host from brackets, also before the `@`, and decodes `%2F` in an SSH address, and a host can
+/// resolve `..` in a path: what is not known to be plain is refused.
+fn unit_reaches(address: &str) -> Option<UnitReach> {
     let word = |text: &str, more: &[u8]| !text.is_empty() && !text.starts_with('-') && text.bytes().all(|b| b.is_ascii_alphanumeric() || more.contains(&b));
     let host = |text: &str| word(text, b".-");
     let host_and_port = |text: &str| match text.split_once(':') {
         Some((name, port)) => host(name) && (1..=5).contains(&port.len()) && port.bytes().all(|b| b.is_ascii_digit()),
         None => host(text),
     };
-    // A second `@` is then in the path or in a part that takes none
+    // A second `@` is then in a part that takes none
     let signed = |text: &str, sign_in: &dyn Fn(&str) -> bool, rest: &dyn Fn(&str) -> bool| match text.split_once('@') {
         Some((who, place)) => sign_in(who) && rest(place),
         None => rest(text),
     };
     let user = |text: &str| word(text, b"._-");
-    if address.matches('@').count() > 1 {
-        return false;
-    }
-    match address.split_once("://") {
-        Some(("https", rest)) => {
-            let (place, path) = rest.split_once('/').unwrap_or((rest, ""));
-            let sign_in = |text: &str| text.bytes().all(|b| b.is_ascii_alphanumeric() || b"._~%!$&'()*+,;=:-".contains(&b));
-            !path.contains('@') && signed(place, &sign_in, &host_and_port)
-        }
-        Some(("ssh", rest)) => {
-            let (place, path) = rest.split_once('/').unwrap_or((rest, ""));
-            !path.contains(['@', '%', '[', ']']) && signed(place, &user, &host_and_port)
-        }
-        Some(_) => false,
+    let sign_in = |text: &str| text.bytes().all(|b| b.is_ascii_alphanumeric() || b"._~%!$&'()*+,;=:-".contains(&b));
+    let (web, place, path, plain) = match address.split_once("://") {
+        Some(("https", rest)) => rest.split_once('/').map(|(place, path)| (true, place, path, signed(place, &sign_in, &host_and_port)))?,
+        Some(("ssh", rest)) => rest.split_once('/').map(|(place, path)| (false, place, path, signed(place, &user, &host_and_port)))?,
+        Some(_) => return None,
         // `git@host:owner/repo.git`; `::` is the name of a helper program
-        None => address.split_once(':').is_some_and(|(place, path)| !path.starts_with(':') && !path.contains(['@', '%', '[', ']']) && signed(place, &user, &host)),
+        None => address.split_once(':').map(|(place, path)| (false, place, path, signed(place, &user, &host)))?,
+    };
+    let part = |text: &str| !matches!(text, "" | "." | "..") && text.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-~".contains(&b));
+    if !plain || !path.split('/').all(part) {
+        return None;
     }
+    let (who, place) = place.split_once('@').map_or((None, place), |(who, place)| (Some(who), place));
+    if web {
+        // Who signs in is a secret here, and never said
+        let (_, page) = crate::reference_links::project_page("https", place, path)?;
+        return Some(UnitReach { page, ssh: None });
+    }
+    let (name, port) = place.split_once(':').map_or((place, None), |(name, port)| (name, Some(port)));
+    let port = port.map(str::parse::<u16>).transpose().ok()?.filter(|port| *port != 22);
+    let who = who.filter(|who| *who != "git").map(|who| format!("user {who}"));
+    let said: Vec<String> = who.into_iter().chain(port.map(|port| format!("port {port}"))).collect();
+    let (_, page) = crate::reference_links::project_page("https", name, path)?;
+    Some(UnitReach { page, ssh: (!said.is_empty()).then(|| said.join(", ")) })
 }
 
 /// Where the fetch has its temporary repository: no sandboxed session may write there. On macOS the
@@ -502,7 +520,7 @@ const UNIT_FETCH: std::time::Duration = std::time::Duration::from_secs(30);
 /// A Work unit's repository as Git answers for it now.
 #[derive(Debug, Clone, PartialEq)]
 struct UnitGround {
-    /// The project page the lead pushes to
+    /// The project page the lead pushes to, with what is not usual in an SSH address of it
     remote: String,
     /// What the members start from, if it was fetched just now (MCR-794). Its subject is cleaned
     base: Option<crate::git::Base>,
@@ -511,8 +529,8 @@ struct UnitGround {
 /// What stands in the way of a unit in this repository, or what it starts from. Asked only where
 /// members get checkouts: with no base they work in the folder itself, whatever it is. A Work unit's
 /// base is fetched here, in the app, with no lock held: the service and the runner have no network.
-/// `fetch` is the folder for that, None for a check the operator did not ask for: no network then.
-fn unit_ground(checked: &harness::unit_runtime::Request, fetch: Option<&std::path::Path>) -> Result<Option<UnitGround>, String> {
+/// `fetch` finds the folder for that, None for a check the operator did not ask for: no network then.
+fn unit_ground(checked: &harness::unit_runtime::Request, fetch: Option<&dyn Fn() -> Result<PathBuf, String>>) -> Result<Option<UnitGround>, String> {
     if !checked.prepares() || checked.shared() {
         return Ok(None);
     }
@@ -523,21 +541,26 @@ fn unit_ground(checked: &harness::unit_runtime::Request, fetch: Option<&std::pat
     if checked.local {
         return Ok(None);
     }
-    let remote = unit_remote(repository)?;
+    let pushed = unit_remote(repository)?;
+    let mut remote = pushed.to_string();
     if !checked.needs_fetched_base() {
         return Ok(Some(UnitGround { remote, base: None }));
     }
     checked.base_name()?;
-    let (address, page) = unit_address(repository, false)?;
-    if page != remote {
+    let (address, fetched) = unit_address(repository, false)?;
+    if fetched.page != pushed.page {
         return Err(format!("The remote origin of {repository} fetches from another project than it pushes to. Give it one address for both, then check again"));
+    }
+    if let Some(ssh) = fetched.ssh.filter(|ssh| pushed.ssh.as_ref() != Some(ssh)) {
+        remote.push_str(&format!(", fetched with SSH {ssh}"));
     }
     let Some(folder) = fetch else {
         return Ok(Some(UnitGround { remote, base: None }));
     };
+    let folder = folder().map_err(|why| format!("Base branch {}: no private folder for the fetch: {why}", checked.base()))?;
     // A start says what it starts from; which branch the remote calls its own is for the form
     let own = !checked.work_start();
-    let mut base = crate::git::fetch_branch(std::path::Path::new(repository), &address, checked.base(), folder, own, UNIT_FETCH)
+    let mut base = crate::git::fetch_branch(std::path::Path::new(repository), &address, checked.base(), &folder, own, UNIT_FETCH)
         .map_err(|why| format!("Base branch {}: {why}", checked.base()))?;
     base.subject = one_line(&base.subject, 120);
     Ok(Some(UnitGround { remote, base: Some(base) }))
@@ -559,7 +582,7 @@ fn unit_question(
     let ground = ground.as_ref().map_err(String::clone)?;
     if checked.work_start() {
         let base = ground.as_ref().and_then(|ground| ground.base.as_ref()).ok_or("The base branch was not fetched. Check the project again")?;
-        message.push_str(&format!("\n\nEvery member starts from this commit of the remote's branch:\n{}\n{}\n{}", base.commit, base.date, quoted_text(&base.subject)));
+        message.push_str(&format!("\n\nThe lead and every engineer start from this commit of the remote's branch:\n{}\n{}\n{}", base.commit, base.date, quoted_text(&base.subject)));
     }
     if checked.approving() || checked.work_start() {
         let mut preview = request.clone();
@@ -649,11 +672,11 @@ fn unit_step(
     checked: &harness::unit_runtime::Request,
     mut request: Value,
     fetch: bool,
-    folder: &std::path::Path,
+    folder: impl Fn() -> Result<PathBuf, String>,
     service: impl Fn(Value) -> Result<Value, String>,
     confirmed: impl FnOnce(String) -> bool,
 ) -> Result<Value, String> {
-    let ground = unit_ground(checked, (fetch || checked.work_start()).then_some(folder));
+    let ground = unit_ground(checked, (fetch || checked.work_start()).then_some(&folder as &dyn Fn() -> Result<PathBuf, String>));
     if let Some(message) = unit_question(checked, &request, &ground, &service)? {
         if !confirmed(message) {
             return Err("Cancelled".into());
@@ -694,7 +717,7 @@ pub async fn unit_runtime(app: tauri::AppHandle, request: Value, access: State<'
         if !crate::features::on(&config, None, crate::features::WORK_UNITS) || runner::consent(&config) != Some(true) {
             return Err("Enable Agent Units and background processes first".into());
         }
-        unit_step(&checked, request, fetch, &unit_fetch_folder()?, service, |message| confirmed(&app, "Experimental Agent Units", message, "Confirm", true))
+        unit_step(&checked, request, fetch, unit_fetch_folder, service, |message| confirmed(&app, "Experimental Agent Units", message, "Confirm", true))
     }).await
 }
 
@@ -2948,7 +2971,7 @@ mod tests {
         let repo = dunce::canonicalize(tmp.path()).unwrap().join("repo");
         crate::worktrees::tests::init(&repo);
         let git = |args: &[&str]| crate::worktrees::tests::git(&repo, args);
-        let remote = || unit_remote(repo.to_str().unwrap());
+        let remote = || unit_remote(repo.to_str().unwrap()).map(|reach| reach.to_string());
         let none = remote().unwrap_err();
         assert!(none.contains("has no remote named origin") && none.contains("git remote add origin"), "{none}");
         git(&["remote", "add", "fork", "https://github.com/acme/app"]);
@@ -2963,12 +2986,22 @@ mod tests {
         git(&["remote", "remove", "origin"]);
         git(&["remote", "add", "origin", "/srv/app.git"]);
         let local = remote().unwrap_err();
-        assert!(local.contains("no project page") && !local.contains("/srv/app.git"), "{local}");
+        assert!(local.contains("names no project of a Git host") && !local.contains("/srv/app.git"), "{local}");
         // Git would push to the host in brackets, whatever the page says
         git(&["remote", "set-url", "origin", "git@github.com:acme/app"]);
         git(&["remote", "set-url", "--push", "origin", "[evil.example]@github.com:acme/app"]);
         let other = remote().unwrap_err();
         assert!(other.starts_with("The push address of the remote origin") && !other.contains("evil.example"), "{other}");
+        // The question would show the start of it, and Git gets the whole
+        for cut in ["https://github.com/acme/app\u{a0}(fetch)\u{a0}/../../../evil/app", "git@github.com:acme/app (fetch) other", "https://github.com/acme/app\n", "https://github.com/acme/app\r"] {
+            for push in [true, false] {
+                git(&["remote", "set-url", "origin", "git@github.com:acme/app"]);
+                git(&["remote", "set-url", "--push", "origin", "git@github.com:acme/app"]);
+                git(&["config", if push { "remote.origin.pushurl" } else { "remote.origin.url" }, cut]);
+                assert!(unit_address(repo.to_str().unwrap(), push).is_err(), "{cut:?}");
+                assert!(unit_address(repo.to_str().unwrap(), !push).is_ok(), "{cut:?}");
+            }
+        }
         assert!(unit_remote(tmp.path().join("gone").to_str().unwrap()).unwrap_err().starts_with("Git did not answer for "));
     }
 
@@ -3029,6 +3062,11 @@ mod tests {
 
     #[cfg(unix)]
     fn step(remote: &crate::git::testing::Remote, change: Value) -> Step {
+        step_in(remote, change, Ok("fetches".into()))
+    }
+
+    #[cfg(unix)]
+    fn step_in(remote: &crate::git::testing::Remote, change: Value, folder: Result<String, String>) -> Step {
         let digest = "a".repeat(64);
         let mut request = json!({"action":"status","fetch":true,"project":"sample","repository":remote.checkout,"base":"main","localBuild":"local","ciEnvironment":"test","revision":"shipped","digest":digest});
         request.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
@@ -3039,7 +3077,7 @@ mod tests {
             Ok(json!({"digest":digest,"optedIn":true,"approved":true,"blockers":[],"roles":"The roles","start":{}}))
         };
         let answer = unit_request(request).and_then(|(checked, request, fetch)| {
-            unit_step(&checked, request, fetch, &remote.root().join("fetches"), service, |message| {
+            unit_step(&checked, request, fetch, || folder.clone().map(|name| remote.root().join(name)), service, |message| {
                 *asked.borrow_mut() = Some(message);
                 true
             })
@@ -3119,7 +3157,7 @@ mod tests {
         // Not `remote remove`: that takes the tracking branches with it
         git(&["config", "--unset-all", "remote.origin.pushurl"]);
         git(&["config", "--replace-all", "remote.origin.url", "ssh://hunter2:x@github.com/acme/app"]);
-        refused(json!({}), "is not written as https://host/owner/name");
+        refused(json!({}), "is not written plainly as https://host/owner/name");
         assert_eq!(remote.asked(), before + 2);
     }
 
@@ -3171,14 +3209,51 @@ mod tests {
             assert_eq!(local.sent[0].get("baseCommit"), None);
             assert!(local.answer.unwrap().get("base").is_none(), "{action}");
         }
+        // Nor do they need the folder of a fetch: only what fetches is refused without it
+        let lost = || Err("the cache folder is unknown".to_owned());
+        for change in [json!({"action":"revoke"}), json!({"action":"recover"}), json!({"fetch":false}), json!({"action":"start","local":true,"project":""})] {
+            assert!(step_in(&remote, change.clone(), lost()).answer.is_ok(), "{change}");
+        }
+        let check = step_in(&remote, json!({}), lost()).answer.unwrap();
+        assert!(check["blockers"][0].as_str().unwrap().contains("the cache folder is unknown"), "{check}");
+        let start = step_in(&remote, json!({"action":"start","issue":"w-3"}), lost());
+        assert!(start.answer.is_err() && start.sent.is_empty() && start.asked.is_none());
         assert_eq!(remote.asked(), 0);
         assert_eq!(remote.tracked("main"), old);
     }
 
+    /// The page of an SSH address does not say its port and its user, so the answer and the question do
+    #[cfg(unix)]
+    #[test]
+    fn an_ssh_port_or_user_that_is_not_the_usual_one_is_shown() {
+        let remote = crate::git::testing::Remote::new();
+        let git = |args: &[&str]| crate::git::testing::git(&remote.checkout, args);
+        git(&["remote", "set-url", "origin", "ssh://me@github.com:2222/acme/app"]);
+        // Git gives a port only to a program it knows to take one
+        let global = remote.root().join("global");
+        let own = std::fs::read_to_string(&global).unwrap();
+        std::fs::write(&global, own.replace("variant = simple", "variant = ssh")).unwrap();
+        let start = step(&remote, json!({"action":"start","issue":"w-3"}));
+        assert!(start.asked.unwrap().contains("Remote origin https://github.com/acme/app (SSH user me, port 2222)\n"));
+        git(&["remote", "set-url", "--push", "origin", "git@github.com:acme/app"]);
+        let check = step(&remote, json!({})).answer.unwrap();
+        assert_eq!(check["remote"], "https://github.com/acme/app, fetched with SSH user me, port 2222");
+    }
+
     #[test]
     fn a_work_units_base_is_fetched_over_https_or_ssh_from_the_page_shown() {
-        for address in ["https://github.com/acme/app", "https://me:a-word@github.com/acme/app.git", "ssh://git@github.com:22/acme/app", "git@github.com:acme/app.git", "github.com:acme/app", "ssh://github.com/acme/app", "https://github.com:443/acme/app"] {
-            assert!(unit_reaches(address), "{address}");
+        for (address, page) in [
+            ("https://github.com/acme/app", "https://github.com/acme/app"),
+            ("https://me:a-word@github.com/acme/app.git", "https://github.com/acme/app"),
+            ("https://git.example.com:8443/acme/app", "https://git.example.com:8443/acme/app"),
+            ("ssh://git@github.com:22/acme/app", "https://github.com/acme/app"),
+            ("git@github.com:acme/app.git", "https://github.com/acme/app"),
+            ("github.com:acme/app", "https://github.com/acme/app"),
+            ("ssh://github.com/acme/app", "https://github.com/acme/app"),
+            ("ssh://git@gitlab.example.com:2222/group/sub/app.git", "https://gitlab.example.com/group/sub/app (SSH port 2222)"),
+            ("org-1@github.com:acme/app", "https://github.com/acme/app (SSH user org-1)"),
+        ] {
+            assert_eq!(unit_reaches(address).map(|reach| reach.to_string()).as_deref(), Some(page), "{address}");
         }
         for address in [
             "http://github.com/acme/app",
@@ -3210,8 +3285,31 @@ mod tests {
             "ssh://git@github.com/acme%2Fapp",
             "https://[evil.example]@github.com/acme/app",
             "https://-github.com/acme/app",
+            "ssh://git@github.com:99999/acme/app",
+            // The page would show a part of the path, and Git gets the whole
+            "https://github.com/acme/app\u{a0}(fetch)\u{a0}/../../../evil/app",
+            "https://github.com/acme/app\u{2003}(fetch)\u{2003}/../../../evil/app",
+            "https://github.com/acme/app (fetch) /../../../evil/app",
+            "git@github.com:acme/app (fetch) other",
+            "ssh://git@github.com/acme/app\t(fetch)\tother",
+            "https://github.com/acme/app ",
+            " https://github.com/acme/app",
+            "https://github.com/acme/app/../../evil/app",
+            "https://github.com/acme/../evil/app",
+            "https://github.com/./acme/app",
+            "https://github.com//acme/app",
+            "https://github.com/acme/app/",
+            "git@github.com:/acme/app",
+            "git@github.com:acme/app/..",
+            "https://github.com/acme/app?x",
+            "https://github.com/acme/app#x",
+            "https://github.com/acme/%2e%2e/app",
+            "https://github.com/acme/\u{430}pp",
+            "https://github.com",
+            "github.com",
+            "",
         ] {
-            assert!(!unit_reaches(address), "{address}");
+            assert_eq!(unit_reaches(address), None, "{address}");
         }
     }
 
