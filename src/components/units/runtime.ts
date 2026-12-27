@@ -6,7 +6,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import type { UnitActivation, UnitRead } from './unit';
 
-/** `past`: an earlier build saved it with another name of its base branch. It is listed to read, and nothing starts in it (MCR-794) */
+/** `past`: an earlier build saved it with another name of its base branch. It is listed to read: only a launch that never came up can be closed in it (MCR-794) */
 export interface Run { past?: boolean; confirmed: boolean; closed?: boolean; replaces?: string; runId: string; digest: string; issue: string; member: string; session: string; head: string | null }
 export interface Finding { id: string; severity: string; title: string; where: string }
 export interface Round { round: number; validator: string; head: string; verdict: string; findings: Finding[]; resolved: string[] }

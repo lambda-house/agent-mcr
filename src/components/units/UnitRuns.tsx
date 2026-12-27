@@ -282,15 +282,15 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
         const tested = status.delivery?.find(x => x.runId === runId)?.ready;
         const head = heads[runId] ?? '';
         const open = Object.entries(d?.open ?? {});
-        const tools = past ? [] : runs.map(run => {
-          const available = ready && latest.get(run.runId + '/' + run.member) === run && !uncertain.has(run.runId);
+        const tools = runs.map(run => {
+          const available = !past && ready && latest.get(run.runId + '/' + run.member) === run && !uncertain.has(run.runId);
           const current = run.digest === status.charter;
           const launch = pending || !!unavailable;
           // No member works on a task nobody recorded (MCR-676): the service refuses it, so it is not asked for
           const untold = run.issue ? undefined : 'The lead records the task first: it asks you for it in its session';
           return [
             ...(!run.confirmed && !run.closed ? [
-              <Button key={`check-${run.session}`} size="xs" disabled={pending} onClick={() => void perform('reconcile', run)}>Check unconfirmed launch…</Button>,
+              ...(past ? [] : [<Button key={`check-${run.session}`} size="xs" disabled={pending} onClick={() => void perform('reconcile', run)}>Check unconfirmed launch…</Button>]),
               <Button key={`close-${run.session}`} size="xs" disabled={pending} onClick={() => void perform('closeMissing', run)}>Close missing launch…</Button>] : []),
             ...(available && run.member === 'supervisor' ? [
               <Button key={`lead-${run.session}`} size="xs" disabled={launch} onClick={() => void perform('replaceLead', run)}>Replace ended lead…</Button>,
@@ -332,7 +332,7 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
               {!run.confirmed && !run.closed && <span className="units-gap"> · Launch unconfirmed</span>}
             </li>)}
           </ul>
-          {past && <p className="units-hint">An earlier build saved this run with another name of its base branch. It is here to read: nothing starts or changes in it.</p>}
+          {past && <p className="units-hint">An earlier build saved this run with another name of its base branch. It is here to read: nothing starts in it.{uncertain.has(runId) && ' Its unconfirmed launch holds the task until you close it under Recovery. If its session still runs, end it in Live first.'}</p>}
           {leadless && <p className="units-gap" role="status">This run has no lead: its launch was closed as missing. {ready
             ? 'To continue its task, use Replace ended lead… under Recovery.'
             : binding.local ? 'Replace ended lead… under Recovery continues its task once nothing blocks.'

@@ -973,7 +973,8 @@ impl Book {
     }
 
     /// A run of this project that an earlier build saved with the base written as the checkout names it, which nothing
-    /// starts with any more (MCR-794). It is listed under the plain name, to read: `in_scope` decides all else
+    /// starts with any more (MCR-794). It is listed under the plain name, to read, and a launch in it that never came
+    /// up can be closed, or it would hold its item for good: `in_scope` decides all else
     fn past(&self, e: &Record, r: &Request) -> bool {
         !r.local && OLD_BASES.iter().any(|old| self.bound_to(e, r, charter::Project { base: Some(format!("{old}{}", r.base)), ..r.binding() }))
     }
@@ -1400,7 +1401,7 @@ impl Book {
             .position(|e| {
                 !e.confirmed
                     && !e.closed
-                    && self.in_scope(e, r)
+                    && (self.in_scope(e, r) || (r.action == Action::CloseMissing && self.past(e, r)))
                     && Some(&e.run_id) == r.run_id.as_ref()
                     && Some(&e.session) == r.target.as_ref()
             })
@@ -4497,7 +4498,7 @@ mod tests {
     /// opt-in: the old name cannot be opted in to, the plain one lists it, and nothing starts or changes in it
     #[cfg(unix)]
     #[test]
-    fn a_run_saved_with_the_checkouts_name_of_its_base_is_listed_under_the_plain_one_to_read() {
+    fn a_run_saved_with_the_checkouts_name_of_its_base_is_read_only_but_for_a_missing_launch() {
         use crate::runner::lock;
         use std::sync::Arc;
         let base = crate::ipc::test_socket_dir("mcr794");
@@ -4528,10 +4529,14 @@ mod tests {
         req["issue"] = json!("MCR-794");
         let started = call(&ask(&req, "start")).unwrap()["started"].clone();
         let lead = started["session"].as_str().unwrap().to_owned();
+        let journal = h.unit_journal("sample").unwrap();
+        let saved = || match journal.open_for(Action::Status, None, "").unwrap() {
+            Opened::Ready(book) => book,
+            Opened::Recovery(_) => panic!("no history"),
+        };
         for old in OLD_BASES {
             // As an earlier build saved it, under a charter of that base, and then memory connected again
-            let journal = h.unit_journal("sample").unwrap();
-            let Opened::Ready(mut book) = journal.open_for(Action::Status, None, "").unwrap() else { panic!("no history") };
+            let mut book = saved();
             let charter = book.records[0].digest.clone();
             let mut pin = book.pins.remove(&charter).unwrap();
             pin["binding"]["base"] = json!(format!("{old}main"));
@@ -4569,6 +4574,45 @@ mod tests {
             call(&ask(&other, "optIn")).unwrap();
             assert_eq!(call(&ask(&other, "status")).unwrap()["runs"], json!([]));
         }
+
+        // Its launch was never confirmed: the item is held until the operator closes it
+        let mut book = saved();
+        book.records[0].confirmed = false;
+        journal.save(&book).unwrap();
+        call(&ask(&req, "optIn")).unwrap();
+        call(&ask(&req, "approve")).unwrap();
+        let held = "resolve the uncertain launch";
+        assert!(call(&ask(&req, "start")).unwrap_err().contains(held));
+        let mut step = req.clone();
+        (step["runId"], step["target"]) = (started["runId"].clone(), json!(lead));
+        step.as_object_mut().unwrap().remove("issue");
+        // Not while the runner lists its session, and it is not taken into the run either
+        assert!(call(&ask(&step, "closeMissing")).unwrap_err().contains("Cannot close a listed session"));
+        call(&ask(&step, "reconcile")).unwrap_err();
+        for op in [json!({"op":"signal","id":lead,"signal":"HUP"}), json!({"op":"test-show"}), json!({"op":"forget","id":lead})] {
+            h.runner(op).unwrap();
+        }
+        let before = saved();
+        let answer = call(&ask(&step, "closeMissing")).unwrap();
+        assert_eq!((&answer["runs"][0]["past"], &answer["runs"][0]["closed"]), (&json!(true), &json!(true)), "{answer}");
+        // The close is all that changed, and nothing started
+        let mut after = saved();
+        assert!(after.records[0].closed && !after.records[0].confirmed);
+        after.records[0].closed = false;
+        assert_eq!(json!(after), json!(before));
+        assert_eq!(lock(&spawned).len(), 1);
+        let mut dead = step.clone();
+        dead["head"] = json!(commit);
+        for action in ["engineer", "validate", "replaceLead", "replaceValidator", "reconcile", "closeMissing"] {
+            call(&ask(&dead, action)).unwrap_err();
+        }
+        // The item takes a further attempt, as after any run that ended
+        assert_eq!(call(&ask(&req, "status")).unwrap()["start"], json!({"earlier":started["runId"]}));
+        let mut again = ask(&req, "start");
+        again["runId"] = started["runId"].clone();
+        let new = call(&again).unwrap()["started"].clone();
+        assert_ne!(new["runId"], started["runId"]);
+        assert_eq!((lock(&spawned).len(), saved().records[1].base_commit.as_ref()), (2, Some(&commit)));
         super::super::tests::stop_test_runner(&dir, server);
     }
 

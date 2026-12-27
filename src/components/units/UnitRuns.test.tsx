@@ -440,13 +440,25 @@ it('gives Local no branch of a repository chosen before (MCR-794)', async () => 
 });
 
 it('lists a run of an earlier build’s base name to read only (MCR-794)', async () => {
-  result = { ...status, optedIn: true, approved: true, runs: [{ ...lead, past: true, confirmed: false }, { ...lead, runId: 'new', session: 'now', digest: status.charter }] };
+  result = { ...status, optedIn: true, approved: true, runs: [{ ...lead, past: true }, { ...lead, runId: 'new', session: 'now', digest: status.charter }] };
   await show();
   const [now, past] = [...host.querySelectorAll('.units-run')];
-  expect(past.textContent).toContain('It is here to read: nothing starts or changes in it.');
+  expect(past.textContent).toContain('It is here to read: nothing starts in it.');
+  expect(past.textContent).not.toContain('unconfirmed');
   expect(past.querySelector('details')).toBeNull();
   expect(now.querySelector('details')).not.toBeNull();
   expect(now.textContent).not.toContain('here to read');
+});
+
+it('offers only the close of an unconfirmed launch in a run of an earlier build’s base name (MCR-794)', async () => {
+  result = { ...status, optedIn: true, approved: true, runs: [{ ...lead, past: true, confirmed: false }] };
+  await show();
+  const run = host.querySelector('.units-run')!;
+  expect(run.textContent).toContain('Its unconfirmed launch holds the task until you close it under Recovery.');
+  expect(run.querySelector('details')!.open).toBe(true);
+  expect([...run.querySelectorAll('details button')].map(b => b.textContent)).toEqual(['Close missing launch…']);
+  await click('Close missing launch…');
+  expect(asked().slice(-1)[0]).toMatchObject({ action: 'closeMissing', runId: lead.runId, target: lead.session });
 });
 
 it('reads the saved unit again after a refusal, so the next check names the revision saved now', async () => {
