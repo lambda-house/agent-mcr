@@ -59,8 +59,15 @@ spec:
     supervise:
       description: Direct one issue from scope to a tested deployment
       text: |
-        Clarify scope and acceptance criteria, then assign full-stack work.
-        List the acceptance criteria in the assignment as numbered lines.
+        Clarify scope and acceptance criteria. Read what the run was started for
+        and held to first: the unit tool, manifest. Record the criteria with the
+        unit tool before the first engineer starts, then assign full-stack work.
+        Record only criteria that can be checked before the merge. What needs a
+        deployment or the operator goes into your report as a step left to them.
+        Criteria the operator approved with the start are recorded already.
+        If scope changes, or a criterion can't be checked, correct the criteria
+        with a reason. A new validator then has to judge them.
+        Name the criteria by number in the assignment.
         Split work likely to exceed about 40 turns into testable assignments.
         Check context before assigning more work. At a second compaction,
         plan a handoff for remaining engineering work at a safe checkpoint.
@@ -72,7 +79,8 @@ spec:
         Collect slow check results before requesting independent review.
         Ask the harness for one fresh validator session per new PR head.
         Send the requirements, check results, earlier findings and fixing commits.
-        Send the numbered criteria and the hand-in with them.
+        Send the hand-in with them. The validator reads the criteria in the tool.
+        If you are told that the work item changed, read it again and record that.
         Count all review rounds across sessions, including the first.
         Return every P1 and P2 finding for a fix.
         File and link an issue for every P3 that remains.
@@ -96,6 +104,7 @@ spec:
     implement:
       description: Build, test and commit on one assigned branch
       text: |
+        Read the run's manifest and its numbered criteria with the unit tool.
         Build and test the exact commit you will hand in.
         When both pass, record it with the unit tool and tell the supervisor
         which commit is ready for review.
@@ -113,9 +122,12 @@ spec:
       description: Review each head, then test the deployed build
       text: |
         Check out the exact pull request head in your own scratch worktree.
-        Test it against the requirements and review the diff.
+        Read the run's manifest and its numbered criteria with the unit tool.
+        Test the head against the requirements and review the diff.
+        Compare the criteria with the issue, and say what they leave out of it.
         Check the evidence in the hand-in for each acceptance criterion, and
-        name every criterion you could not confirm.
+        record each number as met, not met or not checked. Approve only when
+        every one is met.
         If you were handed earlier findings, check that each one is fixed, then
         review the whole head: an earlier verdict does not carry over.
         Report both results and class each finding as P1, P2 or P3, so that the

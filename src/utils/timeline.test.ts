@@ -55,6 +55,9 @@ describe('the lines of a timeline', () => {
     const step = (step: string, over: Record<string, unknown> = {}) => line(event(1, { kind: 'run', run: 'r', member: 'b', when: 1, step, ...over }), 'root');
     expect(step('started', { issue: 'AB-1', local: false })?.what).toBe('Unit run started: AB-1');
     expect(step('started', { issue: null, local: true })?.what).toBe('Unit run started');
+    expect(step('manifestApproved', { digest: 'abcdef0123456789' })?.what).toBe("You approved the run's manifest abcdef012345");
+    expect(step('criteriaRecorded', { version: 1, count: 1 })?.what).toBe('Recorded 1 criterion');
+    expect(step('criteriaRecorded', { version: 2, count: 3 })?.what).toBe('Corrected the criteria: version 2, 3 criteria');
     expect(step('launched', { seat: 'supervisor', session: 's', replaces: 'x' })?.what).toBe("Launched as the run's lead, in place of one that ended");
     expect(step('ready', { head: null })?.what).toBe('Reported its work built and tested');
     expect(step('roundStarted', { round: 2, head: 'abcdef0123456789' })?.what).toBe('Review round 2 began at abcdef01');

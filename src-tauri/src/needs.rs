@@ -37,6 +37,8 @@ pub struct Look {
     pub unlisted: bool,
     /// Messages or tasks wait at its input box: since when, and why
     pub work: Option<(u64, String)>,
+    /// The work item of the unit run it leads changed, and it did not record that it read the new text: since when (MCR-796)
+    pub item: Option<u64>,
     /// What the watchdog found (D20): since when, and the rule's words
     pub flags: Vec<(u64, String)>,
 }
@@ -44,7 +46,7 @@ pub struct Look {
 impl Look {
     /// It waits for the operator. An ended session only by its open report
     pub fn waits(&self) -> bool {
-        self.report.is_some() || (!self.ended && (self.prompt.is_some() || self.mark.is_some() || self.work.is_some() || !self.flags.is_empty()))
+        self.report.is_some() || (!self.ended && (self.prompt.is_some() || self.mark.is_some() || self.work.is_some() || self.item.is_some() || !self.flags.is_empty()))
     }
 }
 
@@ -131,6 +133,9 @@ pub fn rows(actions: &[Value], looks: &[Look]) -> Vec<Value> {
                 None => out.push(row(format!("work:{id}"), "human_wait", "report", "Messages or tasks wait at its input box", *since, text)),
             }
         }
+        if let Some(since) = look.item {
+            out.push(row(format!("item:{id}"), "human_wait", "report", "The work item of its run changed", since, "The run goes on, and its merge check refuses until the lead recorded that it read the new text. Unit runs shows the run."));
+        }
         // Last, and only of a session no other row brings the operator to: its own row in the list of sessions has each flag
         if let Some((since, text)) = look.flags.first().filter(|_| !out.iter().any(|a| stands(a) && about(a))) {
             let more: Vec<&str> = look.flags[1..].iter().map(|(_, text)| text.as_str()).collect();
@@ -209,6 +214,16 @@ mod tests {
         assert_eq!((counted(&out), &out[0]["work"], &out[0]["detail"]), (vec!["prompt:a"], &json!("A message waits"), &json!("Run it?")));
     }
 
+    /// MCR-796: beside any other row, as it is the operator's to know; gone with the session
+    #[test]
+    fn a_changed_work_item_has_a_row_in_fixed_words() {
+        let a = Look { item: Some(9), report: open("r1"), ..look("a") };
+        let out = rows(&[], std::slice::from_ref(&a));
+        assert_eq!(counted(&out), ["report:r1", "item:a"]);
+        assert_eq!((&out[1]["title"], &out[1]["since"]), (&json!("The work item of its run changed"), &json!(9)));
+        assert!(!counted(&rows(&[], &[Look { ended: true, ..a }])).contains(&"item:a"));
+    }
+
     #[test]
     fn a_notice_that_was_not_taken_has_a_row_beside_any_other() {
         let mark = Some((4, "A notice was not taken".to_string()));
@@ -248,6 +263,7 @@ mod tests {
                     mark: (pick(4) == 0).then(|| (2, "m".into())),
                     unlisted: pick(2) == 0,
                     work: (pick(4) == 0).then(|| (3, "w".into())),
+                    item: (pick(4) == 0).then_some(4),
                     flags: (0..pick(3)).map(|f| (f, format!("f{f}"))).collect(),
                 })
                 .collect();

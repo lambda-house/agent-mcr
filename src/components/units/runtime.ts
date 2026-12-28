@@ -10,9 +10,17 @@ import type { UnitActivation, UnitRead } from './unit';
 /** `past`: saved with another base branch, remote, build or CI setting than asked for. It is listed to read: only a launch that never came up can be closed in it (MCR-794) */
 export interface Run { past?: boolean; confirmed: boolean; closed?: boolean; replaces?: string; runId: string; digest: string; /** `jira:MCR-1` or `demo/w-3`, or a Local run's task */ issue: string; jiraKey?: string | null; member: string; session: string; head: string | null }
 export interface Finding { id: string; severity: string; title: string; where: string }
-export interface Round { round: number; validator: string; head: string; verdict: string; findings: Finding[]; resolved: string[] }
+export interface Round { round: number; validator: string; head: string; verdict: string; findings: Finding[]; resolved: string[];
+  /** The version of the criteria it judged; none where the run had none (MCR-796) */
+  plan?: number | null; results?: { n: number; result: 'met' | 'not-met' | 'not-checked' }[]; /** What the criteria leave out */ omits?: string[] }
+/** A run's criteria. A version without `by` is the operator's own, approved with the start; a later one has a reason */
+export interface CriteriaVersion { version: number; criteria: string[]; reason: string | null; by: string | null; at: number | null }
+export interface RunPlan { version: number; criteria: { n: number; text: string }[]; scopeIn: string[]; scopeOut: string[]; versions: CriteriaVersion[] }
+/** The run's item. `read` is false for a Jira issue, which the app never reads. `unread` is a change the lead did not record as read, `elsewhere` one found under another sign-in than the run started under; `unchecked` says why the merge check did not look, `notLooked` why the look just now found nothing out */
+export interface RunItem { read: boolean; changes: number; unread: { digest: string; at: number; elsewhere?: boolean } | null; unchecked: string | null; notLooked?: string }
 /** What a run's members recorded with the `unit` tool: their word, not checked against git or GitHub. */
-export interface Delivery { ready?: { branch?: string; head: string }[]; runId: string; pullRequest: number | null; head: string | null; rounds: Round[]; open: Record<string, string>; followUps: Record<string, string>; checked: string | null; merged: string | null }
+export interface Delivery { ready?: { branch?: string; head: string }[]; runId: string; pullRequest: number | null; head: string | null; rounds: Round[]; open: Record<string, string>; followUps: Record<string, string>; checked: string | null; merged: string | null;
+  plan?: RunPlan | null; item?: RunItem | null; /** What came after the latest verdict, where that approves */ afterApproval?: { item: boolean; criteria: boolean } }
 /** The session a start confirmed, in the launch's own words: the page selects this one and guesses none. */
 export interface Started { runId: string; member: string; session: string }
 /** A run with a live session, as the app's question names it */

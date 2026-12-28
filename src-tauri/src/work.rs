@@ -38,7 +38,7 @@ const AFTER_FAIL: Duration = Duration::from_secs(10);
 /// Each read is answered inside the control client's ten seconds
 /// (`runner::CONTROL_WAIT`), connections included: no request to memory starts
 /// after `WAIT`, and none is waited for after it (`RemoteMcp::signed_under`, `within`)
-const WAIT: Duration = if cfg!(test) { Duration::from_secs(2) } else { WAIT_LIVE };
+pub(crate) const WAIT: Duration = if cfg!(test) { Duration::from_secs(2) } else { WAIT_LIVE };
 const WAIT_LIVE: Duration = Duration::from_secs(5);
 /// Closed items are shown for this long after they closed
 const CLOSED_FOR_MS: u64 = 7 * 24 * 3600 * 1000;
@@ -493,6 +493,11 @@ fn asked(memory: &Memory, project: &str, until: Instant, sign_in: u64) -> Result
 /// claim, each cut to a bound; no other field of the item, and no close
 /// reason. Not kept: it is asked when the person opens it.
 pub fn item(memory: &Memory, req: &Value) -> Result<Value, String> {
+    item_until(memory, req, Instant::now() + WAIT)
+}
+
+/// The same for a caller that reads several items in the time of one (`WAIT`)
+pub(crate) fn item_until(memory: &Memory, req: &Value, until: Instant) -> Result<Value, String> {
     const TOOL: &str = "work_show";
     let project = project_of(req)?;
     let id = req["id"].as_str().map(str::trim).unwrap_or("");
@@ -500,12 +505,12 @@ pub fn item(memory: &Memory, req: &Value) -> Result<Value, String> {
         return Err("An item's id has letters, digits and . _ - only, such as w-12".into());
     }
     let args = json!({"memory": DEFAULT_MEMORY, "project": project, "id": id});
-    read_detail(memory, req, &project, TOOL, args, |result, sign_in| show_item(&project, id, structured(result, TOOL)?, sign_in))
+    read_detail(memory, req, &project, TOOL, args, until, |result, sign_in| show_item(&project, id, structured(result, TOOL)?, sign_in))
 }
 
 /// Both detail views share the same deadline, serialisation and sign-in checks.
 /// `render` gets the tool's result as it came, an `isError` answer included.
-fn read_detail(memory: &Memory, req: &Value, project: &str, tool: &str, args: Value, render: impl FnOnce(Value, u64) -> Result<Value, String>) -> Result<Value, String> {
+fn read_detail(memory: &Memory, req: &Value, project: &str, tool: &str, args: Value, until: Instant, render: impl FnOnce(Value, u64) -> Result<Value, String>) -> Result<Value, String> {
     // A memory that is off or not connected says so, whatever the row was read under
     if let Err(fail) = memory.app_connected() {
         return away(&fail, project).ok_or_else(|| failed("The record could not be read", fail));
@@ -513,7 +518,6 @@ fn read_detail(memory: &Memory, req: &Value, project: &str, tool: &str, args: Va
     // The sign-in the row was read under (`signIn` of its project): asked under
     // that one only, and nothing memory says, answer or error, is given under another
     let rows_under = req["signIn"].as_str().unwrap_or("");
-    let until = Instant::now() + WAIT;
     let Some(_one) = memory.work.one_read(until) else {
         return Err("Memory is still answering an earlier read: try again".into());
     };
@@ -557,7 +561,7 @@ pub fn entries(memory: &Memory, req: &Value) -> Result<Value, String> {
     let scope = req["scope"].as_str().unwrap_or("");
     if delivery_fields(scope).is_some() {
         let args = json!({"memory": DEFAULT_MEMORY, "class": scope, "limit": 500});
-        return read_detail(memory, req, &project, "memory_entities", args, |result, sign_in| {
+        return read_detail(memory, req, &project, "memory_entities", args, Instant::now() + WAIT, |result, sign_in| {
             let shown = structured(result, "memory_entities")?;
             let bad = || malformed("memory_entities", "an invalid delivery list");
             let list = shown["entities"].as_array().filter(|l| l.len() <= 500).ok_or_else(bad)?;
@@ -579,7 +583,7 @@ pub fn entries(memory: &Memory, req: &Value) -> Result<Value, String> {
         return Err("Invalid delivery record".into());
     }
     let args = json!({"memory": DEFAULT_MEMORY, "entity": scope});
-    read_detail(memory, req, &project, "memory_entity", args, |result, sign_in| {
+    read_detail(memory, req, &project, "memory_entity", args, Instant::now() + WAIT, |result, sign_in| {
         // `record: null`: memory answered, and has nothing under this ID
         let record = if no_entity(&result, scope) { Value::Null } else { delivery_record(&structured(result, "memory_entity")?, scope, &project)? };
         Ok(json!({"state": "ok", "project": project, "signIn": identity(sign_in), "scope": scope, "record": record}))

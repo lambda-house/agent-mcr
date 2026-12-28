@@ -60,11 +60,13 @@ fn a_hand_in_gives_evidence_for_each_acceptance_criterion() {
     let spec = Definition::parse(FEATURE_DELIVERY).unwrap().spec;
     for (skill, clauses) in [
         ("supervise", &[
-            "List the acceptance criteria in the assignment as numbered lines.",
-            "Send the numbered criteria and the hand-in with them.",
+            "Record the criteria with the unit tool before the first engineer starts, then assign full-stack work.",
+            "Name the criteria by number in the assignment.",
+            "Send the hand-in with them. The validator reads the criteria in the tool.",
             "Use the pull request text the engineer hands in. Check that it says what to look at, what was verified and what was not verified.",
         ][..]),
         ("implement", &[
+            "Read the run's manifest and its numbered criteria with the unit tool.",
             // MCR-753: the runtime lets only the lead push
             "When both pass, record it with the unit tool and tell the supervisor which commit is ready for review.",
             "Never push, and never open or update a pull request: the supervisor does both.",
@@ -74,7 +76,8 @@ fn a_hand_in_gives_evidence_for_each_acceptance_criterion() {
             "Hand in the pull request text for the supervisor to use, in three parts: what to look at, what was verified and what was not verified.",
         ]),
         ("verify", &[
-            "Check the evidence in the hand-in for each acceptance criterion, and name every criterion you could not confirm.",
+            "Check the evidence in the hand-in for each acceptance criterion, and record each number as met, not met or not checked. Approve only when every one is met.",
+            "Compare the criteria with the issue, and say what they leave out of it.",
         ]),
     ] {
         // The file wraps its lines

@@ -6,7 +6,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { pickDirectory } from '../../utils/tauri';
 import UnitRuns from './UnitRuns';
 import { definition, shipped } from './fixture';
-import { localBinding, type Binding, type Run, type Status } from './runtime';
+import { localBinding, type Binding, type Delivery, type Round, type Run, type Status } from './runtime';
 import { startIncidentLog } from '../../utils/incidents';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
@@ -161,7 +161,7 @@ it('shows what a run recorded: the pull request, each verdict with its findings,
   const shown = host.querySelectorAll('.units-delivery');
   expect(shown).toHaveLength(1);
   const text = shown[0].textContent!;
-  expect(text).toContain('Run abcdef01 · Pull request #7 · as the members recorded it');
+  expect(text).toContain('Run abcdef01 · Pull request #7 · the members\' own word, not verified');
   expect(text).toContain('Round 1 · request-changes · aaaaaaaaaaaa · validator v1');
   // A validator's words are text, never markup
   expect(text).toContain('1.1 · P1 · <b>Loses data</b> · src/a.rs:3');
@@ -177,6 +177,55 @@ it('shows what a run recorded: the pull request, each verdict with its findings,
   expect(host.textContent).toContain('Merged as cccccccccccc');
 });
 
+it('shows what a run has to meet, how it was judged, and that its item changed (MCR-796)', async () => {
+  const mine = { ...lead, runId: 'abcdef0123456789', digest: status.charter, session: 'lead' };
+  const approved = { version: 1, criteria: ['<b>The sum is right</b>', 'It is fast'], reason: null, by: null, at: null };
+  const plan = { version: 1, criteria: [{ n: 1, text: '<b>The sum is right</b>' }, { n: 2, text: 'It is fast' }], scopeIn: ['The sum'], scopeOut: ['The page'], versions: [approved] };
+  const item = { read: true, changes: 1, unread: { digest: 'd'.repeat(64), at: 1 } as { digest: string; at: number } | null, unchecked: null as string | null };
+  const delivery: Delivery = { runId: mine.runId, pullRequest: null, head: null, ready: [], checked: null, merged: null, rounds: [], open: {}, followUps: {}, plan, item, afterApproval: { item: false, criteria: false } };
+  const now = async (more: Partial<Delivery>) => {
+    result = { ...status, optedIn: true, approved: true, runs: [mine], delivery: [{ ...delivery, ...more }] };
+    await (host.querySelector('.units-delivery') ? click('Check project') : show());
+    return host.querySelector('.units-delivery')!.textContent!;
+  };
+  // Before any verdict, and the words as text
+  let text = await now({});
+  expect(text).toContain('Criteria, version 1, approved by you with the start');
+  expect(text).toContain('In scope: The sum');
+  expect(text).toContain('Out of scope: The page');
+  expect([...host.querySelectorAll('.units-criteria li')].map(li => li.textContent)).toEqual(['<b>The sum is right</b>', 'It is fast']);
+  expect(host.querySelector('.units-delivery b')).toBeNull();
+  expect(text).toContain('The merge check refuses until it does.');
+  expect(text).not.toMatch(/signed in differently|not looked at/);
+  text = await now({ item: { ...item, unread: { digest: 'd'.repeat(64), at: 1, elsewhere: true }, notLooked: 'memory was <i>not</i> connected' } });
+  expect(text).toContain('Memory is signed in differently than at the start of this run, so it can be another item.');
+  expect(text).toContain('Work item not looked at now, so a change since the last look is not shown: memory was <i>not</i> connected.');
+
+  // The operator's criteria corrected by the lead: the reason, and the first version below it
+  const corrected = { ...plan, version: 2, criteria: [{ n: 1, text: 'The sum is right' }], versions: [approved, { version: 2, criteria: ['The sum is right'], reason: 'Speed is <i>later</i>', by: 'lead', at: 2 }] };
+  const rounds: Round[] = [{ round: 1, validator: 'v1', head: 'a'.repeat(40), verdict: 'approve', findings: [], resolved: [], plan: 1,
+    results: [{ n: 1, result: 'met' }, { n: 2, result: 'not-checked' }], omits: ['<u>The old page</u>'] }];
+  text = await now({ plan: corrected, rounds, item: { ...item, unread: null }, afterApproval: { item: true, criteria: true } });
+  expect(text).toContain('The lead corrected the criteria you approved. Reason: Speed is <i>later</i>');
+  const first = host.querySelector('.units-delivery details')!;
+  expect(first.textContent).toContain('Version 1, approved by you with the start');
+  expect(first.textContent).toContain('It is fast');
+  expect(text).toContain('Criteria, version 1: 1 met, 2 not checked');
+  expect(text).toContain('Left out by the criteria: <u>The old page</u>');
+  expect(host.querySelector('.units-delivery i, .units-delivery u')).toBeNull();
+  expect(text).toContain('The work item changed after the latest approval.');
+  expect(text).toContain('The criteria were corrected after the latest approval');
+  expect(text).not.toContain('has not recorded that it read');
+
+  text = await now({ checked: 'a'.repeat(40), item: { read: true, changes: 0, unread: null, unchecked: 'memory was not connected' } });
+  expect(text).toContain('Work item not checked at the merge check: memory was not connected.');
+  text = await now({ item: { read: false, changes: 0, unread: null, unchecked: null } });
+  expect(text).toContain('Agent MCR does not read Jira');
+  // A run of an earlier build has none of it
+  text = await now({ plan: null, item: null, pullRequest: 7, afterApproval: undefined });
+  expect(text).not.toMatch(/Criteria|work item|Jira/);
+});
+
 it('shows a local run\'s tested branch and commit after its sessions are gone', async () => {
   const done = { ...lead, runId: 'local-run-1', digest: status.charter, issue: 'Fix addition', session: 'ended-lead' };
   result = { ...status, optedIn: true, approved: true, runs: [done], delivery: [{
@@ -188,7 +237,7 @@ it('shows a local run\'s tested branch and commit after its sessions are gone', 
   expect(asked()[0]).toEqual(expect.objectContaining({ action: 'status', local: true, repository: '/repo', base: 'main' }));
   const text = host.querySelector('.units-run')!.textContent!;
   expect(text).toContain('Run local-ru · Fix addition');
-  expect(text).toContain('Run local-ru · Local review · as the members recorded it');
+  expect(text).toContain('Run local-ru · Local review · the members\' own word, not verified');
   expect(text).toContain(`Tested unit-engineer · ${'a'.repeat(40)}`);
   expect(text).toContain('Round 1 · approve · aaaaaaaaaaaa · validator v1');
   // A session that left the list is named and not linked

@@ -1934,6 +1934,17 @@ pub struct Awaited {
     pub told: bool,
 }
 
+/// The digest of a work item's changed text, and when the change was noticed
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+struct UnitItem {
+    digest: String,
+    since: u64,
+}
+
+fn saved_item<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<UnitItem>, D::Error> {
+    Ok(serde_json::from_value(Value::deserialize(d)?).ok())
+}
+
 /// What the service knows about a hosted session beyond its terminal.
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(rename_all = "camelCase", default)]
@@ -1954,6 +1965,10 @@ pub struct Tracked {
     /// earlier charter (MCR-667)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     unit_end_seen: bool,
+    /// For the lead of a run: the change of its work item it was told of and did not record as read (MCR-796). The run's
+    /// record is the truth, and this follows it
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "saved_item")]
+    unit_item: Option<UnitItem>,
     pub name: String,
     /// The ids this session had before (MCR-403): a restart and a resume
     /// from Past start a new id, and a `mcr:` pointer to an earlier one
@@ -3727,6 +3742,7 @@ impl Store {
                     mark: mark.filter(|a| a.kind != "permission" && a.kind != "notification" && a.report.is_none()).map(|a| (a.since, a.text.clone())),
                     unlisted: t.foreign.is_some() || mark.is_some_and(|a| a.untaken.is_some()),
                     work: t.waiting_work.as_ref().map(|text| (mark.map_or(t.typed, |a| a.since), text.clone())),
+                    item: t.unit_item.as_ref().map(|item| item.since),
                     flags: crate::tracker::watchdog::said(&t.flags).into_iter().map(|(since, text)| (since, text.into())).collect(),
                 }
             })
@@ -15764,11 +15780,17 @@ fn agent_tools() -> Value {
             "ref": {"type": "string", "description": "A pull request, run id, ticket or session id, if there is one"},
             "expect_hours": {"type": "number", "description": "When you expect it to be over, in hours from now (0.25 is a quarter of an hour)"},
         }), &["kind", "on", "expect_hours"], false),
-        tool("unit", "For a member of a Feature Delivery run only: the run's records. Each member's record is its own word, kept with its session; the harness checks none of it against git or GitHub. status: the pull request, heads, validators (running, judged or lost), verdicts, findings and what is still open. manifest, for every member: what the run's start was held to (issue, repository, base commit, checks, members, limits, what stays with the operator), and what nobody checked. For a Work run that has one, the operator confirmed it by its digest. Their question listed the members, their modes and the limits too, unless an earlier build asked it. A Local run's has no confirmation behind it, and a run from before manifests were kept has none. It gives no rights. Lead: task (task: the operator's task in one line, once, for a local run that started without one), engineer (start an engineer: on its own unit branch, or in the unit's folder where your task says the unit works in one folder with no branch), review (head only for a local run, head and pr for a published one, neither in a folder with no branch: start an independent validator), followup (finding, issue: the issue filed for a P3 finding), check (head, pr: whether the records allow the merge, once you saw the pull request's CI green on the merge result of that head), merged (commit: the merge commit, after the merge; head: only where the answer asks for the head you merged). Engineer: ready (head: the build and the tests passed on this commit; no head in a folder with no branch). Validator: verdict (verdict, findings, resolved), once.", json!({
-            "action": {"type": "string", "enum": ["status", "manifest", "task", "engineer", "ready", "review", "verdict", "followup", "check", "merged"]},
+        tool("unit", "For a member of a Feature Delivery run only: the run's records. Each member's record is its own word, kept with its session; the harness checks none of it against git or GitHub. status: the pull request, heads, validators (running, judged or lost), verdicts, findings and what is still open, plan (the numbered criteria in force, the scope and each earlier version) and item (whether the text of a workgraph item changed since the start; a Jira issue is never checked). manifest, for every member: what the run's start was held to (issue, repository, base commit, checks, members, limits, what stays with the operator), and what nobody checked. For a Work run that has one, the operator confirmed it by its digest. Their question listed the members, their modes and the limits too, unless an earlier build asked it. A Local run's has no confirmation behind it, and a run from before manifests were kept has none. It gives no rights. Lead: task (task: the operator's task in one line, once, for a local run that started without one), criteria (criteria: what the run has to meet, recorded before the first engineer; only what can be checked before the merge. Called again it is a correction: the whole new list with a reason, and a new validator has to judge it, which nobody can once every review round is used), item_read (digest: you read the changed work item again; the notice of the change gives the digest), engineer (start an engineer: on its own unit branch, or in the unit's folder where your task says the unit works in one folder with no branch), review (head only for a local run, head and pr for a published one, neither in a folder with no branch: start an independent validator), followup (finding, issue: the issue filed for a P3 finding), check (head, pr: whether the records allow the merge, once you saw the pull request's CI green on the merge result of that head), merged (commit: the merge commit, after the merge; head: only where the answer asks for the head you merged). Engineer: ready (head: the build and the tests passed on this commit; no head in a folder with no branch). Validator: verdict (verdict, plan, results, omits, findings, resolved), once. An approval has every criterion met.", json!({
+            "action": {"type": "string", "enum": ["status", "manifest", "task", "criteria", "item_read", "engineer", "ready", "review", "verdict", "followup", "check", "merged"]},
             "head": {"type": "string", "description": "ready, review, check, and merged where it asks: the full lowercase commit id. Left out where the unit works in one folder with no branch"},
             "pr": {"type": "integer", "description": "review, check: the pull request's number"},
             "verdict": {"type": "string", "enum": ["approve", "request-changes", "reject"]},
+            "criteria": {"type": "array", "items": {"type": "string"}, "description": "criteria: 1 to 20 lines, each one plain line of at most 300 characters, without secrets. They are numbered from 1 in this order"},
+            "reason": {"type": "string", "description": "criteria: why they are corrected, in one plain line. Not for the first list"},
+            "digest": {"type": "string", "description": "item_read: the digest the notice of the change gave"},
+            "plan": {"type": "integer", "description": "verdict: the version of the criteria you judged, from status, field plan. Left out where the run has none"},
+            "results": {"type": "array", "description": "verdict: each criterion exactly once, by its number. Left out where the run has none", "items": {"type": "object", "properties": {"n": {"type": "integer"}, "result": {"type": "string", "enum": ["met", "not-met", "not-checked"]}}, "required": ["n", "result"], "additionalProperties": false}},
+            "omits": {"type": "array", "items": {"type": "string"}, "description": "verdict: what the criteria leave out of the issue or the task, up to 10 plain lines. Left out where they leave out nothing"},
             "findings": {"type": "array", "description": "verdict: what this head still has wrong. The harness numbers them", "items": {"type": "object", "properties": {"severity": {"type": "string", "enum": ["P1", "P2", "P3"]}, "title": {"type": "string", "description": "One plain line"}, "where": {"type": "string", "description": "File and line, or the place, in one line"}}, "required": ["severity", "title", "where"], "additionalProperties": false}},
             "resolved": {"type": "array", "items": {"type": "string"}, "description": "verdict: the ids of earlier findings this head fixes"},
             "finding": {"type": "string", "description": "followup: the finding's id"},

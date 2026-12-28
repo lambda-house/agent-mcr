@@ -54,6 +54,7 @@
 .units-run { display: grid; gap: var(--sp-2); min-width: 0; padding: var(--sp-3); border: 1px solid var(--line); border-radius: var(--r-md); background: var(--surface-1); overflow-wrap: anywhere; }
 .units-run h4 { font-size: var(--fs-13); }
 .units-delivery { display: grid; gap: var(--sp-1); font-size: var(--fs-12); }
+.units-criteria { margin: 0; padding-left: var(--sp-5); overflow-wrap: anywhere; }
 .units-run-members { display: grid; gap: var(--sp-1); list-style: none; font-size: var(--fs-12); }
 .units-run-members li { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-1); }
 .units-recovery summary, .units-full-charter summary { cursor: pointer; font-size: var(--fs-12); color: var(--text-muted); }

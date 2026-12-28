@@ -3,6 +3,7 @@
 //!
 //! It is a record and gives no rights: those come from the roles, the charter's approval and the grant. It attests nothing
 //! either (`UNCHECKED`). An item's text is kept as a digest alone, and no path, sign-in or token goes in.
+use super::plan::Agreed;
 use super::{hex, Grant, Plan, Request, RunSource, ENGINEERS, STALE};
 use crate::changes::{Git, SharedGit};
 use crate::profiles::digest;
@@ -27,7 +28,7 @@ const MAY: [&str; 5] = [
 const OPERATOR_ONLY: [&str; 7] = ["release", "tag", "deployment", "force push", "issue closure", "evaluation", "the other owner words of each role"];
 /// What a reader could take the record for and nobody established
 const UNCHECKED: [&str; 5] = [
-    "That a Jira issue exists or is open, and that a workgraph item belongs to the Jira issue named beside it: Agent MCR did not ask",
+    "That a Jira issue exists, is open or still says what it said at the start, and that a workgraph item belongs to the Jira issue named beside it: Agent MCR did not ask",
     "That a workflow named here runs for this base, is required or passes",
     "Any other CI: only the workflows in .github/workflows were read, for the triggers pull_request and pull_request_target",
     "That the local build and the environment are what their names say",
@@ -62,6 +63,12 @@ struct Approved {
     operator_only: Vec<String>,
     auto_mode: AutoMode,
     charter: String,
+    /// The scope and the criteria the operator approved with the start
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    plan: Option<Agreed>,
+    /// The session that prepared the start
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prepared_by: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -426,6 +433,9 @@ impl Manifest {
             operator_only: OPERATOR_ONLY.map(str::to_owned).into(),
             auto_mode: AutoMode { applies: grant.root.is_some(), digest: grant.digest()?, servers: grant.servers.clone() },
             charter: p.charter.clone(),
+            // No start gives them yet (MCR-822)
+            plan: None,
+            prepared_by: None,
         };
         // The operator's own words, which may hold what the record must not
         let home = home.to_string_lossy();
@@ -435,6 +445,22 @@ impl Manifest {
             return Err(format!("The {what} holds the path of your home folder or looks like a secret, and the run's record keeps neither. Write it otherwise"));
         }
         Ok(Self { manifest: VERSION, digest: approved.digest()?, item_read_at, approved })
+    }
+
+    pub(super) fn digest(&self) -> &str {
+        &self.digest
+    }
+
+    pub(super) fn agreed(&self) -> Option<&Agreed> {
+        self.approved.plan.as_ref()
+    }
+
+    /// What the text of the item was at the start. None: a Jira issue
+    pub(super) fn item_digest(&self) -> Option<&str> {
+        match &self.approved.source {
+            Source::WorkItem { text_digest, .. } => Some(text_digest),
+            Source::Jira { .. } => None,
+        }
     }
 
     /// For the check, which only the app reads
@@ -516,6 +542,8 @@ pub(super) fn sample(source: &RunSource, commit: &str, remote: &str) -> Value {
         operator_only: OPERATOR_ONLY.map(str::to_owned).into(),
         auto_mode: AutoMode { applies: true, digest: "d".repeat(64), servers: vec!["linear".into()] },
         charter: "e".repeat(64),
+        plan: None,
+        prepared_by: None,
     };
     json!(Manifest { manifest: VERSION, digest: approved.digest().unwrap(), item_read_at: None, approved })
 }
@@ -696,7 +724,14 @@ mod tests {
         }
         let source: RunSource = serde_json::from_value(json!({"kind":"workItem","project":"sample","id":"w-3","jiraKey":"MCR-1"})).unwrap();
         let (commit, remote) = ("c".repeat(40), "https://github.com/acme/app");
-        let good = json!({"manifest":sample(&source, &commit, remote)});
+        // With what a prepared start adds, which today's starts leave out
+        let mut full: Manifest = serde_json::from_value(sample(&source, &commit, remote)).unwrap();
+        assert!(json!(full)["approved"].as_object().unwrap().keys().all(|key| key != "plan" && key != "preparedBy"));
+        let lines = |text: &str| vec![text.to_owned()];
+        full.approved.plan = Some(Agreed { scope_in: lines("in"), scope_out: lines("out"), criteria: lines("met") });
+        full.approved.prepared_by = Some("session".into());
+        full.digest = full.approved.digest().unwrap();
+        let good = json!({"manifest":full});
         let said = asked(&source, &good, &commit, remote).unwrap();
         assert_eq!(json!(said.digest), good["manifest"]["digest"]);
         for part in ["there is no CI: the merge stands on the unit's own tests", "At most 2 engineers at once, 12 in all, 4 review rounds, 4 validators without a verdict."] {
