@@ -43,6 +43,8 @@ export default function ReferenceLinkDialog({ settings, editing, sessions, onSub
   const [address, setAddress] = useState(site?.site ?? '');
   const [keys, setKeys] = useState(site?.projects.join(' ') ?? '');
   const [folder, setFolder] = useState(repo?.folder ?? '');
+  const [alias, setAlias] = useState(repo?.alias ?? '');
+  const [isDefault, setDefault] = useState(repo?.isDefault ?? false);
   const [url, setUrl] = useState(repo?.url ?? '');
   const [offered, setOffered] = useState<RemoteSuggestion['remotes']>([]);
   const [busy, setBusy] = useState(false);
@@ -64,7 +66,7 @@ export default function ReferenceLinkDialog({ settings, editing, sessions, onSub
     return () => document.removeEventListener('keydown', onKeyDown, true);
   }, []);
 
-  const draft: LinkDraft = group === 'jira' ? { kind: 'jira', site: address, keys } : { kind: group, folder, url };
+  const draft: LinkDraft = group === 'jira' ? { kind: 'jira', site: address, keys } : { kind: group, folder, url, alias, isDefault };
   // Check the scheme before preview. The service validates the full address on save.
   const web = (text: string) => /^https?:\/\/[^\s/]/i.test(text.trim());
   const typed = group === 'jira' ? address : url;
@@ -99,7 +101,7 @@ export default function ReferenceLinkDialog({ settings, editing, sessions, onSub
   };
 
   // One row per folder: sessions of the same folder would offer the same thing
-  const folders = editing ? [] : sessions.filter((h, i) => sessions.findIndex(o => o.cwd === h.cwd) === i && !settings.repos.some(r => r.folder.trim() === h.cwd));
+  const folders = editing ? [] : sessions.filter((h, i) => sessions.findIndex(o => o.cwd === h.cwd) === i);
   const kinds = GROUPS.filter(g => !repo || g.group !== 'jira').map(g => ({ value: g.group, label: g.label }));
   const actions = [
     <Button key="cancel" disabled={busy} onClick={shut}>Cancel</Button>,
@@ -141,6 +143,15 @@ export default function ReferenceLinkDialog({ settings, editing, sessions, onSub
           <span>Repository</span>
           <input type="url" className="hs-local-field hs-local-url" aria-label="Repository address" value={url} maxLength={512} placeholder={group === 'gitlab' ? 'https://gitlab.com/group/project' : 'https://github.com/owner/repo'} spellCheck={false} disabled={busy} onChange={ev => { setUrl(ev.target.value); touched(); }}/>
           <small>The project's page, without .git.</small>
+        </label>
+        <label className="hs-links-field">
+          <span>Project alias (optional)</span>
+          <input className="hs-local-field hs-local-url" aria-label="Project alias" maxLength={100} value={alias} disabled={busy} placeholder="frontend" onChange={ev => { setAlias(ev.target.value); touched(); }}/>
+          <small>Use the project name or a unique alias, as in {group === 'gitlab' ? 'frontend !123' : 'frontend #123'}.</small>
+        </label>
+        <label>
+          <input type="checkbox" aria-label="Default repository" checked={isDefault} disabled={busy} onChange={ev => { setDefault(ev.target.checked); touched(); }}/>
+          Default for bare numbers and commit hashes when several projects share this folder
         </label>
         {offered.length > 1 && <label className="hs-links-field">
           <span>Its git remotes</span>

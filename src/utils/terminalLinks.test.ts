@@ -242,3 +242,16 @@ describe('what the cockpit opens (MCR-457)', () => {
     ]) expect(cockpitOpens(url), url).toBe(false);
   });
 });
+
+it('takes the complete nearest project set without inheriting an outer default', () => {
+  const repos: ReferenceSettings['repos'] = [
+    { folder: '/work', kind: 'gitlab', url: 'https://gitlab.com/group/outer', isDefault: true },
+    { folder: '/work/shared', kind: 'gitlab', url: 'https://gitlab.com/team/api', alias: 'service' },
+    { folder: '/work/./shared/', kind: 'gitlab', url: 'https://gitlab.com/team/ui' },
+  ];
+  for (const order of [repos, [...repos].reverse()]) {
+    const rules = rulesFor('/work/shared/sub', { jira: [], repos: order });
+    const text = 'outer !1, service !2 and ui!3, !4';
+    expect(referenceMatcher(rules)!(text).map(m => text.slice(m.start, m.end))).toEqual(['service !2', 'ui!3']);
+  }
+});

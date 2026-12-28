@@ -171,7 +171,9 @@ it('says while one types that a key or a folder is another entry\'s, and offers 
   await click(button('GitLab', dialog()!));
   await type(field('Repository folder'), '/Users/me/work/./agent-mcr/');
   await type(field('Repository address'), 'https://gitlab.com/g/p');
-  expect(alerts()).toEqual(['This folder is named twice: a folder has one repository, and lambda-house/agent-mcr is the other. Edit that one']);
+  expect(button('Add', dialog()!)!.disabled).toBe(false);
+  await type(field('Repository address'), 'https://github.com/lambda-house/agent-mcr');
+  expect(alerts()).toEqual(['This repository is already listed in this folder. Edit that one']);
   expect(button('Add', dialog()!)!.disabled).toBe(true);
   await click(button('Edit that one', dialog()!));
   expect(dialog()!.textContent).toContain('Edit the GitHub repository');
@@ -215,8 +217,8 @@ it('offers the folders of running sessions once each, and takes the folder and t
   expect(field('Take the folder of a running session')).toBeNull();
   await click(button('GitHub', dialog()!));
   const from = field<HTMLSelectElement>('Take the folder of a running session');
-  // One per folder, none that ended, none that is set already
-  expect([...from.options].map(o => o.value)).toEqual(['', 'a', 'e']);
+  // One per folder, including a folder with a repository, excluding ended sessions
+  expect([...from.options].map(o => o.value)).toEqual(['', 'a', 'c', 'e']);
   await choose(from, 'a');
   expect(referenceLinksApi.suggest).toHaveBeenCalledWith('a');
   expect(field<HTMLInputElement>('Repository folder').value).toBe('/work/x');
@@ -267,7 +269,7 @@ it('never saves over a setting it could not read, and replaces a file that does 
 it('shows what a file that is not valid holds, marks what stands in what\'s way, and keeps each mend until all of it is right', async () => {
   const found: ReferenceSettings = {
     jira: [{ site: 'https://teob.atlassian.net', projects: ['MCR'] }, { site: 'https://other.example', projects: ['MCR', 'OPS'] }],
-    repos: [{ folder: '/work/a', kind: 'github', url: 'https://github.com/o/a' }, { folder: '/work/a/', kind: 'github', url: 'https://github.com/o/b' }],
+    repos: [{ folder: '/work/a', kind: 'github', isDefault: true, url: 'https://github.com/o/a' }, { folder: '/work/a/', kind: 'github', isDefault: true, url: 'https://github.com/o/b' }],
   };
   vi.mocked(referenceLinksApi.read).mockResolvedValue(read(NOTHING, 'The links setting reference-links.json is not valid (jira[1].projects[0]: this project key is named twice: a key opens one site).', found));
   await open();
@@ -279,23 +281,21 @@ it('shows what a file that is not valid holds, marks what stands in what\'s way,
     'MCR-<n>OPS-<n> | other.example/browse/<key>-<n> | every session | ',
     'MCR also opens teob.atlassian.net: a key opens one site.',
     'GitHub 2 repositories',
-    '#<n> | github.com/o/a/issues/<n> | /work/a | ',
-    '<hash> | github.com/o/a/commit/<hash>',
-    'This folder is named twice: a folder has one repository, and o/b is the other.',
-    '#<n> | github.com/o/b/issues/<n> | /work/a/ | ',
-    '<hash> | github.com/o/b/commit/<hash>',
-    'This folder is named twice: a folder has one repository, and o/a is the other.',
+    'a #<n> | github.com/o/a/issues/<n> | /work/a | ',
+    'o/b is also the default. Choose one default per folder.',
+    'b #<n> | github.com/o/b/issues/<n> | /work/a/ | ',
+    'o/a is also the default. Choose one default per folder.',
   ]);
   expect(host.querySelectorAll('.hs-links-entry--error')).toHaveLength(4);
 
   // The first mend is right, and the file is still refused for the other: it is kept here, not lost
-  vi.mocked(referenceLinksApi.save).mockRejectedValueOnce('repos[1].folder: this folder is named twice: a folder has one repository');
+  vi.mocked(referenceLinksApi.save).mockRejectedValueOnce('repos[1].isDefault: only one default per folder');
   await click(field('Edit other.example'));
   await type(field('Jira project keys'), 'OPS');
   await click(button('Save', dialog()!));
   expect(dialog()).toBeNull();
   expect(referenceLinksApi.save).toHaveBeenLastCalledWith({ jira: [found.jira[0], { site: 'https://other.example', projects: ['OPS'] }], repos: found.repos });
-  expect(alerts()[0]).toContain('Not saved yet: repos[1].folder: this folder is named twice');
+  expect(alerts()[0]).toContain('Not saved yet: repos[1].isDefault: only one default per folder');
   expect(host.querySelectorAll('.hs-links-entry--error')).toHaveLength(2);
   expect(host.textContent).not.toContain('Terminals link it from now on');
 
@@ -437,4 +437,25 @@ it('closes on Escape without the key reaching Settings, which would close as wel
   window.removeEventListener('keydown', reached);
   expect(dialog()).toBeNull();
   expect(reached).not.toHaveBeenCalled();
+});
+
+it('adds an aliased default alongside an existing project and previews only its bare links', async () => {
+  vi.mocked(referenceLinksApi.read).mockResolvedValue(read(SET));
+  await open();
+  await click(button('Add a link'));
+  await click(button('GitLab', dialog()!));
+  const folder = SET.repos[0].folder;
+  await type(field('Repository folder'), folder);
+  await type(field('Repository address'), 'https://gitlab.com/group/frontend');
+  await type(field('Project alias'), 'ui');
+  await click(field('Default repository'));
+  await click(button('Add', dialog()!));
+  expect(referenceLinksApi.save).toHaveBeenLastCalledWith({ jira: SET.jira, repos: [
+    ...SET.repos, { folder, kind: 'gitlab', url: 'https://gitlab.com/group/frontend', alias: 'ui', isDefault: true },
+  ] });
+  expect(rows().some(row => row.startsWith('ui !<n> | gitlab.com/group/frontend/-/merge_requests/<n>'))).toBe(true);
+  expect(rows().filter(row => row.startsWith('#<n> |'))).toHaveLength(1);
+  await click(field('Edit group/frontend'));
+  expect(field<HTMLInputElement>('Project alias').value).toBe('ui');
+  expect(field<HTMLInputElement>('Default repository').checked).toBe(true);
 });

@@ -4,9 +4,8 @@
 //!
 //! - **The file.** `reference-links.json` in the config dir, written only by
 //!   the app through the service's `reference_links` op: the person's Jira
-//!   sites with their project keys, and per folder the repository its
-//!   sessions work in. A folder's repository holds for the folder and
-//!   everything below it; the longest folder wins.
+//!   sites with their project keys and the repositories of each folder.
+//!   The longest matching folder supplies the whole set of projects.
 //! - **What a form opens** is built here from the setting and from digits, a
 //!   configured key or hex only: the host and the path are always the
 //!   setting's, never an agent's text. The page has the same resolver for
@@ -66,6 +65,10 @@ pub struct Repo {
     pub kind: Kind,
     /// The project's page: `https://github.com/owner/repo`
     pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_default: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -82,6 +85,7 @@ pub struct Settings {
 pub struct Rules<'a> {
     pub jira: &'a [Jira],
     pub repo: Option<(Kind, &'a str)>,
+    pub repos: Vec<&'a Repo>,
 }
 
 impl Settings {
@@ -109,15 +113,25 @@ impl Settings {
             }
         }
         if self.repos.len() > MAX_REPOS {
-            return Err(format!("At most {MAX_REPOS} folders"));
+            return Err(format!("At most {MAX_REPOS} repositories"));
         }
         for (i, r) in self.repos.iter().enumerate() {
             let folder = Path::new(&r.folder);
             if r.folder.len() > MAX_FOLDER || r.folder.chars().any(char::is_control) || !folder.is_absolute() {
                 return Err(format!("repos[{i}].folder: an absolute path of at most {MAX_FOLDER} characters"));
             }
-            if self.repos[..i].iter().any(|other| Path::new(&other.folder) == folder) {
-                return Err(format!("repos[{i}].folder: this folder is named twice: a folder has one repository"));
+            if let Some(alias) = &r.alias {
+                if alias.len() > MAX_SEGMENT || !segment(alias) || crate::secret_shape::looks_secret(alias) {
+                    return Err(format!("repos[{i}].alias: use a project name of up to {MAX_SEGMENT} characters"));
+                }
+            }
+            for other in self.repos[..i].iter().filter(|o| Path::new(&o.folder) == folder) {
+                if other.url.trim_end_matches('/').eq_ignore_ascii_case(r.url.trim_end_matches('/')) {
+                    return Err(format!("repos[{i}].url: this repository is named twice in this folder"));
+                }
+                if r.is_default && other.is_default {
+                    return Err(format!("repos[{i}].isDefault: only one default per folder"));
+                }
             }
             project(r.kind, &r.url).map_err(|why| format!("repos[{i}].url: {why}"))?;
         }
@@ -128,7 +142,14 @@ impl Settings {
     /// compared by its parts as they are written
     pub fn rules(&self, cwd: &Path) -> Rules<'_> {
         let repo = self.repos.iter().filter(|r| cwd.starts_with(&r.folder)).max_by_key(|r| Path::new(&r.folder).components().count());
-        Rules { jira: &self.jira, repo: repo.map(|r| (r.kind, r.url.as_str())) }
+        let repos: Vec<_> = self.repos.iter().filter(|r| repo.is_some_and(|best| Path::new(&r.folder) == Path::new(&best.folder))).collect();
+        let default = if repos.len() == 1 {
+            repo
+        } else {
+            let mut defaults = repos.iter().copied().filter(|r| r.is_default);
+            defaults.next().filter(|_| defaults.next().is_none())
+        };
+        Rules { jira: &self.jira, repo: default.map(|r| (r.kind, r.url.as_str())), repos }
     }
 
     pub fn load(dir: &Path) -> Result<Self, String> {
@@ -159,7 +180,7 @@ impl Settings {
             s.jira.len() <= MAX_SITES
                 && s.repos.len() <= MAX_REPOS
                 && s.jira.iter().all(|j| j.site.len() <= MAX_URL && j.projects.len() <= MAX_PROJECTS && j.projects.iter().all(|key| key.len() <= MAX_URL))
-                && s.repos.iter().all(|r| r.folder.len() <= MAX_FOLDER && r.url.len() <= MAX_URL)
+                && s.repos.iter().all(|r| r.folder.len() <= MAX_FOLDER && r.url.len() <= MAX_URL && r.alias.as_ref().is_none_or(|a| a.len() <= MAX_URL))
         })
     }
 
@@ -214,7 +235,44 @@ impl Settings {
     }
 }
 
+impl Repo {
+    fn path(&self) -> &str {
+        let url = self.url.trim_end_matches('/');
+        url.splitn(4, '/').nth(3).unwrap_or_default()
+    }
+
+    fn name(&self) -> &str {
+        self.path().rsplit('/').next().unwrap_or_default()
+    }
+}
+
 impl Rules<'_> {
+    // A name collision must never fall back to the default. For a path
+    // outside the list, retain cross-project links only on a unique host
+    // with a single provider.
+    fn named(&self, name: &str) -> Option<(Kind, String)> {
+        let path = name.contains('/');
+        if !path && (!segment(name) || name.len() > MAX_SEGMENT) {
+            return None;
+        }
+        let mut matches = self.repos.iter().filter(|r| {
+            if path { r.path() == name } else { r.name() == name || r.alias.as_deref() == Some(name) }
+        });
+        if let Some(r) = matches.next() {
+            if matches.next().is_some() || (path && !project_path(r.kind, name)) {
+                return None;
+            }
+            return Some((r.kind, r.url.clone()));
+        }
+        let first = self.repos.first()?;
+        if !path || !project_path(first.kind, name) {
+            return None;
+        }
+        let host = origin(&first.url);
+        self.repos.iter().all(|r| r.kind == first.kind && origin(&r.url) == host)
+            .then(|| (first.kind, format!("{host}/{name}")))
+    }
+
     /// The address a whole token opens, or none: `KEY-N` of a configured
     /// project; `#N` and, on GitLab, `!N` in the folder's repository;
     /// `owner/repo#N` on the repository's host; a commit hash of 7 to 10 or
@@ -224,18 +282,20 @@ impl Rules<'_> {
         if let Some(at) = token.find(['#', '!']) {
             let (path, rest) = token.split_at(at);
             let (mark, n) = rest.split_at(1);
-            let (kind, url) = self.repo?;
             if !number(n) {
                 return None;
             }
-            let base = if path.is_empty() {
-                url.trim_end_matches('/').to_string()
+            let (kind, url) = if path.is_empty() {
+                let (kind, url) = self.repo?;
+                (kind, url.to_string())
             } else {
-                if !project_path(kind, path) {
+                let name = path.trim_end_matches([' ', '\t']);
+                if path.len() - name.len() > 16 {
                     return None;
                 }
-                format!("{}/{path}", origin(url))
+                self.named(name)?
             };
+            let base = url.trim_end_matches('/');
             return match (kind, mark) {
                 (Kind::Github, "#") => Some(format!("{base}/issues/{n}")),
                 (Kind::Gitlab, "#") => Some(format!("{base}/-/issues/{n}")),
@@ -291,6 +351,19 @@ impl Rules<'_> {
                 }
             }
             form("<commit hash, 7 to 10 or 40 characters>", "a commit of this folder's repository", "1a2b3c4".into());
+        }
+        for r in &self.repos {
+            if self.repos.len() == 1 && r.alias.is_none() {
+                continue;
+            }
+            let name = [r.alias.as_deref(), Some(r.name()), Some(r.path())].into_iter().flatten()
+                .find(|name| self.named(name).is_some());
+            if let Some(name) = name {
+                if r.kind == Kind::Gitlab {
+                    form(&format!("{name} !<number>"), "a merge request", format!("{name} !123"));
+                }
+                form(&format!("{name} #<number>"), "an issue or pull request", format!("{name} #123"));
+            }
         }
         (!forms.is_empty()).then(|| {
             json!({
@@ -476,7 +549,7 @@ pub(crate) mod tests {
     pub(crate) fn settings() -> Settings {
         Settings {
             jira: vec![Jira { site: "https://teob.atlassian.net".into(), projects: vec!["MCR".into(), "MEM".into()] }],
-            repos: vec![Repo { folder: HOME.into(), kind: Kind::Github, url: "https://github.com/lambda-house/agent-mcr".into() }],
+            repos: vec![Repo { folder: HOME.into(), kind: Kind::Github, url: "https://github.com/lambda-house/agent-mcr".into(), alias: None, is_default: false }],
         }
     }
 
@@ -493,7 +566,7 @@ pub(crate) mod tests {
         assert_eq!(Settings::default().validate(), Ok(()));
         let mut s = settings();
         s.jira[0].site = "https://jira.example.com:8443/jira/".into();
-        s.repos[0] = Repo { folder: HOME.into(), kind: Kind::Gitlab, url: "http://gitlab.internal/group/sub/project".into() };
+        s.repos[0] = Repo { folder: HOME.into(), kind: Kind::Gitlab, url: "http://gitlab.internal/group/sub/project".into(), alias: None, is_default: false };
         assert_eq!(s.validate(), Ok(()));
     }
 
@@ -535,11 +608,12 @@ pub(crate) mod tests {
         refused(|s| s.jira = vec![s.jira[0].clone(); MAX_SITES + 1], "At most");
         refused(|s| s.repos[0].folder = "work/agent-mcr".into(), "absolute");
         refused(|s| s.repos[0].folder = String::new(), "absolute");
+        refused(|s| s.repos[0].alias = Some("bad alias".into()), "alias");
         refused(|s| s.repos.push(s.repos[0].clone()), "named twice");
         for url in ["https://github.com", "https://github.com/owner", "https://github.com/owner/repo/pulls", "https://github.com/owner/repo.git", "https://github.com/owner/.repo", "https://github.com/~owner/repo"] {
             refused(|s| s.repos[0].url = url.into(), "the project's page");
         }
-        refused(|s| s.repos[0] = Repo { folder: HOME.into(), kind: Kind::Gitlab, url: "https://gitlab.com/project".into() }, "the project's page");
+        refused(|s| s.repos[0] = Repo { folder: HOME.into(), kind: Kind::Gitlab, url: "https://gitlab.com/project".into(), alias: None, is_default: false }, "the project's page");
         // Unknown members are refused: an older build never reads a newer file as less than it is
         assert!(serde_json::from_str::<Settings>(r#"{"jira":[],"repos":[],"token":"x"}"#).is_err());
         assert!(serde_json::from_str::<Settings>(r#"{"repos":[{"folder":"/a","kind":"bitbucket","url":"https://b.example/a/b"}]}"#).is_err());
@@ -583,7 +657,7 @@ cut\tgit@github.com:a/cut (fetch) other (fetch)\n";
     fn a_folder_takes_the_repository_of_the_longest_folder_above_it() {
         let mut s = settings();
         let below = Path::new(HOME).join("packages").join("journal");
-        s.repos.push(Repo { folder: Path::new(HOME).join("packages").display().to_string(), kind: Kind::Gitlab, url: "https://gitlab.com/group/shared".into() });
+        s.repos.push(Repo { folder: Path::new(HOME).join("packages").display().to_string(), kind: Kind::Gitlab, url: "https://gitlab.com/group/shared".into(), alias: None, is_default: false });
         assert_eq!(s.rules(Path::new(HOME)).repo, Some((Kind::Github, "https://github.com/lambda-house/agent-mcr")));
         assert_eq!(s.rules(&Path::new(HOME).join(".claude").join("wt")).repo, Some((Kind::Github, "https://github.com/lambda-house/agent-mcr")));
         assert_eq!(s.rules(&below).repo, Some((Kind::Gitlab, "https://gitlab.com/group/shared")));
@@ -603,11 +677,16 @@ cut\tgit@github.com:a/cut (fetch) other (fetch)\n";
         for case in cases {
             let named = &table["rules"][case["rules"].as_str().unwrap()];
             let jira: Vec<Jira> = serde_json::from_value(named["jira"].clone()).unwrap();
-            let repo: Option<(Kind, String)> = (!named["repo"].is_null()).then(|| (serde_json::from_value(named["repo"]["kind"].clone()).unwrap(), named["repo"]["url"].as_str().unwrap().to_string()));
-            // The table's rules are ones a setting may hold
-            let folder: Vec<Repo> = repo.iter().map(|(kind, url)| Repo { folder: HOME.into(), kind: *kind, url: url.clone() }).collect();
-            assert_eq!(Settings { jira: jira.clone(), repos: folder }.validate(), Ok(()), "{named}");
-            let rules = Rules { jira: &jira, repo: repo.as_ref().map(|(k, u)| (*k, u.as_str())) };
+            let rows = named["repos"].as_array().cloned().unwrap_or_else(|| {
+                if named["repo"].is_null() { vec![] } else { vec![named["repo"].clone()] }
+            });
+            let repos = rows.into_iter().map(|mut row| {
+                row["folder"] = json!(HOME);
+                serde_json::from_value(row).unwrap()
+            }).collect();
+            let settings = Settings { jira, repos };
+            assert_eq!(settings.validate(), Ok(()), "{named}");
+            let rules = settings.rules(Path::new(HOME));
             assert_eq!(rules.resolve(case["token"].as_str().unwrap()).as_deref(), case["url"].as_str(), "{case}");
         }
     }
@@ -621,16 +700,16 @@ cut\tgit@github.com:a/cut (fetch) other (fetch)\n";
         let rows: Vec<&Value> = table["folders"].as_array().unwrap().iter().filter(|r| r["os"] == os).collect();
         assert!(rows.len() >= 5);
         for row in rows {
-            let s = Settings { jira: vec![], repos: vec![Repo { folder: row["folder"].as_str().unwrap().into(), kind: Kind::Github, url: "https://github.com/o/r".into() }] };
+            let s = Settings { jira: vec![], repos: vec![Repo { folder: row["folder"].as_str().unwrap().into(), kind: Kind::Github, url: "https://github.com/o/r".into(), alias: None, is_default: false }] };
             assert_eq!(s.rules(Path::new(row["cwd"].as_str().unwrap())).repo.is_some(), row["holds"].as_bool().unwrap(), "{row}");
         }
     }
 
     /// The shared conflicts (reference_cases.json): every entry is right alone, and
-    /// the setting is refused exactly where a key or a folder is named twice, which
+    /// the setting is refused for duplicate keys, repositories or defaults, which
     /// is where Settings → Links marks an error; Rust runs the rows of its own system
     #[test]
-    fn refuses_one_key_or_folder_named_twice_as_the_shared_table_says() {
+    fn refuses_conflicts_as_the_shared_table_says() {
         let table: Value = serde_json::from_str(include_str!("reference_cases.json")).unwrap();
         let os = if cfg!(windows) { "windows" } else { "unix" };
         let rows: Vec<&Value> = table["conflicts"].as_array().unwrap().iter().filter(|r| r["os"].is_null() || r["os"] == os).collect();
@@ -648,9 +727,26 @@ cut\tgit@github.com:a/cut (fetch) other (fetch)\n";
             }
             match s.validate() {
                 Ok(()) => assert_eq!(row["refused"], false, "{row}"),
-                Err(why) => assert!(row["refused"] == true && why.contains("named twice"), "{row}: {why}"),
+                Err(why) => assert!(row["refused"] == true && (why.contains("named twice") || why.contains("only one default")), "{row}: {why}"),
             }
         }
+    }
+
+    #[test]
+    fn describes_shared_projects_without_inventing_a_default() {
+        let mut s = settings();
+        let mut second = s.repos[0].clone();
+        second.url = "https://gitlab.example.com/group/app".into();
+        second.kind = Kind::Gitlab;
+        second.alias = Some("ui".into());
+        s.repos.push(second);
+        let rules = s.rules(Path::new(HOME));
+        let description = rules.describe().unwrap();
+        let forms = description["forms"].as_array().unwrap();
+        assert!(forms.iter().any(|f| f["example"] == "ui !123" && f["opens"] == "https://gitlab.example.com/group/app/-/merge_requests/123"));
+        assert!(forms.iter().any(|f| f["example"] == "agent-mcr #123"));
+        assert!(!forms.iter().any(|f| f["example"] == "#123" || f["example"] == "!123"));
+        assert_eq!(serde_json::from_value::<Settings>(json!(s)).unwrap(), s);
     }
 
     #[test]
@@ -673,7 +769,7 @@ cut\tgit@github.com:a/cut (fetch) other (fetch)\n";
         let elsewhere = s.rules(Path::new(HOME).parent().unwrap()).describe().unwrap();
         assert_eq!(elsewhere["forms"].as_array().unwrap().len(), 1);
         assert_eq!(Settings::default().rules(Path::new(HOME)).describe(), None);
-        let gitlab = Settings { jira: vec![], repos: vec![Repo { folder: HOME.into(), kind: Kind::Gitlab, url: "https://gitlab.example.com/group/sub/project".into() }] };
+        let gitlab = Settings { jira: vec![], repos: vec![Repo { folder: HOME.into(), kind: Kind::Gitlab, url: "https://gitlab.example.com/group/sub/project".into(), alias: None, is_default: false }] };
         let forms = gitlab.rules(Path::new(HOME)).describe().unwrap();
         assert_eq!(forms["forms"][0]["opens"], "https://gitlab.example.com/group/sub/project/-/merge_requests/123");
         assert_eq!(forms["forms"][2]["opens"], "https://gitlab.example.com/group/sub/project/-/merge_requests/123");

@@ -7,7 +7,7 @@
 // marks with `error` exactly what `Settings::validate` in reference_links.rs
 // refuses for naming one thing twice: both run `conflicts` in
 // `src-tauri/src/reference_cases.json`.
-import { components, referenceMatcher, type FolderRepo, type JiraSite, type ReferenceRules, type ReferenceSettings, type RepoKind } from './terminalLinks';
+import { components, projectNames, projectPath, rulesFor, referenceMatcher, type FolderRepo, type JiraSite, type ReferenceRules, type ReferenceSettings, type RepoKind } from './terminalLinks';
 
 export type LinkList = 'jira' | 'repos';
 export type LinkGroup = 'jira' | RepoKind;
@@ -61,22 +61,32 @@ export function siteForms(site: JiraSite): LinkForm[] {
   return forms;
 }
 
-export function repoForms(repo: { kind: RepoKind; url: string }): LinkForm[] {
-  const rules = { jira: [], repo };
-  const form = (writes: string, token: string, sample: string, shown: string): LinkForm =>
-    ({ writes: [writes], opens: opened(token, rules)?.replace(new RegExp(`${sample}$`), shown) ?? null });
-  return [
-    form('#<n>', `#${NUMBER}`, NUMBER, '<n>'),
-    ...(repo.kind === 'gitlab' ? [form('!<n>', `!${NUMBER}`, NUMBER, '<n>')] : []),
-    form('<hash>', HASH, HASH, '<hash>'),
-  ];
+function repoForms(repo: FolderRepo, settings: ReferenceSettings): LinkForm[] {
+  const rules = rulesFor(repo.folder, settings);
+  const forms: LinkForm[] = [];
+  const numbers = (prefix: string) => {
+    for (const mark of repo.kind === 'gitlab' ? ['#', '!'] : ['#']) {
+      const url = opened(prefix + mark + NUMBER, rules);
+      forms.push({ writes: [prefix + mark + '<n>'], opens: url?.slice(0, -NUMBER.length).concat('<n>') ?? null });
+    }
+  };
+  if (repo === rules.repo) {
+    numbers('');
+    forms.push({ writes: ['<hash>'], opens: opened(HASH, rules)?.replace(/1a2b3c4$/, '<hash>') ?? null });
+  }
+  if (repo.alias || (rules.repos?.length ?? 0) > 1) {
+    const names = projectNames(repo);
+    for (const name of names) numbers(name + ' ');
+    if (!names.some(n => opened(n + ' #' + NUMBER, rules)) && projectPath(repo)) numbers(projectPath(repo));
+  }
+  return forms;
 }
 
 /** The entries of a setting, in its order */
 export function entries(settings: ReferenceSettings): LinkEntry[] {
   return [
     ...settings.jira.map((site, index): LinkEntry => ({ group: 'jira', list: 'jira', index, name: bare(site.site) || 'A site with no address', forms: siteForms(site) })),
-    ...settings.repos.map((repo, index): LinkEntry => ({ group: repo.kind, list: 'repos', index, name: repoName(repo.url), forms: repoForms(repo), folder: repo.folder })),
+    ...settings.repos.map((repo, index): LinkEntry => ({ group: repo.kind, list: 'repos', index, name: repoName(repo.url), forms: repoForms(repo, settings), folder: repo.folder })),
   ];
 }
 
@@ -113,7 +123,15 @@ export function conflicts(settings: ReferenceSettings): LinkMark[] {
     repos.forEach((o, other) => {
       if (other === index) return;
       if (sameParts(parts[index], parts[other])) {
-        marks.push({ list: 'repos', index, level: 'error', other, text: `This folder is named twice: a folder has one repository, and ${repoName(o.url)} is the other.` });
+        if (same(repo.url, o.url)) {
+          marks.push({ list: 'repos', index, level: 'error', other, text: 'This repository is already listed in this folder.' });
+        } else if (repo.isDefault && o.isDefault) {
+          marks.push({ list: 'repos', index, level: 'error', other, text: `${repoName(o.url)} is also the default. Choose one default per folder.` });
+        } else {
+          for (const name of projectNames(repo).filter(n => projectNames(o).includes(n))) {
+            marks.push({ list: 'repos', index, level: 'warn', other, text: `${name} also names ${repoName(o.url)}. Use a unique alias to link this project.` });
+          }
+        }
         return;
       }
       if (parts[other].length < parts[index].length && parts[other].every((part, i) => part === parts[index][i]) && (above < 0 || parts[other].length > parts[above].length)) above = other;
@@ -130,7 +148,9 @@ export function conflicts(settings: ReferenceSettings): LinkMark[] {
     });
     if (above < 0) return;
     const outer = repos[above];
-    if (same(repo.url, outer.url) && repo.kind === outer.kind) {
+    if (parts.some((p, i) => (i !== above && sameParts(p, parts[above])) || (i !== index && sameParts(p, parts[index])))) {
+      marks.push({ list: 'repos', index, level: 'note', text: `Projects in this folder replace those from ${outer.folder}.` });
+    } else if (same(repo.url, outer.url) && repo.kind === outer.kind) {
       marks.push({ list: 'repos', index, level: 'note', other: above, text: `Already covered by ${outer.folder}, which has the same repository.` });
     } else {
       marks.push({ list: 'repos', index, level: 'note', other: above, text: `Holds here and below, in place of ${repoName(outer.url)} of ${outer.folder}.` });
@@ -144,7 +164,7 @@ export function conflicts(settings: ReferenceSettings): LinkMark[] {
 export const parseKeys = (text: string): string[] => [...new Set(text.toUpperCase().split(/[\s,]+/).filter(Boolean))];
 
 /** What the dialog holds: a Jira site with its keys as typed, or a folder's repository */
-export type LinkDraft = { kind: 'jira'; site: string; keys: string } | { kind: RepoKind; folder: string; url: string };
+export type LinkDraft = { kind: 'jira'; site: string; keys: string } | FolderRepo;
 /**
  * An entry by what it holds, with the place it had. Not by its place alone:
  * the setting may have changed since the table was drawn. Not by its site or
@@ -153,7 +173,7 @@ export type LinkDraft = { kind: 'jira'; site: string; keys: string } | { kind: R
 export type LinkRef = { list: 'jira'; index: number; entry: JiraSite } | { list: 'repos'; index: number; entry: FolderRepo };
 
 const sameSite = (a: JiraSite, b: JiraSite) => a.site === b.site && sameParts(a.projects, b.projects);
-const sameRepo = (a: FolderRepo, b: FolderRepo) => a.folder === b.folder && a.kind === b.kind && a.url === b.url;
+const sameRepo = (a: FolderRepo, b: FolderRepo) => a.folder === b.folder && a.kind === b.kind && a.url === b.url && a.alias === b.alias && !!a.isDefault === !!b.isDefault;
 
 export function refOf(settings: ReferenceSettings, list: LinkList, index: number): LinkRef | null {
   if (list === 'jira') { const entry = settings.jira[index]; return entry ? { list, index, entry } : null; }
@@ -189,7 +209,8 @@ export function applied(settings: ReferenceSettings, draft: LinkDraft, editing?:
     jira.splice(index, 0, entry);
     return { settings: { ...settings, jira }, list: 'jira', index, merged: false };
   }
-  const entry: FolderRepo = { folder: draft.folder.trim(), kind: draft.kind, url: draft.url.trim() };
+  const entry: FolderRepo = { folder: draft.folder.trim(), kind: draft.kind, url: draft.url.trim(),
+    ...(draft.alias?.trim() ? { alias: draft.alias.trim() } : {}), ...(draft.isDefault ? { isDefault: true } : {}) };
   const repos = [...settings.repos];
   const index = editing?.list === 'repos' && at >= 0 ? at : repos.length;
   repos.splice(index, editing?.list === 'repos' && at >= 0 ? 1 : 0, entry);

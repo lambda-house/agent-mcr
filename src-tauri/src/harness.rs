@@ -33773,8 +33773,8 @@ Esc to cancel";
         crate::reference_links::Settings {
             jira: vec![crate::reference_links::Jira { site: "https://teob.atlassian.net".into(), projects: vec!["MCR".into()] }],
             repos: vec![
-                crate::reference_links::Repo { folder: path(&mcr), kind: crate::reference_links::Kind::Github, url: "https://github.com/lambda-house/agent-mcr".into() },
-                crate::reference_links::Repo { folder: path(&other), kind: crate::reference_links::Kind::Github, url: "https://github.com/lh/other".into() },
+                crate::reference_links::Repo { folder: path(&mcr), kind: crate::reference_links::Kind::Github, url: "https://github.com/lambda-house/agent-mcr".into(), alias: None, is_default: false },
+                crate::reference_links::Repo { folder: path(&other), kind: crate::reference_links::Kind::Github, url: "https://github.com/lh/other".into(), alias: None, is_default: false },
             ],
         }
         .save(&dir)

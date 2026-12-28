@@ -10,8 +10,8 @@ import { applied, conflicts, entries, GROUPS, placeOf, refOf, removed, restored,
 import type { ReferenceSettings } from '../utils/terminalLinks';
 import ReferenceLinkDialog from './ReferenceLinkDialog';
 
-export const LINKS_DESCRIPTION = 'Name your Jira site and each folder\'s repository, and what agents write in short (MCR-417, #88, a commit hash) is a link in a session\'s terminal.';
-export const LINKS_MORE = 'A click opens the address in your browser. In the cockpit and the list of what needs you a link asks first. On a Jira site named here only the page of one issue, such as /browse/MCR-417, asks without the stronger warning: a board, a filter, a project and any other page there keep it. owner/repo#88 opens that repository on the same host. Agent MCR sends nothing to these sites and keeps no key for them. Agents see the forms with whoami. Up to 16 Jira sites and 64 folders.';
+export const LINKS_DESCRIPTION = 'Name your Jira site and the repositories in each folder, and what agents write in short (MCR-417, #88, a commit hash) is a link in a session\'s terminal.';
+export const LINKS_MORE = 'A click opens the address in your browser. In the cockpit and the list of what needs you a link asks first. On a Jira site named here only the page of one issue, such as /browse/MCR-417, asks without the stronger warning: a board, a filter, a project and any other page there keep it. For an unlisted owner/repo#88, all projects in the folder must share a host and provider. Agent MCR sends nothing to these sites and keeps no key for them. Agents see the forms with whoami. Up to 16 Jira sites and 64 repositories. In a shared folder use the project name or alias (frontend !42). Bare references in a shared folder need a default.';
 
 const NOTHING: ReferenceSettings = { jira: [], repos: [] };
 const WORST = { error: 2, warn: 1, note: 0 };

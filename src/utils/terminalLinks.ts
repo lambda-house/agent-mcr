@@ -82,12 +82,13 @@ export function webTarget(url: string, shown?: string): WebTarget | null {
 export type RepoKind = 'github' | 'gitlab';
 /** A Jira site and the projects whose keys are links to it */
 export interface JiraSite { site: string; projects: string[] }
-/** The repository the sessions of a folder work in: the folder and everything below it */
-export interface FolderRepo { folder: string; kind: RepoKind; url: string }
+/** A project with an optional short name and preference for bare references */
+export interface ProjectRepo { kind: RepoKind; url: string; alias?: string; isDefault?: boolean }
+export interface FolderRepo extends ProjectRepo { folder: string }
 /** reference-links.json, as the service checked it */
 export interface ReferenceSettings { jira: JiraSite[]; repos: FolderRepo[] }
-/** What holds in one folder: every Jira site, and the folder's repository */
-export interface ReferenceRules { jira: JiraSite[]; repo: { kind: RepoKind; url: string } | null }
+/** The nearest folder's projects. repo is the sole project or explicit default. */
+export interface ReferenceRules { jira: JiraSite[]; repo: ProjectRepo | null; repos?: ProjectRepo[] }
 /** A reference in a line of terminal text, and the address it opens */
 export interface ReferenceLink { start: number; end: number; url: string }
 export type ReferenceMatcher = (text: string) => ReferenceLink[];
@@ -112,22 +113,40 @@ const AFTER = '(?![\\p{L}\\p{N}_/-]|[.:][\\p{L}\\p{N}_])';
 
 const trimmedSlash = (url: string) => url.replace(/\/+$/, '');
 
+const projects = (rules: ReferenceRules) => rules.repos ?? (rules.repo ? [rules.repo] : []);
+const origin = (url: string) => url.split('/').slice(0, 3).join('/');
+export const projectPath = (repo: ProjectRepo) => trimmedSlash(repo.url).split('/').slice(3).join('/');
+export const projectNames = (repo: ProjectRepo) =>
+  [...new Set([projectPath(repo).split('/').pop(), repo.alias].filter((n): n is string => !!n && WHOLE_SEGMENT.test(n)))];
+
+// Never fall back to the default on a name collision. An unlisted full
+// path can only inherit a host when the whole folder agrees on it.
+function named(name: string, rules: ReferenceRules): ProjectRepo | null {
+  const repos = projects(rules);
+  if (!name.includes('/')) {
+    const matches = repos.filter(r => projectNames(r).includes(name));
+    return matches.length === 1 ? matches[0] : null;
+  }
+  const parts = name.split('/');
+  if (parts.length > MAX_PARTS || parts[0].includes('.') || !parts.every(p => WHOLE_SEGMENT.test(p))) return null;
+  const exact = repos.filter(r => projectPath(r) === name);
+  const repo = exact[0] ?? repos[0];
+  if (!repo || exact.length > 1 || (repo.kind === 'github' && parts.length !== 2)) return null;
+  if (exact.length) return repo;
+  const host = origin(repo.url);
+  return repos.every(r => r.kind === repo.kind && origin(r.url) === host) ? { kind: repo.kind, url: host + '/' + name } : null;
+}
+
 /** The address a whole token opens under `rules`, or null (as `Rules::resolve` in reference_links.rs). */
 export function referenceFor(token: string, rules: ReferenceRules): string | null {
   const at = token.search(/[#!]/);
   if (at >= 0) {
     const path = token.slice(0, at), mark = token[at], n = token.slice(at + 1);
-    const repo = rules.repo;
-    if (!repo || !WHOLE_NUMBER.test(n)) return null;
-    let base = trimmedSlash(repo.url);
-    if (path) {
-      const parts = path.split('/');
-      const fits = repo.kind === 'github' ? parts.length === 2 : parts.length >= 2 && parts.length <= MAX_PARTS;
-      // A first part with a `.` is a host (`gitlab.com/group/app!3`), which
-      // would open its path on the setting's host
-      if (!fits || parts[0].includes('.') || !parts.every(p => WHOLE_SEGMENT.test(p))) return null;
-      base = `${repo.url.split('/').slice(0, 3).join('/')}/${path}`;
-    }
+    if (!WHOLE_NUMBER.test(n)) return null;
+    const name = path.replace(/[ \t]{1,16}$/, '');
+    const repo = path ? named(name, rules) : rules.repo;
+    if (!repo) return null;
+    const base = trimmedSlash(repo.url);
     if (mark === '#') return repo.kind === 'github' ? `${base}/issues/${n}` : `${base}/-/issues/${n}`;
     return repo.kind === 'gitlab' ? `${base}/-/merge_requests/${n}` : null;
   }
@@ -149,12 +168,15 @@ export function referenceFor(token: string, rules: ReferenceRules): string | nul
  */
 export function referenceMatcher(rules: ReferenceRules): ReferenceMatcher | null {
   const keys = rules.jira.flatMap(j => j.projects).filter(k => KEY.test(k));
+  // Match known names (even ambiguous ones) with their number so a
+  // rejected qualifier cannot expose a bare number to the default.
+  const repos = projects(rules);
+  const names = [...new Set(repos.flatMap(projectNames))].map(n => n.replace(/\./g, '\\.'));
   const forms = [
+    ...(names.length ? [`(?:${names.join('|')})[ \\t]{0,16}[#!]${NUMBER}`] : []),
     ...(keys.length ? [`(?:${keys.join('|')})-${NUMBER}`] : []),
-    // A path starts after no `.` either: inside a run of path characters
-    // (`_._./a_.a/…`) only its first may then start one, so each character
-    // is read by at most one try of up to 20 parts (review of 302b2de)
-    ...(rules.repo ? [`(?:(?<!\\.)${SEGMENT}(?:/${SEGMENT}){1,${MAX_PARTS - 1}})?[#!]${NUMBER}`, '[0-9a-f]{40}|[0-9a-f]{7,10}'] : []),
+    ...(repos.length ? [`(?:(?<!\\.)${SEGMENT}(?:/${SEGMENT}){1,${MAX_PARTS - 1}}[ \\t]{0,16})?[#!]${NUMBER}`] : []),
+    ...(rules.repo ? ['[0-9a-f]{40}|[0-9a-f]{7,10}'] : []),
   ];
   if (!forms.length) return null;
   const pattern = new RegExp(`${BEFORE}(?:${forms.join('|')})${AFTER}`, 'gu');
@@ -184,15 +206,19 @@ export function components(path: string): string[] {
   return parts;
 }
 
-/** The rules of a session's folder: every Jira site, and the repository of the longest folder that is the session's or above it. */
+/** The rules of a session's folder: every Jira site, and the repositories of the longest folder that is the session's or above it. */
 export function rulesFor(cwd: string, settings: ReferenceSettings): ReferenceRules {
   const at = components(cwd);
-  let repo: FolderRepo | null = null, depth = 0;
+  let repos: FolderRepo[] = [], depth = 0;
   for (const r of settings.repos) {
     const f = components(r.folder);
-    if (f.length > depth && f.length <= at.length && f.every((part, i) => part === at[i])) { repo = r; depth = f.length; }
+    if (!f.length || f.length < depth || !f.every((part, i) => part === at[i])) continue;
+    if (f.length > depth) { repos = []; depth = f.length; }
+    repos.push(r);
   }
-  return { jira: settings.jira, repo: repo ? { kind: repo.kind, url: repo.url } : null };
+  const defaults = repos.length === 1 ? repos : repos.filter(r => r.isDefault);
+  const repo = defaults.length === 1 ? defaults[0] : null;
+  return { jira: settings.jira, repo, repos };
 }
 
 /** Host endings `web_link` in cockpit.rs takes for this machine or a local network */
