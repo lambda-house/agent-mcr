@@ -12865,9 +12865,12 @@ impl Harness {
             // A Feature Delivery member's records and launches (MCR-666)
             "unit" => self.unit_tool(me, args, under).inspect_err(|_| self.unit_step_failed(me))?,
             // The runner's list first, with no lock held: the service may not have heard yet that the caller, or a
-            // supervisor between the two, ended, and then nobody above may read, take over or end the session (D15)
+            // supervisor between the two, ended, and then nobody above may read, take over or end the session (D15).
+            // A handover and an end read it again under their locks
             "supervision_status" | "session_handover" | "executor_end" => {
                 self.runner_sessions()?;
+                #[cfg(test)]
+                self.pause("listed");
                 match name {
                     "supervision_status" => self.supervision_status(me, args)?,
                     "session_handover" => self.session_handover(me, args)?,
@@ -12932,6 +12935,9 @@ impl Harness {
         let exited = self.exited_managed(&id);
         // Whom it worked for, read with the check: the cleanup can let go of its record
         let (retain, (up, told)) = if exited {
+            // The runner's list again, here and below: a supervisor between the two can have ended while this waited
+            // for a lock. A unit's cleanup, which waits for none, reads it under its own
+            self.runner_sessions()?;
             let store = lock(&self.store);
             store.check_supervision(me, &id, args)?;
             (store.keeps_for_handover(&id), store.worked_for(&id))
@@ -12943,6 +12949,7 @@ impl Harness {
             }
             let writer = self.writer(&id);
             let _typing = lock(&writer);
+            self.runner_sessions()?;
             // A key the app has not told of yet may begin the operator's next line
             self.keys_so_far(&id)?;
             let mut found = Default::default();
@@ -24874,6 +24881,49 @@ mod tests {
         }
     }
 
+    /// Such an exit can also come after that first read, while the call waits for a lock: the list is read again under it
+    #[test]
+    #[cfg(unix)]
+    fn an_exit_while_the_call_waits_for_a_lock_ends_the_right_of_those_above() {
+        for tool in ["session_handover", "executor_end"] {
+            let base = crate::ipc::test_socket_dir("mcr807");
+            std::fs::create_dir_all(&base).unwrap();
+            let fixture = tempfile::tempdir_in(base).unwrap();
+            let dir = dunce::canonicalize(fixture.path()).unwrap();
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let (_, server) = codex_root_runner(&dir, events.clone());
+            let mut h = Harness::open(&dir);
+            h.launch_home = Some(dir.join("home"));
+            let top = h.tool("session_create", &json!({"profile": "claude", "cwd": dir})).unwrap()["id"].as_str().unwrap().to_owned();
+            let below = |up: &str| h.agent_tool(up, "executor_create", &json!({"profile": "claude"})).unwrap()["id"].as_str().unwrap().to_owned();
+            let lead = below(&top);
+            let ex = below(&lead);
+            h.agent_tool(&ex, "read_inbox", &json!({})).unwrap();
+            h.update(|s| s.set_state(&ex, "idle"));
+            let mut review = h.agent_tool(&top, "supervision_status", &json!({"session": ex})).unwrap();
+            review["text"] = json!("Follow up");
+            // The call goes on at once after its first read, up to the lock held here
+            let (listed, go) = hold_at(&h, "listed");
+            drop(go);
+            let writer = h.writer(&ex);
+            let held = if tool == "executor_end" { lock(&writer) } else { lock(&h.worktree_lifecycle) };
+            let refused = std::thread::scope(|scope| {
+                let call = scope.spawn(|| h.agent_tool(&top, tool, &review));
+                listed.recv_timeout(crate::memory::tests::HEARD).unwrap();
+                h.runner(json!({"op": "test-set", "id": lead, "set": {"exit": 0}})).unwrap();
+                assert_ne!(lock(&h.store).sessions[&lead].state, ENDED, "no event told the service");
+                drop(held);
+                call.join().unwrap().unwrap_err()
+            });
+            assert!(refused.starts_with("Refused: "), "{tool}: {refused}");
+            assert!(!lock(&events).iter().any(|e| e.starts_with("signal")), "{tool}");
+            let store = lock(&h.store);
+            assert!(store.sessions[&ex].end_asked.is_none() && store.sessions[&ex].state == "idle" && store.reports.is_empty(), "{tool}");
+            drop(store);
+            stop_test_runner(&dir, server);
+        }
+    }
+
     /// A lead with one executor in a worktree of its own, clean and merged, whose last task failed and was handed over
     #[cfg(unix)]
     struct HandedOver {
@@ -25384,8 +25434,8 @@ mod tests {
         let server = std::thread::spawn(move || {
             let list = (json!({"op": "list"}), json!({"sessions": [{"id": "lead"}, {"id": "ex", "viewInputs": 0, "inputPending": 0}]}));
             let hello = (json!({"op": "hello"}), json!({"protocol": runner::PROTOCOL}));
-            // Each of the three calls below reads the list, then the end asks for the keys and hangs up
-            let asked = [&hello, &list].repeat(3).into_iter().cloned();
+            // Each of the three calls below reads the list. Then the end reads it again, asks for the keys and hangs up
+            let asked = [&hello, &list].repeat(4).into_iter().cloned();
             for (request, response) in asked.chain([list.clone(), hello.clone(), (json!({"op": "signal", "id": "ex", "signal": "HUP"}), json!({}))]) {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut line = String::new();

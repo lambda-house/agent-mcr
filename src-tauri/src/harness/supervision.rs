@@ -227,6 +227,14 @@ impl Harness {
     }
 
     pub(super) fn session_handover(&self, me: &str, args: &Value) -> Result<Value, String> {
+        let _lifecycle = lock(&self.worktree_lifecycle);
+        // Again, as in `executor_end`: a supervisor between the two can have ended while this waited
+        self.runner_sessions()?;
+        self.record_handover(me, args)
+    }
+
+    /// `session_handover` once the launches' lock is held and the runner's list is read
+    fn record_handover(&self, me: &str, args: &Value) -> Result<Value, String> {
         let id = target(args)?;
         let text = args["text"].as_str().unwrap_or_default().trim();
         if text.is_empty() || !plain_text(text) || text.chars().count() > MAX_NOTE_TEXT {
@@ -246,7 +254,6 @@ impl Harness {
             return Err("Describe the work without a token or key.".into());
         }
         let review = runner::random_id();
-        let _lifecycle = lock(&self.worktree_lifecycle);
         let status = self.update(|s| {
             s.reviewed(me, id, args)?;
             if s.ending(id) {
@@ -515,7 +522,7 @@ mod tests {
             });
             let mut args = json!({"session":"ex","text":"Follow up on the build"});
             args["review"] = h.supervision_status("lead", &args).unwrap()["review"].clone();
-            let after = h.session_handover("lead", &args).unwrap();
+            let after = h.record_handover("lead", &args).unwrap();
             let kept = tree_there && (waits || marked);
             assert_eq!(after["keepWorktree"], kept);
             let store = lock(&h.store);
@@ -550,7 +557,7 @@ mod tests {
             );
         });
         let mut args = json!({"session":"mcr:ex","text":"Follow up on the build"});
-        assert!(h.session_handover("lead", &args).is_err());
+        assert!(h.record_handover("lead", &args).is_err());
         let status = h.supervision_status("lead", &args).unwrap();
         assert_eq!(status["handoverRequired"], true);
         args["review"] = status["review"].clone();
@@ -561,10 +568,10 @@ mod tests {
         for bad in [" ".to_owned(), format!("ghp_{}", "a1B2".repeat(9))] {
             let mut invalid = args.clone();
             invalid["text"] = json!(bad);
-            assert!(h.session_handover("lead", &invalid).is_err());
+            assert!(h.record_handover("lead", &invalid).is_err());
         }
         assert!(lock(&h.store).reports.is_empty());
-        let after = h.session_handover("lead", &args).unwrap();
+        let after = h.record_handover("lead", &args).unwrap();
         assert_ne!(args["review"], after["review"]);
         assert_eq!(after["handover"], true);
         assert_eq!(after["worktree"], "/checkout");
@@ -591,7 +598,7 @@ mod tests {
             .check_supervision("lead", "ex", &after)
             .is_err());
         args["review"] = after["review"].clone();
-        assert!(h.session_handover("lead", &args).is_err());
+        assert!(h.record_handover("lead", &args).is_err());
         assert!(lock(&h.store).keeps_for_handover("ex"));
         assert_eq!(
             h.supervision_status("lead", &args).unwrap()["handoverRequired"],
