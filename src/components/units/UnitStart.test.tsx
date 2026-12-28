@@ -900,6 +900,44 @@ it('names the item of a draft, and says where its label names another Jira issue
   expect(text()).not.toContain('title above');
 });
 
+it('takes the Jira issue of an item from its label where the draft names none, so that a run held under it is found', async () => {
+  const labelled = (labels?: string[]): Status => ({ ...checked, source: { kind: 'workItem', reference: 'main/w-1', state: 'open', readWith: 'memory', signIn: 'run-a:1', ...(labels && { title: 'The sum is wrong', labels }) } });
+  const from = 'The draft names no Jira issue. MCR-1 is from the item’s label.';
+  const keys = () => asked().map(r => (r.source as { jiraKey?: string }).jiraKey);
+  draft = () => drafted({ reference: 'main/w-1', source: { kind: 'workItem', project: 'main', id: 'w-1' }, signIn: 'run-a:1' });
+  result = labelled(['jira:MCR-1']);
+  await openDraft();
+  await settle(TYPING);
+  expect(field('Jira issue').value).toBe('MCR-1');
+  expect(text()).toContain(from);
+  expect(keys()).toEqual([undefined, 'MCR-1']);
+  // A start is of the key that shows
+  await click('Continue'); await click('Continue');
+  await act(async () => submit().click()); await settle();
+  expect(asked().filter(r => r.action === 'start').map(r => r.source)).toEqual([{ kind: 'workItem', project: 'main', id: 'w-1', jiraKey: 'MCR-1' }]);
+  await click('Close');
+  // Emptied by the person, it stays empty, and the form says what that means
+  await openDraft();
+  await settle(TYPING);
+  await type('Jira issue', '');
+  await settle(TYPING);
+  expect(field('Jira issue').value).toBe('');
+  expect(text()).toContain('The item’s label names MCR-1. The unit gets no Jira issue.');
+  expect(text()).not.toContain(from);
+  await click('Cancel');
+  // No label, or none known: the item goes on without a Jira issue, and nothing is wrong with that
+  for (const labels of [undefined, ['size:s']]) {
+    result = labelled(labels);
+    await openDraft();
+    await settle(TYPING);
+    expect(field('Jira issue').value).toBe('');
+    expect(text()).not.toContain('Jira issue. ');
+    await click('Continue');
+    expect(open()).toEqual(['What it may do']);
+    await click('Cancel');
+  }
+});
+
 it('opens a draft in the same form, filled in and named after its session, and starts nothing by itself', async () => {
   await openDraft();
   expect(vi.mocked(invoke).mock.calls.filter(([command]) => command === 'unit_draft')).toEqual([['unit_draft', { draft: DRAFT }]]);

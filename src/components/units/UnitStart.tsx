@@ -162,13 +162,16 @@ function StartForm({ item, draft, away, onStarted }: { item?: WorkSource; draft?
   const [binding, setBinding] = useState<Binding>(() => draft ? bindingOf(draft) : (item && typed.get(item.project)) ?? EMPTY);
   const [planned, setPlanned] = useState<PlanText>(() => ({ scopeIn: draft?.scopeIn.join('\n') ?? '', scopeOut: draft?.scopeOut.join('\n') ?? '', criteria: draft?.criteria.join('\n') ?? '' }));
   const { offer, gap: baseGap } = useRemoteBase(binding, setBinding);
-  /** A field nobody typed in follows the item's label */
-  const [typedKey, setTypedKey] = useState<string | undefined>(() => draft && (draft.source.kind === 'jira' ? draft.source.key : draft.source.jiraKey ?? ''));
-  const key = typedKey ?? own ?? '';
-  const [opened] = useState(own);
-  const [saved, setSaved] = useState<SavedUnit>();
   /** The last answer for each set of values: values typed again fetch nothing again */
   const [told, setTold] = useState<Told[]>([]);
+  // The item of a draft as the last check read it: until then nobody knows what its label says
+  const seen = draft && item ? told.find(one => one.status?.source?.labels)?.status?.source : undefined;
+  const itemKey = draft ? jiraKey(seen?.labels ?? []) : own;
+  /** A field nobody typed in, nor a draft filled in, follows the item's label: a run can be held under that key alone */
+  const [typedKey, setTypedKey] = useState<string | undefined>(() => draft && (draft.source.kind === 'jira' ? draft.source.key : draft.source.jiraKey ?? undefined));
+  const key = typedKey ?? itemKey ?? '';
+  const [opened] = useState(own);
+  const [saved, setSaved] = useState<SavedUnit>();
   const [busy, setBusy] = useState<'' | 'check' | 'start'>('');
   const [again, setAgain] = useState(0);
   /** The values Continue or Check again was clicked for: their check fetches, and a good one opens the next step */
@@ -226,9 +229,6 @@ function StartForm({ item, draft, away, onStarted }: { item?: WorkSource; draft?
   const asking = clicked === values;
   const fresh = !!want && answer?.want === want;
   const status = answer?.status;
-  // The item of a draft as the last check read it: until then nobody knows what its label says
-  const seen = draft && item ? told.find(one => one.status?.source?.labels)?.status?.source : undefined;
-  const itemKey = draft ? jiraKey(seen?.labels ?? []) : own;
   const itemTitle = item?.title ?? seen?.title;
   const differs = !item || (draft && !seen) || !keyOk || issueKey === (itemKey ?? '') ? ''
     : issueKey ? `${issueKey} differs from the item, ${itemKey ? `whose label names ${itemKey}` : 'which has no Jira label'}. The unit gets ${issueKey}.`
@@ -411,6 +411,7 @@ function StartForm({ item, draft, away, onStarted }: { item?: WorkSource; draft?
         <input id={`${id}-key`} value={key} disabled={pending} spellCheck={false} placeholder={item ? 'None' : 'For example MCR-1'} onChange={e => rekey(e.target.value)}/>
         {issueKey && !keyOk && <span className="units-gap" role="status">A Jira key looks like MCR-1.{item ? ' Leave the field empty for none.' : ''}</span>}
         {item && typedKey === undefined && own !== opened && <span className="units-gap" role="status">The item’s label changed since this form opened: it named {opened ?? 'no Jira issue'}. The unit gets {own ?? 'none'}.</span>}
+        {draft && item && typedKey === undefined && itemKey && <span className="units-hint" role="status">The draft names no Jira issue. {itemKey} is from the item’s label.</span>}
         {differs && <span className="units-gap" role="status">{differs}</span>}
         {start?.refused && <span className="units-gap" role="status">{start.refused}{start.held && <>{' '}(Run {start.held.runId.slice(0, 8)}, lead session {start.held.session}.)
           {isLive(start.held.session) && <> <Button size="xs" onClick={() => { close(); openLead(start.held!.session); }}>Show its lead</Button></>}</>}</span>}
