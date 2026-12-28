@@ -2179,10 +2179,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// A file of layout 4 or 5 is read with nothing lost and keeps its epoch: this build only adds to it
+    /// A file of layout 4 to 6 is read with nothing lost and keeps its epoch: this build only adds to it
     #[test]
-    fn layouts_4_and_5_carry_over_whole() {
-        for layout in [4, 5] {
+    fn layouts_4_to_6_carry_over_whole() {
+        for layout in [4, 5, 6] {
             let d = dir();
             let h = Harness::open(&d);
             published_row(&h);
@@ -2192,19 +2192,31 @@ mod tests {
                 s.add_task_for_test("m", "build it");
                 s.waits.insert("w".into(), super::super::Wait { id: "w".into(), session: "m".into(), created: 1, ..Default::default() });
                 s.post(super::super::Message { from: "a".into(), to: "m".into(), text: "go".into(), ..Default::default() });
+                // What layout 6 brought: the mark of a handover, and a member's open work in a message nobody read yet
+                if layout == 6 {
+                    s.sessions.get_mut("m").unwrap().handed_over = Some(7);
+                    let open = json!({"run": "run", "session": "gone", "seat": "engineer", "state": "idle", "refs": [], "openTasks": ["t"], "waits": [], "questions": [], "unread": 0, "lastReport": null, "lastTask": null});
+                    s.post(super::super::Message { from: "a".into(), to: "a".into(), text: "take over".into(), unit_handover: Some(serde_json::from_value(open).unwrap()), ..Default::default() });
+                }
             });
             let e = epoch(&h);
             drop(h);
             let mut before = file(&d);
+            assert_eq!(before["schema"], 6);
             before["schema"] = json!(layout);
             std::fs::write(d.join(STATE_FILE), before.to_string()).unwrap();
             let h = Harness::open(&d);
             assert_eq!(epoch(&h), e, "layout {layout}");
             assert!(lock(&h.store).notice.is_none() && kept(&d, "harness-state.unread-").is_empty(), "layout {layout}");
+            {
+                let s = lock(&h.store);
+                assert_eq!(s.sessions["m"].handed_over, (layout == 6).then_some(7));
+                assert_eq!(s.messages.values().filter(|m| m.unit_handover.is_some() && m.read == 0).count(), usize::from(layout == 6));
+            }
             // The next write has all of it, in this build's layout
             h.update(|s| s.sessions.get_mut("a").unwrap().status = "on".into());
             let mut after = file(&d);
-            assert_eq!(after["schema"], STORE_SCHEMA);
+            assert_eq!(after["schema"], 6);
             for image in [&mut before, &mut after] {
                 image["schema"].take();
                 image["numbers"].take();

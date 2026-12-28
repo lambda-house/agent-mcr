@@ -6885,7 +6885,7 @@ mod tests {
         // The known one's unfinished work was handed over
         let handed = folder(&known).unwrap();
         h.update(|s| {
-            s.sessions.get_mut(&known).unwrap().handover_keeps_tree = true;
+            s.sessions.get_mut(&known).unwrap().handed_over = Some(1);
             s.waits.insert("w".into(), super::super::Wait { id: "w".into(), session: known.clone(), created: 1, ..Default::default() });
         });
         end(&fourth);
@@ -7265,8 +7265,12 @@ mod tests {
         };
         subagent(json!("tool_use"));
         h.update(|s| s.sessions.get_mut(&first).unwrap().transcript = Some(transcript.display().to_string()));
-        // An earlier handover keeps no checkout once its work is finished
-        h.update(|s| s.sessions.get_mut(&first).unwrap().handover_keeps_tree = true);
+        // A handover before the task keeps no checkout once that is finished. One after it stands
+        h.update(|s| {
+            s.sessions.get_mut(&first).unwrap().handed_over = Some(1);
+            s.sessions.get_mut(&second).unwrap().handed_over = Some(runner::now_ms() + 60_000);
+        });
+        let handed = lock(&h.store).sessions[&second].worktree.clone().unwrap().path;
         let finish = |id: &str| {
             h.agent_tool(id, "set_status", &json!({"role":"member"})).unwrap();
             h.agent_tool(id, "read_inbox", &json!({})).unwrap();
@@ -7296,6 +7300,7 @@ mod tests {
         assert_eq!(signalled(), [second.as_str()]);
         let exited = |id: &str| h.runner_sessions().unwrap().iter().any(|row| row["id"] == id && !row["exit"].is_null());
         assert!(exited(&second) && !exited(&first) && !exited(&lead));
+        assert!(handed.is_dir() && lock(&h.store).reports.iter().any(|r| r.session == second && r.text.contains("Worktree kept for handover")));
 
         // A key a moment ago, or one still on its way in, may be the operator's next line
         subagent(json!("end_turn"));

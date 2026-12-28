@@ -1,6 +1,6 @@
 //! A review belongs to one current supervisor and one executor. Only the
 //! report goes to the journal. Nothing read back can stand for a review.
-use super::{lock, plain_text, runner, Harness, Store, Task, Tracked, MAX_NOTE_TEXT};
+use super::{lock, now_ms, plain_text, runner, Harness, Store, Task, Tracked, MAX_NOTE_TEXT};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
@@ -83,7 +83,7 @@ impl Store {
     /// task by `MAX_TASKS` or a restart, a wait by the session's exit. `finish`
     /// takes the mark away.
     pub(super) fn keeps_for_handover(&self, id: &str) -> bool {
-        self.sessions.get(id).is_some_and(|t| t.handover_keeps_tree)
+        self.sessions.get(id).is_some_and(|t| t.handed_over.is_some())
     }
 
     fn supervision_snapshot(&self, me: &str, id: &str) -> Result<Snapshot, String> {
@@ -235,7 +235,7 @@ impl Harness {
             ));
         }
         let note =
-            format!("Supervisor mcr:{me} takes responsibility for unfinished work from mcr:{id}. An executor_end keeps its worktree until a later task completes with nothing left open; session_end and Close session can remove a clean, pushed one.\n{text}");
+            format!("Supervisor mcr:{me} takes responsibility for unfinished work from mcr:{id}. An executor_end keeps its worktree until a task given later completes with nothing left open; session_end and Close session can remove a clean, pushed one.\n{text}");
         if crate::secret_shape::looks_secret(&note) || super::wait_secret(text) {
             return Err("Describe the work without a token or key.".into());
         }
@@ -252,7 +252,7 @@ impl Harness {
             let unfinished = s.unfinished(id);
             let t = s.sessions.get_mut(id).ok_or("Unknown session")?;
             if unfinished && t.worktree.is_some() {
-                t.handover_keeps_tree = true;
+                t.handed_over = Some(now_ms());
             }
             let mut out = s.issue_review(me, id, review, true)?;
             out["report"] = json!(report.id);
@@ -534,7 +534,7 @@ mod tests {
             .is_err());
         args["review"] = after["review"].clone();
         assert!(h.session_handover("lead", &args).is_err());
-        assert!(lock(&h.store).sessions["ex"].handover_keeps_tree);
+        assert!(lock(&h.store).keeps_for_handover("ex"));
         assert_eq!(
             h.supervision_status("lead", &args).unwrap()["handoverRequired"],
             true
