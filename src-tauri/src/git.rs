@@ -59,7 +59,7 @@ mod remote;
 #[cfg(all(test, unix))]
 pub use fetch::testing;
 pub use fetch::{fetch_branch, stop_fetches, tracking, Base};
-pub use remote::origin;
+pub use remote::{origin, project};
 
 #[derive(Debug)]
 pub enum Error {

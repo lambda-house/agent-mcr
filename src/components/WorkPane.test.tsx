@@ -426,7 +426,7 @@ describe('Work pane', () => {
     const checked = { revision: 'saved1', digest: 'abc', charter: 'abc', optedIn: true, approved: true, blockers: [], limitations: [], runs: [], remote: 'https://github.com/acme/app', start: {}, manifest: { digest: 'e'.repeat(64), approved: {
       repository: { name: 'app', remote: 'https://github.com/acme/app' }, base: { branch: 'main', commit: 'a'.repeat(40), date: '2026-12-27T10:00:00+01:00' },
       checks: { localBuild: 'npm test', environment: 'test', pullRequestCi: { found: 'none' } }, members: { supervisor: { role: 'lead', agent: 'claude' } },
-      limits: { engineersAtOnce: 3, engineers: 12, reviewRounds: 4, validatorsWithoutVerdict: 4 }, may: ['lead: push unit branches'], operatorOnly: ['release'],
+      limits: { engineersAtOnce: 3, engineers: 12, reviewRounds: 4, validatorsWithoutVerdict: 4 }, may: ['lead: push unit branches'], operatorOnly: ['release'], autoMode: { applies: false },
     } } };
     const claimed: WorkProject = { ...project, blocked: [...project.blocked, { id: 'w-1', parked: false, waitingFor: [], claim: { holder: 'Claude Code (lead)', since: 1, until: Date.now() + 20 * 60_000 }, gates: [], failed: [] }] };
     const form = () => document.querySelector<HTMLElement>('[role=dialog]')!;

@@ -7,9 +7,11 @@ use super::{hex, Grant, Plan, Request, RunSource, ENGINEERS, STALE};
 use crate::changes::{Git, SharedGit};
 use crate::profiles::digest;
 use crate::secret_shape::looks_secret;
-use serde::{Deserialize, Serialize};
+use serde::de::{Error, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::fmt;
 use std::path::Path;
 
 const VERSION: u32 = 1;
@@ -23,9 +25,10 @@ const MAY: [&str; 5] = [
 ];
 const OPERATOR_ONLY: [&str; 7] = ["release", "tag", "deployment", "force push", "issue closure", "evaluation", "the other owner words of each role"];
 /// What a reader could take the record for and nobody established
-const UNCHECKED: [&str; 4] = [
+const UNCHECKED: [&str; 5] = [
     "That a Jira issue exists or is open, and that a workgraph item belongs to the Jira issue named beside it: Agent MCR did not ask",
     "That a workflow named here runs for this base, is required or passes",
+    "Any other CI: only the workflows in .github/workflows were read, for the triggers pull_request and pull_request_target",
     "That the local build and the environment are what their names say",
     "Anything that happened after the start. What members record is their own word",
 ];
@@ -107,7 +110,8 @@ struct Checks {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "found", rename_all = "camelCase", deny_unknown_fields)]
 enum PullRequestCi {
-    Named { files: Vec<String> },
+    /// `complete`: every other workflow there was read too
+    Named { files: Vec<String>, complete: bool },
     None {},
     Unread {},
 }
@@ -117,7 +121,7 @@ enum PullRequestCi {
 struct Member {
     role: String,
     agent: String,
-    /// None: the agent's own default
+    /// None: the agent's own default. The mode is the role's own: `AutoMode::applies` may put auto in its place
     #[serde(default, skip_serializing_if = "Option::is_none")]
     model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -137,6 +141,9 @@ struct Limits {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AutoMode {
+    /// Whether one of the operator's roots covers the members' folder: they then run in auto mode, whatever `Member::mode`
+    /// says. The root's own path is not told
+    applies: bool,
     /// Of the run's `Grant`, which has the folders
     digest: String,
     servers: Vec<String>,
@@ -161,7 +168,7 @@ impl Ground {
         if date.is_empty() || date.len() > 40 || !date.bytes().all(|b| b.is_ascii_digit() || b"T:+-Z".contains(&b)) {
             return Err("The date of the base commit could not be read".into());
         }
-        let ci = PullRequestCi::read(&git, repository, &commit);
+        let ci = PullRequestCi::read(&git, repository, &commit)?;
         Ok(Self { commit, date, ci, item: None })
     }
 }
@@ -171,12 +178,17 @@ impl PullRequestCi {
     const FILES: usize = 40;
     const BYTES: usize = 256 * 1024;
 
-    /// From the commit and never from the work tree, whose files are not what a pull request gets
-    fn read(git: &dyn Git, repository: &Path, commit: &str) -> Self {
+    /// From the commit and never from the work tree, whose files are not what a pull request gets. An error is a Git that ran
+    /// out of time or did not run: taken for "unread" it would be another manifest, and a start would blame a change
+    fn read(git: &dyn Git, repository: &Path, commit: &str) -> Result<Self, String> {
+        let ask = |args: &[String]| {
+            git.run(repository, args, Self::BYTES)
+                .map_err(|why| format!("Git gave no answer on the workflows at the base commit, so nothing says what a pull request would start. Check again. ({why})"))
+        };
         let args = ["ls-tree", "--full-tree", "-z", commit, Self::FOLDER].map(str::to_owned);
-        let listed = match git.run(repository, &args, 256 * 1024) {
-            Ok(Some(out)) if !out.truncated => out.stdout,
-            _ => return Self::Unread {},
+        let listed = match ask(&args)? {
+            Some(out) if !out.truncated => out.stdout,
+            _ => return Ok(Self::Unread {}),
         };
         let (mut files, mut unread, mut looked) = (Vec::new(), false, 0);
         for entry in listed.split(|b| *b == 0).filter(|entry| !entry.is_empty()) {
@@ -193,51 +205,163 @@ impl PullRequestCi {
             // The name stands in the native question
             let plain = path.len() <= 200 && path.bytes().all(|b| (33..127).contains(&b)) && !looks_secret(path);
             looked += 1;
-            let runs = id.filter(|_| plain && looked <= Self::FILES).and_then(|id| {
-                let out = git.run(repository, &["show".to_owned(), id.to_string()], Self::BYTES).ok()??;
-                (!out.truncated).then(|| triggers(&out.stdout)).flatten()
-            });
+            let shown = match id.filter(|_| plain && looked <= Self::FILES) {
+                Some(id) => ask(&["show".to_owned(), id.to_string()])?,
+                None => None,
+            };
+            let runs = shown.filter(|out| !out.truncated).and_then(|out| triggers(&out.stdout));
             match runs {
                 Some(true) => files.push(path.to_owned()),
                 Some(false) => {}
                 None => unread = true,
             }
         }
-        match (files.is_empty(), unread) {
-            (false, _) => Self::Named { files },
+        Ok(match (files.is_empty(), unread) {
+            (false, _) => Self::Named { files, complete: !unread },
             (true, true) => Self::Unread {},
             (true, false) => Self::None {},
-        }
+        })
     }
 
     /// For the native question: what was found and no more
     fn line(&self) -> String {
         match self {
-            Self::Named { files } => {
+            Self::Named { files, complete } => {
                 let more = files.len().saturating_sub(3);
                 let more = if more > 0 { format!(" and {more} more") } else { String::new() };
-                format!("Pull request checks: a pull request is named as a trigger in {}{more}. Whether that runs for this base, is required or passes was not checked.", files[..files.len().min(3)].join(", "))
+                let others = if *complete { "" } else { " Other workflows there were not read or could not be, so there may be more." };
+                format!("Pull request checks: a pull request is named as a trigger in {}{more}. Whether that runs for this base, is required or passes was not checked.{others}", files[..files.len().min(3)].join(", "))
             }
-            // What the operator accepts then (owner, 27 Dec 2026, MCR-796): the merge has no check beside the run's own
-            Self::None {} => "No CI: merge on the unit's own tests and the validator's approval. No workflow found that runs on a pull request, in .github/workflows at this commit.".into(),
-            Self::Unread {} => "Pull request checks: the workflows at this commit could not be read, so nobody knows whether one runs on a pull request.".into(),
+            // What the operator accepts then (owner, 27 Dec 2026, MCR-795): the merge has no check beside the run's own. Said with
+            // its "if": what was read here cannot show that there is no CI
+            Self::None {} => "Pull request checks: no workflow found in .github/workflows at this commit that names pull_request or pull_request_target as a trigger. Nobody looked further: a workflow that runs on a push, or another CI system, may still check a pull request. If none does, there is no CI: the merge stands on the unit's own tests and the validator's approval alone.".into(),
+            Self::Unread {} => "Pull request checks: not every workflow in .github/workflows at this commit could be read, and those that were name no pull request as a trigger. Whether one runs on a pull request is not known.".into(),
         }
     }
 }
 
 /// Whether a workflow names a pull request as a trigger. None: this is no workflow that can be read
 fn triggers(text: &[u8]) -> Option<bool> {
-    use serde_yaml::Value as Yaml;
-    let file: Yaml = serde_yaml::from_slice(text).ok()?;
-    // A YAML 1.1 reader takes a bare `on` for true
-    let on = file.as_mapping()?.iter().find(|(key, _)| key.as_str() == Some("on") || key.as_bool() == Some(true))?.1;
-    let names: Vec<&str> = match on {
-        Yaml::String(name) => vec![name],
-        Yaml::Sequence(names) => names.iter().map(Yaml::as_str).collect::<Option<_>>()?,
-        Yaml::Mapping(names) => names.keys().map(Yaml::as_str).collect::<Option<_>>()?,
-        _ => return None,
-    };
-    Some(names.iter().any(|name| matches!(*name, "pull_request" | "pull_request_target")))
+    serde_yaml::from_slice::<Workflow>(text).ok().map(|Workflow(names)| names)
+}
+
+/// Whether the triggers of a workflow have a pull request. The file is anyone's who can push to the base, and a parsed value
+/// copies what each alias in it points to: a small file fills the memory. So nothing is kept, what does not matter here is an
+/// `IgnoredAny`, which follows no alias, and a list has an end
+struct Workflow(bool);
+struct Triggers(bool);
+/// A key of the file: `on`, or another
+struct Key(bool);
+/// The name of one trigger: a pull request, or another
+struct Trigger(bool);
+
+/// Keys of a file and names of its triggers. GitHub has some 40 of the second and fewer of the first
+const NAMES: usize = 100;
+
+impl<'de> Deserialize<'de> for Workflow {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct File;
+        impl<'de> Visitor<'de> for File {
+            type Value = Workflow;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a workflow")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut file: A) -> Result<Workflow, A::Error> {
+                let (mut on, mut keys) = (None, 0);
+                while let Some(Key(is_on)) = file.next_key()? {
+                    keys += 1;
+                    if keys > NAMES || is_on && on.is_some() {
+                        return Err(A::Error::custom("too many keys, or two for the triggers"));
+                    }
+                    if is_on {
+                        on = Some(file.next_value::<Triggers>()?.0);
+                    } else {
+                        file.next_value::<IgnoredAny>()?;
+                    }
+                }
+                on.map(Workflow).ok_or_else(|| A::Error::custom("no triggers"))
+            }
+        }
+        d.deserialize_any(File)
+    }
+}
+
+impl<'de> Deserialize<'de> for Triggers {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct On;
+        impl<'de> Visitor<'de> for On {
+            type Value = Triggers;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a trigger, a list of them or a mapping by their names")
+            }
+            fn visit_str<E: Error>(self, name: &str) -> Result<Triggers, E> {
+                Ok(Triggers(pull_request(name)))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut names: A) -> Result<Triggers, A::Error> {
+                let (mut found, mut count) = (false, 0);
+                while let Some(Trigger(is)) = names.next_element()? {
+                    count += 1;
+                    if count > NAMES {
+                        return Err(A::Error::custom("too many triggers"));
+                    }
+                    found |= is;
+                }
+                Ok(Triggers(found))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut names: A) -> Result<Triggers, A::Error> {
+                let (mut found, mut count) = (false, 0);
+                while let Some((Trigger(is), IgnoredAny)) = names.next_entry()? {
+                    count += 1;
+                    if count > NAMES {
+                        return Err(A::Error::custom("too many triggers"));
+                    }
+                    found |= is;
+                }
+                Ok(Triggers(found))
+            }
+        }
+        d.deserialize_any(On)
+    }
+}
+
+impl<'de> Deserialize<'de> for Key {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Name;
+        impl Visitor<'_> for Name {
+            type Value = Key;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a key")
+            }
+            fn visit_str<E: Error>(self, name: &str) -> Result<Key, E> {
+                Ok(Key(name == "on"))
+            }
+            // A YAML 1.1 reader takes a bare `on` for true
+            fn visit_bool<E: Error>(self, on: bool) -> Result<Key, E> {
+                Ok(Key(on))
+            }
+        }
+        d.deserialize_any(Name)
+    }
+}
+
+impl<'de> Deserialize<'de> for Trigger {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Name;
+        impl Visitor<'_> for Name {
+            type Value = Trigger;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("the name of a trigger")
+            }
+            fn visit_str<E: Error>(self, name: &str) -> Result<Trigger, E> {
+                Ok(Trigger(pull_request(name)))
+            }
+        }
+        d.deserialize_any(Name)
+    }
+}
+
+fn pull_request(trigger: &str) -> bool {
+    matches!(trigger, "pull_request" | "pull_request_target")
 }
 
 impl Approved {
@@ -286,7 +410,7 @@ impl Manifest {
             },
             may: MAY.map(str::to_owned).into(),
             operator_only: OPERATOR_ONLY.map(str::to_owned).into(),
-            auto_mode: AutoMode { digest: grant.digest()?, servers: grant.servers.clone() },
+            auto_mode: AutoMode { applies: grant.root.is_some(), digest: grant.digest()?, servers: grant.servers.clone() },
             charter: p.charter.clone(),
         };
         // The operator's own words, which may hold what the record must not
@@ -349,9 +473,11 @@ pub(super) fn asked(source: &RunSource, status: &Value, commit: &str, remote: &s
     }
     let text = if matches!(source, RunSource::WorkItem { .. }) { "the item's title and body as they are now, " } else { "" };
     let Limits { engineers_at_once, engineers, review_rounds, validators_without_verdict } = kept.approved.limits;
-    // The mode is the role's own: the line on the auto-mode roots says where members run in auto mode instead
+    // The mode a member runs in: under an auto-mode root that is auto, whatever its role says
+    let auto = kept.approved.auto_mode.applies;
     let members: Vec<String> = kept.approved.members.iter().map(|(name, m)| {
-        format!("{name}: role {}, {}, {}, mode of its role {}", m.role, m.agent, m.model.as_deref().unwrap_or("its default model"), m.mode.as_deref().unwrap_or("not set"))
+        let mode = if auto { "auto, by your auto-mode root" } else { m.mode.as_deref().unwrap_or("not set") };
+        format!("{name}: role {}, {}, {}, mode {mode}", m.role, m.agent, m.model.as_deref().unwrap_or("its default model"))
     }).collect();
     let may = format!(
         "It may push its unit branches to that remote, open one pull request and merge it. {}\n\nAt most {engineers_at_once} engineers at once, {engineers} in all, {review_rounds} review rounds and {validators_without_verdict} validators without a verdict.\n{}\n\nThis stays with you: {}.",
@@ -376,7 +502,7 @@ pub(super) fn sample(source: &RunSource, commit: &str, remote: &str) -> Value {
         limits: Limits { engineers_at_once: 2, engineers: 12, review_rounds: 4, validators_without_verdict: 4 },
         may: MAY.map(str::to_owned).into(),
         operator_only: OPERATOR_ONLY.map(str::to_owned).into(),
-        auto_mode: AutoMode { digest: "d".repeat(64), servers: vec!["linear".into()] },
+        auto_mode: AutoMode { applies: true, digest: "d".repeat(64), servers: vec!["linear".into()] },
         charter: "e".repeat(64),
     };
     json!(Manifest { manifest: VERSION, digest: approved.digest().unwrap(), item_read_at: None, approved })
@@ -385,6 +511,7 @@ pub(super) fn sample(source: &RunSource, commit: &str, remote: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::changes::Out;
 
     fn jira() -> RunSource {
         serde_json::from_value(json!({"kind":"jira","key":"MCR-1"})).unwrap()
@@ -398,9 +525,26 @@ mod tests {
         for no in ["on: push", "on: [push, workflow_dispatch]", "on:\n  schedule:\n    - cron: '0 0 * * *'", "on: push\njobs:\n  pull_request: {}", "on: pull_request_review"] {
             assert_eq!(triggers(no.as_bytes()), Some(false), "{no}");
         }
-        for unread in ["", "name: x", "on: 3", "on: [push, [pull_request]]", "on: [", "- on: push"] {
+        for unread in ["", "name: x", "on: 3", "on: [push, [pull_request]]", "on: [", "- on: push", "on: push\non: pull_request", "on: push\ntrue: pull_request"] {
             assert_eq!(triggers(unread.as_bytes()), None, "{unread}");
         }
+    }
+
+    /// An alias is followed nowhere but in the triggers' own names, and those have an end. The file here is a small one whose
+    /// aliases stand for 9^6 values: a reader that follows them gives up at the parser's own limit, some thousand steps in
+    #[test]
+    fn a_workflow_cannot_make_its_reader_follow_its_aliases() {
+        let mut nest = String::from("x-0: &a0 [x, x, x, x, x, x, x, x, x]\n");
+        for n in 1..6 {
+            let list = vec![format!("*a{}", n - 1); 9].join(", ");
+            nest.push_str(&format!("x-{n}: &a{n} [{list}]\n"));
+        }
+        for (on, runs) in [("on: [push, pull_request]", true), ("on:\n  pull_request: *a5", true), ("on:\n  push: *a5", false)] {
+            assert_eq!(triggers(format!("{nest}{on}\njobs: *a5\n").as_bytes()), Some(runs), "{on}");
+        }
+        assert_eq!(triggers(format!("{nest}on: *a5").as_bytes()), None);
+        let many = |n: usize| format!("name: &a push\non: [{}]", vec!["*a"; n].join(", "));
+        assert_eq!((triggers(many(NAMES).as_bytes()), triggers(many(NAMES + 1).as_bytes())), (Some(false), None));
     }
 
     /// From the commit alone, and "none found" only when every workflow was read
@@ -418,7 +562,7 @@ mod tests {
             git(&["commit", "-q", "--allow-empty", "-m", "workflows"]);
             Ground::read(&repo, git(&["rev-parse", "HEAD"])).unwrap().ci
         };
-        let named = |files: &[&str]| PullRequestCi::Named { files: files.iter().map(|f| format!(".github/workflows/{f}")).collect() };
+        let named = |files: &[&str], complete| PullRequestCi::Named { files: files.iter().map(|f| format!(".github/workflows/{f}")).collect(), complete };
         assert_eq!(read(), PullRequestCi::None {});
         std::fs::write(folder.join("push.yml"), "on: push").unwrap();
         std::fs::write(folder.join("notes.md"), "on: pull_request").unwrap();
@@ -436,28 +580,81 @@ mod tests {
         std::os::unix::fs::symlink("push.yml", folder.join("link.yml")).unwrap();
         assert_eq!(read(), PullRequestCi::Unread {});
         std::fs::remove_file(folder.join("link.yml")).unwrap();
-        for n in 0..=PullRequestCi::FILES {
-            std::fs::write(folder.join(format!("a{n}.yml")), "on: push").unwrap();
-        }
-        assert_eq!(read(), PullRequestCi::Unread {});
-        // One that was found stands, whatever else could not be read
         std::fs::write(folder.join("a0.yml"), "on: [push, pull_request]").unwrap();
-        assert_eq!(read(), named(&["a0.yml"]));
+        assert_eq!(read(), named(&["a0.yml"], true));
+        // One that was found stands, and says that another could not be read
+        std::fs::write(folder.join("odd.yaml"), "on: [").unwrap();
+        assert_eq!(read(), named(&["a0.yml"], false));
         assert!(Ground::read(&repo, "0".repeat(40)).unwrap_err().contains("date of the base commit"));
     }
 
-    /// The question says what was found, and "no CI" only where every workflow was read
+    /// A Git that ran out of time gives no manifest and says so. One that read less would be another manifest
+    #[test]
+    fn a_git_that_gives_no_answer_is_told_from_a_workflow_that_cannot_be_read() {
+        /// Lists two workflows, and answers for the first
+        struct Late(fn() -> Result<Option<Out>, String>);
+        impl Git for Late {
+            fn run(&self, _: &Path, args: &[String], _: usize) -> Result<Option<Out>, String> {
+                let (first, second) = ("a".repeat(40), "b".repeat(40));
+                let folder = PullRequestCi::FOLDER;
+                let stdout = match args {
+                    [list, ..] if list == "ls-tree" => format!("100644 blob {first}\t{folder}a.yml\0100644 blob {second}\t{folder}b.yml\0"),
+                    [_, id] if *id == first => "on: pull_request".into(),
+                    _ => return (self.0)(),
+                };
+                Ok(Some(Out { stdout: stdout.into_bytes(), truncated: false }))
+            }
+        }
+        let read = |answer| PullRequestCi::read(&Late(answer), Path::new("/repo"), "main");
+        let why = read(|| Err("Too long.".into())).unwrap_err();
+        assert!(why.contains("Git gave no answer") && why.contains("Too long."), "{why}");
+        // It answered, and has no such object here
+        let files = vec![format!("{}a.yml", PullRequestCi::FOLDER)];
+        assert_eq!(read(|| Ok(None)), Ok(PullRequestCi::Named { files, complete: false }));
+    }
+
+    /// A folder with more files than are read: the rest is neither shown nor passed over in silence. With no Git, which
+    /// would be some hundred processes
+    #[test]
+    fn files_past_the_limit_are_said_to_be_unread() {
+        /// So many files, the first with this text and all others for a push
+        struct Many(usize, &'static str);
+        impl Git for Many {
+            fn run(&self, _: &Path, args: &[String], _: usize) -> Result<Option<Out>, String> {
+                let stdout: String = match args {
+                    [list, ..] if list == "ls-tree" => (0..self.0).map(|n| format!("100644 blob {n:040x}\t{}{n}.yml\0", PullRequestCi::FOLDER)).collect(),
+                    [_, id] => match usize::from_str_radix(id, 16).unwrap() {
+                        0 => self.1.into(),
+                        n => {
+                            assert!(n < PullRequestCi::FILES, "file {n} was read");
+                            "on: push".into()
+                        }
+                    },
+                    _ => panic!("{args:?}"),
+                };
+                Ok(Some(Out { stdout: stdout.into_bytes(), truncated: false }))
+            }
+        }
+        let read = |files, first| PullRequestCi::read(&Many(files, first), Path::new("/repo"), "main").unwrap();
+        let named = |complete| PullRequestCi::Named { files: vec![format!("{}0.yml", PullRequestCi::FOLDER)], complete };
+        let all = PullRequestCi::FILES;
+        assert_eq!((read(all, "on: push"), read(all + 1, "on: push")), (PullRequestCi::None {}, PullRequestCi::Unread {}));
+        assert_eq!((read(all, "on: pull_request"), read(all + 1, "on: pull_request")), (named(true), named(false)));
+    }
+
+    /// The question says what was found, and "no CI" never as a fact
     #[test]
     fn the_question_tells_none_found_from_not_read() {
-        let files = |n: usize| PullRequestCi::Named { files: (0..n).map(|n| format!("{n}.yml")).collect() };
-        assert!(files(1).line().contains("trigger in 0.yml. Whether that runs for this base"));
-        assert!(files(5).line().contains("0.yml, 1.yml, 2.yml and 2 more."));
+        let files = |n: usize, complete| PullRequestCi::Named { files: (0..n).map(|n| format!("{n}.yml")).collect(), complete };
+        assert!(files(1, true).line().contains("trigger in 0.yml. Whether that runs for this base"));
+        assert!(files(5, true).line().contains("0.yml, 1.yml, 2.yml and 2 more."));
+        assert!(!files(1, true).line().contains("not read") && files(1, false).line().contains("Other workflows there were not read"));
+        // What was looked at is said, and that a push workflow and another CI system were not
         let none = PullRequestCi::None {}.line();
-        assert!(none.starts_with("No CI: merge on the unit's own tests and the validator's approval.") && none.contains("No workflow found that runs on a pull request"), "{none}");
-        assert!(PullRequestCi::Unread {}.line().contains("could not be read"));
-        for other in [files(1), PullRequestCi::Unread {}] {
-            assert!(!other.line().contains("No CI"));
-        }
+        assert!(none.contains("in .github/workflows at this commit that names pull_request or pull_request_target") && none.contains("runs on a push, or another CI system"), "{none}");
+        assert!(none.ends_with("If none does, there is no CI: the merge stands on the unit's own tests and the validator's approval alone."), "{none}");
+        assert!([files(1, true), files(1, false), PullRequestCi::Unread {}].iter().all(|other| !other.line().contains("no CI")));
+        assert!(PullRequestCi::Unread {}.line().contains("is not known"));
     }
 
     /// Each approved value is in the digest: a manifest with one of them changed is no manifest of that digest
@@ -476,9 +673,16 @@ mod tests {
         let said = asked(&source, &good, &commit, remote).unwrap();
         assert_eq!(json!(said.digest), good["manifest"]["digest"]);
         assert!(said.held.contains("title and body as they are now"), "{}", said.held);
-        for part in ["No CI: merge on the unit's own tests", "At most 2 engineers at once, 12 in all, 4 review rounds and 4 validators without a verdict.", "supervisor: role lead, claude, its default model, mode of its role auto", "release, tag, deployment, force push, issue closure"] {
+        for part in ["there is no CI: the merge stands on the unit's own tests", "At most 2 engineers at once, 12 in all, 4 review rounds and 4 validators without a verdict.", "supervisor: role lead, claude, its default model, mode auto, by your auto-mode root", "release, tag, deployment, force push, issue closure"] {
             assert!(said.may.contains(part), "{part}: {}", said.may);
         }
+        // With no root the mode is the role's own
+        let mut own: Manifest = serde_json::from_value(good["manifest"].clone()).unwrap();
+        own.approved.auto_mode.applies = false;
+        own.approved.members.get_mut("supervisor").unwrap().mode = Some("acceptEdits".into());
+        own.digest = own.approved.digest().unwrap();
+        let said = asked(&source, &json!({"manifest":own}), &commit, remote).unwrap();
+        assert!(said.may.contains("its default model, mode acceptEdits\n"), "{}", said.may);
         let mut paths = Vec::new();
         leaves(&good["manifest"]["approved"], "/manifest/approved", &mut paths);
         assert!(paths.len() > 25, "{paths:?}");

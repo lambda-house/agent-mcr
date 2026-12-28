@@ -23,11 +23,12 @@ const BASE = { commit: 'a1b2c3d4e5f6'.padEnd(40, '0'), date: '2026-12-27T10:00:0
 const manifest = (patch: Partial<Manifest['approved']> = {}): Manifest => ({ digest: 'e'.repeat(64), approved: {
   repository: { name: 'app', remote: 'https://github.com/acme/app' },
   base: { branch: 'main', commit: BASE.commit, date: BASE.date },
-  checks: { localBuild: 'npm test', environment: 'test', pullRequestCi: { found: 'named', files: ['.github/workflows/ci.yml'] } },
+  checks: { localBuild: 'npm test', environment: 'test', pullRequestCi: { found: 'named', files: ['.github/workflows/ci.yml'], complete: true } },
   members: { supervisor: { role: 'lead', agent: 'claude', model: 'opus', mode: 'auto' } },
   limits: { engineersAtOnce: 3, engineers: 12, reviewRounds: 4, validatorsWithoutVerdict: 4 },
   may: ['lead: push unit branches', 'lead: open one pull request against the base'],
   operatorOnly: ['release', 'tag', 'force push'],
+  autoMode: { applies: false },
   ...patch,
 } });
 const checked: Status = { revision: 'saved1', digest: 'abc', covered: 'shown', charter: 'abc', optedIn: false, approved: false, blockers: [], limitations: ['A named limit', 'supervisor · lead · claude'], roles: 'supervisor · lead · claude', autoMode: 'Whether a root covers the folder', runs: [], remote: 'https://github.com/acme/app', base: BASE, start: {}, manifest: manifest(), loses: [] };
@@ -147,13 +148,48 @@ it('goes through three steps, one open at a time, with one request for the appro
   expect(text()).toContain('Nothing more is asked. Live shows its lead');
 });
 
-it('sends no consent, commit or manifest from the page: the app reads them at its question', async () => {
-  result = { ...checked, consent: 'f'.repeat(64) };
+it('sends no standing, commit or manifest from the page: the app reads them at its question', async () => {
+  result = { ...checked, standing: 'f'.repeat(64) };
   await atStart();
   await click('Approve and start…');
   for (const request of asked()) {
-    expect(Object.keys(request).filter(part => ['consent', 'manifest', 'baseCommit', 'approved', 'optedIn'].includes(part))).toEqual([]);
+    expect(Object.keys(request).filter(part => ['standing', 'consent', 'manifest', 'baseCommit', 'approved', 'optedIn'].includes(part))).toEqual([]);
     expect(JSON.stringify(request)).not.toMatch(/a1b2c3d4e5f6|eeeeeeee|ffffffff/);
+  }
+});
+
+it('sends the sign-in the row was read under with a check, and the check’s own with the start', async () => {
+  result = { ...checked, source: { kind: 'workItem', reference: 'main/w-1', state: 'open', readWith: 'memory', signIn: 'run-b:1' } };
+  await atStart();
+  await click('Approve and start…');
+  expect(asked().map(r => [r.action, r.readUnder])).toEqual([['status', 'run-a:1'], ['start', 'run-b:1']]);
+});
+
+it('shows auto as the members’ mode under an auto-mode root, and the role’s own without one', async () => {
+  const members = { engineer: { role: 'dev', agent: 'claude', mode: 'acceptEdits' } };
+  result = { ...checked, manifest: manifest({ members, autoMode: { applies: true } }) };
+  await filled();
+  await click('Continue');
+  expect(text()).toContain('engineer: role dev, claude, its default model, mode auto');
+  result = { ...checked, manifest: manifest({ members }) };
+  await again();
+  await click('Start unit…');
+  await settle(TYPING);
+  await click('Continue');
+  expect(text()).toContain('engineer: role dev, claude, its default model, mode acceptEdits');
+});
+
+it('says once why no manifest can be made, also where the auto-mode line has the same reason', async () => {
+  const why = 'Git gave no answer on the workflows at the base commit. Check again.';
+  result = { ...checked, autoMode: why, manifest: { refused: why } };
+  await filled();
+  expect(text().split(why)).toHaveLength(2);
+  expect(submit().disabled).toBe(true);
+  // Beside another reason it is said too, and not again where that is the same one
+  for (const patch of [{ blockers: ['Another reason'] }, { start: { refused: 'Another reason' } }, { blockers: [why] }, { start: { refused: why } }]) {
+    result = { ...checked, ...patch, manifest: { refused: why } };
+    await click('Check again');
+    expect(text().split(why)).toHaveLength(2);
   }
 });
 
@@ -303,9 +339,10 @@ it('stays open after a no in the app’s question, with a fresh check before ano
 });
 
 it.each([
-  [{ found: 'none' } as const, 'No CI on pull requests here. No workflow in .github/workflows at this commit names a pull request as a trigger. The unit merges on its own tests and the validator’s approval. Approving accepts that.'],
-  [{ found: 'unread' } as const, 'The workflows at this commit could not be read. Nobody knows whether one runs on a pull request.'],
-  [{ found: 'named', files: ['.github/workflows/ci.yml'] } as const, 'Pull request checks named in .github/workflows/ci.yml. Whether one runs for this base, is required or passes was not checked.'],
+  [{ found: 'none' } as const, 'No workflow found for pull requests. None in .github/workflows at this commit names pull_request or pull_request_target as a trigger. A workflow that runs on a push, or another CI system, may still check a pull request: nobody looked. If none does, there is no CI: the merge stands on the unit’s own tests and the validator’s approval alone. Approving accepts that.'],
+  [{ found: 'unread' } as const, 'Not every workflow at this commit could be read. Those that were name no pull request as a trigger. Whether one runs on a pull request is not known.'],
+  [{ found: 'named', files: ['.github/workflows/ci.yml'], complete: true } as const, 'Pull request checks named in .github/workflows/ci.yml. Whether one runs for this base, is required or passes was not checked.'],
+  [{ found: 'named', files: ['.github/workflows/ci.yml'], complete: false } as const, 'was not checked. Other workflows there were not read or could not be, so there may be more.'],
 ])('says of the pull request checks what the commit shows: %o', async (pullRequestCi, said) => {
   result = { ...checked, manifest: manifest({ checks: { localBuild: 'npm test', environment: 'test', pullRequestCi: pullRequestCi as never } }) };
   await atStart();
@@ -353,6 +390,8 @@ it.each([
   ['a source that cannot start', { start: { refused: 'main/w-1 is closed in Work.' } }, 'main/w-1 is closed in Work.'],
   ['a manifest that was refused', { manifest: { refused: 'The item is too long' } }, 'The item is too long'],
   ['no manifest', { manifest: undefined }, 'The check did not say what the unit may do.'],
+  ['a manifest that says nothing', { manifest: {} as never }, 'The check did not say what the unit may do.'],
+  ['a manifest with no digest', { manifest: { ...manifest(), digest: '' } }, 'The check did not say what the unit may do.'],
 ])('keeps the next step closed for %s, says it, and checks again on a click', async (_, patch, said) => {
   result = { ...checked, ...patch };
   await filled();

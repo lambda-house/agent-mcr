@@ -151,11 +151,11 @@ function StartForm({ item, onStarted }: { item?: WorkSource; onStarted: () => vo
   const answer = told.find(one => one.values === values);
   const fresh = !!want && answer?.want === want;
   const status = answer?.status;
-  const manifest: Manifest | undefined = status?.manifest && 'approved' in status.manifest ? status.manifest : undefined;
+  const manifest: Manifest | undefined = status?.manifest && 'approved' in status.manifest && status.manifest.digest ? status.manifest : undefined;
   const refused = status?.manifest && 'refused' in status.manifest ? status.manifest.refused : '';
   const start = status?.start;
   const ready = !!status && !!manifest && !status.blockers.length && !start?.refused;
-  const rights = manifest && status ? JSON.stringify([status.digest, status.autoMode, manifest.approved.members, manifest.approved.limits, manifest.approved.may, manifest.approved.operatorOnly]) : '';
+  const rights = manifest && status ? JSON.stringify([status.digest, status.autoMode, manifest.approved.members, manifest.approved.autoMode.applies, manifest.approved.limits, manifest.approved.may, manifest.approved.operatorOnly]) : '';
   const now: StepNumber = !ready ? 1 : step === 3 && read !== rights ? 2 : step;
   const isLive = useListed(runs || start?.held || done);
 
@@ -166,7 +166,7 @@ function StartForm({ item, onStarted }: { item?: WorkSource; onStarted: () => vo
       setBusy('check');
       const said = (patch: Partial<Told>) => { if (mounted.current) setTold(all => [{ want, values, ...patch }, ...all.filter(one => one.values !== values)]); };
       try {
-        const next = await unitRuntime({ action: 'status', binding, revision: saved!.revision, source, fetch: true });
+        const next = await unitRuntime({ action: 'status', binding, revision: saved!.revision, source, readUnder: item?.signIn, fetch: true });
         if (next.revision !== saved!.revision) {
           said({ error: 'The saved unit changed. The project is checked again with the new one.' });
           if (mounted.current) load();
@@ -227,7 +227,7 @@ function StartForm({ item, onStarted }: { item?: WorkSource; onStarted: () => vo
     note({ issue, state: 'starting' });
     setBusy('start'); change();
     try {
-      const next = await unitRuntime({ action: 'start', binding, revision: saved.revision, digest: status.digest, covered: status.covered, source, earlier: start?.earlier });
+      const next = await unitRuntime({ action: 'start', binding, revision: saved.revision, digest: status.digest, covered: status.covered, source, readUnder: status.source?.signIn, earlier: start?.earlier });
       if (!('started' in next) || !next.started) throw new Error('The service did not name the run it started.');
       // Said whatever became of the form meanwhile
       note({ issue, state: 'started', run: next.started });
@@ -321,8 +321,8 @@ function StartForm({ item, onStarted }: { item?: WorkSource; onStarted: () => vo
     </div>
     {gaps.length > 0 && <p className="units-gap">This installation lacks roles the unit needs: {gaps.join('; ')}</p>}
     {status?.blockers.map(line => <p key={line} className="units-gap" role="status">{line}</p>)}
-    {refused && <p className="units-gap" role="status">{refused}</p>}
-    {status && !status.manifest && !status.blockers.length && !start?.refused && <p className="units-gap" role="status">The check did not say what the unit may do. Check the project again.</p>}
+    {refused && !status?.blockers.includes(refused) && refused !== start?.refused && <p className="units-gap" role="status">{refused}</p>}
+    {status && !manifest && !refused && !status.blockers.length && !start?.refused && <p className="units-gap" role="status">The check did not say what the unit may do. Check the project again.</p>}
     {answer?.recovery && <p className="units-gap" role="status">This project’s opt-in is revoked and its history waits for a restore. Open Unit runs to restore it.</p>}
     {answer?.error && <p role="alert" className="units-error">{answer.error}</p>}
     <div className="units-start-go">
@@ -335,7 +335,7 @@ function StartForm({ item, onStarted }: { item?: WorkSource; onStarted: () => vo
     <dl className="units-start-facts">
       <dt>Members</dt>
       <dd>1 lead, up to {count(approved.limits.engineersAtOnce, 'engineer')} at once, a new validator for each commit
-        <span className="units-hint">{Object.entries(approved.members).map(([name, m]) => `${name}: ${[`role ${m.role}`, m.agent, m.model ?? 'its default model', m.mode && `mode ${m.mode}`].filter(Boolean).join(', ')}`).join(' · ')}</span></dd>
+        <span className="units-hint">{Object.entries(approved.members).map(([name, m]) => `${name}: ${[`role ${m.role}`, m.agent, m.model ?? 'its default model', approved.autoMode.applies ? 'mode auto' : m.mode && `mode ${m.mode}`].filter(Boolean).join(', ')}`).join(' · ')}</span></dd>
       <dt>On its own</dt>
       <dd><ul>{approved.may.map(line => <li key={line}>{line}</li>)}</ul></dd>
       <dt>Limits</dt>
@@ -353,9 +353,9 @@ function StartForm({ item, onStarted }: { item?: WorkSource; onStarted: () => vo
 
   const last3 = approved && status && <>
     <p>The unit works on {issue} in {approved.repository.name}, from {approved.base.branch} at <code title={approved.base.commit}>{sha}</code>, and merges its own pull request.</p>
-    {ci?.found === 'none' && <p className="units-start-warn"><strong>No CI on pull requests here.</strong> No workflow in .github/workflows at this commit names a pull request as a trigger. The unit merges on its own tests and the validator’s approval. {status.approved ? 'Starting' : 'Approving'} accepts that.</p>}
-    {ci?.found === 'unread' && <p className="units-start-warn"><strong>The workflows at this commit could not be read.</strong> Nobody knows whether one runs on a pull request.</p>}
-    {ci?.found === 'named' && <p className="units-hint">Pull request checks named in {ci.files.join(', ')}. Whether one runs for this base, is required or passes was not checked.</p>}
+    {ci?.found === 'none' && <p className="units-start-warn"><strong>No workflow found for pull requests.</strong> None in .github/workflows at this commit names pull_request or pull_request_target as a trigger. A workflow that runs on a push, or another CI system, may still check a pull request: nobody looked. If none does, there is no CI: the merge stands on the unit’s own tests and the validator’s approval alone. {status.approved ? 'Starting' : 'Approving'} accepts that.</p>}
+    {ci?.found === 'unread' && <p className="units-start-warn"><strong>Not every workflow at this commit could be read.</strong> Those that were name no pull request as a trigger. Whether one runs on a pull request is not known.</p>}
+    {ci?.found === 'named' && <p className="units-hint">Pull request checks named in {ci.files.join(', ')}. Whether one runs for this base, is required or passes was not checked.{!ci.complete && ' Other workflows there were not read or could not be, so there may be more.'}</p>}
     {start?.earlier && <p className="units-gap">This will be a further attempt: run {start.earlier.slice(0, 8)} for this issue ended with no merge recorded. If it opened a pull request, look at that first.</p>}
     {!status.approved && !!status.loses?.length && <p className="units-gap">Still open here under another base, setting or charter: {openRuns(status.loses)}. Their members cannot use the unit tool after this start.</p>}
     {!status.approved && !!status.regains?.length && <p className="units-gap">Still open here under this charter: {openRuns(status.regains)}. This start gives their members the unit tool back: their leads can start members and get a merge allowed again.</p>}
