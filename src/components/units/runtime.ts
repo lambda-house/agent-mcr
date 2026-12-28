@@ -15,7 +15,8 @@ export interface Round { round: number; validator: string; head: string; verdict
   plan?: number | null; results?: { n: number; result: 'met' | 'not-met' | 'not-checked' }[]; /** What the criteria leave out */ omits?: string[] }
 /** A run's criteria. A version without `by` is the operator's own, approved with the start; a later one has a reason */
 export interface CriteriaVersion { version: number; criteria: string[]; reason: string | null; by: string | null; at: number | null }
-export interface RunPlan { version: number; criteria: { n: number; text: string }[]; scopeIn: string[]; scopeOut: string[]; versions: CriteriaVersion[] }
+/** `version` is null while only the scope is approved and nobody has recorded criteria */
+export interface RunPlan { version: number | null; criteria: { n: number; text: string }[]; scopeIn: string[]; scopeOut: string[]; versions: CriteriaVersion[] }
 /** The run's item. `read` is false for a Jira issue, which the app never reads. `unread` is a change the lead did not record as read, `elsewhere` one found under another sign-in than the run started under; `unchecked` says why the merge check did not look, `notLooked` why the look just now found nothing out */
 export interface RunItem { read: boolean; changes: number; unread: { digest: string; at: number; elsewhere?: boolean } | null; unchecked: string | null; notLooked?: string }
 /** What a run's members recorded with the `unit` tool: their word, not checked against git or GitHub. */
@@ -76,8 +77,30 @@ export interface Manifest {
     operatorOnly: string[];
     /** Whether a root covers the members' folder: they run in auto mode then, whatever mode their role has */
     autoMode: { applies: boolean };
+    /** The scope and criteria named in the form, each list only where it has a line (MCR-822) */
+    plan?: Partial<PlanLines>;
+    /** The session whose draft the form was filled from */
+    preparedBy?: string;
   };
 }
+/** Text that is not the app's own, in quotes it cannot close: as `quoted_text` has it in the native questions */
+export const quotedText = (text: string) => `“${text.replace(/[“”"]/g, "'")}”`;
+/** The most characters of a build or environment name that the app's native question shows whole: `LABEL` in unit_runtime/question.rs */
+export const QUESTION_LABEL = 50;
+/** Whether that question cuts the middle out of the name: it shows one line, with single spaces */
+export const cutInQuestion = (text: string) => [...text.trim().replace(/\s+/g, ' ')].length > QUESTION_LABEL;
+/** What a Work start agrees on beside its charter. The criteria become version 1 of the run's own (MCR-822) */
+export interface PlanLines { scopeIn: string[]; scopeOut: string[]; criteria: string[] }
+/** A session's draft of a Work start, for the form. All of it is an agent's text and grants nothing (MCR-822) */
+export interface UnitDraft extends PlanLines {
+  id: string; by: string; at: number; until: number; reference: string; source: RunSource;
+  /** Only a folder the person opened before; another one is `checkoutNamed`, a text to show */
+  checkout: string | null; checkoutNamed?: string;
+  base: string | null; localBuild: string | null; ciEnvironment: string | null;
+  /** For a Work item: the memory sign-in to check it under, null where memory is another one now */
+  signIn?: string | null;
+}
+export const readDraft = (draft: string) => invoke<UnitDraft>('unit_draft', { draft });
 /**
  * A commit of the remote's base branch, and how many commits this checkout's own branch of that name is behind it: null
  * for none. `own` is the branch the remote calls its own now, where it says one
@@ -88,7 +111,9 @@ export type RunSource = { kind: 'jira'; key: string } | { kind: 'workItem'; proj
 /** `state` is null where nobody read it, as for every Jira issue: only the lead reads that one, with its own tools */
 export interface SourceStatus { kind: RunSource['kind']; reference: string; jiraKey?: string; state: 'open' | 'closed' | null; readWith: 'jira' | 'memory';
   /** The memory sign-in a Work item was read under. The start sends it back, and is refused under another one */
-  signIn?: string }
+  signIn?: string;
+  /** What a Work item says of itself, only where memory was read. An earlier service leaves both out */
+  title?: string | null; labels?: string[] }
 /** Whether a run can start for a source now: why not, with the run that holds it, or the ended run a further attempt follows */
 export interface StartCheck { refused?: string; held?: { runId: string; session: string } | null; earlier?: string }
 export interface Recovery { digest: string; backup: string }
@@ -150,12 +175,16 @@ export interface Ask { action: Action; binding: Binding; revision: string; diges
   readUnder?: string;
   /** The ended run of this source, as the check named it, that a start is a further attempt after */
   earlier?: string;
+  /** For a Work unit's check or start: its scope and criteria, and the id of the draft its form was filled from */
+  plan?: PlanLines;
+  draft?: string;
   /** The app fetches a Work unit's base for this check: only for a click, on Continue or Check again in the start form or on Check project in Unit runs. Without it a check asks no network (MCR-794) */
   fetch?: boolean }
 
 /** One request to the runtime. The app checks the folder and asks the person; the service checks the rest. */
-export function unitRuntime({ action, binding, revision, digest, run, source, head, earlier, covered, readUnder, fetch }: Ask): Promise<Answer> {
+export function unitRuntime({ action, binding, revision, digest, run, source, head, earlier, covered, readUnder, fetch, plan, draft }: Ask): Promise<Answer> {
   const { local, ...work } = binding;
+  const launch = !!source && (action === 'start' || action === 'status');
   const request = {
     ...work,
     ...(local ? { local: true, localBuild: 'local', ciEnvironment: 'none' } : {}),
@@ -168,6 +197,9 @@ export function unitRuntime({ action, binding, revision, digest, run, source, he
     source: action === 'start' || action === 'status' ? source : undefined,
     covered: action === 'start' ? covered ?? undefined : undefined,
     readUnder: source?.kind === 'workItem' && (action === 'start' || action === 'status') ? readUnder : undefined,
+    // Left out where nothing is named: a service of an earlier build takes neither
+    plan: launch && plan && (plan.scopeIn.length || plan.scopeOut.length || plan.criteria.length) ? plan : undefined,
+    draft: launch ? draft : undefined,
     // Where the members share the folder nobody names a commit: the service names the review
     head: shared(binding) ? undefined : action === 'validate' ? head : action === 'replaceValidator' ? run?.head ?? undefined : undefined,
   };

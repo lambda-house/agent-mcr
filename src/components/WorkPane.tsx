@@ -16,6 +16,7 @@ import { FeatureGate } from './FeaturesSettings';
 import { ReferenceLink } from './RowReferences';
 import UnitFromItem from './units/UnitFromItem';
 import { UnitStartHost } from './units/UnitStart';
+import { DraftRows } from './units/UnitDrafts';
 import '../styles/harness.css';
 import '../styles/work.css';
 
@@ -312,7 +313,7 @@ export function WorkPanel() {
   return <Pane as="section" className="hs-board hs-work" aria-label="Work" title="Work">
     <div className="hs-panel-body">
       {/* Outside the gates: a start from a Jira issue asks memory nothing (MCR-795) */}
-      {isTauri() && <><UnitFromItem/><UnitStartHost behind={{ signIn: chosenUnder, ...(answer?.state === 'ok' ? { project: answer.project, rows: answer.items } : {}) }} onStarted={() => void refreshWork()}/></>}
+      {isTauri() && <><DraftRows/><UnitFromItem/><UnitStartHost behind={{ signIn: chosenUnder, ...(answer?.state === 'ok' ? { project: answer.project, rows: answer.items } : {}) }} onStarted={() => void refreshWork()}/></>}
       {/* A gate for each that is off, memory's first: the pane is of no use without it */}
       {!on ? <>
         <FeatureGate id={FEATURE.memory}>{null}</FeatureGate>
