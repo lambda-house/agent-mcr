@@ -142,21 +142,32 @@ pub const NO_DELIVERY_DENIES: [&str; 2] = ["Bash(git push:*)", "Bash(gh pr merge
 /// a probe of each form here). `*` matches any text, so each rule is as
 /// narrow as reading needs: `git -* push *` would refuse
 /// `git -C dir commit -m "fix push rules"`, and `gh pr -* merge*` a
-/// `--json mergeable`. The price is a `git -C dir ...` whose text ends in the
-/// word push, such as a commit title or a bare `stash push`: leave `-C` out.
+/// `--json mergeable`.
 ///
-/// Best-effort, and no wall. Still open: a script file, a here-document or a
-/// pipe into a shell, another language's interpreter, a git alias, a remote
-/// not named `origin` after an option (`git -C dir push upstream main`), a
+/// Harmless commands whose text fits a rule are refused too, for example:
+/// - after an option of git, a text that ends in push or goes on as a rule
+///   does: `git --no-pager log --grep push`, `git -C dir stash push -q`,
+///   `git -C dir commit -m '... push origin ...'`. Leave the option out
+/// - after an option of `gh pr`, the word merge, create or new:
+///   `gh pr -R o/r comment 5 --body 'add new tests'`
+/// - a `gh api` read with a write's text in it:
+///   `gh api repos/o/r/pulls --jq '.[]|select(.title=="x")'`
+///
+/// Best-effort, and no wall: a command that passes is still not allowed.
+/// Still open, among others: a script file, a here-document or a pipe into a
+/// shell, another language's interpreter, a git alias, `git -C dir push` with
+/// another remote or option first (`push upstream main`, `push -v`), a
 /// `gh api` write by fields alone to another endpoint, from a query file or
-/// with a lower-case method, and other `gh` commands that write
+/// with a lower-case method, and other `gh` commands that write. Qwen Code
+/// also passes `git -C dir push 2>&1`, `/usr/bin/git push`, `env git push`
+/// and `/bin/bash -c 'git push'`
 pub fn more_delivery_denies(p: &AgentProfile) -> Vec<String> {
     if p.delivers() || !NO_DELIVERY_DENIES.iter().all(|r| p.tools.deny.iter().any(|d| d == r)) {
         return Vec::new();
     }
     let mut rules: Vec<String> = Vec::new();
     // An option before the subcommand: `git -C dir push`, `git -c k=v push`
-    for rest in ["", " origin*", " -* origin*", " --force*", " -f*", " --all", " --all *", " --tags*", " --mirror*", " https://*", " git@*"] {
+    for rest in ["", " origin*", " -* origin*", " --force*", " -f*", " -q*", " --quiet*", " --no-verify*", " --all", " --all *", " --tags*", " --follow-tags*", " --mirror*", " https://*", " git@*"] {
         rules.push(format!("git -* push{rest}"));
     }
     rules.extend(["git send-pack:*", "git subtree push:*"].map(String::from));
@@ -2081,6 +2092,10 @@ mod tests {
             "git -C dir push -u origin x",
             "git -C dir push --force",
             "git -C dir push --all",
+            "git -C dir push -q",
+            "git -C dir push --quiet",
+            "git -C dir push --no-verify upstream x",
+            "git -C dir push --follow-tags",
             "git -C dir push git@host:o/r x",
             "git -c k=v push origin HEAD",
             "git --git-dir=.git push",
@@ -2107,6 +2122,12 @@ mod tests {
             "gh api repos/o/r/pulls -f title=x -f head=b -f base=main",
             "gh api repos/o/r/git/refs -f ref=refs/heads/x -f sha=1",
             "gh api repos/o/r/x --input body.json",
+            // Harmless, and refused: the price the comment of `more_delivery_denies` names
+            "git --no-pager log --grep push",
+            "git -C dir stash push -q",
+            "git -C dir commit -m 'Deny push origin main'",
+            "gh pr -R o/r comment 5 --body 'add new tests'",
+            "gh api repos/o/r/pulls --jq '.[]|select(.title==\"x\")'",
         ] {
             assert!(denied(cmd), "{cmd}");
         }

@@ -5468,6 +5468,10 @@ mod tests {
             assert!(!pin.profile.definition.contains("Route every change through a pull request"));
             let argv = row["argv"].to_string();
             assert!(argv.contains("'Bash(git push:*)' 'Bash(gh pr merge:*)'"));
+            // ... and the other spellings, on the line the runner is sent (MCR-799)
+            for rule in super::super::tests::more_denies("claude") {
+                assert!(argv.contains(&rule), "{rule}: {argv}");
+            }
             assert!(!argv.contains("mcp__mcr-memory"));
         }
         // In its own scratch checkout the validator keeps its role's mode and tools. No root covers it here
@@ -7094,6 +7098,10 @@ mod tests {
             let argv = row["argv"].to_string();
             assert_eq!(argv.contains("'Bash(gh pr merge --merge -- *)'"), id == lead);
             assert_eq!(argv.contains("'Bash(git push:*)' 'Bash(gh pr merge:*)'"), id != lead);
+            // ... and only the others are denied the other spellings (MCR-799)
+            for rule in super::super::tests::more_denies("claude") {
+                assert_eq!(argv.contains(&rule), id != lead, "{rule}: {argv}");
+            }
             assert_eq!(argv.contains("'Bash(git push origin *)'"), id == lead);
             assert!(argv.contains("'--permission-mode' 'auto'"), "{argv}");
         }

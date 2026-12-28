@@ -19150,7 +19150,8 @@ mod tests {
     }
 
     /// The words an agent's line gets for the other spellings of a push and a merge (MCR-799)
-    fn more_denies(agent: &str) -> Vec<String> {
+    #[cfg(unix)]
+    pub(super) fn more_denies(agent: &str) -> Vec<String> {
         let mut p = crate::profiles::bare(agent).unwrap().profile;
         crate::profiles::with_delivery_denies(&mut p);
         let more = crate::profiles::more_delivery_denies(&p);

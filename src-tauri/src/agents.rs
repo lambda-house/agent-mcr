@@ -4131,6 +4131,27 @@ mod tests {
         assert_eq!(with_server, ["claude", "codex", "opencode", "qwen"]);
     }
 
+    /// MCR-799: a role denied push and merge gets every other spelling on its
+    /// line, and the line still fits into cmd.exe with all a launch may add
+    #[test]
+    fn a_windows_line_with_the_delivery_denies_fits_cmd_exe() {
+        const DIR: &str = "C:\\Users\\firstname.lastname\\AppData\\Roaming\\agent-mcr";
+        let claude = crate::profiles::choose(Path::new("/nonexistent-config-dir"), "implementer@claude-opus").unwrap().profile;
+        let mut qwen = crate::profiles::bare("qwen").unwrap().profile;
+        crate::profiles::with_delivery_denies(&mut qwen);
+        qwen.inference.model = Some("qwen3-coder-plus".into());
+        for p in [claude, qwen] {
+            let (settings, mcp) = adapter(&p.adapter).file_names(false, true);
+            let (settings, mcp, plugin) = (format!("{DIR}\\{settings}"), format!("{DIR}\\{mcp}"), format!("{DIR}\\claude-plugin-implementer"));
+            let l = Launch { profile: &p.adapter, agent: Some(&p), exe: "C:\\Program Files\\Agent MCR\\agent-mcr.exe", settings: &settings, mcp: &mcp, plugin: &plugin, note: true, memory: true, agent_session: Some(QWEN_ID), ..Default::default() };
+            let args = with_host_os("windows", || windows_args(&l)).unwrap();
+            let more = crate::profiles::more_delivery_denies(&p);
+            assert!(!more.is_empty() && more.iter().all(|r| args.iter().any(|a| a.ends_with(r.as_str()))), "{args:?}");
+            let length = cmd_line(&args).unwrap().len();
+            assert!(length < 8191, "{}: {length}", p.adapter);
+        }
+    }
+
     #[test]
     fn each_agents_own_notes_are_switched_off_with_its_own_keys() {
         let json = |a: &dyn Adapter, supervisor, memory| -> serde_json::Value { serde_json::from_str(&a.files("/x", supervisor, memory)[0].1).unwrap() };
