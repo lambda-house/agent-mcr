@@ -201,6 +201,12 @@ it('shows what a run has to meet, how it was judged, and that its item changed (
   expect(text).toContain('Memory is signed in differently than at the start of this run, so it can be another item.');
   expect(text).toContain('Work item not looked at now, so a change since the last look is not shown: memory was <i>not</i> connected.');
 
+  // A scope the operator approved without criteria (MCR-822)
+  text = await now({ plan: { version: null, criteria: [], scopeIn: ['The sum'], scopeOut: [], versions: [] } });
+  expect(text).toContain('In scope: The sum');
+  expect(text).toContain('No criteria yet: the lead records them first.');
+  expect(text).not.toContain('Out of scope');
+
   // The operator's criteria corrected by the lead: the reason, and the first version below it
   const corrected = { ...plan, version: 2, criteria: [{ n: 1, text: 'The sum is right' }], versions: [approved, { version: 2, criteria: ['The sum is right'], reason: 'Speed is <i>later</i>', by: 'lead', at: 2 }] };
   const rounds: Round[] = [{ round: 1, validator: 'v1', head: 'a'.repeat(40), verdict: 'approve', findings: [], resolved: [], plan: 1,

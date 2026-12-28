@@ -433,14 +433,14 @@ impl Manifest {
             operator_only: OPERATOR_ONLY.map(str::to_owned).into(),
             auto_mode: AutoMode { applies: grant.root.is_some(), digest: grant.digest()?, servers: grant.servers.clone() },
             charter: p.charter.clone(),
-            // No start gives them yet (MCR-822)
-            plan: None,
+            plan: r.plan.clone(),
             prepared_by: None,
         };
         // The operator's own words, which may hold what the record must not
         let home = home.to_string_lossy();
         let mut words = vec![("local build's name", &approved.checks.local_build), ("CI environment's name", &approved.checks.environment)];
         words.extend(approved.auto_mode.servers.iter().map(|name| ("name of an MCP server your auto-mode root allows", name)));
+        words.extend(approved.plan.iter().flat_map(Agreed::words));
         if let Some((what, _)) = words.iter().find(|(_, word)| home.len() > 1 && word.contains(&*home) || looks_secret(word)) {
             return Err(format!("The {what} holds the path of your home folder or looks like a secret, and the run's record keeps neither. Write it otherwise"));
         }
@@ -498,6 +498,9 @@ pub(crate) struct Asked {
     pub(crate) digest: String,
     /// What checks its pull request, and its limits
     pub(crate) may: String,
+    /// The scope and the criteria the check answered with. The question counts them, and those of the request have to be
+    /// the same
+    pub(super) plan: Option<Agreed>,
 }
 
 /// The digest a Work start is held to and what the native question says of it, from a check made for that question.
@@ -522,12 +525,12 @@ pub(super) fn asked(source: &RunSource, status: &Value, commit: &str, remote: &s
         "{}\nAt most {engineers_at_once} engineers at once, {engineers} in all, {review_rounds} review rounds, {validators_without_verdict} validators without a verdict.",
         kept.approved.checks.pull_request_ci.line()
     );
-    Ok(Asked { digest: kept.digest, may })
+    Ok(Asked { digest: kept.digest, may, plan: kept.approved.plan })
 }
 
 /// What a check says of a Work start for `source`, for the tests of the app's question
 #[cfg(test)]
-pub(super) fn sample(source: &RunSource, commit: &str, remote: &str) -> Value {
+pub(super) fn sample(source: &RunSource, plan: Option<Agreed>, commit: &str, remote: &str) -> Value {
     let approved = Approved {
         source: match source {
             RunSource::Jira { .. } => Source::Jira { reference: source.reference(), checked: false },
@@ -542,7 +545,7 @@ pub(super) fn sample(source: &RunSource, commit: &str, remote: &str) -> Value {
         operator_only: OPERATOR_ONLY.map(str::to_owned).into(),
         auto_mode: AutoMode { applies: true, digest: "d".repeat(64), servers: vec!["linear".into()] },
         charter: "e".repeat(64),
-        plan: None,
+        plan,
         prepared_by: None,
     };
     json!(Manifest { manifest: VERSION, digest: approved.digest().unwrap(), item_read_at: None, approved })
@@ -724,9 +727,11 @@ mod tests {
         }
         let source: RunSource = serde_json::from_value(json!({"kind":"workItem","project":"sample","id":"w-3","jiraKey":"MCR-1"})).unwrap();
         let (commit, remote) = ("c".repeat(40), "https://github.com/acme/app");
-        // With what a prepared start adds, which today's starts leave out
-        let mut full: Manifest = serde_json::from_value(sample(&source, &commit, remote)).unwrap();
+        // With what a prepared start adds. A start without it leaves both out, and its digest is the one it had before
+        // there were any (MCR-822): this one was taken then
+        let mut full: Manifest = serde_json::from_value(sample(&source, None, &commit, remote)).unwrap();
         assert!(json!(full)["approved"].as_object().unwrap().keys().all(|key| key != "plan" && key != "preparedBy"));
+        assert_eq!(full.digest, "a379680b53d74f9877abce3e2bbf349050e6e4e26e3ded62d857b259d14ef381");
         let lines = |text: &str| vec![text.to_owned()];
         full.approved.plan = Some(Agreed { scope_in: lines("in"), scope_out: lines("out"), criteria: lines("met") });
         full.approved.prepared_by = Some("session".into());
@@ -763,7 +768,7 @@ mod tests {
     /// A member is told what the record is not, and of a charter that came after the start
     #[test]
     fn a_member_is_told_what_the_manifest_does_not_say() {
-        let kept: Manifest = serde_json::from_value(sample(&jira(), &"c".repeat(40), "remote")).unwrap();
+        let kept: Manifest = serde_json::from_value(sample(&jira(), None, &"c".repeat(40), "remote")).unwrap();
         let told = Manifest::told(Some(&kept), &"e".repeat(64));
         assert!(told["says"].as_str().unwrap().contains("gives no rights") && told["notChecked"].as_array().unwrap().len() == UNCHECKED.len());
         assert_eq!((&told["approved"], &told["charters"]), (&json!(kept.approved), &Value::Null));

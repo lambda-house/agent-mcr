@@ -3026,7 +3026,7 @@ mod tests {
             assert!(known.contains("approved already") && !known.contains("Approve"), "{known}");
             let all = question(action, remote(), &new).unwrap().unwrap();
             assert!(all.starts_with("Approve this repository\u{2019}s opt-in and charter, and ") && all.contains("lose the unit tool: r1 for jira:MCR-9\n"), "{all}");
-            assert!(all.contains("get the unit tool back: r2 for jira:MCR-8\n") && all.contains(&format!("Charter {digest}")), "{all}");
+            assert!(all.contains("get the unit tool back: r2 for jira:MCR-8\n") && all.contains("\nCharter ") && all.contains(digest.as_str()), "{all}");
             // The remote the approval holds for is read by the app, and the check's is the same (Codex on 31d47ca7)
             assert!(all.contains("\nRemote origin https://github.com/acme/app\n"), "{action}: {all}");
             assert!(question(action, remote(), &elsewhere).unwrap_err().contains("changed"), "{action}");

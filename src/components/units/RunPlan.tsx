@@ -11,16 +11,18 @@ function Lines({ version }: { version: CriteriaVersion }) {
 
 export function Criteria({ plan }: { plan?: RunPlan | null }) {
   const now = plan?.versions[plan.versions.length - 1];
-  if (!plan || !now) return null;
+  if (!plan) return null;
   const earlier = plan.versions.slice(0, -1).reverse();
   // The operator approved these, and the lead may correct them: they see that it did, and why
-  const corrected = !plan.versions[0].by && now.by;
+  const corrected = now?.by && !plan.versions[0].by;
   return <>
     {plan.scopeIn.length > 0 && <p>In scope: {plan.scopeIn.join(' · ')}</p>}
     {plan.scopeOut.length > 0 && <p>Out of scope: {plan.scopeOut.join(' · ')}</p>}
     {corrected && <p className="units-gap">The lead corrected the criteria you approved. Reason: {now.reason}</p>}
-    <p>Criteria, version {now.version}, {whose(now)}{now.reason && !corrected ? `. Reason: ${now.reason}` : ''}</p>
-    <Lines version={now}/>
+    {now ? <>
+      <p>Criteria, version {now.version}, {whose(now)}{now.reason && !corrected ? `. Reason: ${now.reason}` : ''}</p>
+      <Lines version={now}/>
+    </> : <p>No criteria yet: the lead records them first.</p>}
     {earlier.map(v => <details key={v.version} className="units-full-charter">
       <summary>Version {v.version}, {whose(v)}</summary>
       {v.reason && <p>Reason: {v.reason}</p>}

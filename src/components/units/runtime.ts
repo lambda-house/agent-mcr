@@ -15,7 +15,8 @@ export interface Round { round: number; validator: string; head: string; verdict
   plan?: number | null; results?: { n: number; result: 'met' | 'not-met' | 'not-checked' }[]; /** What the criteria leave out */ omits?: string[] }
 /** A run's criteria. A version without `by` is the operator's own, approved with the start; a later one has a reason */
 export interface CriteriaVersion { version: number; criteria: string[]; reason: string | null; by: string | null; at: number | null }
-export interface RunPlan { version: number; criteria: { n: number; text: string }[]; scopeIn: string[]; scopeOut: string[]; versions: CriteriaVersion[] }
+/** `version` is null while only the scope is approved and nobody has recorded criteria */
+export interface RunPlan { version: number | null; criteria: { n: number; text: string }[]; scopeIn: string[]; scopeOut: string[]; versions: CriteriaVersion[] }
 /** The run's item. `read` is false for a Jira issue, which the app never reads. `unread` is a change the lead did not record as read, `elsewhere` one found under another sign-in than the run started under; `unchecked` says why the merge check did not look, `notLooked` why the look just now found nothing out */
 export interface RunItem { read: boolean; changes: number; unread: { digest: string; at: number; elsewhere?: boolean } | null; unchecked: string | null; notLooked?: string }
 /** What a run's members recorded with the `unit` tool: their word, not checked against git or GitHub. */

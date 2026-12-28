@@ -197,6 +197,9 @@ pub(crate) struct Request {
     /// What a Work unit is started for: at its start, and at a check that asks whether it can start
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source: Option<RunSource>,
+    /// The scope and the acceptance criteria the operator approves with a Work start (MCR-822): version 1 of the run's plan
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    plan: Option<plan::Agreed>,
     /// The operator's words for a Local start. It may have none: its lead asks for them then (MCR-676)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     task: Option<String>,
@@ -304,6 +307,7 @@ impl Request {
             ci_environment: word(&pin["binding"]["ci_environment"])?,
             digest: None,
             source: None,
+            plan: None,
             task: None,
             run_id: Some(run.to_owned()),
             target: None,
@@ -387,6 +391,10 @@ impl Request {
             }
             source.check()?;
         }
+        if r.source.is_none() && r.plan.is_some() {
+            return Err("Only a Work unit's start names a scope and criteria".into());
+        }
+        r.plan = r.plan.take().map(plan::Agreed::checked).transpose()?.flatten();
         let item = matches!(r.source, Some(RunSource::WorkItem { .. }));
         if r.read_under.is_some() && !item {
             return Err("Invalid Units request".into());
@@ -3418,7 +3426,8 @@ impl Harness {
 /// A check's manifest for a start of `request`, for the tests of the app's question
 #[cfg(test)]
 pub(crate) fn sample_manifest(request: &Value, commit: &str, remote: &str) -> Value {
-    serde_json::from_value(request["source"].clone()).map_or(Value::Null, |source| manifest::sample(&source, commit, remote))
+    let plan = serde_json::from_value(request["plan"].clone()).unwrap();
+    serde_json::from_value(request["source"].clone()).map_or(Value::Null, |source| manifest::sample(&source, plan, commit, remote))
 }
 
 #[cfg(test)]
@@ -3654,7 +3663,13 @@ mod tests {
         let mut value = request(dir.path());
         (value["digest"], value["action"]) = (json!("a".repeat(64)), json!("start"));
         (value["source"], value["readUnder"]) = (item("w-3", Some("MCR-1")), json!("run:1"));
-        assert!(Request::parse(value.clone()).is_ok());
+        value["plan"] = json!({"scopeOut":["The other page"],"criteria":["The sum is right"]});
+        assert!(Request::parse(value.clone()).unwrap().plan.is_some());
+        for bad in [json!("all"), json!({"criteria":"all"}), json!({"criteria":["one\ntwo"]}), json!({"criteria":[],"approved":true})] {
+            let mut value = value.clone();
+            value["plan"] = bad.clone();
+            assert!(Request::parse(value).is_err(), "{bad}");
+        }
         for (field, bad) in [("runId", "another"), ("source", "MCR-2"), ("action", "approve"), ("revision", "a\nb"), ("revision", "saved, approved")] {
             let mut value = value.clone();
             value[field] = json!(bad);
@@ -3662,9 +3677,12 @@ mod tests {
         }
         let mut local = value.clone();
         local["local"] = json!(true);
-        assert!(Request::parse(local).is_err());
+        assert!(Request::parse(local.clone()).is_err());
+        // Also with no source: a Local unit has no plan the operator approved (MCR-822)
+        local.as_object_mut().unwrap().retain(|part, _| part != "source" && part != "readUnder");
+        assert!(Request::parse(local).err().unwrap().contains("Only a Work unit's start names a scope"));
         // The steps that were a question of their own are gone (MCR-795)
-        value.as_object_mut().unwrap().retain(|part, _| part != "source" && part != "readUnder");
+        value.as_object_mut().unwrap().retain(|part, _| part != "source" && part != "readUnder" && part != "plan");
         for gone in ["optIn", "approve"] {
             value["action"] = json!(gone);
             assert!(Request::parse(value.clone()).is_err(), "{gone}");
@@ -7559,6 +7577,13 @@ mod tests {
         match call(&named) {
             Ok(status) => assert!(status["manifest"]["refused"].as_str().unwrap().contains("CI environment's name"), "{status}"),
             Err(why) => panic!("{why}"),
+        }
+        // As in a line of the scope or of the criteria (MCR-822)
+        named["ciEnvironment"] = json!("test");
+        for (field, what) in [("scopeIn", "scope"), ("scopeOut", "scope"), ("criteria", "list of acceptance criteria")] {
+            named["plan"] = json!({field:[format!("Read {}/notes", home.display())]});
+            let status = call(&named).unwrap();
+            assert!(status["manifest"]["refused"].as_str().is_some_and(|why| why.starts_with(&format!("The {what} holds the path"))), "{status}");
         }
         // Written before the spawn is sent, so a run whose start got no answer has its manifest too
         h.runner(json!({"op":"test-lose-spawn","hide":true})).unwrap();
