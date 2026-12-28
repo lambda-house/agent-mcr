@@ -238,14 +238,25 @@ impl PullRequestCi {
     }
 }
 
-/// Whether a workflow names a pull request as a trigger. None: this is no workflow that can be read
+/// `[` and `{` in a file, also those in its scripts and expressions
+const OPENS: usize = 4096;
+
+/// Whether a workflow names a pull request as a trigger. None: this is no workflow that can be read, or one that costs too
+/// much to read. The parser has made an event of every node before `Workflow` sees the first, so what bounds it stands here.
+/// It copies the prefix a `%TAG` line gives into each node with that tag: a file under `BYTES` takes gigabytes. And it goes
+/// over the open `[` and `{` again at each token: 256 KiB of them take more than a minute. All else grows with the file
 fn triggers(text: &[u8]) -> Option<bool> {
-    serde_yaml::from_slice::<Workflow>(text).ok().map(|Workflow(names)| names)
+    // As text, so that no other encoding hides the word. Anywhere in it: YAML ends a line in more ways than one
+    let text = std::str::from_utf8(text).ok()?;
+    if text.contains("%TAG") || text.bytes().filter(|b| matches!(b, b'[' | b'{')).count() > OPENS {
+        return None;
+    }
+    serde_yaml::from_str::<Workflow>(text).ok().map(|Workflow(names)| names)
 }
 
 /// Whether the triggers of a workflow have a pull request. The file is anyone's who can push to the base, and a parsed value
-/// copies what each alias in it points to: a small file fills the memory. So nothing is kept, what does not matter here is an
-/// `IgnoredAny`, which follows no alias, and a list has an end
+/// copies what each alias in it points to. So nothing is kept, what does not matter here is an `IgnoredAny`, which follows no
+/// alias, and the names, where aliases are followed, have a limit. What the parser itself takes `triggers` bounds
 struct Workflow(bool);
 struct Triggers(bool);
 /// A key of the file: `on`, or another
@@ -508,6 +519,21 @@ mod tests {
         }
         for unread in ["", "name: x", "on: 3", "on: [push, [pull_request]]", "on: [", "- on: push", "on: push\non: pull_request", "on: push\ntrue: pull_request"] {
             assert_eq!(triggers(unread.as_bytes()), None, "{unread}");
+        }
+    }
+
+    /// What the parser would copy or go over again for each node is not given to it
+    #[test]
+    fn a_workflow_that_costs_too_much_to_parse_is_not_read() {
+        assert_eq!(triggers(b"%YAML 1.1\n---\non: push"), Some(false));
+        for tag in ["%TAG ! x\n---\non: push", "\u{feff}%TAG ! x\n---\non: push", "# a\r%TAG ! x\n---\non: push", "# a\u{85}%TAG ! x\n---\non: push", "# a\u{2028}%TAG ! x\n---\non: push"] {
+            assert_eq!(triggers(tag.as_bytes()), None, "{tag:?}");
+        }
+        let wide: Vec<u8> = "\u{feff}on: push".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(triggers(&wide), None);
+        for open in ["[", "{"] {
+            let script = |n: usize| triggers(format!("on: push\nx: '{}'", open.repeat(n)).as_bytes());
+            assert_eq!((script(OPENS), script(OPENS + 1)), (Some(false), None), "{open}");
         }
     }
 
