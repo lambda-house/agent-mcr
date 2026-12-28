@@ -3,7 +3,7 @@
 //! taller than the screen has its buttons below it.
 use super::{hex, manifest, Action, Request, RunSource, STALE};
 use crate::task_copy::{one_line, quoted_text};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::collections::BTreeSet;
 
 /// The most lines a question may take. Laid out on macOS 27.3 an alert with these buttons is 134 points and 16 for each
@@ -177,6 +177,7 @@ impl Request {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     const REMOTE: &str = "https://github.com/acme/app";
 
@@ -213,7 +214,7 @@ mod tests {
     /// Measured: 134 points and 16 for each line. A usual start stays below 700, and no question is above 800
     #[test]
     fn a_launch_question_fits_on_a_screen() {
-        assert!(134 + 16 * MOST <= 800);
+        const { assert!(134 + 16 * MOST <= 800) };
         for source in [json!({"kind":"workItem","project":"sample","id":"w-3","jiraKey":"MCR-1"}), json!({"kind":"jira","key":"MCR-1234"})] {
             let mut r = request("start");
             (r.source, r.run_id) = (serde_json::from_value(source).unwrap(), Some("b".repeat(32)));
