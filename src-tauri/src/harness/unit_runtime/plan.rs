@@ -33,7 +33,14 @@ pub(super) struct Agreed {
 /// A character that shows nothing, or that moves what comes after it: the operator would read another text than the one
 /// the approval binds
 pub(super) fn unseen(c: char) -> bool {
-    matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}')
+    matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0e}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{fff0}'..='\u{fffb}' | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
+}
+
+/// Whether the text shows nothing at all. U+FE0F is left out of `unseen`, as ordinary emoji end in it, but alone it is blank
+pub(super) fn blank(text: &str) -> bool {
+    text.chars().all(|c| c.is_whitespace() || c == '\u{fe0f}' || unseen(c))
 }
 
 impl Agreed {
@@ -49,7 +56,7 @@ impl Agreed {
                 if text.chars().any(unseen) {
                     return Err(format!("{name}: leave out characters that show nothing or change the direction of the text"));
                 }
-                line(&json!(text), &name)
+                line(&json!(if blank(&text) { "" } else { &text }), &name)
             };
             lines.into_iter().enumerate().map(one).collect()
         };
@@ -786,6 +793,20 @@ mod tests {
                 let why = of(json!({field:["one", bad]})).unwrap_err();
                 assert!(why.starts_with(&format!("{name}, line 2: ")) && !why.contains("ghp_"), "{bad:?}: {why}");
             }
+        }
+    }
+
+    #[test]
+    fn a_line_holds_no_character_that_shows_nothing() {
+        let of = |text: &str| serde_json::from_value::<Agreed>(json!({"criteria":[text]})).unwrap().checked();
+        for c in "\u{115f}\u{1160}\u{3164}\u{ffa0}\u{2800}\u{34f}\u{180b}\u{180c}\u{180d}\u{180f}\u{fe00}\u{fe0e}\u{17b4}\u{1bca0}\u{1d173}".chars() {
+            assert!(unseen(c) && of(&format!("a{c}b")).unwrap_err().contains("characters that show nothing"), "{c:?}");
+        }
+        // An ordinary emoji ends in U+FE0F, which alone is an empty line
+        let kept = of("Warns with \u{26a0}\u{fe0f} in the list").unwrap().unwrap();
+        assert_eq!(kept.criteria, ["Warns with \u{26a0}\u{fe0f} in the list"]);
+        for empty in ["\u{fe0f}", " \u{fe0f}\u{a0}\u{fe0f} ", "\u{3000}"] {
+            assert_eq!(of(empty).unwrap_err(), of("").unwrap_err(), "{empty:?}");
         }
     }
 

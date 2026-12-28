@@ -6,7 +6,7 @@
 //! A draft never changes. Another one for the same source is a new one with a new id, so a start that names the draft its
 //! form was filled from is refused once a later one took its place. `SERIAL` holds a start from its check to its end, and a
 //! draft is stored or taken back under it too
-use super::{plan::{unseen, Agreed}, question::LABEL, Harness, Request, RunSource, SERIAL};
+use super::{plan::{blank, unseen, Agreed}, question::LABEL, Harness, Request, RunSource, SERIAL};
 use crate::harness::{current_of, label, registered, Message, Store, Tracked, ENDED};
 use crate::runner::{self, lock, now_ms};
 use crate::{refs, secret_shape::looks_secret};
@@ -74,7 +74,7 @@ impl Draft {
     fn asked(args: &Value) -> Result<(RunSource, [Option<String>; 4], Agreed), String> {
         let word = |name: &str| match &args[name] {
             Value::Null => Ok(None),
-            Value::String(s) if !s.trim().is_empty() && !s.chars().any(unseen) => Ok(Some(s.trim().to_owned())),
+            Value::String(s) if !blank(s) && !s.chars().any(unseen) => Ok(Some(s.trim().to_owned())),
             _ => Err(format!("{name}: one plain line of text, or leave it out")),
         };
         let lines = |name: &str| serde_json::from_value::<Option<Vec<String>>>(args[name].clone()).map(Option::unwrap_or_default).map_err(|_| format!("{name}: a list of lines"));
@@ -286,7 +286,7 @@ fn named(t: &Tracked, me: &str, home: &Path) -> String {
     let (name, home) = (label(t), home.to_string_lossy());
     let name: String = name.chars().filter(|c| !unseen(*c)).collect();
     match name.trim() {
-        "" => me.to_owned(),
+        name if blank(name) => me.to_owned(),
         name if looks_secret(name) || home.len() > 1 && name.contains(&*home) => me.to_owned(),
         name => name.to_owned(),
     }
@@ -364,7 +364,7 @@ mod tests {
 
         let long = "x".repeat(301);
         let secret = format!("the token is ghp_{}", "a1B2".repeat(9));
-        for bad in ["", "two\nlines", "a\u{1b}[31mred", "a\u{202e}b", "a\u{200b}b", &long, &secret] {
+        for bad in ["", "two\nlines", "a\u{1b}[31mred", "a\u{202e}b", "a\u{200b}b", "a\u{3164}b", "\u{fe0f}", &long, &secret] {
             for list in ["scope_in", "scope_out", "criteria"] {
                 let why = Draft::asked(&with(json!({list: ["fine", bad]}))).unwrap_err();
                 assert!(!why.contains("ghp_") && !why.contains('\u{202e}'), "{why}");
@@ -460,7 +460,10 @@ mod tests {
         assert_eq!(called("Backlog \u{202e}lead"), "Backlog lead");
         assert_eq!(called("in /Users/someone/work"), "me");
         assert_eq!(called(&format!("ghp_{}", "a1B2".repeat(9))), "me");
-        assert_eq!(called("\u{200b}"), "me");
+        for nothing in ["\u{200b}", "\u{3164}", "\u{2800} \u{115f}", "\u{fe0f}"] {
+            assert_eq!(called(nothing), "me", "{nothing:?}");
+        }
+        assert_eq!(called("Ship\u{3164} it \u{2764}\u{fe0f}"), "Ship it \u{2764}\u{fe0f}");
     }
 
     #[test]
