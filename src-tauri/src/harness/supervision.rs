@@ -233,7 +233,7 @@ impl Harness {
             ));
         }
         let note =
-            format!("Supervisor mcr:{me} takes responsibility for unfinished work from mcr:{id} and will keep its worktree until that work is finished.\n{text}");
+            format!("Supervisor mcr:{me} takes responsibility for unfinished work from mcr:{id}. An executor_end keeps its worktree while that work is unfinished; session_end and Close session can remove a clean, pushed one.\n{text}");
         if crate::secret_shape::looks_secret(&note) || super::wait_secret(text) {
             return Err("Describe the work without a token or key.".into());
         }

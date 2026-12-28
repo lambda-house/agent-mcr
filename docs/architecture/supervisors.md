@@ -4,7 +4,7 @@
 
 - A session can work for another: `Tracked.supervisor` names that supervisor, which gives tasks, waits for results and starts executors.
 - An executor, or a session the operator starts, can get its own Git worktree, which the harness makes and later removes (`worktrees.rs`).
-- The harness and the Changes pane run Git only through `git.rs`; its docs hold the reasons.
+- The harness and the Changes pane run Git only through `git.rs`.
 
 Related: [tools.md](tools.md) (callers, messages), [profiles.md](profiles.md) (what a role may start), [agent-contract.md](agent-contract.md) (delivery denies, `bind` and the launches' lock), [auto-mode.md](auto-mode.md).
 
@@ -18,16 +18,16 @@ Related: [tools.md](tools.md) (callers, messages), [profiles.md](profiles.md) (w
 - `Store::drop_dangling`, at every update, makes executors independent when their supervisor is gone. Nothing restores a relation by itself.
 - The task tools ask `Harness::mine` / `Store::under` first: a session reaches its executors and theirs, nobody else. It has no `terminal_write`, and D6 holds for it.
 - `Task.by` comes from the caller's process, never from a tool argument: it decides whose inbox gets the outcome.
-- `executor_end` reaches executors and theirs, children first, and tells the direct supervisor. A worker whose supervisor has ended is independent: nobody above may review, hand over or end it (`Store::supervises`).
-- It takes a `supervision_status` review, at most 5 minutes old, checked again under the writer lock; a changed task, result, wait or draft needs a new one.
-- `session_handover` moves unfinished work to the supervisor. The checkout stays only while something is unfinished.
+- `executor_end` reaches executors and theirs, children first, and tells the direct supervisor. A worker whose supervisor has ended is independent: neither it nor one above may review, hand over or end it (`Store::supervises`).
+- It takes a `supervision_status` review, at most 5 minutes old, checked again under the writer lock; a changed task, result, wait or draft needs a new one. A key in the last 3 s refuses the end, later only a known draft.
+- `session_handover` moves unfinished work to the supervisor. While something is unfinished an agent's end keeps the checkout; `session_end` and Close session don't.
 - A unit lead may ask to end a reviewed engineer; unit cleanup decides. After a charter change the harness saves a member's open work to the new lead's inbox before the hangup; a failed save keeps it running.
 - `canBeEnded` is a hint (MCR-702): never a need, and nothing ends by it.
 - A wait past its time goes to the supervisor, or to the root Supervisor, and after as long again to the operator (`escalate_waits`). `wait_resolve` is for a supervisor above the waiting session; the root Supervisor may end any.
 
 **To know**
 - An interrupted turn can leave a task open, and `may_end` refuses. A finished turn closes the task; the operator's close in Live fails it.
-- An ended executor's `done` report stays; only its mark goes.
+- An ended executor's `done` report stays, its mark goes.
 
 ### Making a worktree
 
@@ -64,7 +64,7 @@ Related: [tools.md](tools.md) (callers, messages), [profiles.md](profiles.md) (w
 
 ### The launches' lock (`worktree_lifecycle`, MCR-447)
 
-The lock serializes launches, restarts, binds and cleanup so a checkout stays put during launch.
+It serializes launches, restarts, binds and cleanup, so a checkout stays put.
 
 **Rules**
 - Probe folders before locking so a missing share blocks one launch. Under lock, recheck rights from one runner list or refuse if unavailable.
@@ -78,12 +78,12 @@ The lock serializes launches, restarts, binds and cleanup so a checkout stays pu
 **Accepted limits**
 - Rights follow paths. Replacing a directory at the same path passes.
 - These still ask the disk under the lock: the second look at the folder, `worktrees::create` (Git gets 8 s in all), every root of `auto-mode.json`, the folder of a resumed or restarted conversation, and a cleanup.
-- `finish_worktree` connects to the runner under the lock. One end can hold it for about 12 s: 1 s for the list, 5 s for the exit (`EXIT_WAIT`, MCR-525), 6 s for the cleanup. An app call behind it waits 120 s (`LAUNCH_WAIT`); a later one the service still completes (MCR-191).
+- `finish_worktree` connects to the runner under the lock. One end can take about 12 s: 1 s for the list, 5 s for the exit (`EXIT_WAIT`, MCR-525), 6 s for the cleanup. An app call behind it waits 120 s (`LAUNCH_WAIT`); a later one the service still completes (MCR-191).
 
 ### Limits and what is not built
 
-- After a close that kept a checkout, nobody manages it: the person removes it with `git worktree remove`. Until then a start on that branch is refused ("Worktree path already exists").
-- `wt/<branch>` doesn't name the repository. Two repositories beside each other share one `wt`, so the same branch name in both collides. The second start is refused.
+- After a close that kept a checkout, the person removes it with `git worktree remove`. Until then a start on that branch is refused ("Worktree path already exists").
+- `wt/<branch>` doesn't name the repository. Two repositories beside each other share one `wt`, so with one branch name in both the second start is refused.
 - `keep_listed_of` drops the record of a session the runner no longer lists, and its checkout stays on disk unmanaged. The Supervisor's `session_forget` does the same: it asks the runner directly, without `may_forget` or a worktree check.
 - A close refused because the runner doesn't list the session keeps its record only until the next read of that list.
 - Not built: a close in Settings → Harnesses ([MCR-484](https://teob.atlassian.net/browse/MCR-484)); a setting for where worktrees go and their names ([MCR-485](https://teob.atlassian.net/browse/MCR-485)).
@@ -93,7 +93,7 @@ The lock serializes launches, restarts, binds and cleanup so a checkout stays pu
 A repository's configuration can name programs: filters, textconv, hooks, aliases, gpg. A session can write that configuration, so Git must never start such a program as the operator, outside any sandbox.
 
 **Rules**
-- On Unix every Git but two starts no other program: `RLIMIT_NPROC` is 0 (`confine`), and credentials the limit doesn't bind are refused (`may_run_alone`). A new call that needs a child process fails; find plumbing that needs none. The module docs list the subcommands that are guarded.
+- On Unix every Git but two starts no other program: `RLIMIT_NPROC` is 0 (`confine`), and credentials the limit doesn't bind are refused (`may_run_alone`). A call that needs a child process fails; find other plumbing. The module docs list the subcommands that are guarded.
 - The two are `worktree remove`, which runs `git status` for its own check, and `worktree add` on a Git before 2.44. They have the second guard alone: filters and hooks the configuration names are disabled by name before the call.
 - `core.hooksPath` is not enough: Git 2.54 also runs hooks registered in configuration (`hook.<name>.*`), at ref updates and index writes.
 - Every Git starts through `capture_git`, which refuses one without `GIT_OPTIONAL_LOCKS=0`. Otherwise the `git status` of a remove writes the index and fires `post-index-change`.
@@ -103,7 +103,7 @@ A repository's configuration can name programs: filters, textconv, hooks, aliase
 **Which Git, on macOS**
 - The runner starts `usr/bin/git` of the folder `xcode-select -p` prints, after `trusted_git` has found that only root can change it (or an admin, in `/Applications`). Everything else refuses the call, and no other Git is tried: one on PATH is the user's to replace.
 - Never `/usr/bin/git` or `xcrun`: both take a per-user cache at face value, which a sandboxed Codex session could write. `xcrun --no-cache` was rejected: 3.5 to 4.9 s a call with Xcode selected.
-- The check reads a volume that can stall, so it runs on a thread of its own, at most 8 at once (`CHECKS`). A stalled one keeps its place, and with all taken a call fails at once.
+- The check reads a volume that can stall, so it has a thread of its own, at most 8 at once (`CHECKS`). A stalled one keeps its place; with all taken a call fails.
 
 **Accepted limits**
 - A filter or hook configured between the guard's read and Git's own can still run in the two unconfined calls, and in every call on Windows, where nothing is confined (MCR-191).
