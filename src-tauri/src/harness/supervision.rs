@@ -53,7 +53,7 @@ impl Store {
     }
 
     fn supervised(&self, me: &str, id: &str) -> Result<&Tracked, String> {
-        if me == id || !self.sessions.contains_key(me) || !self.supervises(me, id) {
+        if me == id || !self.supervises(me, id) {
             return Err("Refused: the session must currently work for you.".into());
         }
         self.sessions
@@ -333,7 +333,16 @@ mod tests {
         assert!(s.issue_review("root", "lead", "c".into(), false).is_ok());
         // One being restarted comes back under a new id
         s.restarting.insert("lead".into());
-        assert!(s.issue_review("root", "ex", "d".into(), false).is_ok());
+        let status = s.issue_review("root", "ex", "d".into(), false).unwrap();
+        // The caller itself: no review of it holds once it ended, also for a restart
+        assert!(s.end("root"));
+        for restarting in [false, true] {
+            if restarting {
+                s.restarting.insert("root".into());
+            }
+            assert!(s.may_end("root", "ex").unwrap_err().starts_with("Refused: "));
+            assert!(s.check_supervision("root", "ex", &status).unwrap_err().starts_with("Refused: "));
+        }
     }
 
     #[test]

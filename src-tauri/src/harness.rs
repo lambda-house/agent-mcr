@@ -3774,10 +3774,12 @@ impl Store {
         self.chain(target).iter().any(|s| s == me)
     }
 
-    /// `under`, and no supervisor between the two has ended: what worked for
-    /// one that did is independent (D15), though the record keeps the relation.
+    /// `under`, and neither `me` nor a supervisor between the two has ended:
+    /// what worked for one that did is independent (D15), though the record
+    /// keeps the relation. One between that is being restarted comes back; a
+    /// caller that ended for its restart asks again under its new id.
     fn supervises(&self, me: &str, target: &str) -> bool {
-        self.under(me, target) && self.chain(target).iter().take_while(|up| *up != me).all(|up| self.lives(up))
+        self.sessions.get(me).is_some_and(|t| t.state != ENDED) && self.under(me, target) && self.chain(target).iter().take_while(|up| *up != me).all(|up| self.lives(up))
     }
 
     /// The direct supervisor of `id`, and the one that hears of it (`listener`).
@@ -24763,6 +24765,33 @@ mod tests {
         h.update(|s| s.sessions.get_mut(ex).unwrap().typed = 0);
         end().unwrap();
         assert_eq!(signals(), 1);
+        stop_test_runner(&dir, server);
+    }
+
+    /// Its own end can overtake a supervisor's `executor_end` that waits for the
+    /// launches' lock. The executor is independent by then and keeps running (D15).
+    #[test]
+    #[cfg(unix)]
+    fn an_executor_keeps_running_when_its_supervisor_ends_before_the_end_it_asked_for() {
+        let base = crate::ipc::test_socket_dir("mcr807");
+        std::fs::create_dir_all(&base).unwrap();
+        let fixture = tempfile::tempdir_in(base).unwrap();
+        let dir = dunce::canonicalize(fixture.path()).unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let (_, server) = codex_root_runner(&dir, events.clone());
+        let mut h = Harness::open(&dir);
+        h.launch_home = Some(dir.join("home"));
+        let lead = h.tool("session_create", &json!({"profile": "claude", "cwd": dir})).unwrap();
+        let lead = lead["id"].as_str().unwrap();
+        let ex = h.agent_tool(lead, "executor_create", &json!({"profile": "claude"})).unwrap();
+        let ex = ex["id"].as_str().unwrap();
+        h.agent_tool(ex, "read_inbox", &json!({})).unwrap();
+        h.update(|s| s.set_state(ex, "idle"));
+        let review = h.agent_tool(lead, "supervision_status", &json!({"session": ex})).unwrap();
+        assert!(h.update(|s| s.end(lead)));
+        assert!(h.executor_end(lead, &review).unwrap_err().starts_with("Refused: "));
+        assert!(!lock(&events).iter().any(|e| e.starts_with("signal")));
+        assert!(lock(&h.store).sessions[ex].end_asked.is_none());
         stop_test_runner(&dir, server);
     }
 
