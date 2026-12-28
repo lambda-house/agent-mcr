@@ -356,15 +356,21 @@ impl Rules<'_> {
         if let Some((kind, url)) = self.repo {
             // The project's own path, for the example of the form that names one
             let path = url.trim_end_matches('/').split('/').skip(3).collect::<Vec<_>>().join("/");
+            // The example is a listed path and would open: whether another one does is the folder's to say
+            let others = self.shared_host().is_some();
             match kind {
                 Kind::Github => {
                     form("#<number>", "a pull request or an issue of this folder's repository", "#123".into());
-                    form("<owner>/<repo>#<number>", "one of another repository on the same host", format!("{path}#123"));
+                    if others {
+                        form("<owner>/<repo>#<number>", "one of another repository on the same host", format!("{path}#123"));
+                    }
                 }
                 Kind::Gitlab => {
                     form("!<number>", "a merge request of this folder's project", "!123".into());
                     form("#<number>", "an issue of this folder's project", "#123".into());
-                    form("<group>/<project>!<number>, <group>/<project>#<number>", "one of another project on the same host", format!("{path}!123"));
+                    if others {
+                        form("<group>/<project>!<number>, <group>/<project>#<number>", "one of another project on the same host", format!("{path}!123"));
+                    }
                 }
             }
             form("<commit hash, 7 to 10 or 40 characters>", "a commit of this folder's repository", "1a2b3c4".into());
@@ -374,7 +380,7 @@ impl Rules<'_> {
                 continue;
             }
             let name = [r.alias.as_deref(), Some(r.name()), Some(r.path())].into_iter().flatten()
-                .find(|name| self.named(name).is_some());
+                .find(|name| self.only(name).is_some());
             if let Some(name) = name {
                 if r.kind == Kind::Gitlab {
                     form(&format!("{name} !<number>"), "a merge request", format!("{name} !123"));
@@ -764,6 +770,25 @@ cut\tgit@github.com:a/cut (fetch) other (fetch)\n";
         assert!(forms.iter().any(|f| f["example"] == "agent-mcr #123"));
         assert!(!forms.iter().any(|f| f["example"] == "#123" || f["example"] == "!123"));
         assert_eq!(serde_json::from_value::<Settings>(json!(s)).unwrap(), s);
+    }
+
+    #[test]
+    fn offers_another_projects_path_only_where_it_links() {
+        let repo = |kind, url: &str, is_default| Repo { folder: HOME.into(), kind, url: url.into(), alias: None, is_default };
+        for (kind, first, second, same) in [
+            (Kind::Gitlab, "https://gitlab.example.com/group/app", (Kind::Gitlab, "https://gitlab.example.com/group/ui"), true),
+            (Kind::Gitlab, "https://gitlab.example.com/group/app", (Kind::Gitlab, "https://gitlab.com/group/ui"), false),
+            (Kind::Gitlab, "https://gitlab.example.com/group/app", (Kind::Github, "https://github.com/group/ui"), false),
+            (Kind::Github, "https://github.com/group/app", (Kind::Github, "https://github.com/group/ui"), true),
+            (Kind::Github, "https://github.com/group/app", (Kind::Github, "https://github.example.com/group/ui"), false),
+        ] {
+            let s = Settings { jira: vec![], repos: vec![repo(kind, first, true), repo(second.0, second.1, false)] };
+            assert_eq!(s.validate(), Ok(()));
+            let rules = s.rules(Path::new(HOME));
+            let said = rules.describe().unwrap();
+            let offered = said["forms"].as_array().unwrap().iter().any(|f| f["form"].as_str().unwrap().starts_with("<group>/") || f["form"].as_str().unwrap().starts_with("<owner>/"));
+            assert_eq!((offered, rules.resolve("group/other#123").is_some()), (same, same), "{first} {}", second.1);
+        }
     }
 
     #[test]
