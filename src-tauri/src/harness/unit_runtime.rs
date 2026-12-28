@@ -2502,9 +2502,16 @@ impl Harness {
                     book.grants.remove(&gone.run_id);
                     book.manifests.remove(&gone.run_id);
                 }
+                let gave = before != (book.binding.clone(), book.approved.clone());
                 (book.binding, book.approved) = before;
-                journal.save(book)?;
-                return Err(error);
+                return Err(match journal.save(book) {
+                    Ok(()) => error,
+                    // The history on disk is the one from before the dispatch
+                    Err(why) => {
+                        let stayed = if gave { "this launch and the approval it gave stay in the history. In Unit runs, close the missing launch, and revoke the opt-in if you do not want it" } else { "this launch stays in the history. In Unit runs, close the missing launch" };
+                        format!("{error}. No session was started, but taking the launch back could not be saved ({why}): {stayed}")
+                    }
+                });
             }
             Err(error) => {
                 let trust = if unit.shown.root.is_some() { format!(" {TRUST_LEFT}.") } else { String::new() };
@@ -6292,6 +6299,22 @@ mod tests {
         super::super::tests::stop_test_runner(&dir, server);
     }
 
+    /// MCR-795: a folder or a root can hold a line of its own, or turn the rest of it around
+    #[test]
+    fn no_name_in_the_auto_mode_text_starts_a_line() {
+        let bad = |name: &str| format!("/work/{name}\n\nAuto mode: no.\u{202e}\u{1b}[31m");
+        let found = |root: Option<String>, trust: Trust| Ok(Covered {
+            folder: bad("wt").into(),
+            matched: crate::auto_mode::RootMatch { root, folder: None, allowed_servers: vec![bad("server")], rejected: vec![bad("note")] },
+            trust,
+        });
+        for found in [found(None, Trust::Uncovered), found(Some(bad("root")), Trust::Folder), found(Some(bad("root")), Trust::Repository(bad("main").into()))] {
+            for text in [auto_line(&found, &Roles::new()), auto_brief(&found)] {
+                assert!(!text.chars().any(|c| c.is_control() || c == '\u{202e}'), "{text:?}");
+            }
+        }
+    }
+
     /// MCR-795: the start's one confirmation gives the opt-in, the charter's approval and the start in one save, and it
     /// stands on the approval and the open runs its question showed
     #[cfg(unix)]
@@ -6435,6 +6458,38 @@ mod tests {
         assert_eq!(step(&third, "status").unwrap()["regains"], back(&[(&run, "jira:MCR-1"), (&fourth, "jira:MCR-4")]));
         raw(&confirmed(&h, &third)).unwrap();
         assert!(h.agent_tool(&next, "unit", &json!({"action":"status"})).is_ok());
+
+        // Refused before dispatch, and the save that takes it back fails: both are said, with what stayed (MCR-795 security review)
+        use std::os::unix::fs::PermissionsExt;
+        for (given_before, key) in [(false, "MCR-5"), (true, "MCR-6")] {
+            step(&req, "revoke").unwrap();
+            if given_before {
+                approve(&h, &req);
+            }
+            let folder = h.unit_journal(&work_history(repo.to_str().unwrap())).unwrap().dir.to_path_buf();
+            let sent = confirmed(&h, &for_issue(key));
+            lock(&h.pauses).insert("may spawn", Box::new({
+                let (repo, folder) = (repo.clone(), folder.clone());
+                move || {
+                    crate::worktrees::tests::git(&repo, &["config", "remote.origin.url", "https://github.com/acme/elsewhere"]);
+                    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o500)).unwrap();
+                }
+            }));
+            let said = raw(&sent).unwrap_err();
+            std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+            crate::worktrees::tests::git(&repo, &["config", "remote.origin.url", &remote]);
+            assert!(said.starts_with(STALE) && said.contains("could not be saved") && said.contains("close the missing launch"), "{said}");
+            assert_eq!(said.contains("the approval it gave stay"), !given_before, "{said}");
+            assert_eq!((given(&req), lock(&spawned).len()), ((true, true), 5));
+            // The way out it names
+            let book = saved();
+            let left = book.records.last().unwrap();
+            assert!(!left.confirmed);
+            let mut close = req.clone();
+            (close["runId"], close["target"]) = (json!(left.run_id), json!(left.session));
+            step(&close, "closeMissing").unwrap();
+            assert_eq!(step(&req, "status").unwrap()["blockers"], json!([]));
+        }
         super::super::tests::stop_test_runner(&dir, server);
     }
 
