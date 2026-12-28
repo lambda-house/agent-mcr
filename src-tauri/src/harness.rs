@@ -13889,8 +13889,9 @@ impl Harness {
                     }
                     tries.insert(id.into(), now);
                 }
-                // An empty box clears the mark, though a panel over an open
-                // prompt shows one too: that ends no turn (`end_stopped_turn`)
+                // An empty box clears the mark, but not one below a request
+                // or a panel, which may hide one (`claude_request_above`,
+                // MCR-690). It ends no turn (`end_stopped_turn`)
                 if self.composer_ready(id) == Some(true) {
                     let idle = self.update(|s| finish_claude_prompt(s, id, mark));
                     if idle {
@@ -27899,7 +27900,6 @@ Esc to cancel";
         for (what, screen) in hidden_prompts() {
             let (dir, runner, h) = turn_rig("claude");
             h.update(|s| s.add_task_for_test("p", "later"));
-            let text = screen.contains("\u{276f} xx");
             lock(&h.shown).insert("p".into(), screen);
             let holds = |when: &str, state: &str| {
                 for _ in 0..3 {
@@ -27914,14 +27914,11 @@ Esc to cancel";
             };
             holds("before its hook", "working");
             Opens::Own.ask(&h);
-            // An empty box takes the mark, as for an answered prompt (MCR-539)
-            holds("after its hook", if text { "waiting" } else { "working" });
-            let mark = prompt_mark(&lock(&h.store).sessions["p"]).cloned();
-            assert_eq!(mark.is_some(), text, "{what}");
-            if let Some(mark) = mark {
-                h.update(|s| finish_claude_prompt(s, "p", &mark));
-                holds("with its mark gone", "working");
-            }
+            // Nor does an empty box take the mark there (MCR-690)
+            holds("after its hook", "waiting");
+            let mark = prompt_mark(&lock(&h.store).sessions["p"]).cloned().expect(what);
+            h.update(|s| finish_claude_prompt(s, "p", &mark));
+            holds("with its mark gone", "working");
             drop(h);
             drop(runner);
             let _ = std::fs::remove_dir_all(&dir);
