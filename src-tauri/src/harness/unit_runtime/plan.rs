@@ -57,6 +57,9 @@ pub(super) enum NotRead {
     /// The run has no manifest, so nothing says what the item was at its start
     NotKept,
     Failed,
+    /// Another look was recorded while this one was made, and it found another text: nobody can say which is the later one.
+    /// No check passes on it, so no history has it
+    Overtaken,
 }
 
 impl NotRead {
@@ -66,6 +69,7 @@ impl NotRead {
             Self::OtherSignIn => "memory is signed in differently than at this run's start, and gave no answer that names the item",
             Self::NotKept => "this run started before Agent MCR kept the item's digest",
             Self::Failed => "memory gave no answer that names the item",
+            Self::Overtaken => "another look at the item was recorded at the same time, with another text",
         }
     }
 }
@@ -87,6 +91,8 @@ pub(super) struct Item {
     sign_in: Option<String>,
     sign_in_id: Option<String>,
     kept: bool,
+    /// How many entries the record had of the item as the look began
+    entries: usize,
 }
 
 /// What a look found: the digest of the item's text as it is now
@@ -95,6 +101,8 @@ pub(super) struct Seen {
     digest: String,
     /// Under another sign-in than the run started under
     elsewhere: bool,
+    /// As in the `Item` it was made for
+    entries: usize,
 }
 
 pub(super) type Looked = Result<Seen, NotRead>;
@@ -259,9 +267,28 @@ impl Book {
         last.filter(|last| self.item_known(run) != Some(last.digest))
     }
 
+    /// The text the record has as the latest, read or not
+    fn item_last(&self, run: &str) -> Option<&str> {
+        self.item_unread(run).map(|unread| unread.digest).or_else(|| self.item_known(run))
+    }
+
+    /// How often the record says something of the item. It only grows
+    fn item_entries(&self, run: &str) -> usize {
+        self.facts(run).filter(|f| matches!(f.what, What::ItemChanged { .. } | What::ItemRead { .. })).count()
+    }
+
+    /// What a look found, as the record can take it. Looks are made with no lock held and come here in any order: an older
+    /// one must not put its text over a newer change
+    pub(super) fn in_order(&self, run: &str, looked: Looked) -> Looked {
+        looked.and_then(|seen| {
+            let overtaken = seen.entries != self.item_entries(run) && self.item_last(run) != Some(&seen.digest);
+            if overtaken { Err(NotRead::Overtaken) } else { Ok(seen) }
+        })
+    }
+
     /// Takes what a look found. True: it is another text than was seen last, and the record has it now
     pub(super) fn item_seen(&mut self, run: &str, lead: &str, seen: &Seen) -> bool {
-        let last = self.item_unread(run).map(|unread| unread.digest).or_else(|| self.item_known(run));
+        let last = self.item_last(run);
         if last.is_none_or(|last| last == seen.digest) || self.merged(run) {
             return false;
         }
@@ -294,7 +321,7 @@ impl Book {
         }
         let record = self.records.iter().find(|e| e.run_id == run)?;
         let (project, id) = refs::work_item(&record.issue)?;
-        Some(Item { run: run.into(), project: project.into(), id: id.into(), sign_in: record.sign_in.clone(), sign_in_id: record.sign_in_id.clone(), kept: self.item_known(run).is_some() })
+        Some(Item { run: run.into(), project: project.into(), id: id.into(), sign_in: record.sign_in.clone(), sign_in_id: record.sign_in_id.clone(), kept: self.item_known(run).is_some(), entries: self.item_entries(run) })
     }
 
     /// Whether every review of `run` was spent: a round is a recorded verdict
@@ -317,6 +344,8 @@ impl Book {
             };
             let elsewhere = if elsewhere || matches!(looked, Some(Ok(seen)) if seen.elsewhere) { ELSEWHERE } else { "" };
             found.push(format!("The work item changed since it was last recorded as read. Read it again with work_show, then call item_read with digest {digest}, and correct the criteria if the change needs it.{elsewhere}{back}"));
+        } else if let Some(Err(NotRead::Overtaken)) = looked {
+            found.push(format!("Nobody can say whether the work item changed: {}. Call check again.", NotRead::Overtaken.why()));
         }
         found
     }
@@ -361,6 +390,7 @@ fn way_back(why: NotRead) -> &'static str {
     match why {
         NotRead::MemoryOff | NotRead::Failed => "Memory must be back for item_read: ask the operator to connect it, then try again.",
         NotRead::OtherSignIn => "Ask the operator to connect the memory that has this item, then try again: a new sign-in to it is enough.",
+        NotRead::Overtaken => "Try again.",
         NotRead::NotKept => "item_read is not possible in this run: escalate to the operator.",
     }
 }
@@ -390,7 +420,7 @@ impl Harness {
         let found = crate::work::item_until(&self.memory, &json!({"project":project,"id":id,"signIn":sign_in}), until).unwrap_or_default();
         let named = found["state"] == "ok" && found["signIn"] == *sign_in && found["item"]["id"] == **id;
         match found["item"]["textDigest"].as_str().filter(|s| named && hex(s, 64)) {
-            Some(digest) => Ok(Seen { digest: digest.into(), elsewhere }),
+            Some(digest) => Ok(Seen { digest: digest.into(), elsewhere, entries: item.entries }),
             None if self.memory.app_connected().is_err() => Err(NotRead::MemoryOff),
             None => Err(if elsewhere { NotRead::OtherSignIn } else { NotRead::Failed }),
         }
@@ -597,6 +627,77 @@ mod tests {
         rig.stop();
     }
 
+    /// A validator that ended without a verdict and was replaced holds the head no more once another one judged it
+    #[cfg(unix)]
+    #[test]
+    fn a_validator_lost_before_the_verdict_does_not_hold_a_corrected_head() {
+        let rig = Rig::started("planlost", Some(json!({"kind":"jira","key":"MCR-1234"})), false);
+        let lead = rig.lead.clone();
+        step(&rig, &lead, json!({"action":"criteria","criteria":["The sum is right"]}));
+        let engineer = rig.engineer();
+        let head = rig.commit();
+        step(&rig, &engineer, json!({"action":"ready","head":head}));
+        let hang_up = |rig: &Rig, who: &str| drop(rig.h.runner(json!({"op":"signal","id":who,"signal":"HUP"})).unwrap());
+        let correct = |rig: &Rig, text: &str| step(rig, &lead, json!({"action":"criteria","criteria":[text],"reason":"The item asks for it"}));
+        let judge = |rig: &Rig, who: &str, plan: u32| step(rig, who, verdict_of("approve", json!({"plan":plan})));
+        // What the two buttons of Unit runs send
+        let asks = |rig: &Rig, action: &str, head: &str, target: Option<&str>| {
+            let mut request = rig.request.clone();
+            request["action"] = json!("status");
+            for key in ["source", "readUnder", "task", "digest", "covered"] {
+                request.as_object_mut().unwrap().remove(key);
+            }
+            let status = rig.h.control(&json!({"op":"unit_runtime","request":request})).unwrap();
+            super::super::tests::checked(&status, &mut request);
+            (request["action"], request["runId"], request["head"]) = (json!(action), json!(rig.run), json!(head));
+            if let Some(target) = target {
+                request["target"] = json!(target);
+            }
+            let request = super::super::tests::confirmed(&rig.h, &request);
+            rig.h.control(&json!({"op":"unit_runtime","request":request})).map(|out| out["started"]["session"].as_str().unwrap().to_owned())
+        };
+
+        let lost = rig.review(&head);
+        hang_up(&rig, &lost);
+        let first = rig.review(&head);
+        assert_eq!(judge(&rig, &first, 1)["round"], 1);
+        assert!(check(&rig, &head).is_empty());
+        // With no correction the head has its verdict, for the operator too
+        assert!(asks(&rig, "validate", &head, None).is_err());
+        assert!(asks(&rig, "replaceValidator", &head, Some(&lost)).is_err());
+
+        correct(&rig, "The sum is right and fast");
+        assert!(check(&rig, &head)[0].contains("Call review again"));
+        // Neither the one that judged nor the one lost before it is there to be replaced
+        for target in [&first, &lost] {
+            assert!(asks(&rig, "replaceValidator", &head, Some(target)).unwrap_err().contains("Only the latest ended validator"));
+        }
+        let second = rig.review(&head);
+        // An active one without a verdict holds the next back
+        assert!(asks(&rig, "validate", &head, None).unwrap_err().contains("no verdict yet"));
+        // Lost after the verdict, it is the one to replace, and nothing starts beside it
+        hang_up(&rig, &second);
+        assert!(asks(&rig, "validate", &head, None).unwrap_err().contains("already has a validator"));
+        let third = asks(&rig, "replaceValidator", &head, Some(&second)).unwrap();
+        // One round for each verdict, none for the two that were lost
+        assert_eq!(judge(&rig, &third, 2)["round"], 2);
+        assert!(check(&rig, &head).is_empty());
+
+        // The same once more after a second correction, now from the operator's button
+        correct(&rig, "The sum is right and shown");
+        let fourth = asks(&rig, "validate", &head, None).unwrap();
+        assert_eq!(judge(&rig, &fourth, 3)["round"], 3);
+        assert!(check(&rig, &head).is_empty());
+        // The rounds end all the same
+        correct(&rig, "The sum is shown");
+        let fifth = rig.review(&head);
+        assert_eq!(judge(&rig, &fifth, 4)["round"], 4);
+        let last = correct(&rig, "The sum is right");
+        assert!(last["warning"].as_str().unwrap().contains("Escalate to the operator"));
+        assert!(asks(&rig, "validate", &head, None).unwrap_err().contains("no further review"));
+        rig.stop();
+    }
+
     /// The operator approved them with the start (MCR-822): version 1, and the lead can only correct it
     #[cfg(unix)]
     #[test]
@@ -789,6 +890,49 @@ mod tests {
         rig.stop();
     }
 
+    /// A check read the old text, and before it had the record another look found the new one: the older look takes nothing back
+    #[cfg(unix)]
+    #[test]
+    fn an_older_look_does_not_clear_a_newer_change() {
+        let (rig, head) = approved("planolder");
+        let mut item = None;
+        rig.rewrite(|book| item = book.item(&rig.run));
+        let item = item.unwrap();
+        let look = || rig.h.item_now(&item, &rig.h.sign_in(), Instant::now() + crate::work::WAIT);
+        let old = look().unwrap();
+        let (came, go) = rig.memory.hold_tool("work_show");
+        let blocked = std::thread::scope(|s| {
+            let checking = s.spawn(|| check(&rig, &head));
+            came.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+            // The check has its answer and waits for the record, which the other look has first
+            let held = super::super::SERIAL.lock().unwrap();
+            rig.says("The new text");
+            go.send(()).unwrap();
+            let new = look();
+            rig.rewrite(|book| assert!(new.is_ok_and(|new| book.item_seen(&rig.run, &rig.lead, &new))));
+            drop(held);
+            checking.join().unwrap()
+        });
+        assert!(blocked.len() == 1 && blocked[0].contains("The work item changed"), "{blocked:?}");
+        let digest = step(&rig, &rig.lead, json!({"action":"status"}))["item"]["unread"]["digest"].clone();
+        assert!(digest.is_string() && digest != old.digest);
+
+        // Recorded as read since: the old text is no new change, and no check passes on it
+        step(&rig, &rig.lead, json!({"action":"item_read","digest":digest}));
+        rig.rewrite(|book| {
+            let looked = book.in_order(&rig.run, Ok(old));
+            assert_eq!(looked, Err(NotRead::Overtaken));
+            let blocked = book.plan_blockers(&rig.run, Some(&looked), 4);
+            assert!(blocked.len() == 1 && blocked[0].contains("Call check again"), "{blocked:?}");
+            assert!(book.record_item_read(&rig.run, &rig.lead, &digest, Some(&looked)).unwrap_err().contains("Try again"));
+            // One that found what the record has is as good as a later one
+            let same = Seen { digest: digest.as_str().unwrap().into(), elsewhere: false, entries: 0 };
+            assert!(book.in_order(&rig.run, Ok(same)).is_ok());
+        });
+        assert!(check(&rig, &head).is_empty());
+        rig.stop();
+    }
+
     /// While memory is connected, a look that found nothing out is said and not left out
     #[cfg(unix)]
     #[test]
@@ -808,7 +952,7 @@ mod tests {
     fn all_items_are_looked_at_in_the_time_of_one_read() {
         let rig = Rig::started("plandeadline", Some(json!({"kind":"workItem","project":"sample","id":"w-3"})), false);
         rig.memory.hang(true);
-        let item = || Item { run: rig.run.clone(), project: "sample".into(), id: "w-3".into(), sign_in: None, sign_in_id: None, kept: true };
+        let item = || Item { run: rig.run.clone(), project: "sample".into(), id: "w-3".into(), sign_in: None, sign_in_id: None, kept: true, entries: 0 };
         let began = Instant::now();
         let looked = rig.h.look_at(vec![item(), item(), item()], &rig.h.sign_in());
         assert!(began.elapsed() < crate::work::WAIT * 2, "{:?}", began.elapsed());

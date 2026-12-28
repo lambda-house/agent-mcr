@@ -224,7 +224,7 @@ pub(super) mod tests {
         pub(in crate::harness::unit_runtime) h: Harness,
         dir: PathBuf,
         repo: PathBuf,
-        request: Value,
+        pub(in crate::harness::unit_runtime) request: Value,
         pub(in crate::harness::unit_runtime) run: String,
         pub(in crate::harness::unit_runtime) lead: String,
         server: std::thread::JoinHandle<()>,

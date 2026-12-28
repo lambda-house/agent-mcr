@@ -1972,6 +1972,11 @@ impl Book {
                         }
                         let mut latest = None;
                         let outdated = self.outdated(id).is_some();
+                        // Once the criteria were corrected, a validator lost before that head's latest verdict refuses nothing
+                        let settled = records()
+                            .rfind(|e| outdated && e.member == "validator" && e.head == asked && self.judged(id, &e.session))
+                            .map(|e| &e.session);
+                        let mut behind = settled.is_some();
                         // A round is a recorded verdict. A validator that left
                         // none is lost, and counted apart, so it spends no round.
                         let mut lost = 0;
@@ -1980,6 +1985,11 @@ impl Book {
                             // Its verdict is in and it can leave no other, so it may stay open (owner, MCR-742)
                             if active(v) && !judged {
                                 return Err("The previous validator has no verdict yet. The next review waits for its verdict, or for its end without one.".into());
+                            }
+                            behind = behind && settled != Some(&v.session);
+                            if v.head == asked && !judged && behind {
+                                lost += 1;
+                                continue;
                             }
                             // The criteria were corrected since: the same head is judged again, by another one, and it spends a round
                             if v.head == asked && judged && outdated {
@@ -2014,7 +2024,7 @@ impl Book {
                         let max = p.unit.spec.delivery.max_rounds.min(4) as usize;
                         if previous.len() >= max {
                             return Err(
-                                "Four review rounds reached. Escalate to the operator before any further review."
+                                "Four review rounds reached, and this run gets no further review. Escalate to the operator."
                                     .into(),
                             );
                         }
@@ -2823,6 +2833,7 @@ impl Harness {
         if local && (matches!(act, "followup" | "check" | "merged") || args.get("pr").is_some()) {
             return Err("Local runs stop at review. No pull request or merge is permitted.".into());
         }
+        let looked = looked.map(|looked| book.in_order(&run, looked));
         if let Some(Ok(seen)) = &looked {
             if book.item_seen(&run, me, seen) {
                 // A history with no room left still answers: the change stands in this answer, and each look finds it again
@@ -3171,7 +3182,7 @@ impl Harness {
         let mut not_looked = BTreeMap::new();
         for (run, seen) in looked {
             let Some(lead) = book.lead(&run).map(str::to_owned) else { continue };
-            let seen = match seen {
+            let seen = match book.in_order(&run, seen) {
                 Ok(seen) => seen,
                 Err(why) => {
                     not_looked.insert(run, why);
@@ -5862,11 +5873,16 @@ mod tests {
         assert_eq!((closed["rounds"].as_array().unwrap().len(), &closed["open"]), (2, &json!({})));
         // With a review left, a correction asks for one and warns of nothing
         assert!(unit(&lead, json!({"action":"criteria","criteria":["The sum is right"," And fast"],"reason":"The operator asked"})).unwrap()["warning"].is_null());
+        // Here each verdict begins a review of another name, so the two lost before it hold nothing: no ready is asked for
+        // again, for the text alone changed
+        let fifth = unit(&lead, json!({"action":"review"})).unwrap()["validator"].as_str().unwrap().to_owned();
+        let both = json!([{"n":1,"result":"met"},{"n":2,"result":"met"}]);
+        assert_eq!(unit(&fifth, verdict_of("approve", json!({"plan":2,"results":both}))).unwrap()["round"], 3);
         // An engineer that ended frees the folder for the next one
         h.runner(json!({"op":"signal","id":engineer,"signal":"HUP"})).unwrap();
         let next = unit(&lead, json!({"action":"engineer"})).unwrap()["started"].as_str().unwrap().to_owned();
         assert!(next != engineer && here(&next));
-        assert_eq!(lock(&spawned).len(), 7);
+        assert_eq!(lock(&spawned).len(), 8);
         // MCR-745: a changed charter ends the tool for the members already running, with no approval to give it back.
         // The engineer left from before it can record nothing. The lead's replacement ends it, which frees the folder's only place
         let mut file = crate::roles::read(&dir).roles.unwrap();
