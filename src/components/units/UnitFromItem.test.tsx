@@ -309,7 +309,12 @@ it('stops at a check that names no manifest, also after one that did', async () 
   await click('Opt in…');
   expect(primary().textContent).toBe('Review charter…');
   await type('Local build', 'npm run build');
+  // From here nothing is edited, as an edit forgets the check before it
   for (const manifest of [undefined, {}]) {
+    result = { ...ready, blockers: ['No remote'] };
+    await click('Check project');
+    expect(primary().textContent).toBe('Check project');
+    expect(text()).not.toContain('The check named no manifest');
     result = { ...ready, manifest };
     await click('Check project');
     expect(primary().textContent).toBe('Check project');
