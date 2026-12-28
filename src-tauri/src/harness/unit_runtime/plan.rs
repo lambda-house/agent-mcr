@@ -7,6 +7,7 @@ use crate::refs;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::Path;
+use std::time::Instant;
 
 const CRITERIA: usize = 20;
 const OMITS: usize = 10;
@@ -51,6 +52,7 @@ pub(super) struct Answer {
 #[serde(rename_all = "kebab-case")]
 pub(super) enum NotRead {
     MemoryOff,
+    /// As `Failed`, and memory is signed in differently than at the run's start: the item can be one of another memory
     OtherSignIn,
     /// The run has no manifest, so nothing says what the item was at its start
     NotKept,
@@ -61,7 +63,7 @@ impl NotRead {
     pub(super) fn why(self) -> &'static str {
         match self {
             Self::MemoryOff => "memory was not connected",
-            Self::OtherSignIn => "memory was signed in again, or signed out, since this run started, and the name can mean another item there",
+            Self::OtherSignIn => "memory is signed in differently than at this run's start, and gave no answer that names the item",
             Self::NotKept => "this run started before Agent MCR kept the item's digest",
             Self::Failed => "memory gave no answer that names the item",
         }
@@ -83,11 +85,38 @@ pub(super) struct Item {
     project: String,
     id: String,
     sign_in: Option<String>,
+    sign_in_id: Option<String>,
     kept: bool,
 }
 
 /// What a look found: the digest of the item's text as it is now
-pub(super) type Looked = Result<String, NotRead>;
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Seen {
+    digest: String,
+    /// Under another sign-in than the run started under
+    elsewhere: bool,
+}
+
+pub(super) type Looked = Result<Seen, NotRead>;
+
+/// A change of the item nobody recorded as read
+pub(super) struct Unread<'a> {
+    digest: &'a str,
+    at: u64,
+    elsewhere: bool,
+}
+
+/// Said with a change that was found under another sign-in
+const ELSEWHERE: &str = " Memory is signed in differently than at this run's start, so the name can mean another item: compare it with what the run was started for, and ask the operator if it is another one.";
+
+/// Whether a run's sign-in, as its record has it, is the one now: each by its number in one run of the service and by its
+/// lasting name. None: nobody can say, as for a record of an earlier build once the service started again
+pub(super) fn same_sign_in(was: (&Option<String>, &Option<String>), now: (&str, &Option<String>)) -> Option<bool> {
+    if was.0.as_deref() == Some(now.0) {
+        return Some(true);
+    }
+    Some(was.1.as_ref()? == now.1.as_ref()?)
+}
 
 /// One plain line of a member that goes into the record: also no path of the operator's home folder
 fn kept_line(v: &Value, name: &str, home: &Path) -> Result<String, String> {
@@ -225,18 +254,18 @@ impl Book {
     }
 
     /// The change nobody recorded as read: its digest and when it was noticed. A text that is the known one again is none
-    pub(super) fn item_unread(&self, run: &str) -> Option<(&str, u64)> {
-        let last = self.facts.iter().rev().filter(|f| f.run_id == run).find_map(|f| if let What::ItemChanged { digest } = &f.what { Some((digest.as_str(), f.at)) } else { None });
-        last.filter(|(digest, _)| self.item_known(run) != Some(digest))
+    pub(super) fn item_unread(&self, run: &str) -> Option<Unread<'_>> {
+        let last = self.facts.iter().rev().filter(|f| f.run_id == run).find_map(|f| if let What::ItemChanged { digest, elsewhere } = &f.what { Some(Unread { digest, at: f.at, elsewhere: *elsewhere }) } else { None });
+        last.filter(|last| self.item_known(run) != Some(last.digest))
     }
 
-    /// Takes the digest a look found. True: it is another one than was seen last, and the record has it now
-    pub(super) fn item_seen(&mut self, run: &str, lead: &str, digest: &str) -> bool {
-        let last = self.item_unread(run).map(|(digest, _)| digest).or_else(|| self.item_known(run));
-        if last.is_none_or(|last| last == digest) || self.merged(run) {
+    /// Takes what a look found. True: it is another text than was seen last, and the record has it now
+    pub(super) fn item_seen(&mut self, run: &str, lead: &str, seen: &Seen) -> bool {
+        let last = self.item_unread(run).map(|unread| unread.digest).or_else(|| self.item_known(run));
+        if last.is_none_or(|last| last == seen.digest) || self.merged(run) {
             return false;
         }
-        self.note(run, lead, What::ItemChanged { digest: digest.into() });
+        self.note(run, lead, What::ItemChanged { digest: seen.digest.clone(), elsewhere: seen.elsewhere });
         true
     }
 
@@ -246,7 +275,7 @@ impl Book {
         let now = match looked {
             None => return Err("Agent MCR looks at a workgraph item only while its run is not merged. It never reads a Jira issue".into()),
             Some(Err(why)) => return Err(format!("item_read reads the item once more, and that failed: {}. {}", why.why(), way_back(*why))),
-            Some(Ok(now)) => now,
+            Some(Ok(seen)) => &seen.digest,
         };
         if self.item_known(run) == Some(now.as_str()) {
             return Ok(());
@@ -265,22 +294,29 @@ impl Book {
         }
         let record = self.records.iter().find(|e| e.run_id == run)?;
         let (project, id) = refs::work_item(&record.issue)?;
-        Some(Item { run: run.into(), project: project.into(), id: id.into(), sign_in: record.sign_in.clone(), kept: self.item_known(run).is_some() })
+        Some(Item { run: run.into(), project: project.into(), id: id.into(), sign_in: record.sign_in.clone(), sign_in_id: record.sign_in_id.clone(), kept: self.item_known(run).is_some() })
+    }
+
+    /// Whether every review of `run` was spent: a round is a recorded verdict
+    pub(super) fn rounds_used(&self, run: &str, max: usize) -> bool {
+        self.facts(run).filter(|f| matches!(f.what, What::Verdict { .. })).count() >= max
     }
 
     /// Why the plan and the item do not allow a merge, whatever the review said
-    pub(super) fn plan_blockers(&self, run: &str, looked: Option<&Looked>) -> Vec<String> {
+    pub(super) fn plan_blockers(&self, run: &str, looked: Option<&Looked>, max: usize) -> Vec<String> {
         let mut found = Vec::new();
         if let Some((judged, now)) = self.outdated(run) {
             let judged = if judged == 0 { "no criteria".into() } else { format!("version {judged} of the criteria") };
-            found.push(format!("The latest verdict judged {judged}, and version {now} is in force. Call review again with this head: a new validator judges it."));
+            let next = if self.rounds_used(run, max) { "Every review round is used, so nobody can judge it any more: escalate to the operator." } else { "Call review again with this head: a new validator judges it." };
+            found.push(format!("The latest verdict judged {judged}, and version {now} is in force. {next}"));
         }
-        if let Some((digest, _)) = self.item_unread(run) {
+        if let Some(Unread { digest, elsewhere, .. }) = self.item_unread(run) {
             let back = match looked {
                 Some(Err(why)) => format!(" Now {}. {}", why.why(), way_back(*why)),
                 _ => String::new(),
             };
-            found.push(format!("The work item changed since it was last recorded as read. Read it again with work_show, then call item_read with digest {digest}, and correct the criteria if the change needs it.{back}"));
+            let elsewhere = if elsewhere || matches!(looked, Some(Ok(seen)) if seen.elsewhere) { ELSEWHERE } else { "" };
+            found.push(format!("The work item changed since it was last recorded as read. Read it again with work_show, then call item_read with digest {digest}, and correct the criteria if the change needs it.{elsewhere}{back}"));
         }
         found
     }
@@ -313,7 +349,7 @@ impl Book {
         let approved = self.facts(run).any(|f| matches!(f.what, What::Verdict { verdict: Verdict::Approve, .. }));
         let issue = self.records.iter().find(|e| e.run_id == run).filter(|_| !self.local(run)).map(|e| refs::work_item(&e.issue).is_some());
         let item = issue.map(|read| {
-            let unread = self.item_unread(run).map(|(digest, at)| json!({"digest":digest,"at":at}));
+            let unread = self.item_unread(run).map(|unread| json!({"digest":unread.digest,"at":unread.at,"elsewhere":unread.elsewhere}));
             json!({"read":read,"changes":changes,"unread":unread,"unchecked":self.unchecked(run).map(NotRead::why)})
         });
         json!({"plan":plan,"item":item,"afterApproval":{"item":approved && item_after,"criteria":approved && plan_after}})
@@ -324,34 +360,45 @@ impl Book {
 fn way_back(why: NotRead) -> &'static str {
     match why {
         NotRead::MemoryOff | NotRead::Failed => "Memory must be back for item_read: ask the operator to connect it, then try again.",
-        NotRead::OtherSignIn | NotRead::NotKept => "item_read is not possible in this run any more: escalate to the operator.",
+        NotRead::OtherSignIn => "Ask the operator to connect the memory that has this item, then try again: a new sign-in to it is enough.",
+        NotRead::NotKept => "item_read is not possible in this run: escalate to the operator.",
     }
 }
 
 impl Harness {
-    /// The digest of the item's text as it is now. Asks memory, which can take its time: never under a lock, and only under
-    /// the sign-in the run read it under, as the name can mean another item in another memory
-    pub(super) fn item_now(&self, item: &Item, sign_in: &str) -> Looked {
+    /// What names the sign-in `sign_in` also after a start of the service. None when it is not the one now
+    pub(super) fn sign_in_id(&self, sign_in: &str) -> Option<String> {
+        let number = self.memory.sign_in_number();
+        if crate::work::identity(number) != sign_in {
+            return None;
+        }
+        self.memory.sign_in_id(number)
+    }
+
+    /// The digest of the item's text as it is now, by `until`. Asks memory, which can take its time: never under a lock.
+    /// Under whatever sign-in memory has: the same digest is the same item, and another one a change for the lead to read,
+    /// also where the name means another item now. Refused, a run would have no way on after a new sign-in
+    pub(super) fn item_now(&self, item: &Item, sign_in: &str, until: Instant) -> Looked {
         if !item.kept {
             return Err(NotRead::NotKept);
         }
         if self.memory.app_connected().is_err() {
             return Err(NotRead::MemoryOff);
         }
-        if item.sign_in.as_deref() != Some(sign_in) {
-            return Err(NotRead::OtherSignIn);
-        }
+        let elsewhere = same_sign_in((&item.sign_in, &item.sign_in_id), (sign_in, &self.sign_in_id(sign_in))) == Some(false);
         let (project, id) = (&item.project, &item.id);
-        let found = crate::work::item(&self.memory, &json!({"project":project,"id":id,"signIn":sign_in})).map_err(|_| NotRead::Failed)?;
-        if found["state"] != "ok" || found["signIn"] != *sign_in || found["item"]["id"] != **id {
-            return Err(if self.memory.app_connected().is_err() { NotRead::MemoryOff } else { NotRead::Failed });
+        let found = crate::work::item_until(&self.memory, &json!({"project":project,"id":id,"signIn":sign_in}), until).unwrap_or_default();
+        let named = found["state"] == "ok" && found["signIn"] == *sign_in && found["item"]["id"] == **id;
+        match found["item"]["textDigest"].as_str().filter(|s| named && hex(s, 64)) {
+            Some(digest) => Ok(Seen { digest: digest.into(), elsewhere }),
+            None if self.memory.app_connected().is_err() => Err(NotRead::MemoryOff),
+            None => Err(if elsewhere { NotRead::OtherSignIn } else { NotRead::Failed }),
         }
-        found["item"]["textDigest"].as_str().filter(|s| hex(s, 64)).map(str::to_owned).ok_or(NotRead::Failed)
     }
 
-    /// Looks at the items of the runs in a history that have a live lead, for the operator who opens Unit runs. What can't
-    /// be read is left for the lead's next step to say
-    pub(super) fn look_at_items(&self, history: &str, sign_in: &str) -> Vec<(String, String)> {
+    /// Looks at the items of the runs in a history that have a live lead, for the operator who opens Unit runs: all of them
+    /// in the time of one read, and each that was not read with the reason
+    pub(super) fn look_at_items(&self, history: &str, sign_in: &str) -> Vec<(String, Looked)> {
         let live: Vec<String> = lock(&self.store).sessions.values().filter(|t| t.state != ENDED && t.unit_member.as_deref() == Some("supervisor")).filter_map(|t| t.unit_run.clone()).collect();
         if live.is_empty() {
             return Vec::new();
@@ -362,25 +409,30 @@ impl Harness {
             let Ok(Opened::Ready(book)) = opened else { return Vec::new() };
             live.iter().filter_map(|run| book.item(run)).collect()
         };
-        items.into_iter().filter_map(|item| Some((item.run.clone(), self.item_now(&item, sign_in).ok()?))).collect()
+        self.look_at(items, sign_in)
+    }
+
+    fn look_at(&self, items: Vec<Item>, sign_in: &str) -> Vec<(String, Looked)> {
+        let until = Instant::now() + crate::work::WAIT;
+        items.into_iter().map(|item| (item.run.clone(), self.item_now(&item, sign_in, until))).collect()
     }
 
     /// Tells the run's lead of a change nobody recorded as read, once, and marks its session for the operator until it is.
     /// In fixed words: the item's text goes nowhere
     pub(super) fn tell_item(&self, book: &Book, run: &str) {
         let Some(lead) = book.lead(run) else { return };
-        let unread = book.item_unread(run).filter(|_| !book.merged(run)).map(|(digest, since)| UnitItem { digest: digest.into(), since });
+        let unread = book.item_unread(run).filter(|_| !book.merged(run)).map(|unread| (UnitItem { digest: unread.digest.into(), since: unread.at }, unread.elsewhere));
         let known = lock(&self.store).sessions.get(lead).map(|t| t.unit_item.clone());
         // By its text alone: a history with no room left finds the same change at another time on each look
         let digest = |item: &Option<UnitItem>| item.as_ref().map(|item| item.digest.clone());
-        if known.is_none_or(|known| digest(&known) == digest(&unread)) {
+        if known.is_none_or(|known| digest(&known) == digest(&unread.as_ref().map(|(item, _)| item.clone()))) {
             return;
         }
         let told = self.update(|s| {
             let Some(t) = s.sessions.get_mut(lead) else { return false };
-            t.unit_item = unread.clone();
-            let Some(item) = &unread else { return false };
-            let text = format!("Feature Delivery run {run}: the work item changed since it was last recorded as read. The run goes on, and check refuses until you read the item again with work_show and call the unit tool with action item_read and digest {}. If the change alters what the run has to meet, correct the criteria with a reason first.", item.digest);
+            t.unit_item = unread.as_ref().map(|(item, _)| item.clone());
+            let Some((item, elsewhere)) = &unread else { return false };
+            let text = format!("Feature Delivery run {run}: the work item changed since it was last recorded as read. The run goes on, and check refuses until you read the item again with work_show and call the unit tool with action item_read and digest {}. If the change alters what the run has to meet, correct the criteria with a reason first.{}", item.digest, if *elsewhere { ELSEWHERE } else { "" });
             s.post(Message { to: lead.into(), text, ..Message::default() });
             true
         });
@@ -392,6 +444,7 @@ impl Harness {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use super::super::tests::verdict_of;
     use super::*;
 
@@ -622,12 +675,7 @@ mod tests {
         assert!(blocked.len() == 1 && blocked[0].contains("Memory must be back"), "{blocked:?}");
         let read = json!({"action":"item_read","digest":digest});
         assert!(rig.unit(&lead, read.clone()).unwrap_err().contains("Memory must be back"));
-        // Under another sign-in the name can mean another item
-        let was = lock(&rig.h.store).sessions[&lead].refs_under.clone();
         rig.memory.sign_in();
-        assert_ne!(was, Some(rig.h.sign_in()));
-        assert!(rig.unit(&lead, read.clone()).unwrap_err().contains("escalate to the operator"));
-        rig.rewrite(|book| book.records.iter_mut().for_each(|e| e.sign_in = Some(rig.h.sign_in())));
 
         // Changed once more before it was recorded: the older digest is not enough
         rig.says("A third text");
@@ -650,6 +698,154 @@ mod tests {
         step(&rig, &lead, json!({"action":"merged","commit":"e".repeat(40)}));
         assert_eq!(status()["item"]["unchecked"], "memory was not connected");
         rig.stop();
+    }
+
+    /// A run with an approved head, from an item that says "The first text"
+    #[cfg(unix)]
+    fn approved(name: &str) -> (Rig, String) {
+        let rig = Rig::started(name, Some(json!({"kind":"workItem","project":"sample","id":"w-3"})), false);
+        step(&rig, &rig.lead, json!({"action":"criteria","criteria":["The sum is right"]}));
+        let engineer = rig.engineer();
+        let head = rig.commit();
+        step(&rig, &engineer, json!({"action":"ready","head":head}));
+        let validator = rig.review(&head);
+        step(&rig, &validator, verdict_of("approve", json!({})));
+        assert!(check(&rig, &head).is_empty());
+        (rig, head)
+    }
+
+    /// A start of the service: memory opens again on what it kept, and its sign-in has another number
+    #[cfg(unix)]
+    fn restart(rig: &mut Rig) {
+        let was = rig.h.sign_in();
+        // The number alone would be the same in one process, where a start of the service makes another run too
+        rig.h.memory = crate::memory::tests::restarted(&rig.memory).memory.clone();
+        assert_ne!(was, rig.h.sign_in());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_start_of_the_service_changes_nothing_for_a_run() {
+        let (mut rig, head) = approved("planrestart");
+        let lead = rig.lead.clone();
+        // Noticed before it: the lead still records it as read, and nothing speaks of another sign-in
+        rig.says("Another text");
+        let digest = step(&rig, &lead, json!({"action":"status"}))["item"]["unread"]["digest"].clone();
+        restart(&mut rig);
+        let blocked = check(&rig, &head);
+        assert!(blocked.len() == 1 && blocked[0].contains("item_read") && !blocked[0].contains("differently"), "{blocked:?}");
+        step(&rig, &lead, json!({"action":"item_read","digest":digest}));
+        assert!(check(&rig, &head).is_empty());
+        // Changed after it: the check finds it, and so does the operator who opens Unit runs
+        rig.says("A third text");
+        let blocked = check(&rig, &head);
+        assert!(blocked.len() == 1 && blocked[0].contains("The work item changed") && !blocked[0].contains("differently"), "{blocked:?}");
+        rig.says("A fourth text");
+        let shown = rig.operator("status")["delivery"][0]["item"].clone();
+        assert_eq!((&shown["changes"], &shown["unread"]["elsewhere"], &shown["notLooked"]), (&json!(3), &json!(false), &Value::Null));
+        // A later member looks the item up as before, under the name the sign-in has now
+        rig.engineer();
+        let now = rig.h.sign_in();
+        rig.rewrite(|book| {
+            let (first, last) = (&book.records[0], book.records.last().unwrap());
+            assert!(last.sign_in == Some(now) && first.sign_in != last.sign_in);
+            assert!(first.sign_in_id.is_some() && first.sign_in_id == last.sign_in_id);
+        });
+        rig.stop();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_sign_in_leaves_a_way_on_and_is_named() {
+        let (rig, head) = approved("plansignin");
+        let lead = rig.lead.clone();
+        rig.says("Another text");
+        let digest = step(&rig, &lead, json!({"action":"status"}))["item"]["unread"]["digest"].clone();
+        let read = |digest: &Value| rig.unit(&lead, json!({"action":"item_read","digest":digest}));
+        rig.h.memory.disconnect();
+        rig.memory.sign_in();
+        // The change that was known: read under the new sign-in, which the refusal names
+        let blocked = check(&rig, &head);
+        assert!(blocked.len() == 1 && blocked[0].contains("signed in differently"), "{blocked:?}");
+        read(&digest).unwrap();
+        // The same text is the same item: nothing to say
+        assert!(check(&rig, &head).is_empty());
+        // Another text there is a change, and the lead is told that the name can mean another item
+        rig.says("The text of another memory");
+        let seen = step(&rig, &lead, json!({"action":"status"}))["item"]["unread"].clone();
+        assert_eq!(seen["elsewhere"], true);
+        let told = rig.h.agent_tool(&lead, "read_inbox", &json!({})).unwrap().to_string();
+        assert!(told.contains("the name can mean another item"), "{told}");
+        // That memory has no such item: the change holds, and the text says which memory to connect
+        rig.memory.answer("work_show", json!({"content":[],"isError":true}));
+        let blocked = check(&rig, &head);
+        assert!(blocked.len() == 1 && blocked[0].contains("connect the memory that has this item"), "{blocked:?}");
+        assert!(read(&seen["digest"]).unwrap_err().contains("connect the memory that has this item"));
+        rig.h.memory.disconnect();
+        rig.memory.sign_in();
+        rig.says("Another text");
+        // The text the lead read last is there again
+        assert!(check(&rig, &head).is_empty());
+        rig.stop();
+    }
+
+    /// While memory is connected, a look that found nothing out is said and not left out
+    #[cfg(unix)]
+    #[test]
+    fn a_look_that_failed_is_shown() {
+        let (mut rig, head) = approved("planfailed");
+        rig.memory.answer("work_show", json!({"content":[],"isError":true}));
+        let why = json!(NotRead::Failed.why());
+        let out = step(&rig, &rig.lead, json!({"action":"check","head":head,"pr":7}));
+        assert_eq!((&out["allowed"], &out["item"]["notLooked"], &out["item"]["unchecked"]), (&json!(true), &why, &why));
+        assert_eq!(rig.operator("status")["delivery"][0]["item"]["notLooked"], why);
+        rig.stop();
+    }
+
+    /// Memory that answers nothing holds Unit runs up for the time of one read, however many runs there are
+    #[cfg(unix)]
+    #[test]
+    fn all_items_are_looked_at_in_the_time_of_one_read() {
+        let rig = Rig::started("plandeadline", Some(json!({"kind":"workItem","project":"sample","id":"w-3"})), false);
+        rig.memory.hang(true);
+        let item = || Item { run: rig.run.clone(), project: "sample".into(), id: "w-3".into(), sign_in: None, sign_in_id: None, kept: true };
+        let began = Instant::now();
+        let looked = rig.h.look_at(vec![item(), item(), item()], &rig.h.sign_in());
+        assert!(began.elapsed() < crate::work::WAIT * 2, "{:?}", began.elapsed());
+        assert!(looked.len() == 3 && looked.iter().all(|(_, looked)| *looked == Err(NotRead::Failed)), "{looked:?}");
+        rig.memory.hang(false);
+        rig.stop();
+    }
+
+    #[test]
+    fn a_correction_after_the_last_review_goes_to_the_operator() {
+        let mut book = Book::default();
+        let record = |book: &mut Book, args: Value| book.record_criteria("run", "lead", &args, home()).unwrap();
+        record(&mut book, json!({"criteria":["One"]}));
+        for n in 1..=2 {
+            let args = json!({"verdict":"reject","plan":1,"results":[{"n":1,"result":"not-met"}]});
+            book.verdict("run", &format!("v{n}"), &"a".repeat(40), &args, home()).unwrap();
+        }
+        record(&mut book, json!({"criteria":["Two"],"reason":"Clearer"}));
+        assert!(book.plan_blockers("run", None, 3)[0].contains("Call review again"));
+        let last = book.plan_blockers("run", None, 2);
+        assert!(last[0].contains("escalate to the operator") && !last[0].contains("Call review"), "{last:?}");
+    }
+
+    /// Of an earlier build's record nobody can say it once the service started again
+    #[test]
+    fn a_sign_in_is_the_same_by_its_number_or_its_lasting_name() {
+        let some = |s: &str| Some(s.to_owned());
+        for (was, now, same) in [
+            ((some("r1:1"), None), ("r1:1", None), Some(true)),
+            ((some("r1:1"), some("a")), ("r2:0", some("a")), Some(true)),
+            ((some("r1:1"), some("a")), ("r2:0", some("b")), Some(false)),
+            ((some("r1:1"), None), ("r2:0", some("a")), None),
+            ((some("r1:1"), some("a")), ("", None), None),
+            ((None, None), ("r2:0", some("a")), None),
+        ] {
+            assert_eq!(same_sign_in((&was.0, &was.1), (now.0, &now.1)), same, "{was:?} {now:?}");
+        }
     }
 
     /// A history with no room for the change stays readable, and the change holds the merge all the same

@@ -16,8 +16,8 @@ export interface Round { round: number; validator: string; head: string; verdict
 /** A run's criteria. A version without `by` is the operator's own, approved with the start; a later one has a reason */
 export interface CriteriaVersion { version: number; criteria: string[]; reason: string | null; by: string | null; at: number | null }
 export interface RunPlan { version: number; criteria: { n: number; text: string }[]; scopeIn: string[]; scopeOut: string[]; versions: CriteriaVersion[] }
-/** The run's item. `read` is false for a Jira issue, which the app never reads. `unread` is a change the lead did not record as read; `unchecked` says why the merge check did not look */
-export interface RunItem { read: boolean; changes: number; unread: { digest: string; at: number } | null; unchecked: string | null }
+/** The run's item. `read` is false for a Jira issue, which the app never reads. `unread` is a change the lead did not record as read, `elsewhere` one found under another sign-in than the run started under; `unchecked` says why the merge check did not look, `notLooked` why the look just now found nothing out */
+export interface RunItem { read: boolean; changes: number; unread: { digest: string; at: number; elsewhere?: boolean } | null; unchecked: string | null; notLooked?: string }
 /** What a run's members recorded with the `unit` tool: their word, not checked against git or GitHub. */
 export interface Delivery { ready?: { branch?: string; head: string }[]; runId: string; pullRequest: number | null; head: string | null; rounds: Round[]; open: Record<string, string>; followUps: Record<string, string>; checked: string | null; merged: string | null;
   plan?: RunPlan | null; item?: RunItem | null; /** What came after the latest verdict, where that approves */ afterApproval?: { item: boolean; criteria: boolean } }

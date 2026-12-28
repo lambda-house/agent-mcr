@@ -5,11 +5,11 @@ The [service](harness-service.md) owns the Claude pilot (flag `work-units`).
 ## Consent
 
 - Local (default): no remote, opt-in, approval or delivery.
-- Work starts from a Jira issue, read by the lead's tools, or a workgraph item: only its check, start and looks ask memory, under one sign-in. After a switch members may read another item. Until it ends, even revoked, only the lead may push unit branches, open and merge one PR.
+- Work starts from a Jira issue, read by the lead's tools, or a workgraph item: only its check, start and looks ask memory. A new sign-in can mean another item: looks compare the text under any. Until it ends, even revoked, only the lead may push unit branches, open and merge one PR.
 
 One native dialog confirms an operator's Work launch, missing opt-in and charter, in one save a refusal before dispatch undoes. Page clicks prove nothing. Until revoked or replaced, consent holds over restarts and sign-ins per repository, remote, base, build, CI and charter. Launches and `check` reread the remote. Only the vault's receipt proves a revoke; a same-user writer can undo it. The launch record names a call's member and run. A run gets only the auto-mode root, servers and trust its start showed.
 
-The form shows the manifest, the question its digest and limits; another digest starts nothing. A manifest gives no rights. A workgraph item's later edit bars `check` until the lead records it read (Jira: unchecked).
+The form shows the manifest, the question its digest and limits; another digest starts nothing. A manifest gives no rights. A workgraph item's edit bars `check` until the lead records it read (Jira: unchecked).
 
 ## Runs
 

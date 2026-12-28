@@ -646,6 +646,10 @@ struct State {
     /// The name the client of this connection registered under (MCR-196);
     /// none for a connection made before the name was asked
     client_name: Option<String>,
+    /// Which sign-in this is: a random word made as one is kept, the same over renewals and starts of the service and
+    /// gone with it. It is made of nothing a token says, and any process of the person can write it: it tells a run
+    /// whether memory is still the one it started under (MCR-796), and opens nothing
+    sign_in_id: Option<String>,
     /// The person's part of the name last chosen at a Connect, cleaned
     /// (`name_part`); kept across sign-outs and disconnects for the next one.
     /// Display and the next registration only: these, like the whole file,
@@ -659,6 +663,7 @@ impl State {
         self.organisation = None;
         self.person = None;
         self.client_name = None;
+        self.sign_in_id = None;
     }
 
     /// Who and where, as a token answer says: an answer that does not say clears them.
@@ -1306,9 +1311,14 @@ impl Link {
         // build's. An install that kept a sign-in there (the owner's) counts as
         // on; any other starts off. The address that build had built in is
         // filled in only once the vault shows a sign-in of it (`resource`)
-        let decided = state.on.is_none();
+        let mut decided = state.on.is_none();
         if state.on.is_none() {
             state.on = Some(Self::kept(&state));
+        }
+        // A sign-in an earlier build kept has none yet
+        if state.state == "connected" && state.sign_in_id.is_none() {
+            state.sign_in_id = Some(crate::runner::random_id());
+            decided = true;
         }
         let open = Arc::new(Open::default());
         let vault = Box::new(Watched { vault, open: open.clone() });
@@ -3000,6 +3010,14 @@ impl Memory {
         self.link.epoch()
     }
 
+    /// What names the sign-in with this number also after a start of the service, which counts from the beginning again
+    /// (`State::sign_in_id`). None when another took its place since the number was read
+    pub(crate) fn sign_in_id(&self, number: u64) -> Option<String> {
+        let id = self.link.snapshot().sign_in_id;
+        // Both change in one step, and the number never goes back
+        id.filter(|_| self.link.epoch() == number)
+    }
+
     /// The person's part a Connect registers when it is given none: the name
     /// last chosen, else the computer's account name
     fn suggested(state: &State) -> String {
@@ -3197,6 +3215,7 @@ impl Memory {
                         s.told(&answer);
                         s.problem = None;
                         s.client_name = Some(registered_as);
+                        s.sign_in_id = Some(crate::runner::random_id());
                     });
                     *lock(&link.names) = Some((now, NAMES_2));
                     lock(&link.meta).held = Some((now, meta.clone()));
@@ -7832,8 +7851,30 @@ pub(crate) mod tests {
 
     /// A second memory on `rig`'s folder, vault and service, as after a start
     /// of the service: it has read nothing of the sign-in yet
-    fn restarted(rig: &Rig) -> Arc<Rig> {
+    pub(crate) fn restarted(rig: &Rig) -> Arc<Rig> {
         Arc::new(Rig { memory: Memory::with(&rig.dir, Box::new(rig.vault.clone()), None), vault: rig.vault.clone(), world: rig.world.clone(), dir: rig.dir.clone() })
+    }
+
+    /// MCR-796: what names a sign-in lasts over a renewal and a start of the service, and goes with the sign-in
+    #[test]
+    fn a_sign_in_keeps_its_name_until_it_ends() {
+        let rig = Rig::signed_in();
+        let id = |memory: &Memory| memory.sign_in_id(memory.sign_in_number());
+        let first = id(&rig.memory).expect("a name");
+        assert_eq!(id(&restarted(&rig).memory), Some(first.clone()));
+        assert_eq!(rig.memory.sign_in_id(rig.memory.sign_in_number() + 1), None);
+        rig.memory.disconnect();
+        assert_eq!(id(&rig.memory), None);
+        rig.sign_in();
+        let second = id(&rig.memory).expect("a name");
+        assert_ne!(first, second);
+        // A sign-in an earlier build kept gets one, once
+        let path = rig.dir.join("memory-state.json");
+        let mut state: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(state.as_object_mut().unwrap().remove("signInId").is_some());
+        std::fs::write(&path, state.to_string()).unwrap();
+        let given = id(&restarted(&rig).memory).expect("a name");
+        assert_eq!(id(&restarted(&rig).memory), Some(given));
     }
 
     /// Review 19316 P2-2: a read of the sign-in's description that macOS

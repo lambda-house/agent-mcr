@@ -196,6 +196,10 @@ it('shows what a run has to meet, how it was judged, and that its item changed (
   expect([...host.querySelectorAll('.units-criteria li')].map(li => li.textContent)).toEqual(['<b>The sum is right</b>', 'It is fast']);
   expect(host.querySelector('.units-delivery b')).toBeNull();
   expect(text).toContain('The merge check refuses until it does.');
+  expect(text).not.toMatch(/signed in differently|not looked at/);
+  text = await now({ item: { ...item, unread: { digest: 'd'.repeat(64), at: 1, elsewhere: true }, notLooked: 'memory was <i>not</i> connected' } });
+  expect(text).toContain('Memory is signed in differently than at the start of this run, so it can be another item.');
+  expect(text).toContain('Work item not looked at now, so a change since the last look is not shown: memory was <i>not</i> connected.');
 
   // The operator's criteria corrected by the lead: the reason, and the first version below it
   const corrected = { ...plan, version: 2, criteria: [{ n: 1, text: 'The sum is right' }], versions: [approved, { version: 2, criteria: ['The sum is right'], reason: 'Speed is <i>later</i>', by: 'lead', at: 2 }] };

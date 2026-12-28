@@ -33,9 +33,10 @@ export function ItemState({ item, checked, merged }: { item?: RunItem | null; ch
   if (!item) return null;
   if (!item.read) return <p className="units-hint">Agent MCR does not read Jira: a change to the issue after the start is not noticed.</p>;
   return <>
-    {item.unread && <p className="units-gap">The work item changed, and the lead has not recorded that it read the new text.{merged ? '' : ' The merge check refuses until it does.'}</p>}
+    {item.unread && <p className="units-gap">The work item changed, and the lead has not recorded that it read the new text.{merged ? '' : ' The merge check refuses until it does.'}{item.unread.elsewhere && ' Memory is signed in differently than at the start of this run, so it can be another item.'}</p>}
     {!item.unread && item.changes > 0 && <p>The work item changed during the run. Its text as last seen is one the lead has read.</p>}
     {checked && item.unchecked && <p className="units-gap">Work item not checked at the merge check: {item.unchecked}.</p>}
+    {item.notLooked && !merged && <p className="units-gap">Work item not looked at now, so a change since the last look is not shown: {item.notLooked}.</p>}
   </>;
 }
 
