@@ -134,24 +134,25 @@ impl Request {
         let label = |text: &str| quoted_text(&one_line(text, 50));
         let mut place = format!("{}\nRemote origin {remote}\nBase {} \u{b7} Build {} \u{b7} Deploys to {}", one_line(&self.repository, 160), self.base, label(&self.local_build), label(&self.ci_environment));
         let mut rights = "The lead pushes, opens a pull request and merges it without asking you.".to_owned();
-        let (mut held, mut agreed) = (None, None);
+        let (mut held, mut agreed, mut prepared) = (None, None, None);
         if start {
             let base = base.ok_or("The base branch was not fetched. Check the project again")?;
             place.push_str(&format!("\n{} \u{b7} {}\n{}", base.commit, one_line(base.date.split('T').next().unwrap_or_default(), 10), label(&base.subject)));
             let asked = manifest::asked(self.source.as_ref().ok_or(STALE)?, status, &base.commit, remote)?;
-            if asked.plan != self.plan {
+            if asked.plan != self.plan || asked.prepared_by.is_some() != self.draft.is_some() {
                 return Err(STALE.into());
             }
             rights.push_str(&format!("\n{}", asked.may));
-            (held, agreed) = (Some(asked.digest), asked.plan);
+            (held, agreed, prepared) = (Some(asked.digest), asked.plan, asked.prepared_by);
         }
         parts.push(place);
         parts.push(format!("{rights}\n{auto}"));
         if !open.is_empty() {
             parts.push(open);
         }
+        // In one paragraph with what follows them, for a line less
+        let mut first = Vec::new();
         if start {
-            let mut first = Vec::new();
             if let Some(run) = &self.run_id {
                 // As short as the form names it: the whole id would take a line more
                 first.push(format!("A further attempt: run {} has no merge recorded.", run.get(..8).unwrap_or(run)));
@@ -159,18 +160,20 @@ impl Request {
             if matches!(self.source, Some(RunSource::Jira { .. })) {
                 first.push("Agent MCR did not check this issue: the lead does first.".into());
             }
+            // Any session can take any name: in quotes, and cut to what fits on the line
+            if let Some(by) = prepared {
+                first.push(format!("Prepared by {}", quoted_text(&one_line(&by, 40))));
+            }
             // Counted: 40 lines of text do not fit here, and the form says so
             if let Some(plan) = agreed {
                 first.push(format!("Scope lines: {} in, {} out \u{b7} Acceptance criteria: {}", plan.scope_in.len(), plan.scope_out.len(), plan.criteria.len()));
-            }
-            if !first.is_empty() {
-                parts.push(first.join("\n"));
             }
         }
         let place = if start { "step 2 of the form" } else { "Unit runs" };
         // Under one heading: each beside its own name would take a line more
         let digests = held.as_ref().map_or_else(|| format!("Charter {charter}"), |manifest| format!("Charter and manifest:\n{charter}\n{manifest}"));
-        parts.push(format!("Roles, owner words and the whole charter are in {place}. If any of it changes first, nothing starts.\n{digests}"));
+        first.push(format!("Roles, owner words and the whole charter are in {place}. If any of it changes first, nothing starts.\n{digests}"));
+        parts.push(first.join("\n"));
         let text = parts.join("\n\n");
         if lines(&text) > MOST {
             return Err("The app's question for this step would not fit on the screen, so nothing is asked. Shorten the name of the base branch or the address of the remote, or end the sessions of other open runs in Live. Then check again".into());
@@ -215,7 +218,7 @@ mod tests {
         let mut status = json!({"digest":"a".repeat(64),"approved":false,"blockers":[],"covered":"f".repeat(64),"standing":"5".repeat(64),"loses":[],"regains":[],"remote":REMOTE,"start":{},
             "autoBrief":"Auto mode: yes, by your root /Users/someone/work/some-project/wt. Each launch tries to record this repository as trusted in Claude Code, which stays."});
         if let Some(source) = &r.source {
-            status["manifest"] = manifest::sample(source, r.plan.clone(), &"c".repeat(40), REMOTE);
+            status["manifest"] = manifest::sample(source, r.plan.clone(), r.draft.as_ref().map(|_| "Backlog \u{201c}lead\u{201d}\nStart".to_owned() + &" with a long name".repeat(4)), &"c".repeat(40), REMOTE);
         }
         status
     }
@@ -235,12 +238,30 @@ mod tests {
         assert_eq!(r.launch(&bare, REMOTE, Some(&base())).unwrap_err(), STALE);
         let now = status(&r);
         let text = r.launch(&now, REMOTE, Some(&base())).unwrap().text;
-        assert!(text.contains("\n\nScope lines: 3 in, 3 out \u{b7} Acceptance criteria: 5\n"), "{text}");
+        assert!(text.contains("\nScope lines: 3 in, 3 out \u{b7} Acceptance criteria: 5\n"), "{text}");
         assert!(!text.contains("of the plan"), "{text}");
         for other in [None, agreed(3, 4)] {
             r.plan = other;
             assert_eq!(r.launch(&now, REMOTE, Some(&base())).unwrap_err(), STALE);
         }
+    }
+
+    /// The name is one somebody gave a session: it reads as no sentence of the app's. A check that names no preparer is
+    /// none of a start from a draft, and the other way round
+    #[test]
+    fn a_start_question_names_the_session_that_prepared_it() {
+        let mut r = request("start");
+        let bare = status(&r);
+        assert!(!r.launch(&bare, REMOTE, Some(&base())).unwrap().text.contains("Prepared by"));
+        r.draft = Some("e".repeat(32));
+        assert_eq!(r.launch(&bare, REMOTE, Some(&base())).unwrap_err(), STALE);
+        let now = status(&r);
+        let text = r.launch(&now, REMOTE, Some(&base())).unwrap().text;
+        let line = text.lines().find(|line| line.starts_with("Prepared by ")).unwrap();
+        assert!(line.starts_with("Prepared by \u{201c}Backlog ") && line.contains("' Start"), "{line}");
+        assert_eq!((line.matches(['\u{201c}', '\u{201d}', '"']).count(), lines(line)), (2, 1), "{line}");
+        r.draft = None;
+        assert_eq!(r.launch(&now, REMOTE, Some(&base())).unwrap_err(), STALE);
     }
 
     fn open(n: usize, issue: &str) -> Value {
@@ -254,7 +275,7 @@ mod tests {
         for source in [json!({"kind":"workItem","project":"sample","id":"w-3","jiraKey":"MCR-1"}), json!({"kind":"jira","key":"MCR-1234"})] {
             let mut r = request("start");
             (r.source, r.run_id) = (serde_json::from_value(source).unwrap(), Some("b".repeat(32)));
-            r.plan = agreed(10, 20);
+            (r.plan, r.draft) = (agreed(10, 20), Some("e".repeat(32)));
             let mut status = status(&r);
             status["start"] = json!({"earlier":"b".repeat(32)});
             let text = r.launch(&status, REMOTE, Some(&base())).unwrap().text;

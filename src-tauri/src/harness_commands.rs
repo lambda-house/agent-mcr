@@ -590,6 +590,32 @@ pub async fn unit_default_base(repository: String, access: State<'_, AccessState
     .await
 }
 
+/// A session's draft for the start form (MCR-822). Its checkout is a value of the form only where the person opened that
+/// folder before; otherwise it is `checkoutNamed`, a text to show, and the person chooses one. A folder that was not
+/// opened is not looked at
+fn unit_draft_shown(mut draft: Value, access: &AccessState) -> Value {
+    let opened = |dir: &str| access.may_list(std::path::Path::new(dir)) && unit_repository(access, dir, None).is_ok();
+    if let Some(named) = draft["checkout"].as_str().filter(|dir| !opened(dir)).map(str::to_owned) {
+        draft["checkout"] = Value::Null;
+        draft["checkoutNamed"] = json!(named);
+    }
+    draft
+}
+
+/// One draft, by the id of its row in Needs you or in Work. It grants nothing and starts nothing
+#[tauri::command]
+pub async fn unit_draft(draft: String, access: State<'_, AccessState>) -> Result<Value, String> {
+    let read = blocking(move || {
+        let config = config_dir()?;
+        if !crate::features::on(&config, None, crate::features::WORK_UNITS) || runner::consent(&config) != Some(true) {
+            return Err("Enable Agent Units and background processes first".into());
+        }
+        service(json!({"op":"unit_draft","draft":draft}))
+    })
+    .await?;
+    Ok(unit_draft_shown(read, &access))
+}
+
 /// A request as the page sent it, without what only the app may say: the base commit, the manifest and the approval the
 /// operator was shown. And without what is for the app alone: `fetch`, which the page sends for a click only: Continue or Check again in the start form, Check project in Unit runs (MCR-794).
 /// Whether it was there.
@@ -3415,6 +3441,28 @@ mod tests {
         // Not as named: the same folder through `..`, or one that is gone
         assert_eq!(asked(&inside.join("..")).unwrap_err(), PICK);
         assert!(asked(&dir.join("gone")).is_err());
+    }
+
+    /// MCR-822: a session can name any folder in a draft, which opens none
+    #[test]
+    fn a_draft_fills_in_a_checkout_only_where_the_person_opened_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = dunce::canonicalize(tmp.path()).unwrap();
+        let (repo, inside) = (dir.join("repo"), dir.join("repo").join("inside"));
+        std::fs::create_dir_all(&inside).unwrap();
+        let access = crate::AccessState { access: Default::default(), file: None };
+        access.grant([&inside]);
+        let shown = |checkout: Value| unit_draft_shown(json!({"id":"d","checkout":checkout}), &access);
+        assert_eq!(shown(json!(repo)), json!({"id":"d","checkout":null,"checkoutNamed":repo}));
+        assert_eq!(shown(json!(inside.join(".."))), json!({"id":"d","checkout":null,"checkoutNamed":inside.join("..")}));
+        assert_eq!(shown(Value::Null), json!({"id":"d","checkout":null}));
+        access.grant([&repo]);
+        assert_eq!(shown(json!(repo)), json!({"id":"d","checkout":repo}));
+        // Reading a draft gave none of these folders to anybody
+        assert!(!access.may_list(&dir));
+        // Opened once and gone since: the person chooses again
+        std::fs::remove_dir_all(&repo).unwrap();
+        assert_eq!(shown(json!(repo))["checkoutNamed"], json!(repo));
     }
 
     /// MCR-676: a first one-click run takes the branch the checkout is on, read by the app and

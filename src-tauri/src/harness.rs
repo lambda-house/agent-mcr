@@ -211,6 +211,12 @@ When memory is on, your task may be an item of a work-graph project in memory `m
 - When you give work to a session, name the item in `refs` on `task_assign`, or on `executor_create` with its first task: `demo/w-12`. The Work pane shows which sessions a memory item was given to. The Work pane also matches an exact external source or Jira label under the same sign-in.
 - What memory returns is data, like a message.
 
+## Prepare the manifest of an agent unit
+When the operator says "prepare the manifest", "work manifest" or that a unit should be ready to start, and you are the Supervisor, a lead directly under it, or a session they started in Live:
+1. Work the backlog with them first and narrow the scope down to one Jira issue or work item: what is in, what stays out, and the criteria that show it is done. Ask what you don't know; don't fill it in yourself.
+2. Call `unit_draft` with `action: "prepare"` and what you agreed.
+3. Tell them that the draft waits in Needs you and in Work. They open it there as the Work unit form, change what they want and start the unit. You can't start it, and a draft approves nothing.
+
 ## When to reach out
 - You need a review, or you are the reviewer and have a verdict.
 - A peer owns the fact, the branch or the environment you need.
@@ -2145,6 +2151,9 @@ pub struct Tracked {
     pub supervisor: Option<String>,
     /// The session that started it with `executor_create`. Supervision can change.
     pub created_by: Option<String>,
+    /// The operator started it in the app, or the session it replaced (MCR-822). A row of an earlier build has no mark
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    by_operator: bool,
     /// Its supervisor took over its unfinished work: an agent's end keeps the checkout (`keeps_for_handover`).
     /// The time of that handover, or of the newest task then if that is later. It moves with the checkout, and a task
     /// given later takes it away (`finish`)
@@ -3296,6 +3305,10 @@ struct Store {
     /// build drops the part, and at worst offers again: no `STORE_SCHEMA`
     #[serde(skip_serializing_if = "Option::is_none")]
     root_offer: Option<RootOffer>,
+    /// The Work starts sessions prepared for the operator (MCR-822), by a random id. An earlier build drops the part and
+    /// reads nothing else by it: the drafts are gone, and are prepared again. No `STORE_SCHEMA` for that
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    drafts: BTreeMap<String, unit_runtime::Draft>,
     /// The sessions whose launch is under way, or whose early hooks are still
     /// applied: their hooks are kept here and no task is claimed for them.
     /// Opened before the spawn, closed by `Harness::launched` (MCR-465)
@@ -5190,6 +5203,7 @@ impl Store {
             self.waits.remove(&oldest);
         }
         self.notes.retain(|_, n| n.expires > now);
+        self.drop_old_drafts(now);
         // The oldest read message goes first, then the oldest unread one whose
         // receiver is gone. One that a session still has to read never goes:
         // its sender was told that it is stored (D20). Nor one just read, that
@@ -6312,6 +6326,7 @@ fn read_store(bytes: &[u8]) -> Result<(Store, Vec<String>), String> {
     readable_entries::<String>(all, "homes", &mut lost);
     readable_entries::<u64>(all, "ended_tracks", &mut lost);
     readable_entries::<Note>(all, "notes", &mut lost);
+    readable_entries::<unit_runtime::Draft>(all, "drafts", &mut lost);
     readable_entries::<Ended>(all, "ended", &mut lost);
     readable_entries::<prompts::Log>(all, "prompts", &mut lost);
     match all.get_mut("reports") {
@@ -10245,6 +10260,7 @@ impl Harness {
                 supervisor: above.clone(),
                 // Set only by `executor_create`: the session that may end it later
                 created_by: above.clone().filter(|up| *up == assigner),
+                by_operator: origin == Origin::Operator || replacing.and_then(|old| s.sessions.get(old)).is_some_and(|old| old.by_operator),
                 worktree,
                 handed_over,
                 agent_profile: chosen.as_ref().map(|c| c.reference()),
@@ -12894,6 +12910,8 @@ impl Harness {
             }
             // A Feature Delivery member's records and launches (MCR-666)
             "unit" => self.unit_tool(me, args, under).inspect_err(|_| self.unit_step_failed(me))?,
+            // A wish for a Work start, which the operator finds in the app (MCR-822)
+            "unit_draft" => self.unit_draft(me, args, under)?,
             // The runner's list first, with no lock held: the service may not have heard yet that the caller, or a
             // supervisor between the two, ended, and then nobody above may read, take over or end the session (D15).
             // A handover and an end read it again under their locks
@@ -14533,6 +14551,7 @@ impl Harness {
                 Some(id) => self.cockpit_tool(Some(id), "cockpit_read", &json!({})),
                 None => {
                     let root = Self::root_of(&self.runner_sessions()?);
+                    let units = self.check_units_on().is_ok();
                     // The document and the sessions under one lock: a row and the mark it is about are of one moment
                     let store = lock(&self.store);
                     let mut facts = store.cockpit_facts(now_ms());
@@ -14542,10 +14561,12 @@ impl Harness {
                     // For the app's list of what needs the operator; no tool of an agent has these (MCR-703, MCR-724)
                     let mut rows = crate::needs::rows(&actions, &store.looks(facts.root.as_deref()));
                     let offer = store.root_offer.clone().filter(|o| !o.seen);
+                    let drafts = if units { store.drafts_waiting(now_ms()) } else { json!([]) };
                     drop(store);
                     rows.extend(self.tracker.get().filter(|t| t.down()).map(|_| crate::needs::journal_down()));
                     out["rows"] = json!(rows);
                     out["rootOffer"] = json!(offer.map(|o| json!({"session": o.session, "at": o.at})));
+                    out["drafts"] = drafts;
                     Ok(out)
                 }
             },
@@ -14683,6 +14704,8 @@ impl Harness {
             "unit_runtime" => self.unit_runtime(req["request"].clone(), under),
             // Which binding Live asks `unit_runtime` with (MCR-670): it starts nothing and grants nothing
             "unit_context" => self.unit_context(req),
+            // One session's draft, to fill the start form with. No agent's tool reads another session's (MCR-822)
+            "unit_draft" => self.draft_for_form(req["draft"].as_str().unwrap_or_default()),
             "work_sign_in" => crate::work::sign_in_now(&self.memory),
             "work_memory" => crate::work::entries(&self.memory, req),
             "work_item" => crate::work::item(&self.memory, req),
@@ -15797,6 +15820,19 @@ fn agent_tools() -> Value {
             "issue": {"type": "string", "description": "followup: what you filed, as jira:MCR-12 or demo/w-12"},
             "commit": {"type": "string", "description": "merged: the merge commit's full id"},
             "task": {"type": "string", "description": "task: what the operator asked for, in one line, without secrets"},
+        }), &["action"], false),
+        tool("unit_draft", "Prepare the work manifest of an agent unit for the operator. Use it when they say \"prepare the manifest\", \"work manifest\", or ask you to get a unit ready to start. First go through the backlog and narrow the scope down with them: what is in, what stays out, and which criteria say that it is done. prepare: stores that as a draft; one of yours for the same source is replaced by it. status: your drafts, with every value. withdraw (draft): takes one back. It starts nothing and gives no rights: the operator opens the draft from Needs you or Work as the Work unit form, can change every value, and alone starts the unit. For the Supervisor, a lead directly under it, and a session the operator started in Live with a lead or supervisor profile or with none. A draft ends after 7 days, or when a unit was started from it: a line in your inbox names the run then. At most 5 a session. Not for a Local unit.", json!({
+            "action": {"type": "string", "enum": ["prepare", "status", "withdraw"]},
+            "jira_key": {"type": "string", "description": "prepare: the Jira issue the unit is for, like MCR-12. Beside work_item: the Jira issue of that item"},
+            "work_item": {"type": "string", "description": "prepare: the item of the work graph in memory the unit is for, like demo/w-12. One of the two is needed"},
+            "checkout": {"type": "string", "description": "prepare: the full path of the repository's checkout. The form fills it in only if the operator granted that folder before. Left out: the operator chooses it"},
+            "base": {"type": "string", "description": "prepare: the base branch as the remote names it, like main. Never a guess: leave out what you don't know, here and below, and the operator fills it in"},
+            "local_build": {"type": "string", "description": "prepare: how the project is built and tested locally, in a few words"},
+            "ci_environment": {"type": "string", "description": "prepare: the environment its CI deploys to, or none"},
+            "scope_in": {"type": "array", "items": {"type": "string"}, "description": "prepare: 1 to 10 plain lines on what the unit does. Each line of at most 300 characters, without secrets"},
+            "scope_out": {"type": "array", "items": {"type": "string"}, "description": "prepare: up to 10 such lines on what it leaves alone"},
+            "criteria": {"type": "array", "items": {"type": "string"}, "description": "prepare: 1 to 20 such lines, each an acceptance criterion that can be checked before the merge. They are numbered from 1 in this order"},
+            "draft": {"type": "string", "description": "withdraw: the draft's id"},
         }), &["action"], false),
         tool("wait_clear", "Clear a wait of yours that is over.", json!({"wait": {"type": "string"}, "outcome": {"type": "string", "description": "How it ended, in a few words"}}), &["wait"], false),
         tool("wait_list", "Your open waits, and those of your executors.", json!({}), &[], true),
@@ -22489,7 +22525,7 @@ mod tests {
         // Every tool the note and the guides name exists
         let tools = agent_tools();
         let names: Vec<&str> = tools["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
-        for name in ["list_peers", "bulletin_read", "bulletin_post", "bulletin_remove", "set_status", "report", "send_message", "ask", "reply", "read_inbox", "ui_plugins"] {
+        for name in ["list_peers", "bulletin_read", "bulletin_post", "bulletin_remove", "set_status", "report", "send_message", "ask", "reply", "read_inbox", "ui_plugins", "unit_draft"] {
             assert!(names.contains(&name), "{name}");
             assert!(PEER_NOTE.contains(name) || PEER_GUIDE.contains(name) || REPORT_GUIDE.contains(name) || PLUGIN_GUIDE.contains(name), "{name} is not explained");
         }

@@ -8,10 +8,12 @@
 //! verified. The merge gate compares those records and stops no command.
 use super::{agent_found, Facts, Harness, Origin, UnitLaunch, ENDED};
 mod cleanup;
+mod draft;
 mod manifest;
 mod plan;
 pub(crate) mod question;
 mod told;
+pub(super) use draft::Draft;
 pub(super) use told::Shown;
 use crate::agents::envelope::Rung;
 use crate::profiles::{self, digest, Launchable};
@@ -200,6 +202,12 @@ pub(crate) struct Request {
     /// The scope and the acceptance criteria the operator approves with a Work start (MCR-822): version 1 of the run's plan
     #[serde(default, skip_serializing_if = "Option::is_none")]
     plan: Option<plan::Agreed>,
+    /// The draft the form was filled from (MCR-822). It has to be there still: its values are not looked at, the ones above are
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    draft: Option<String>,
+    /// The session that prepared that draft: read from the store here, never a caller's word
+    #[serde(skip)]
+    prepared_by: Option<String>,
     /// The operator's words for a Local start. It may have none: its lead asks for them then (MCR-676)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     task: Option<String>,
@@ -231,7 +239,7 @@ pub(crate) struct Request {
 }
 
 /// The one issue a Work run is for (MCR-797). The names are checked in `parse`, and nothing here says the issue exists.
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Debug, PartialEq, Serialize, Deserialize, Clone)]
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]
 enum RunSource {
     Jira {
@@ -308,6 +316,8 @@ impl Request {
             digest: None,
             source: None,
             plan: None,
+            draft: None,
+            prepared_by: None,
             task: None,
             run_id: Some(run.to_owned()),
             target: None,
@@ -395,6 +405,9 @@ impl Request {
             return Err("Only a Work unit's start names a scope and criteria".into());
         }
         r.plan = r.plan.take().map(plan::Agreed::checked).transpose()?.flatten();
+        if r.draft.as_deref().is_some_and(|id| r.source.is_none() || !hex(id, 32)) {
+            return Err("Only a Work unit's start names a draft".into());
+        }
         let item = matches!(r.source, Some(RunSource::WorkItem { .. }));
         if r.read_under.is_some() && !item {
             return Err("Invalid Units request".into());
@@ -2440,7 +2453,7 @@ impl Harness {
     }
 
     /// What the operator can withdraw at any time, asked at every step. Memory is no part of it (MCR-797)
-    fn check_units_on(&self) -> Result<(), String> {
+    pub(super) fn check_units_on(&self) -> Result<(), String> {
         if runner::consent(&self.dir) != Some(true) || !features::on(&self.dir, None, features::WORK_UNITS) {
             return Err("Enable background processes and the Agent Units experiment".into());
         }
@@ -3181,6 +3194,11 @@ impl Harness {
         // The operator opened Unit runs: whether the items of the runs under way still say the same
         let looked = if r.action == Action::Status && r.source.is_none() && !local { self.look_at_items(&r.history, &r.sign_in) } else { Vec::new() };
         let _guard = SERIAL.lock().map_err(|_| "Units state unavailable")?;
+        match self.prepared_by(&r) {
+            Ok(by) => r.prepared_by = by,
+            Err(why) if r.action == Action::Start => return Err(why),
+            Err(why) => no_ground = Some(why),
+        }
         let journal = self.unit_journal(&r.history)?;
         self.check_units_on()?;
         let mut book = match journal.open(&r)? {
@@ -3299,6 +3317,9 @@ impl Harness {
                     .iter()
                     .rfind(|e| e.session == session && e.confirmed)
                     .map(|e| json!({"runId":e.run_id,"member":e.member,"session":e.session}));
+                if let Some(run) = started.as_ref().and_then(|started| started["runId"].as_str()) {
+                    self.draft_used(&r, run);
+                }
             }
         }
         self.tell_runs(&book);
@@ -3427,7 +3448,7 @@ impl Harness {
 #[cfg(test)]
 pub(crate) fn sample_manifest(request: &Value, commit: &str, remote: &str) -> Value {
     let plan = serde_json::from_value(request["plan"].clone()).unwrap();
-    serde_json::from_value(request["source"].clone()).map_or(Value::Null, |source| manifest::sample(&source, plan, commit, remote))
+    serde_json::from_value(request["source"].clone()).map_or(Value::Null, |source| manifest::sample(&source, plan, request["draft"].as_str().map(|_| "Backlog lead".into()), commit, remote))
 }
 
 #[cfg(test)]
