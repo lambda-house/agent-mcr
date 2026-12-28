@@ -1,6 +1,6 @@
 //! A review belongs to one current supervisor and one executor. Only the
 //! report goes to the journal. Nothing read back can stand for a review.
-use super::{lock, plain_text, runner, Harness, Store, Task, Tracked, MAX_NOTE_TEXT};
+use super::{lock, now_ms, plain_text, runner, Harness, Store, Task, Tracked, MAX_NOTE_TEXT};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
@@ -83,7 +83,7 @@ impl Store {
     /// task by `MAX_TASKS` or a restart, a wait by the session's exit. `finish`
     /// takes the mark away.
     pub(super) fn keeps_for_handover(&self, id: &str) -> bool {
-        self.sessions.get(id).is_some_and(|t| t.handover_keeps_tree)
+        self.sessions.get(id).is_some_and(|t| t.handed_over.is_some())
     }
 
     fn supervision_snapshot(&self, me: &str, id: &str) -> Result<Snapshot, String> {
@@ -227,6 +227,14 @@ impl Harness {
     }
 
     pub(super) fn session_handover(&self, me: &str, args: &Value) -> Result<Value, String> {
+        let _lifecycle = lock(&self.worktree_lifecycle);
+        // Again, as in `executor_end`: a supervisor between the two can have ended while this waited
+        self.runner_sessions()?;
+        self.record_handover(me, args)
+    }
+
+    /// `session_handover` once the launches' lock is held and the runner's list is read
+    fn record_handover(&self, me: &str, args: &Value) -> Result<Value, String> {
         let id = target(args)?;
         let text = args["text"].as_str().unwrap_or_default().trim();
         if text.is_empty() || !plain_text(text) || text.chars().count() > MAX_NOTE_TEXT {
@@ -234,25 +242,37 @@ impl Harness {
                 "Describe the unfinished work in text (1 to {MAX_NOTE_TEXT} plain characters)."
             ));
         }
-        let note =
-            format!("Supervisor mcr:{me} takes responsibility for unfinished work from mcr:{id}. An executor_end keeps its worktree until a later task completes with nothing left open; session_end and Close session can remove a clean, pushed one.\n{text}");
-        if crate::secret_shape::looks_secret(&note) || super::wait_secret(text) {
+        let note = |keeps: bool| {
+            let kept = if keeps {
+                " An executor_end keeps its worktree until a task given later completes with nothing left open; session_end and Close session can remove a clean, pushed one."
+            } else {
+                ""
+            };
+            format!("Supervisor mcr:{me} takes responsibility for unfinished work from mcr:{id}.{kept}\n{text}")
+        };
+        if crate::secret_shape::looks_secret(&note(true)) || super::wait_secret(text) {
             return Err("Describe the work without a token or key.".into());
         }
         let review = runner::random_id();
-        let _lifecycle = lock(&self.worktree_lifecycle);
         let status = self.update(|s| {
             s.reviewed(me, id, args)?;
             if s.ending(id) {
                 return Err("The session is already closing".to_string());
             }
+            let unfinished = s.unfinished(id);
+            // The mark this handover sets, or one that still stands
+            let keeps = s.sessions.get(id).is_some_and(|t| {
+                t.worktree.is_some() && (unfinished || t.handed_over.is_some())
+            });
             // A recorded end audit has its text removed by Item::told. File
             // the supervisor's own status so the journal keeps the handover.
-            let report = s.report(me, "status", &note)?;
-            let unfinished = s.unfinished(id);
+            let report = s.report(me, "status", &note(keeps))?;
+            // With the clock set back, a task taken over here can be of a later time than now
+            let tasks = s.tasks.values().filter(|task| task.session == id);
+            let newest = tasks.map(|task| task.created).max();
             let t = s.sessions.get_mut(id).ok_or("Unknown session")?;
             if unfinished && t.worktree.is_some() {
-                t.handover_keeps_tree = true;
+                t.handed_over = newest.max(Some(now_ms()));
             }
             let mut out = s.issue_review(me, id, review, true)?;
             out["report"] = json!(report.id);
@@ -467,6 +487,51 @@ mod tests {
         assert!(s.unfinished("ex"));
     }
 
+    /// The note promises the worktree only with a mark that keeps one
+    #[test]
+    fn a_handover_says_that_the_worktree_stays_only_when_it_does() {
+        for (tree_there, waits, marked) in [
+            (true, true, false),
+            (true, false, true),
+            (true, false, false),
+            (false, true, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let h = Harness::open(dir.path());
+            h.track(crate::tracker::Tracker::open(dir.path()));
+            h.update(|s| {
+                tree(s);
+                let ex = s.sessions.get_mut("ex").unwrap();
+                ex.handed_over = marked.then_some(1);
+                ex.worktree = tree_there.then(|| {
+                    serde_json::from_value(json!({
+                        "path":"/checkout", "owner":"ex", "repo":"/repo", "admin":"/admin",
+                        "checkout":{"Branch":{"branch":"topic","base":"main"}}
+                    }))
+                    .unwrap()
+                });
+                if waits {
+                    let wait = Wait {
+                        id: "w".into(),
+                        session: "ex".into(),
+                        created: 1,
+                        ..Wait::default()
+                    };
+                    s.waits.insert("w".into(), wait);
+                }
+            });
+            let mut args = json!({"session":"ex","text":"Follow up on the build"});
+            args["review"] = h.supervision_status("lead", &args).unwrap()["review"].clone();
+            let after = h.record_handover("lead", &args).unwrap();
+            let kept = tree_there && (waits || marked);
+            assert_eq!(after["keepWorktree"], kept);
+            let store = lock(&h.store);
+            let note = &store.reports.last().unwrap().text;
+            assert!(note.contains("Follow up on the build"));
+            assert_eq!(note.contains("keeps its worktree"), kept, "{note}");
+        }
+    }
+
     #[test]
     fn handover_requires_review_and_journals_responsibility_before_returning_a_new_review() {
         let dir = tempfile::tempdir().unwrap();
@@ -492,7 +557,7 @@ mod tests {
             );
         });
         let mut args = json!({"session":"mcr:ex","text":"Follow up on the build"});
-        assert!(h.session_handover("lead", &args).is_err());
+        assert!(h.record_handover("lead", &args).is_err());
         let status = h.supervision_status("lead", &args).unwrap();
         assert_eq!(status["handoverRequired"], true);
         args["review"] = status["review"].clone();
@@ -503,10 +568,10 @@ mod tests {
         for bad in [" ".to_owned(), format!("ghp_{}", "a1B2".repeat(9))] {
             let mut invalid = args.clone();
             invalid["text"] = json!(bad);
-            assert!(h.session_handover("lead", &invalid).is_err());
+            assert!(h.record_handover("lead", &invalid).is_err());
         }
         assert!(lock(&h.store).reports.is_empty());
-        let after = h.session_handover("lead", &args).unwrap();
+        let after = h.record_handover("lead", &args).unwrap();
         assert_ne!(args["review"], after["review"]);
         assert_eq!(after["handover"], true);
         assert_eq!(after["worktree"], "/checkout");
@@ -533,8 +598,8 @@ mod tests {
             .check_supervision("lead", "ex", &after)
             .is_err());
         args["review"] = after["review"].clone();
-        assert!(h.session_handover("lead", &args).is_err());
-        assert!(lock(&h.store).sessions["ex"].handover_keeps_tree);
+        assert!(h.record_handover("lead", &args).is_err());
+        assert!(lock(&h.store).keeps_for_handover("ex"));
         assert_eq!(
             h.supervision_status("lead", &args).unwrap()["handoverRequired"],
             true

@@ -2131,9 +2131,10 @@ pub struct Tracked {
     /// The session that started it with `executor_create`. Supervision can change.
     pub created_by: Option<String>,
     /// Its supervisor took over its unfinished work: an agent's end keeps the checkout (`keeps_for_handover`).
-    /// It moves with the checkout, and `finish` takes it away
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    handover_keeps_tree: bool,
+    /// The time of that handover, or of the newest task then if that is later. It moves with the checkout, and a task
+    /// given later takes it away (`finish`)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    handed_over: Option<u64>,
     /// Only a worktree this harness created and marked as its own.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "crate::worktrees::lenient")]
     pub worktree: Option<crate::worktrees::Managed>,
@@ -4343,7 +4344,11 @@ impl Store {
     /// The turn ended: the working task of this session is done.
     fn finish(&mut self, session: &str, state: &str, result: Option<String>) {
         let mut last = None;
+        // Work given after a handover. A task of the same millisecond counts as handed over
+        let mut later = false;
+        let handed_over = self.sessions.get(session).and_then(|t| t.handed_over);
         for task in self.tasks.values_mut().filter(|t| t.session == session && t.state == "working") {
+            later |= handed_over.is_some_and(|at| task.created > at);
             task.state = state.into();
             task.finished = now_ms();
             task.result = result.clone();
@@ -4352,10 +4357,10 @@ impl Store {
         // A task that failed hands nothing in, and what was handed in before it is no longer the last
         if let (Some(id), Some(t)) = (last, self.sessions.get_mut(session)) {
             t.hand_in = (state == "completed").then_some(HandIn { id, read: 0, told: false });
-            // Work done after a handover: with nothing left open, an end checks the checkout as any other
-            if state == "completed" && t.handover_keeps_tree && !self.unfinished(session) {
+            // With it completed and nothing left open, an end checks the checkout as any other
+            if state == "completed" && later && !self.unfinished(session) {
                 if let Some(t) = self.sessions.get_mut(session) {
-                    t.handover_keeps_tree = false;
+                    t.handed_over = None;
                 }
             }
         }
@@ -6148,7 +6153,7 @@ const STATE_FILE: &str = "harness-state.json";
 /// A layout-3 file is copied aside before this build first writes over it.
 /// 5 preserves Unit membership and conversation exclusions across recovery.
 /// 6: handovers (MCR-807). An earlier build writes the file back without
-/// `Tracked::handover_keeps_tree`, and without `Message::unit_handover`,
+/// `Tracked::handed_over`, and without `Message::unit_handover`,
 /// the open work of a member that ended.
 const STORE_SCHEMA: u32 = 6;
 
@@ -10169,11 +10174,11 @@ impl Harness {
         #[cfg(test)]
         self.pause("spawned");
         self.update(|s| {
-            let mut handover_keeps_tree = false;
+            let mut handed_over = None;
             let worktree = worktree.or_else(|| {
                 let old = s.sessions.get_mut(replacing?)?;
                 let tree = old.worktree.take()?;
-                handover_keeps_tree = std::mem::take(&mut old.handover_keeps_tree);
+                handed_over = old.handed_over.take();
                 Some(tree)
             });
             // A resume from Past answers to the ids of the sessions that ran
@@ -10211,7 +10216,7 @@ impl Harness {
                 // Set only by `executor_create`: the session that may end it later
                 created_by: above.clone().filter(|up| *up == assigner),
                 worktree,
-                handover_keeps_tree,
+                handed_over,
                 agent_profile: chosen.as_ref().map(|c| c.reference()),
                 effective_mode,
                 review_ceiling_allows: codex_review_ceiling_allows,
@@ -11381,10 +11386,10 @@ impl Harness {
         };
         // A quiet executor (MCR-125 S1): the operator's question, the supervisor not told
         if quiet {
-            self.notice(executor, format!("You are listed under the session {theirs:?} (mcr:{supervisor}), which is not told of you: the operator started you to answer a question and reads your answer here. Your reports (the report tool) reach the operator only. After a review, it or a supervisor above it can end your session. Permission prompts are answered by the operator."));
+            self.notice(executor, format!("You are listed under the session {theirs:?} (mcr:{supervisor}), which is not told of you: the operator started you to answer a question and reads your answer here. Your reports (the report tool) are sent to the operator only, but it and the supervisors above it can read them with supervision_status. Any of these can end your session. Permission prompts are answered by the operator."));
             return;
         }
-        self.notice(executor, format!("You are an executor of the session {theirs:?} (mcr:{supervisor}): it supervises your work, gives you tasks and reads your results. Your reports (the report tool) reach it as well as the operator. After a review, it or a supervisor above it can end your session. Permission prompts are still answered by the operator only."));
+        self.notice(executor, format!("You are an executor of the session {theirs:?} (mcr:{supervisor}): it supervises your work, gives you tasks and reads your results. Your reports (the report tool) reach it as well as the operator. It or a supervisor above it can end your session. Permission prompts are still answered by the operator only."));
         self.notice(supervisor, format!("The session {mine:?} (mcr:{executor}) is now your executor. Give it work with task_assign and follow it with task_wait, session_status, session_result and terminal_read; its reports arrive in your inbox. After a review with supervision_status, you or a supervisor above you can end it with executor_end. You cannot answer its permission prompts: only the operator does."));
     }
 
@@ -12859,10 +12864,20 @@ impl Harness {
             }
             // A Feature Delivery member's records and launches (MCR-666)
             "unit" => self.unit_tool(me, args, under).inspect_err(|_| self.unit_step_failed(me))?,
-            "supervision_status" => self.supervision_status(me, args)?,
-            "session_handover" => self.session_handover(me, args)?,
+            // The runner's list first, with no lock held: the service may not have heard yet that the caller, or a
+            // supervisor between the two, ended, and then nobody above may read, take over or end the session (D15).
+            // A handover and an end read it again under their locks
+            "supervision_status" | "session_handover" | "executor_end" => {
+                self.runner_sessions()?;
+                #[cfg(test)]
+                self.pause("listed");
+                match name {
+                    "supervision_status" => self.supervision_status(me, args)?,
+                    "session_handover" => self.session_handover(me, args)?,
+                    _ => self.executor_end(me, args)?,
+                }
+            }
             "work_status" => self.work_status(Some(me), args)?,
-            "executor_end" => self.executor_end(me, args)?,
             // A session that has executors directs them with the task tools, and them only (MCR-41)
             "executor_create" => {
                 // What it will work on (MCR-427): parsed first, from the raw arguments
@@ -12920,6 +12935,9 @@ impl Harness {
         let exited = self.exited_managed(&id);
         // Whom it worked for, read with the check: the cleanup can let go of its record
         let (retain, (up, told)) = if exited {
+            // The runner's list again, here and below: a supervisor between the two can have ended while this waited
+            // for a lock. A unit's cleanup, which waits for none, reads it under its own
+            self.runner_sessions()?;
             let store = lock(&self.store);
             store.check_supervision(me, &id, args)?;
             (store.keeps_for_handover(&id), store.worked_for(&id))
@@ -12931,6 +12949,7 @@ impl Harness {
             }
             let writer = self.writer(&id);
             let _typing = lock(&writer);
+            self.runner_sessions()?;
             // A key the app has not told of yet may begin the operator's next line
             self.keys_so_far(&id)?;
             let mut found = Default::default();
@@ -24811,6 +24830,100 @@ mod tests {
         stop_test_runner(&dir, server);
     }
 
+    /// The service can miss an exit (it was down, or reconnects). The runner's list says it before a supervisor reads,
+    /// takes over or ends anything: nothing goes through one that ended, nor from a caller that did. No list, no answer.
+    #[test]
+    #[cfg(unix)]
+    fn an_exit_the_service_did_not_hear_of_ends_the_right_of_those_above() {
+        for gone in ["between", "caller", "runner"] {
+            let base = crate::ipc::test_socket_dir("mcr807");
+            std::fs::create_dir_all(&base).unwrap();
+            let fixture = tempfile::tempdir_in(base).unwrap();
+            let dir = dunce::canonicalize(fixture.path()).unwrap();
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let (_, server) = codex_root_runner(&dir, events.clone());
+            let mut h = Harness::open(&dir);
+            h.launch_home = Some(dir.join("home"));
+            let top = h.tool("session_create", &json!({"profile": "claude", "cwd": dir})).unwrap()["id"].as_str().unwrap().to_owned();
+            let below = |up: &str| h.agent_tool(up, "executor_create", &json!({"profile": "claude"})).unwrap()["id"].as_str().unwrap().to_owned();
+            let lead = below(&top);
+            let ex = below(&lead);
+            h.agent_tool(&ex, "read_inbox", &json!({})).unwrap();
+            h.update(|s| {
+                s.set_state(&ex, "idle");
+                s.sessions.get_mut(&ex).unwrap().last_message = Some("what it wrote".into());
+            });
+            let mut review = h.agent_tool(&top, "supervision_status", &json!({"session": ex})).unwrap();
+            assert_eq!(review["lastMessage"], "what it wrote");
+            review["text"] = json!("Follow up");
+            let mut server = Some(server);
+            match gone {
+                "runner" => stop_test_runner(&dir, server.take().unwrap()),
+                who => {
+                    let id = if who == "between" { &lead } else { &top };
+                    h.runner(json!({"op": "test-set", "id": id, "set": {"exit": 0}})).unwrap();
+                    assert_ne!(lock(&h.store).sessions[id].state, ENDED, "no event told the service");
+                }
+            }
+            for tool in ["supervision_status", "session_handover", "executor_end"] {
+                // As the first to ask after the exit
+                h.update(|s| [&top, &lead].into_iter().for_each(|id| s.sessions.get_mut(id).unwrap().state = "idle".into()));
+                let refused = h.agent_tool(&top, tool, &review).unwrap_err();
+                assert!(!refused.contains("what it wrote") && (gone == "runner" || refused.starts_with("Refused: ")), "{gone}, {tool}: {refused}");
+            }
+            let store = lock(&h.store);
+            assert!(!lock(&events).iter().any(|e| e.starts_with("signal")), "{gone}");
+            assert!(store.sessions[&ex].end_asked.is_none() && store.sessions[&ex].state == "idle" && store.reports.is_empty(), "{gone}");
+            drop(store);
+            if let Some(server) = server {
+                stop_test_runner(&dir, server);
+            }
+        }
+    }
+
+    /// Such an exit can also come after that first read, while the call waits for a lock: the list is read again under it
+    #[test]
+    #[cfg(unix)]
+    fn an_exit_while_the_call_waits_for_a_lock_ends_the_right_of_those_above() {
+        for tool in ["session_handover", "executor_end"] {
+            let base = crate::ipc::test_socket_dir("mcr807");
+            std::fs::create_dir_all(&base).unwrap();
+            let fixture = tempfile::tempdir_in(base).unwrap();
+            let dir = dunce::canonicalize(fixture.path()).unwrap();
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let (_, server) = codex_root_runner(&dir, events.clone());
+            let mut h = Harness::open(&dir);
+            h.launch_home = Some(dir.join("home"));
+            let top = h.tool("session_create", &json!({"profile": "claude", "cwd": dir})).unwrap()["id"].as_str().unwrap().to_owned();
+            let below = |up: &str| h.agent_tool(up, "executor_create", &json!({"profile": "claude"})).unwrap()["id"].as_str().unwrap().to_owned();
+            let lead = below(&top);
+            let ex = below(&lead);
+            h.agent_tool(&ex, "read_inbox", &json!({})).unwrap();
+            h.update(|s| s.set_state(&ex, "idle"));
+            let mut review = h.agent_tool(&top, "supervision_status", &json!({"session": ex})).unwrap();
+            review["text"] = json!("Follow up");
+            // The call goes on at once after its first read, up to the lock held here
+            let (listed, go) = hold_at(&h, "listed");
+            drop(go);
+            let writer = h.writer(&ex);
+            let held = if tool == "executor_end" { lock(&writer) } else { lock(&h.worktree_lifecycle) };
+            let refused = std::thread::scope(|scope| {
+                let call = scope.spawn(|| h.agent_tool(&top, tool, &review));
+                listed.recv_timeout(crate::memory::tests::HEARD).unwrap();
+                h.runner(json!({"op": "test-set", "id": lead, "set": {"exit": 0}})).unwrap();
+                assert_ne!(lock(&h.store).sessions[&lead].state, ENDED, "no event told the service");
+                drop(held);
+                call.join().unwrap().unwrap_err()
+            });
+            assert!(refused.starts_with("Refused: "), "{tool}: {refused}");
+            assert!(!lock(&events).iter().any(|e| e.starts_with("signal")), "{tool}");
+            let store = lock(&h.store);
+            assert!(store.sessions[&ex].end_asked.is_none() && store.sessions[&ex].state == "idle" && store.reports.is_empty(), "{tool}");
+            drop(store);
+            stop_test_runner(&dir, server);
+        }
+    }
+
     /// A lead with one executor in a worktree of its own, clean and merged, whose last task failed and was handed over
     #[cfg(unix)]
     struct HandedOver {
@@ -24845,23 +24958,34 @@ mod tests {
             let t = Self { h, lead, ex, tree: track.join("wt/lane"), dir, server, _fixture: fixture };
             t.h.update(|s| s.set_state(&t.ex, "idle"));
             t.task("broken", "failed");
-            let mut status = t.review(&t.ex);
-            assert_eq!(status["handoverRequired"], true, "{status}");
-            status["text"] = json!("Follow up on the build");
-            assert_eq!(t.h.agent_tool(&t.lead, "session_handover", &status).unwrap()["keepWorktree"], true);
+            assert_eq!(t.review(&t.ex)["handoverRequired"], true);
+            assert!(t.hand_over());
             t
+        }
+
+        /// A task the executor works on, given after any handover before it
+        fn start(&self, id: &str) {
+            self.h.update(|s| {
+                // Two tasks of one test can end in the same millisecond, and one can come in that of a handover
+                for task in s.tasks.values_mut() {
+                    task.finished = task.finished.saturating_sub(10);
+                }
+                let created = s.sessions[&self.ex].handed_over.map_or(0, |at| at + 1).max(now_ms());
+                s.tasks.insert(id.into(), Task { id: id.into(), session: self.ex.clone(), state: "working".into(), created, ..Task::default() });
+            });
         }
 
         /// A task of the executor that its turn's end settles as `state`
         fn task(&self, id: &str, state: &str) {
-            self.h.update(|s| {
-                // Two tasks of one test can end in the same millisecond
-                for task in s.tasks.values_mut() {
-                    task.finished -= 10;
-                }
-                s.tasks.insert(id.into(), Task { id: id.into(), session: self.ex.clone(), state: "working".into(), created: now_ms(), ..Task::default() });
-                s.finish(&self.ex, state, None);
-            });
+            self.start(id);
+            self.h.update(|s| s.finish(&self.ex, state, None));
+        }
+
+        /// The lead takes over what is unfinished: whether an end then keeps the checkout
+        fn hand_over(&self) -> bool {
+            let mut status = self.review(&self.ex);
+            status["text"] = json!("Follow up on the build");
+            self.h.agent_tool(&self.lead, "session_handover", &status).unwrap()["keepWorktree"] == true
         }
 
         fn review(&self, id: &str) -> Value {
@@ -24934,14 +25058,61 @@ mod tests {
             t.task("after", "completed");
             assert!(!t.kept(&t.ex));
             // Nothing is unfinished, so a further handover marks nothing
-            let mut status = t.review(&t.ex);
-            status["text"] = json!("Nothing left");
-            assert_eq!(t.h.agent_tool(&t.lead, "session_handover", &status).unwrap()["keepWorktree"], false);
+            assert!(!t.hand_over());
             let ex = t.ex.clone();
             let (worktree, stands) = t.end(&ex);
             assert_eq!((&worktree["status"], stands), (&json!(if dirty { "kept" } else { "removed" }), dirty), "{worktree}");
             assert_eq!(dirty, worktree["reason"].as_str().is_some_and(|why| why.contains("untracked")), "{worktree}");
         }
+    }
+
+    /// The task that was open at the handover is what was handed over: its own end keeps the checkout, also when it
+    /// came in the same millisecond. A further handover moves the time only while something is unfinished
+    #[test]
+    #[cfg(unix)]
+    fn a_checkout_handed_over_stays_when_the_task_open_then_completes() {
+        let t = HandedOver::new();
+        let time = || lock(&t.h.store).sessions[&t.ex].handed_over;
+        t.h.update(|s| s.sessions.get_mut(&t.ex).unwrap().handed_over = Some(1));
+        t.start("open");
+        assert!(t.hand_over());
+        assert!(time() > Some(1), "taken over anew, with the task it works on");
+        t.h.update(|s| {
+            s.sessions.get_mut(&t.ex).unwrap().handed_over = Some(5);
+            s.tasks.get_mut("open").unwrap().created = 5;
+            s.finish(&t.ex, "completed", None);
+        });
+        assert_eq!((t.review(&t.ex)["unfinished"].as_bool(), time()), (Some(false), Some(5)));
+        assert!(t.hand_over());
+        assert_eq!(time(), Some(5), "nothing was unfinished");
+        t.task("after", "completed");
+        assert_eq!(time(), None);
+        let ex = t.ex.clone();
+        let (worktree, stands) = t.end(&ex);
+        assert_eq!((&worktree["status"], stands), (&json!("removed"), false), "{worktree}");
+    }
+
+    /// The clock can go back while a task runs. That task is still what was handed over, at a second handover too, and
+    /// one given later still ends the mark
+    #[test]
+    #[cfg(unix)]
+    fn a_checkout_handed_over_stays_when_the_clock_went_back_during_its_task() {
+        let t = HandedOver::new();
+        let ahead = now_ms() + 300_000;
+        for id in ["open", "again"] {
+            t.start(id);
+            t.h.update(|s| {
+                let task = s.tasks.get_mut(id).unwrap();
+                task.created = task.created.max(ahead);
+            });
+            assert!(t.hand_over());
+            t.h.update(|s| s.finish(&t.ex, "completed", None));
+            assert_eq!(t.review(&t.ex)["unfinished"], false);
+            assert!(t.kept(&t.ex), "{id}");
+        }
+        t.task("after", "completed");
+        assert!(!t.kept(&t.ex));
+        stop_test_runner(&t.dir, t.server);
     }
 
     /// An agent takes a few seconds to leave after its hangup: the end waits
@@ -25261,11 +25432,11 @@ mod tests {
 
         let listener = Listener::bind(runner_socket(dir.path())).unwrap();
         let server = std::thread::spawn(move || {
-            for (request, response) in [
-                (json!({"op": "list"}), json!({"sessions": [{"id": "ex", "viewInputs": 0, "inputPending": 0}]})),
-                (json!({"op": "hello"}), json!({"protocol": runner::PROTOCOL})),
-                (json!({"op": "signal", "id": "ex", "signal": "HUP"}), json!({})),
-            ] {
+            let list = (json!({"op": "list"}), json!({"sessions": [{"id": "lead"}, {"id": "ex", "viewInputs": 0, "inputPending": 0}]}));
+            let hello = (json!({"op": "hello"}), json!({"protocol": runner::PROTOCOL}));
+            // Each of the three calls below reads the list. Then the end reads it again, asks for the keys and hangs up
+            let asked = [&hello, &list].repeat(4).into_iter().cloned();
+            for (request, response) in asked.chain([list.clone(), hello.clone(), (json!({"op": "signal", "id": "ex", "signal": "HUP"}), json!({}))]) {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut line = String::new();
                 BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
