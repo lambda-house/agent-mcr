@@ -11381,7 +11381,7 @@ impl Harness {
         };
         // A quiet executor (MCR-125 S1): the operator's question, the supervisor not told
         if quiet {
-            self.notice(executor, format!("You are listed under the session {theirs:?} (mcr:{supervisor}), which is not told of you: the operator started you to answer a question and reads your answer here. Your reports (the report tool) reach the operator only. Permission prompts are answered by the operator."));
+            self.notice(executor, format!("You are listed under the session {theirs:?} (mcr:{supervisor}), which is not told of you: the operator started you to answer a question and reads your answer here. Your reports (the report tool) reach the operator only. After a review, it or a supervisor above it can end your session. Permission prompts are answered by the operator."));
             return;
         }
         self.notice(executor, format!("You are an executor of the session {theirs:?} (mcr:{supervisor}): it supervises your work, gives you tasks and reads your results. Your reports (the report tool) reach it as well as the operator. After a review, it or a supervisor above it can end your session. Permission prompts are still answered by the operator only."));

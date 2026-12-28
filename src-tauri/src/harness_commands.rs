@@ -2110,7 +2110,7 @@ pub async fn harness_bind(app: tauri::AppHandle, id: String, supervisor: Option<
         if let Some(up) = &supervisor {
             let sessions = service(json!({"op": "sessions"}))?;
             let name = |id: &str| named(&sessions, id);
-            let message = format!("{}\n\nwill supervise\n\n{}\n\nIt can give it tasks, read its terminal and its results, and gets its reports. After a review, it or a session above it can also end the supervised session. It cannot type into it or answer its permission prompts.", name(up), name(&id));
+            let message = format!("{}\n\nwill supervise\n\n{}\n\nIt can give it tasks, read its terminal and its results, and gets its reports. After a review, it or a session above it can also end the supervised session and those below it. It cannot type into it or answer its permission prompts.", name(up), name(&id));
             if !confirmed(&app, "Connect to this supervisor?", message, "Connect", false) {
                 return service(json!({"op": "sessions"})).map(|_| Value::Null);
             }
