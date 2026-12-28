@@ -6874,6 +6874,8 @@ mod tests {
         }
         journal.save(&book).unwrap();
         assert!(live(&known) && live(&unseen) && !lock(&h.store).sessions.contains_key(&unseen));
+        // The runner says that nobody typed in it: the store could not
+        h.runner(json!({"op":"test-set","id":unseen,"set":{"viewInputs":0,"inputPending":0}})).unwrap();
         end(&fourth);
         let fifth = replace(&fourth).unwrap()["started"]["session"].as_str().unwrap().to_owned();
         let told = inbox(&fifth);

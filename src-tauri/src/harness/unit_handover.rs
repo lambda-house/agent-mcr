@@ -22,12 +22,15 @@ pub(crate) struct Handover {
     last_task: Option<(String, String)>,
 }
 
+const MAY_HOLD_A_LINE: &str = "The harness has no record of this session, and the operator may have typed in it";
+
 /// What is known of a member's launch.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Launch {
     Confirmed,
     /// Never confirmed, and the runner lists it as this member of the run.
-    Listed,
+    /// `typed`: the runner does not say that no key ever went in.
+    Listed { typed: bool },
     /// Never confirmed, and the runner does not say that.
     Unknown,
 }
@@ -54,7 +57,9 @@ impl Store {
             // Its launch ended before the store had a record: nothing was
             // assigned, and the runner's list says whose it is
             return match launch {
-                Launch::Listed => Ok(Handover {
+                // Nor did the store hear of a line in its input box
+                Launch::Listed { typed: true } => Err(MAY_HOLD_A_LINE.into()),
+                Launch::Listed { typed: false } => Ok(Handover {
                     run: run.into(),
                     session: id.into(),
                     seat: seat.into(),
@@ -140,7 +145,7 @@ impl Harness {
         confirmed: bool,
     ) -> Result<serde_json::Value, String> {
         // A key the app has not told of yet may begin the operator's next line
-        self.keys_so_far(id)?;
+        let keys = self.keys_so_far(id)?;
         let launch = if confirmed {
             Launch::Confirmed
         } else if self
@@ -152,7 +157,7 @@ impl Harness {
                     && row["meta"]["unitMember"] == seat
             })
         {
-            Launch::Listed
+            Launch::Listed { typed: keys != Some(0) }
         } else {
             Launch::Unknown
         };
@@ -328,6 +333,52 @@ mod tests {
         h.update(|s| s.sessions.get_mut("worker").unwrap().typed = 0);
         retire().unwrap();
         assert_eq!(lock(&events).last().unwrap(), "signal worker");
+        crate::harness::tests::stop_test_runner(dir.path(), server);
+    }
+
+    /// The store hears of no draft in a session it has no record of. A key at
+    /// any time may have begun a line that still stands there.
+    #[cfg(unix)]
+    #[test]
+    fn a_member_without_a_record_is_retired_only_if_nothing_was_typed_in_it() {
+        use std::sync::{Arc, Mutex};
+        let base = crate::ipc::test_socket_dir("unitunknown");
+        std::fs::create_dir_all(&base).unwrap();
+        let dir = tempfile::tempdir_in(base).unwrap();
+        crate::runner::set_consent(dir.path(), true).unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let (_, server) = crate::harness::tests::recording_runner(
+            dir.path(),
+            events.clone(),
+            std::time::Duration::ZERO,
+            false,
+        );
+        let h = Harness::open(dir.path());
+        let run = "a".repeat(32);
+        h.update(|s| {
+            s.sessions
+                .insert("lead".into(), member(&run, "supervisor", None));
+        });
+        h.runner(json!({"op":"spawn","id":"late","meta":{"unitRun":run,"unitMember":"engineer"}}))
+            .unwrap();
+        let retire = || h.retire_member("lead", &run, "late", "engineer", false);
+        // A runner from before the count, then a line typed a minute ago
+        for set in [
+            json!({}),
+            json!({"viewInputs":1,"inputPending":0,"viewQuiet":60_000}),
+        ] {
+            h.runner(json!({"op":"test-set","id":"late","set":set}))
+                .unwrap();
+            assert_eq!(retire().unwrap_err(), MAY_HOLD_A_LINE, "{set}");
+        }
+        assert!(lock(&h.store).messages.is_empty());
+        assert!(!lock(&events).iter().any(|e| e.starts_with("signal")));
+        h.runner(
+            json!({"op":"test-set","id":"late","set":{"viewInputs":0,"viewQuiet":null}}),
+        )
+        .unwrap();
+        retire().unwrap();
+        assert_eq!(lock(&events).last().unwrap(), "signal late");
         crate::harness::tests::stop_test_runner(dir.path(), server);
     }
 }
