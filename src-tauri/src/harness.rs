@@ -11385,10 +11385,10 @@ impl Harness {
         };
         // A quiet executor (MCR-125 S1): the operator's question, the supervisor not told
         if quiet {
-            self.notice(executor, format!("You are listed under the session {theirs:?} (mcr:{supervisor}), which is not told of you: the operator started you to answer a question and reads your answer here. Your reports (the report tool) reach the operator only. After a review, it or a supervisor above it can end your session. Permission prompts are answered by the operator."));
+            self.notice(executor, format!("You are listed under the session {theirs:?} (mcr:{supervisor}), which is not told of you: the operator started you to answer a question and reads your answer here. Your reports (the report tool) are sent to the operator only, but it and the supervisors above it can read them with supervision_status. Any of these can end your session. Permission prompts are answered by the operator."));
             return;
         }
-        self.notice(executor, format!("You are an executor of the session {theirs:?} (mcr:{supervisor}): it supervises your work, gives you tasks and reads your results. Your reports (the report tool) reach it as well as the operator. After a review, it or a supervisor above it can end your session. Permission prompts are still answered by the operator only."));
+        self.notice(executor, format!("You are an executor of the session {theirs:?} (mcr:{supervisor}): it supervises your work, gives you tasks and reads your results. Your reports (the report tool) reach it as well as the operator. It or a supervisor above it can end your session. Permission prompts are still answered by the operator only."));
         self.notice(supervisor, format!("The session {mine:?} (mcr:{executor}) is now your executor. Give it work with task_assign and follow it with task_wait, session_status, session_result and terminal_read; its reports arrive in your inbox. After a review with supervision_status, you or a supervisor above you can end it with executor_end. You cannot answer its permission prompts: only the operator does."));
     }
 
