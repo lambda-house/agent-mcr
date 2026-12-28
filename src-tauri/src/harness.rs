@@ -2131,7 +2131,8 @@ pub struct Tracked {
     /// The session that started it with `executor_create`. Supervision can change.
     pub created_by: Option<String>,
     /// Its supervisor took over its unfinished work: an agent's end keeps the checkout (`keeps_for_handover`).
-    /// The time of that handover. It moves with the checkout, and a task given later takes it away (`finish`)
+    /// The time of that handover, or of the newest task then if that is later. It moves with the checkout, and a task
+    /// given later takes it away (`finish`)
     #[serde(skip_serializing_if = "Option::is_none")]
     handed_over: Option<u64>,
     /// Only a worktree this harness created and marked as its own.
@@ -25039,6 +25040,29 @@ mod tests {
         let ex = t.ex.clone();
         let (worktree, stands) = t.end(&ex);
         assert_eq!((&worktree["status"], stands), (&json!("removed"), false), "{worktree}");
+    }
+
+    /// The clock can go back while a task runs. That task is still what was handed over, at a second handover too, and
+    /// one given later still ends the mark
+    #[test]
+    #[cfg(unix)]
+    fn a_checkout_handed_over_stays_when_the_clock_went_back_during_its_task() {
+        let t = HandedOver::new();
+        let ahead = now_ms() + 300_000;
+        for id in ["open", "again"] {
+            t.start(id);
+            t.h.update(|s| {
+                let task = s.tasks.get_mut(id).unwrap();
+                task.created = task.created.max(ahead);
+            });
+            assert!(t.hand_over());
+            t.h.update(|s| s.finish(&t.ex, "completed", None));
+            assert_eq!(t.review(&t.ex)["unfinished"], false);
+            assert!(t.kept(&t.ex), "{id}");
+        }
+        t.task("after", "completed");
+        assert!(!t.kept(&t.ex));
+        stop_test_runner(&t.dir, t.server);
     }
 
     /// An agent takes a few seconds to leave after its hangup: the end waits

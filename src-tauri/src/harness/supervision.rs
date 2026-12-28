@@ -250,9 +250,12 @@ impl Harness {
             // the supervisor's own status so the journal keeps the handover.
             let report = s.report(me, "status", &note)?;
             let unfinished = s.unfinished(id);
+            // With the clock set back, a task taken over here can be of a later time than now
+            let tasks = s.tasks.values().filter(|task| task.session == id);
+            let newest = tasks.map(|task| task.created).max();
             let t = s.sessions.get_mut(id).ok_or("Unknown session")?;
             if unfinished && t.worktree.is_some() {
-                t.handed_over = Some(now_ms());
+                t.handed_over = newest.max(Some(now_ms()));
             }
             let mut out = s.issue_review(me, id, review, true)?;
             out["report"] = json!(report.id);
