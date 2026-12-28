@@ -6147,7 +6147,10 @@ const STATE_FILE: &str = "harness-state.json";
 /// `numbers`, so a pin taken before would resume on numbers it never saw.
 /// A layout-3 file is copied aside before this build first writes over it.
 /// 5 preserves Unit membership and conversation exclusions across recovery.
-const STORE_SCHEMA: u32 = 5;
+/// 6: handovers (MCR-807). An earlier build writes the file back without
+/// `Tracked::handover_keeps_tree`, and without `Message::unit_handover`,
+/// the open work of a member that ended.
+const STORE_SCHEMA: u32 = 6;
 
 /// How a notice starts its reason when the file could not be opened at all.
 const CANNOT_OPEN: &str = "the file cannot be opened";
@@ -8095,9 +8098,9 @@ impl Harness {
                 Err(why) => (Store::default(), Some((true, Vec::new(), why))),
             },
         };
-        // Layouts 4 and 5 share sequence numbers. Continue only on a complete read (MCR-293 D3)
+        // Layouts 4 to 6 share sequence numbers. Continue only on a complete read (MCR-293 D3)
         let layout = store.schema;
-        let clean = matches!(layout, 4 | 5) && found.is_none();
+        let clean = matches!(layout, 4..=6) && found.is_none();
         let read = store.run.read.take().unwrap_or(seq::Found::Missing);
         // A layout-3 file is copied aside, byte for byte, before this build
         // first writes over it (MCR-293 §Layout). A loss below keeps it anyway
