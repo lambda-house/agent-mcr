@@ -19,6 +19,7 @@ export interface UnitFromItemProps { item: WorkSource; /** A start was confirmed
 type Step = 'status' | 'optIn' | 'approve' | 'start';
 const STEP: Record<Step, string> = { status: 'Check project', optIn: 'Opt in…', approve: 'Review charter…', start: 'Start unit…' };
 const FIELDS = ['base', 'localBuild', 'ciEnvironment'] as const;
+const NO_MANIFEST = 'The check named no manifest, and no unit starts without one. The background service may be of an earlier build: it names one after it restarts. Then check again.';
 
 /**
  * The last start of each item, kept outside the row: the pane draws a row again in another group once its item is
@@ -104,8 +105,10 @@ function Form({ at, item, onDone, onStarted }: { at: string; item: WorkSource; o
   useEffect(() => { typed.set(item.project, binding); }, [item.project, binding]);
 
   const start = status?.start;
-  // No start without a manifest (MCR-796). A reason that already stands in the form is not said twice
-  const unheld = status?.manifest?.refused;
+  // No start without a manifest (MCR-796), so no opt-in or approval on the way to one either
+  const unheld = status && !status.manifest?.digest ? status.manifest?.refused ?? NO_MANIFEST : undefined;
+  // The same sentence is not said twice. The service joins several blockers into one reason
+  const said = !!status && [start?.refused, status.blockers.join('. '), ...status.blockers].includes(unheld);
   const blocked = !!status && (!!status.blockers.length || !!start?.refused || !!unheld);
   const step: Step = !status || blocked ? 'status' : !status.optedIn ? 'optIn' : !status.approved ? 'approve' : 'start';
   const issueKey = key.trim();
@@ -142,7 +145,7 @@ function Form({ at, item, onDone, onStarted }: { at: string; item: WorkSource; o
         setNotice('The saved unit changed. Check the project again: a changed charter needs a new approval.');
       } else if ('recovery' in next) setRecovery(next.recovery);
       // Only a check says whether a run can start for the item, and from which commit: the steps after it keep its answer
-      else if ('digest' in next) setStatus({ ...next, start: next.start ?? start, manifest: next.manifest ?? status?.manifest, source: next.source ?? status?.source, remote: next.remote ?? status?.remote, base: action === 'status' ? next.base : next.base ?? status?.base });
+      else if ('digest' in next) setStatus({ ...next, start: next.start ?? start, manifest: action === 'status' ? next.manifest : next.manifest ?? status?.manifest, source: next.source ?? status?.source, remote: next.remote ?? status?.remote, base: action === 'status' ? next.base : next.base ?? status?.base });
     } catch (reason) {
       if (cancelled(reason)) {
         // A no in the app's dialog starts nothing: what was checked stays. The start's question came after a fetch,
@@ -217,7 +220,7 @@ function Form({ at, item, onDone, onStarted }: { at: string; item: WorkSource; o
       {start?.refused && <p className="units-gap" role="status">{start.refused}{start.held && <>{' '}(Run {start.held.runId.slice(0, 8)}, lead session {start.held.session}.)
         {isLive(start.held.session) && <> <Button size="xs" onClick={() => openLead(start.held!.session)}>Show its lead</Button></>}</>}</p>}
       {status.blockers.map(line => <p key={line} className="units-gap">{line}</p>)}
-      {unheld && !start?.refused && !status.blockers.length && <p className="units-gap" role="status">{unheld}</p>}
+      {unheld && !said && <p className="units-gap" role="status">{unheld}</p>}
       {!start?.refused && start?.earlier && <p className="units-gap" role="status">This will be a further attempt: run {start.earlier.slice(0, 8)} for this item ended with no merge recorded. If it opened a pull request, look at that first.</p>}
       {status.autoMode && status.autoMode !== unheld && <p className="units-hint">{status.autoMode}</p>}
       {status.limitations.map(line => <p key={line} className="units-hint">{line}</p>)}

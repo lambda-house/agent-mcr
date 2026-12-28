@@ -18,7 +18,7 @@ vi.mock('../../utils/harness', async importOriginal => ({ ...await importOrigina
 const RUN = 'c'.repeat(32);
 const EARLIER = 'd'.repeat(32);
 const item: WorkSource = { memory: 'mcr-agents', project: 'main', id: 'w-1', title: '<b>Ready</b> one', labels: ['jira:MCR-426'], status: 'open', signIn: 'run-a:1' };
-const checked: Status = { revision: 'saved1', digest: 'abc', covered: 'shown', charter: 'abc', optedIn: false, approved: false, blockers: [], limitations: ['A named limit'], autoMode: 'Whether a root covers the folder', runs: [], remote: 'https://github.com/acme/app', start: {} };
+const checked: Status = { revision: 'saved1', digest: 'abc', covered: 'shown', charter: 'abc', optedIn: false, approved: false, blockers: [], limitations: ['A named limit'], autoMode: 'Whether a root covers the folder', runs: [], remote: 'https://github.com/acme/app', start: {}, manifest: { digest: 'f'.repeat(64) } };
 const BASE = { commit: 'a1b2c3d4e5f6'.padEnd(40, '0'), date: '2026-12-27T10:00:00+01:00', subject: '<b>Merge</b> one', behind: 3 };
 const ready: Status = { ...checked, optedIn: true, approved: true };
 const started: Status = { ...ready, start: undefined, started: { runId: RUN, member: 'supervisor', session: '0123456789ab' } };
@@ -280,10 +280,41 @@ it('leads through no step while no manifest can be made, and says why once', asy
   result = { ...ready, autoMode: why, manifest: { refused: why } };
   await click('Check project');
   expect(text().split(why)).toHaveLength(2);
-  result = { ...ready, manifest: {} };
+  // Nor twice when the start or a blocker says it. The service makes one reason of several blockers
+  result = { ...ready, start: { refused: why }, manifest: { refused: why } };
+  await click('Check project');
+  expect(text().split(why)).toHaveLength(2);
+  result = { ...ready, blockers: ['No remote', 'No build'], manifest: { refused: 'No remote. No build' } };
+  await click('Check project');
+  expect(text()).not.toContain('No remote. No build');
+  // Another reason stands beside what else is in the way
+  for (const other of [{ start: { refused: 'main/w-1 is closed' } }, { blockers: ['No remote'] }]) {
+    result = { ...ready, ...other, manifest: { refused: why } };
+    await click('Check project');
+    expect(text()).toContain(why);
+    expect(text()).toContain(other.blockers?.[0] ?? 'main/w-1 is closed');
+  }
+  result = ready;
   await click('Check project');
   expect(text()).not.toContain(why);
   expect(primary().textContent).not.toBe('Check project');
+});
+
+it('stops at a check that names no manifest, also after one that did', async () => {
+  await filled();
+  await click('Check project');
+  expect(primary().textContent).toBe('Opt in…');
+  // The answer to a step has none, and the check before it still holds
+  result = { ...checked, optedIn: true, manifest: undefined };
+  await click('Opt in…');
+  expect(primary().textContent).toBe('Review charter…');
+  await type('Local build', 'npm run build');
+  for (const manifest of [undefined, {}]) {
+    result = { ...ready, manifest };
+    await click('Check project');
+    expect(primary().textContent).toBe('Check project');
+    expect(text()).toContain('The check named no manifest');
+  }
 });
 
 it('says what to do for a closed item, and for no checkout, before anything is asked', async () => {
