@@ -6874,6 +6874,12 @@ mod tests {
             Ok(status) => assert!(status["manifest"]["refused"].as_str().unwrap().contains("CI environment's name"), "{status}"),
             Err(why) => panic!("{why}"),
         }
+        // Written before the spawn is sent, so a run whose start got no answer has its manifest too
+        h.runner(json!({"op":"test-lose-spawn"})).unwrap();
+        assert!(call(&next).unwrap_err().contains("Unit launch unconfirmed"));
+        let all = manifests();
+        let lost = all.as_object().unwrap().values().find(|kept| kept["approved"]["source"]["reference"] == "jira:MCR-794");
+        assert!(all.as_object().unwrap().len() == 2 && lost.is_some_and(|kept| kept["digest"].is_string()), "{all}");
         super::super::tests::stop_test_runner(&dir, server);
     }
 
