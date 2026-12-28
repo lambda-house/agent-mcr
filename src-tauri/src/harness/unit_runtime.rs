@@ -2269,7 +2269,7 @@ impl Harness {
                 }
                 let writer = self.writer(&e.session);
                 let _typing = super::lock(&writer);
-                (e, self.hang_up(&e.session))
+                (e, self.retire_member(&lead.session, &lead.run_id, &e.session, &e.member, e.confirmed))
             })
             .collect();
         // One wait for all, with no lock of the store. A refused hangup is not waited for, but looked at: it may have exited itself
@@ -2306,10 +2306,16 @@ impl Harness {
                 self.notice(&lead.session, format!("{said} and {how}. {until} If it stays, ask the operator to close it in Live."));
                 continue;
             }
-            let place = match self.finish_worktree(id) {
+            // Where our hangup did not end it, the mark as it is now decides
+            let kept = {
+                let store = super::lock(&self.store);
+                let keep = hung.as_ref().map_or_else(|_| store.keeps_for_handover(id), |keep| *keep);
+                store.sessions.get(id).filter(|_| keep).and_then(|t| t.worktree.as_ref()).map(|tree| format!("Worktree {} kept for handover.", tree.path.display()))
+            };
+            let place = match kept.or_else(|| self.finish_worktree(id).map(|(_, summary)| summary)) {
                 _ if checks => "It left no verdict and counts as lost. Request the review again to start another, or escalate if the run allows no more.".into(),
                 // Named for a removed one too: its commits may be pushed and not merged
-                Some((_, summary)) => format!("{summary} Its branch is unit-{id}."),
+                Some(summary) => format!("{summary} Its branch is unit-{id}."),
                 None => "What it changed stays in the folder.".into(),
             };
             // Without our hangup it ended by itself, or before a service that stopped could say so
@@ -7323,6 +7329,38 @@ mod tests {
         assert!(live(&fresh));
         let fourth = replace(&third).unwrap()["started"]["session"].as_str().unwrap().to_owned();
         assert!(!live(&fresh) && inbox(&fourth).contains(&format!("engineer {fresh} worked under an earlier charter and was ended")));
+
+        // An engineer whose launch was closed as missing can still turn up. Nobody confirmed it, so no new lead got it.
+        // It ends as well: one the store knows, and one whose spawn reply was lost, which only the runner's list shows
+        let known = engineer(&fourth);
+        h.runner(json!({"op":"test-lose-spawn","hide":true})).unwrap();
+        assert!(h.agent_tool(&fourth, "unit", &json!({"action":"engineer"})).unwrap_err().contains("Unit launch unconfirmed"));
+        let unseen = ready(&journal).records.last().unwrap().session.clone();
+        ask(json!({"action":"closeMissing","runId":run,"target":unseen})).unwrap();
+        h.runner(json!({"op":"test-show"})).unwrap();
+        let mut book = ready(&journal);
+        for e in book.records.iter_mut().filter(|e| e.session == known || e.session == unseen) {
+            (e.digest, e.confirmed, e.closed) = (earlier.clone(), false, true);
+        }
+        journal.save(&book).unwrap();
+        assert!(live(&known) && live(&unseen) && !lock(&h.store).sessions.contains_key(&unseen));
+        // The runner says that nobody typed in it: the store could not
+        h.runner(json!({"op":"test-set","id":unseen,"set":{"viewInputs":0,"inputPending":0}})).unwrap();
+        // The known one's unfinished work was handed over
+        let handed = folder(&known).unwrap();
+        h.update(|s| {
+            s.sessions.get_mut(&known).unwrap().handover_keeps_tree = true;
+            s.waits.insert("w".into(), super::super::Wait { id: "w".into(), session: known.clone(), created: 1, ..Default::default() });
+        });
+        end(&fourth);
+        let fifth = replace(&fourth).unwrap()["started"]["session"].as_str().unwrap().to_owned();
+        let told = inbox(&fifth);
+        for id in [&known, &unseen] {
+            assert!(!live(id) && told.contains(&format!("engineer {id} worked under an earlier charter and was ended")), "{told}");
+        }
+        // Clean and merged, yet its checkout stays
+        assert!(lock(&h.store).waits["w"].cleared > 0 && handed.is_dir());
+        assert!(told.contains(&format!("Worktree {} kept for handover. Its branch is unit-{known}.", handed.display())), "{told}");
         super::super::tests::stop_test_runner(&dir, server);
     }
 
@@ -7691,6 +7729,8 @@ mod tests {
         };
         subagent(json!("tool_use"));
         h.update(|s| s.sessions.get_mut(&first).unwrap().transcript = Some(transcript.display().to_string()));
+        // An earlier handover keeps no checkout once its work is finished
+        h.update(|s| s.sessions.get_mut(&first).unwrap().handover_keeps_tree = true);
         let finish = |id: &str| {
             h.agent_tool(id, "set_status", &json!({"role":"member"})).unwrap();
             h.agent_tool(id, "read_inbox", &json!({})).unwrap();

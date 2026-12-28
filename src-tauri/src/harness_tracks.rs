@@ -53,6 +53,8 @@ pub(super) fn new_track() -> String {
 pub(super) struct Place {
     pub track: String,
     seen: Seen,
+    // Access follows the current session id, even when two aliases share a member.
+    above: Option<String>,
     /// When the operator last sent a line in its terminal (`Tracked::operator_sent`)
     typed: u64,
 }
@@ -63,7 +65,61 @@ impl Place {
     }
 }
 
+#[derive(PartialEq, Eq)]
+struct WorkTarget {
+    member: String,
+    session: String,
+    track: String,
+    facts: u64,
+}
+
 impl Store {
+    /// Only the current placement of each member grants access. A former
+    /// session id, an ended supervisor or a journal parent grants none.
+    fn work_scope(&self, me: Option<&str>, asked: Option<&str>) -> Result<Vec<WorkTarget>, String> {
+        const REFUSED: &str = "Refused: work_status is for yourself and your current descendants";
+        let live = self.tracks.as_ref().ok_or("The session tracker is not ready")?;
+        let caller = me.map(|id| live.values().find(|p| p.session() == id).ok_or(REFUSED)).transpose()?;
+        let mut targets = Vec::new();
+        for (member, place) in live {
+            if asked.is_some_and(|id| place.session() != id) {
+                continue;
+            }
+            let mut root = place;
+            let mut allowed = caller.is_none();
+            let mut settled = false;
+            for _ in 0..live.len() {
+                allowed |= caller.is_some_and(|p| p.session() == root.session());
+                // The top, or one whose supervisor ended: independent (D15), and what works below it stays its own
+                let above = root.above.as_deref().filter(|up| self.sessions.get(*up).is_some_and(|t| self.on(up, t)));
+                if above.is_none() {
+                    settled = true;
+                    break;
+                }
+                let Some(up) = root.seen.under.as_ref().and_then(|id| live.get(id)) else { break };
+                if above != Some(up.session()) || up.track != place.track {
+                    break;
+                }
+                root = up;
+            }
+            // A cycle, or an ancestor that lives but is not placed there, must not confer access.
+            if !settled {
+                allowed = caller.is_none_or(|p| p.session() == place.session());
+            }
+            if !allowed {
+                continue;
+            }
+            // The top may have ended: any record of the track has its number
+            let marks = self.sessions.values().filter_map(|t| t.track.as_ref());
+            let facts = marks.filter(|m| m.track.as_ref() == Some(&place.track)).map(|m| m.facts).max().unwrap_or(0);
+            targets.push(WorkTarget { member: member.clone(), session: place.session().into(), track: place.track.clone(), facts });
+        }
+        if asked.is_some() && targets.is_empty() {
+            return Err(REFUSED.into());
+        }
+        Ok(targets)
+    }
+
     fn on(&self, id: &str, t: &Tracked) -> bool {
         t.state != ENDED || self.restarting.contains(id)
     }
@@ -127,10 +183,14 @@ impl Store {
                 profile: t.profile.clone(),
                 under: above.as_deref().and_then(member),
                 seat: t.unit_member.clone(),
+                refs: crate::tracker::WorkRefs {
+                    assigned: t.refs.clone(),
+                    linked: t.self_links.iter().map(|link| link.key.clone()).collect(),
+                },
                 run: t.unit_run.clone(),
                 prompt: t.attention.as_ref().filter(|a| a.kind == "permission").map(|a| Prompt { kind: a.kind.clone(), since: a.since }),
             };
-            places.insert(key, Place { track, seen, typed: t.operator_sent });
+            places.insert(key, Place { track, seen, above, typed: t.operator_sent });
         }
         places
     }
@@ -145,7 +205,7 @@ impl Store {
         for (member, now) in &after {
             let (seen, track) = (&now.seen, now.track.as_str());
             let Some(was) = before.get(member).filter(|was| was.track == now.track) else {
-                found.push((track, Fact::Joined { seen: seen.clone(), from: before.get(member).map(|was| was.track.clone()) }));
+                found.push((track, Fact::Joined { seen: Box::new(seen.clone()), from: before.get(member).map(|was| was.track.clone()) }));
                 continue;
             };
             let member = member.clone();
@@ -157,6 +217,9 @@ impl Store {
             }
             if was.seen.session == seen.session && now.typed > was.typed {
                 found.push((track, Fact::Typed { member: member.clone() }));
+            }
+            if was.seen.refs != seen.refs {
+                found.push((track, Fact::WorkRefs { member: member.clone(), refs: seen.refs.clone() }));
             }
             if was.seen.prompt != seen.prompt {
                 found.push((track, Fact::Prompt { member: member.clone(), prompt: seen.prompt.clone() }));
@@ -319,6 +382,12 @@ impl Store {
         self.sessions.get(self.top_of(session)?)?.track.as_ref()?.track.clone()
     }
 
+    /// The track `session` may read whole: its own, while it is at the top of it
+    fn own_track(&self, session: &str) -> Option<String> {
+        self.top_of(session).filter(|top| *top == session)?;
+        self.track_of(session)
+    }
+
     /// The session at the top of the track that `session` is in
     fn top_of(&self, session: &str) -> Option<&str> {
         let (id, _) = self.sessions.get_key_value(session)?;
@@ -440,6 +509,55 @@ impl Harness {
         Ok(out)
     }
 
+    pub(super) fn work_status(&self, me: Option<&str>, args: &Value) -> Result<Value, String> {
+        let optional = |name: &str| args.get(name).map(|v| {
+            v.as_str().filter(|s| !s.trim().is_empty()).ok_or_else(|| format!("{name} must be a non-empty string"))
+        }).transpose();
+        let asked = optional("session")?.map(|id| id.strip_prefix("mcr:").unwrap_or(id));
+        let key = optional("ref")?;
+        let recorder = self.recorder()?;
+        let targets = lock(&self.store).work_scope(me, asked)?;
+        // Let already queued assignments reach the journal, outside the store lock.
+        recorder.drain(Duration::from_millis(250));
+        let mut tracks = BTreeMap::new();
+        let mut sessions = Vec::new();
+        for target in &targets {
+            let state = match tracks.entry(&target.track) {
+                std::collections::btree_map::Entry::Vacant(e) => e.insert(recorder.projection(&target.track)?),
+                std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+            };
+            if state.facts < target.facts {
+                return Err("Work history is behind the store, retry work_status".into());
+            }
+            if let Some(row) = state.work_status(&target.member, &target.session, key)? {
+                sessions.push(row);
+            }
+        }
+        // A nested lead may never read siblings, including those that already left.
+        // The store says who is at the top, as for `track_read`: the journal's root
+        // can have come back below another session.
+        let own = me.and_then(|id| lock(&self.store).own_track(id));
+        let mut previous = Vec::new();
+        if let (Some(key), None) = (key, asked) {
+            for (track, state) in &tracks {
+                if me.is_none() || own.as_ref() == Some(*track) {
+                    previous.extend(state.previous_work(key));
+                }
+            }
+        }
+        if let Some(id) = me {
+            let store = lock(&self.store);
+            let current = store.work_scope(me, asked)?;
+            if store.own_track(id) != own || targets.iter().any(|t| !current.iter().any(|c| c.member == t.member && c.session == t.session && c.track == t.track)) {
+                return Err("Session supervision changed, retry work_status".into());
+            }
+        }
+        Ok(json!({
+            "sessions": sessions, "previous": previous,
+            "note": "Recorded work in the current track. Times are milliseconds. A gap means history may be incomplete. A ref link alone does not establish a task start. Truncated histories keep open tasks and up to 32 outcomes and 32 ref changes."
+        }))
+    }
+
     /// `out`, a session's status, with its track and its own numbers in it.
     pub(super) fn with_track(&self, mut out: Value, session: &str) -> Value {
         let Some(track) = lock(&self.store).track_of(session) else { return out };
@@ -515,6 +633,157 @@ mod tests {
     }
 
     #[test]
+    fn work_status_follows_current_descendants_only_even_inside_one_track() {
+        let d = tempfile::tempdir().unwrap();
+        let h = harness(d.path());
+        h.update(|s| {
+            s.sessions.insert("root".into(), row("idle", 1));
+            s.sessions.insert("lead".into(), below("root", 2));
+            s.sessions.insert("child".into(), below("lead", 3));
+            s.sessions.insert("deep".into(), below("child", 4));
+            s.sessions.insert("sibling".into(), Tracked { refs: vec!["demo/w-9".into()], ..below("root", 5) });
+            s.sessions.insert("unrelated".into(), row("working", 6));
+        });
+        let ask = |args: Value| h.work_status(Some("lead"), &args);
+        let all = ask(json!({})).unwrap();
+        assert_eq!(all["sessions"].as_array().unwrap().len(), 3);
+        assert!(!all.to_string().contains("demo/w-9"));
+        assert_eq!(ask(json!({"session":"mcr:deep"})).unwrap()["sessions"][0]["session"], "deep");
+        assert_eq!(ask(json!({"ref":"demo/w-9"})).unwrap()["sessions"], json!([]));
+        assert!(ask(json!({"session":42})).is_err());
+        assert!(ask(json!({"ref":false})).is_err());
+        assert!(h.track_read(Some("lead"), &json!({})).is_err());
+        let denied = ask(json!({"session":"missing"})).unwrap_err();
+        for other in ["root", "sibling", "unrelated"] {
+            assert_eq!(ask(json!({"session":other})).unwrap_err(), denied);
+        }
+        h.update(|s| s.sessions.get_mut("child").unwrap().supervisor = Some("sibling".into()));
+        assert_eq!(ask(json!({"session":"deep"})).unwrap_err(), denied);
+        assert!(h.work_status(Some("sibling"), &json!({"session":"deep"})).is_ok());
+        close(&h, "deep");
+        let filter = json!({"ref":"demo/w-9"});
+        h.update(|s| s.sessions.get_mut("sibling").unwrap().state = ENDED.into());
+        assert_eq!(h.work_status(Some("root"), &filter).unwrap()["previous"][0]["session"], "sibling");
+        assert_eq!(ask(filter).unwrap()["previous"], json!([]));
+        assert!(h.work_status(Some("root"), &json!({"session":"deep"})).is_err());
+        assert!(h.work_status(Some("deep"), &json!({})).is_err());
+        assert!(h.work_status(None, &json!({"session":"unrelated"})).is_ok());
+    }
+
+    /// A lead goes on after its own supervisor ended, and still reads what works
+    /// for it. The ended one confers nothing on those above, and a circle nothing at all.
+    #[test]
+    fn work_status_reaches_below_a_lead_whose_supervisor_ended_but_not_through_a_circle() {
+        let d = tempfile::tempdir().unwrap();
+        let h = harness(d.path());
+        h.update(|s| {
+            s.sessions.insert("top".into(), row("idle", 1));
+            s.sessions.insert("a".into(), below("top", 2));
+            s.sessions.insert("b".into(), below("a", 3));
+            s.sessions.insert("c".into(), below("b", 4));
+        });
+        let seen = |me: &str| -> Vec<String> {
+            let out = h.work_status(Some(me), &json!({})).unwrap();
+            out["sessions"].as_array().unwrap().iter().map(|row| row["session"].as_str().unwrap().to_owned()).collect()
+        };
+        assert_eq!(seen("top"), ["a", "b", "c", "top"]);
+        h.update(|s| s.set_state_as("a", ENDED, seq::Source::Exit));
+        assert!(lock(&h.store).sessions.contains_key("a"), "still tracked");
+        assert_eq!(seen("b"), ["b", "c"]);
+        assert!(h.work_status(Some("b"), &json!({"session":"mcr:c"})).is_ok());
+        assert_eq!(seen("top"), ["top"]);
+        assert_eq!(seen("c"), ["c"]);
+        assert!(h.work_status(Some("top"), &json!({"session":"c"})).is_err());
+        // The history is still held against what the store counted
+        let track = track_of(&h, "c");
+        let counted = state(&h, &track).facts;
+        assert!(counted > 0 && lock(&h.store).work_scope(Some("b"), None).unwrap().iter().all(|t| t.facts == counted));
+
+        h.update(|s| {
+            s.sessions.insert("x".into(), below("z", 5));
+            s.sessions.insert("y".into(), below("x", 6));
+            s.sessions.insert("z".into(), below("y", 7));
+            s.sessions.insert("leaf".into(), below("x", 8));
+        });
+        for id in ["x", "y", "z", "leaf"] {
+            assert_eq!(seen(id), [id]);
+        }
+    }
+
+    /// The conversation that opened the track comes back below the session that
+    /// goes on in it: it is the root of the journal still, and no longer the top.
+    #[test]
+    fn work_status_shows_former_members_to_the_top_only_not_to_the_root_that_came_back_below() {
+        let d = tempfile::tempdir().unwrap();
+        let h = harness(d.path());
+        h.update(|s| {
+            s.sessions.insert("a".into(), Tracked { agent_session: Some("conv".into()), ..row("idle", 1) });
+            s.sessions.insert("b".into(), below("a", 2));
+        });
+        let track = track_of(&h, "a");
+        h.update(|s| s.set_state_as("a", ENDED, seq::Source::Exit));
+        h.update(|s| {
+            let mark = s.mark_for(None, Some("conv"));
+            s.sessions.insert("a2".into(), Tracked { agent_session: Some("conv".into()), track: mark, ..below("b", 3) });
+        });
+        h.update(|s| {
+            s.sessions.insert("c".into(), Tracked { refs: vec!["demo/w-9".into()], ..below("b", 4) });
+        });
+        h.update(|s| s.set_state_as("c", ENDED, seq::Source::Exit));
+        let filter = json!({"ref":"demo/w-9"});
+        let previous = |me: Option<&str>| h.work_status(me, &filter).unwrap()["previous"].clone();
+        assert_eq!(previous(None)[0]["session"], "c");
+        let kept = state(&h, &track);
+        assert_eq!(kept.members[&kept.root].session(), Some("a2"), "the root of the journal");
+        assert!(h.track_read(Some("a2"), &json!({})).is_err());
+        assert_eq!(previous(Some("a2")), json!([]));
+    }
+
+    #[test]
+    fn work_status_replays_refs_attempts_and_outcomes_without_task_text() {
+        let d = tempfile::tempdir().unwrap();
+        let h = harness(d.path());
+        let refs = vec!["demo/w-1".to_string()];
+        h.update(|s| {
+            s.sessions.insert("a".into(), Tracked { refs: refs.clone(), ..row("idle", 1) });
+            s.tasks.insert("t".into(), Task {
+                id: "t".into(), session: "a".into(), created: 5, state: "queued".into(), refs,
+                text: "private task".into(), by: "private assigner".into(), ..Task::default()
+            });
+        });
+        h.update(|s| {
+            let a = s.sessions.get_mut("a").unwrap();
+            a.refs.clear();
+            a.self_links.push(crate::refs::Link { key: "demo/w-2".into(), under: "private account".into() });
+        });
+        let step = |state: &str, started, finished| h.update(|s| {
+            let t = s.tasks.get_mut("t").unwrap();
+            (t.state, t.started, t.finished) = (state.into(), started, finished);
+            t.result = (finished > 0).then(|| "private outcome".into());
+        });
+        step("working", 10, 0);
+        step("queued", 0, 0);
+        step("working", 20, 0);
+        step("completed", 20, 30);
+        let track = track_of(&h, "a");
+        let folded = state(&h, &track);
+        let row = folded.work_status("a", "a", Some("demo/w-1")).unwrap().unwrap();
+        assert_eq!(row["tasks"][0]["firstStarted"], 10);
+        assert_eq!(row["tasks"][0]["lastStarted"], 20);
+        assert_eq!(row["tasks"][0]["starts"], 2);
+        assert_eq!(row["tasks"][0]["requeues"], 1);
+        assert_eq!(row["tasks"][0]["finished"], 30);
+        assert_eq!(row["tasks"][0]["state"], "completed");
+        assert_eq!(row["changes"].as_array().unwrap().len(), 2);
+        assert_eq!(row["assigned"], json!([]));
+        assert_eq!(row["linked"], json!(["demo/w-2"]));
+        assert!(!row.to_string().contains("private"));
+        assert_eq!(h.work_status(Some("a"), &json!({"ref":"demo/w-1"})).unwrap()["sessions"][0], row);
+        assert_eq!(h.work_status(Some("a"), &json!({"ref":"demo/w-2"})).unwrap()["sessions"][0]["tasks"], json!([]));
+        assert_eq!(kinds(&h, &track).iter().filter(|k| *k == "workRefs").count(), 1);
+    }
+
+    #[test]
     fn a_session_at_the_top_has_a_track_and_those_below_are_its_members() {
         let d = tempfile::tempdir().unwrap();
         let h = harness(d.path());
@@ -579,6 +848,10 @@ mod tests {
             s.sessions.insert("eng".into(), seat("engineer", Some("human"), 4));
         });
         let of = state(&h, &track_of(&h, "lead"));
+        assert!(h.work_status(Some("lead"), &json!({"session":"val"})).is_ok());
+        assert!(h.work_status(Some("lead"), &json!({"session":"eng"})).is_ok());
+        assert!(h.work_status(Some("human"), &json!({"session":"eng"})).is_err());
+        assert!(h.work_status(Some("val"), &json!({"session":"eng"})).is_err());
         assert_eq!((live(&of), of.members["val"].seat.as_deref()), (vec!["eng", "lead", "val"], Some("validator")));
     }
 

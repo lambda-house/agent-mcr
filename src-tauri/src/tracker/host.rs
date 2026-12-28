@@ -335,10 +335,10 @@ impl Tracker {
         Ok(json!({ "track": track, "events": events, "head": page.head, "next": page.next, "prev": prev }))
     }
 
-    /// The track in numbers. Not through `read`: only the feeder fills `fresh`.
+    /// The track as folded by the engine. Not through `read`: only the feeder fills `fresh`.
     /// Nor is a track that rests asked, or it would never come back; and one
     /// that fails here is not put to rest, which would cost it facts.
-    pub fn numbers(&self, track: &str, now: u64) -> Result<Value, String> {
+    pub fn projection(&self, track: &str) -> Result<Box<State>, String> {
         let engine = self.shared.engine()?;
         if self.shared.rests(track) {
             return Err("The journal failed this track a moment ago. Try again in a minute".into());
@@ -348,6 +348,11 @@ impl Tracker {
         if state.rev == 0 {
             return Err("There is no such track".into());
         }
+        Ok(state)
+    }
+
+    pub fn numbers(&self, track: &str, now: u64) -> Result<Value, String> {
+        let state = self.projection(track)?;
         Ok(super::summary(&state, now))
     }
 
@@ -559,7 +564,7 @@ mod tests {
     const ANSWERED: Duration = Duration::from_secs(900);
 
     fn seen(member: &str, state: &str) -> Seen {
-        Seen { member: member.into(), session: member.into(), state: state.into(), profile: "claude".into(), under: None, seat: None, run: None, prompt: None }
+        Seen { member: member.into(), session: member.into(), state: state.into(), profile: "claude".into(), under: None, seat: None, run: None, prompt: None, refs: Default::default() }
     }
 
     fn numbered(track: &str, number: u64, fact: Fact) -> Numbered {
@@ -567,7 +572,7 @@ mod tests {
     }
 
     fn joined(track: &str) -> Numbered {
-        numbered(track, 1, Fact::Joined { seen: seen("a", "working"), from: None })
+        numbered(track, 1, Fact::Joined { seen: Box::new(seen("a", "working")), from: None })
     }
 
     fn state(track: &str, number: u64) -> Numbered {
