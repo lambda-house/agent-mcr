@@ -134,7 +134,7 @@ const STALE: &str = "The repository, its remote, the preset or the roles changed
 /// A start the check before it did not show: refused, as the operator would get more than they read
 const CHANGED: &str = "What your auto-mode roots or this repository give the unit changed since the check. Check again, then start it.";
 /// The same for all else a Work start is held to (MCR-796)
-const OTHER: &str = "What this run would be started for or held to is not what its question showed: the item's text, the repository, the base, the checks, the members or their limits changed since. Nothing started. Check again, then start it.";
+const OTHER: &str = "What this run would be started for or held to is not what its question showed: the item's text, the repository, the base, the checks, the members or their limits changed since. Nothing started. Check again, then start it. An item's text is compared as it was read just before the start: a later change to it is not noticed.";
 /// The same for the approval that question stood on (MCR-795)
 const CONSENT: &str = "The approval of this repository or its open runs changed since the question. Nothing started. Check again, then start it.";
 /// The same for a later member the operator asked for, whose question showed what is left for its run
@@ -3016,13 +3016,28 @@ impl Harness {
         if r.work_start() {
             r.base_unmoved()?;
         }
+        // Git again, for what the manifest says of the base (MCR-796). A start needs one, and a check says why there is none
+        let mut no_ground = None;
+        if r.source.is_some() {
+            let commit = r.base_commit.clone().map_or_else(|| r.base_now(), Ok);
+            match commit.and_then(|commit| manifest::Ground::read(Path::new(&r.repository), commit)) {
+                Ok(ground) => r.ground = Some(ground),
+                Err(why) if r.work_start() => return Err(why),
+                Err(why) => no_ground = Some(why),
+            }
+            #[cfg(test)]
+            self.pause("workflows read");
+        }
         // And memory, for the item a run starts from (MCR-677): a check says what a start would be refused for. A run that
-        // goes on may outlive its item, which its lead can close
-        let mut text = None;
+        // goes on may outlive its item, which its lead can close. Last before the lock, as the lead reads the item as it is
+        // after the start: an edit during the seconds Git took would leave a manifest of a text nobody works from (MCR-796).
+        // One after this is not noticed
         let asked = match r.source.as_ref() {
             Some(RunSource::WorkItem { project, id, .. }) => match self.unit_item(project, id, &r) {
                 Ok((open, digest)) => {
-                    text = Some((digest, runner::now_ms()));
+                    if let Some(ground) = r.ground.as_mut() {
+                        ground.item = Some((digest, runner::now_ms()));
+                    }
                     Some((Some(open), (!open).then(|| closed(project, id))))
                 }
                 Err(why) => Some((None, Some(why))),
@@ -3033,21 +3048,6 @@ impl Harness {
         if let Some((_, Some(why))) = asked.as_ref().filter(|_| r.action == Action::Start) {
             return Err(why.clone());
         }
-        // Git again, for what the manifest says of the base (MCR-796). A start needs one, and a check says why there is none
-        let no_ground = if r.source.is_some() {
-            let commit = r.base_commit.clone().map_or_else(|| r.base_now(), Ok);
-            match commit.and_then(|commit| manifest::Ground::read(Path::new(&r.repository), commit)) {
-                Ok(mut ground) => {
-                    ground.item = text;
-                    r.ground = Some(ground);
-                    None
-                }
-                Err(why) if r.work_start() => return Err(why),
-                Err(why) => Some(why),
-            }
-        } else {
-            None
-        };
         let _guard = SERIAL.lock().map_err(|_| "Units state unavailable")?;
         let journal = self.unit_journal(&r.history)?;
         self.check_units_on()?;
@@ -3089,6 +3089,10 @@ impl Harness {
             Some(Ok(found)) => Some(found.grant().digest()?),
             _ => None,
         };
+        // An item nobody could read: the manifest is refused with the reason the start is
+        if let (None, Some((None, Some(why)))) = (&no_ground, &asked) {
+            no_ground = Some(why.clone());
+        }
         // Also before the opt-in and the approval: nothing is given by it
         let held = (r.action == Action::Status && r.source.is_some()).then(|| match (&covered, &no_ground) {
             (_, Some(why)) => Err(why.clone()),
@@ -3681,6 +3685,21 @@ mod tests {
         held_to["manifest"] = shown_manifest["digest"].clone();
         show_as("open", "Another text");
         assert_eq!(raw(&held_to).unwrap_err(), OTHER);
+        show("open");
+        // Also a text that changes while Git reads the workflows: the item is read after them
+        let ((at, reached), (go, wait)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
+        lock(&h.pauses).insert("workflows read", Box::new(move || {
+            at.send(()).unwrap();
+            wait.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+        }));
+        let edited = std::thread::scope(|scope| {
+            let start = scope.spawn(|| raw(&held_to));
+            reached.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+            show_as("open", "Another text");
+            go.send(()).unwrap();
+            start.join().unwrap()
+        });
+        assert_eq!(edited.unwrap_err(), OTHER);
         show("open");
         // Nor did any of them give the approval their question asked for
         let after = call(&ask("status")).unwrap();
@@ -6648,6 +6667,8 @@ mod tests {
         (req["source"], req["action"]) = (item("w-3", Some("MCR-666")), json!("status"));
         let start = call(&req).unwrap()["start"].clone();
         assert!(start["refused"].as_str().unwrap().contains("nobody can read sample/w-3"), "{start}");
+        // With one reason, which the form then says once
+        assert_eq!(call(&req).unwrap()["manifest"], start);
         req["action"] = json!("start");
         assert!(call(&req).unwrap_err().contains("Memory is not connected"));
         assert!(lock(&spawned).is_empty());
@@ -6843,6 +6864,9 @@ mod tests {
         // A third head, approved, is the one that merges. Its review starts beside the second validator
         let last = unit(lead, json!({"action":"review","head":third,"pr":7})).unwrap();
         let last = last["validator"].as_str().unwrap();
+        // It can hold the head to the run's manifest, the one its lead has (MCR-796)
+        let of = |who: &str| unit(who, json!({"action":"manifest"})).unwrap()["manifest"].clone();
+        assert_eq!((&of(last), of(last)["approved"]["source"]["reference"].as_str()), (&of(lead), Some("jira:MCR-666")));
         assert_eq!(unit(last, json!({"action":"verdict","verdict":"approve"})).unwrap()["round"], 3);
         // A full record takes nothing new, and still the check and the merge that end the run (MCR-668)
         let filler = |n: usize| format!("{n:040}");
@@ -7096,11 +7120,12 @@ mod tests {
             let pin = started["runs"][0]["runId"].as_str().unwrap();
             (history.as_object().unwrap().len(), history[pin].clone())
         };
-        let manifests = || {
+        let book = || {
             let project = lock(&h.store).sessions[started["started"]["session"].as_str().unwrap()].unit_project.clone().unwrap();
             let Opened::Ready(book) = h.unit_journal(&project).unwrap().open_for(Action::Status, None, "").unwrap() else { panic!("no history") };
-            json!(book.manifests)
+            book
         };
+        let manifests = || json!(book().manifests);
         let first = kept(&manifests());
         assert_eq!((first.0, &first.1["approved"]["source"]), (1, &json!({"kind":"jira","reference":"jira:MCR-669","checked":false})));
         assert_eq!((&first.1["approved"]["autoMode"]["servers"], &first.1["itemReadAt"]), (&json!(["linear"]), &Value::Null));
@@ -7150,6 +7175,15 @@ mod tests {
             Ok(status) => assert!(status["manifest"]["refused"].as_str().unwrap().contains("CI environment's name"), "{status}"),
             Err(why) => panic!("{why}"),
         }
+        // Written before the spawn is sent, so a run whose start got no answer has its manifest too
+        h.runner(json!({"op":"test-lose-spawn","hide":true})).unwrap();
+        let refused = call(&next).unwrap_err();
+        assert!(refused.contains("Unit launch unconfirmed"), "{refused}");
+        let book = book();
+        let lost = book.records.iter().find(|record| refused.contains(&record.session)).unwrap();
+        let kept = json!(book.manifests[&lost.run_id]);
+        assert_eq!((book.manifests.len(), &kept["approved"]["source"]["reference"]), (2, &json!("jira:MCR-794")));
+        assert!(kept["digest"].as_str().is_some_and(|digest| !digest.is_empty()), "{kept}");
         super::super::tests::stop_test_runner(&dir, server);
     }
 
