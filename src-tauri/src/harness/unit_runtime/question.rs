@@ -184,7 +184,9 @@ mod tests {
     const REMOTE: &str = "https://github.com/acme/app";
 
     fn request(action: &str) -> Request {
-        let mut request = json!({"action":action,"repository":"/Users/someone/work/some-project/wt/some-project-main","base":"main","localBuild":"npm run build","ciEnvironment":"staging","revision":"shipped","digest":"a".repeat(64)});
+        // Absolute on the system the test runs on, and about as long on each
+        let repository = if cfg!(windows) { r"C:\Users\someone\work\some-project\wt\some-project-main" } else { "/Users/someone/work/some-project/wt/some-project-main" };
+        let mut request = json!({"action":action,"repository":repository,"base":"main","localBuild":"npm run build","ciEnvironment":"staging","revision":"shipped","digest":"a".repeat(64)});
         if action == "start" {
             (request["source"], request["readUnder"]) = (json!({"kind":"workItem","project":"sample","id":"w-3","jiraKey":"MCR-1"}), json!("run:1"));
         } else {
