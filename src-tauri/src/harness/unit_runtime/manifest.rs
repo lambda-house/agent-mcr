@@ -561,17 +561,9 @@ mod tests {
         std::os::unix::fs::symlink("push.yml", folder.join("link.yml")).unwrap();
         assert_eq!(read(), PullRequestCi::Unread {});
         std::fs::remove_file(folder.join("link.yml")).unwrap();
-        for n in 0..=PullRequestCi::FILES {
-            std::fs::write(folder.join(format!("a{n}.yml")), "on: push").unwrap();
-        }
-        assert_eq!(read(), PullRequestCi::Unread {});
-        // One that was found stands, and says that the last file was not read
         std::fs::write(folder.join("a0.yml"), "on: [push, pull_request]").unwrap();
-        assert_eq!(read(), named(&["a0.yml"], false));
-        for n in 1..=PullRequestCi::FILES {
-            std::fs::remove_file(folder.join(format!("a{n}.yml"))).unwrap();
-        }
         assert_eq!(read(), named(&["a0.yml"], true));
+        // One that was found stands, and says that another could not be read
         std::fs::write(folder.join("odd.yaml"), "on: [").unwrap();
         assert_eq!(read(), named(&["a0.yml"], false));
         assert!(Ground::read(&repo, "0".repeat(40)).unwrap_err().contains("date of the base commit"));
@@ -600,6 +592,35 @@ mod tests {
         // It answered, and has no such object here
         let files = vec![format!("{}a.yml", PullRequestCi::FOLDER)];
         assert_eq!(read(|| Ok(None)), Ok(PullRequestCi::Named { files, complete: false }));
+    }
+
+    /// A folder with more files than are read: the rest is neither shown nor passed over in silence. With no Git, which
+    /// would be some hundred processes
+    #[test]
+    fn files_past_the_limit_are_said_to_be_unread() {
+        /// So many files, the first with this text and all others for a push
+        struct Many(usize, &'static str);
+        impl Git for Many {
+            fn run(&self, _: &Path, args: &[String], _: usize) -> Result<Option<Out>, String> {
+                let stdout: String = match args {
+                    [list, ..] if list == "ls-tree" => (0..self.0).map(|n| format!("100644 blob {n:040x}\t{}{n}.yml\0", PullRequestCi::FOLDER)).collect(),
+                    [_, id] => match usize::from_str_radix(id, 16).unwrap() {
+                        0 => self.1.into(),
+                        n => {
+                            assert!(n < PullRequestCi::FILES, "file {n} was read");
+                            "on: push".into()
+                        }
+                    },
+                    _ => panic!("{args:?}"),
+                };
+                Ok(Some(Out { stdout: stdout.into_bytes(), truncated: false }))
+            }
+        }
+        let read = |files, first| PullRequestCi::read(&Many(files, first), Path::new("/repo"), "main").unwrap();
+        let named = |complete| PullRequestCi::Named { files: vec![format!("{}0.yml", PullRequestCi::FOLDER)], complete };
+        let all = PullRequestCi::FILES;
+        assert_eq!((read(all, "on: push"), read(all + 1, "on: push")), (PullRequestCi::None {}, PullRequestCi::Unread {}));
+        assert_eq!((read(all, "on: pull_request"), read(all + 1, "on: pull_request")), (named(true), named(false)));
     }
 
     /// The question says what was found, and "no CI" never as a fact
