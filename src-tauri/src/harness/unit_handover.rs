@@ -136,8 +136,7 @@ impl Harness {
     /// The caller holds the unit, lifecycle and member writer locks. An
     /// unsuccessful write or a changed snapshot leaves the member running.
     /// `confirmed`: whether the run's history confirms the member's launch.
-    /// Returns whether its checkout stays for work handed over, asked before
-    /// the exit closes its waits.
+    /// Returns whether its checkout stays for work handed over.
     pub(super) fn retire_member(
         &self,
         lead: &str,

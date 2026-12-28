@@ -2130,7 +2130,8 @@ pub struct Tracked {
     pub supervisor: Option<String>,
     /// The session that started it with `executor_create`. Supervision can change.
     pub created_by: Option<String>,
-    /// Its supervisor took over its unfinished work: an end keeps the checkout while any is left (`keeps_for_handover`)
+    /// Its supervisor took over its unfinished work: an agent's end keeps the checkout (`keeps_for_handover`).
+    /// It moves with the checkout, and `finish` takes it away
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     handover_keeps_tree: bool,
     /// Only a worktree this harness created and marked as its own.
@@ -4351,6 +4352,12 @@ impl Store {
         // A task that failed hands nothing in, and what was handed in before it is no longer the last
         if let (Some(id), Some(t)) = (last, self.sessions.get_mut(session)) {
             t.hand_in = (state == "completed").then_some(HandIn { id, read: 0, told: false });
+            // Work done after a handover: with nothing left open, an end checks the checkout as any other
+            if state == "completed" && t.handover_keeps_tree && !self.unfinished(session) {
+                if let Some(t) = self.sessions.get_mut(session) {
+                    t.handover_keeps_tree = false;
+                }
+            }
         }
     }
 
@@ -10159,7 +10166,13 @@ impl Harness {
         #[cfg(test)]
         self.pause("spawned");
         self.update(|s| {
-            let worktree = worktree.or_else(|| replacing.and_then(|old| s.sessions.get_mut(old)?.worktree.take()));
+            let mut handover_keeps_tree = false;
+            let worktree = worktree.or_else(|| {
+                let old = s.sessions.get_mut(replacing?)?;
+                let tree = old.worktree.take()?;
+                handover_keeps_tree = std::mem::take(&mut old.handover_keeps_tree);
+                Some(tree)
+            });
             // A resume from Past answers to the ids of the sessions that ran
             // its conversation (MCR-403); a restart adds its own below
             // A fork answers to none of them: its conversation is a new one
@@ -10195,6 +10208,7 @@ impl Harness {
                 // Set only by `executor_create`: the session that may end it later
                 created_by: above.clone().filter(|up| *up == assigner),
                 worktree,
+                handover_keeps_tree,
                 agent_profile: chosen.as_ref().map(|c| c.reference()),
                 effective_mode,
                 review_ceiling_allows: codex_review_ceiling_allows,
@@ -12924,7 +12938,6 @@ impl Harness {
                     return Err(HELD_LINE.into());
                 }
                 store.check_supervision(me, &id, args)?;
-                // As reviewed: the exit itself closes its waits
                 found = (store.keeps_for_handover(&id), store.worked_for(&id));
                 Ok(())
             })?;
@@ -24795,58 +24808,137 @@ mod tests {
         stop_test_runner(&dir, server);
     }
 
-    /// A handover keeps the checkout for the work it took over, not for good:
-    /// once nothing is unfinished the next end checks it as any other. What is
-    /// unread in an ended session is no work, and a dirty checkout still stays.
+    /// A lead with one executor in a worktree of its own, clean and merged, whose last task failed and was handed over
+    #[cfg(unix)]
+    struct HandedOver {
+        h: Harness,
+        lead: String,
+        ex: String,
+        tree: PathBuf,
+        dir: PathBuf,
+        server: std::thread::JoinHandle<()>,
+        _fixture: tempfile::TempDir,
+    }
+
+    #[cfg(unix)]
+    impl HandedOver {
+        fn new() -> Self {
+            let base = crate::ipc::test_socket_dir("mcr807");
+            std::fs::create_dir_all(&base).unwrap();
+            let fixture = tempfile::tempdir_in(base).unwrap();
+            let dir = dunce::canonicalize(fixture.path()).unwrap();
+            let track = dir.join("track");
+            let checkout = track.join("repo");
+            crate::worktrees::tests::init(&checkout);
+            let (_, server) = codex_root_runner(&dir, Arc::default());
+            let mut h = Harness::open(&dir);
+            h.launch_home = Some(dir.join("home"));
+            let id = |v: Value| v["id"].as_str().unwrap().to_owned();
+            let lead = id(h.tool("session_create", &json!({"profile": "claude", "cwd": track})).unwrap());
+            let ex = id(h.agent_tool(&lead, "executor_create", &json!({
+                "profile": "implementer@claude-opus", "worktree": {"repo": checkout, "branch": "lane", "base": "main"}
+            })).unwrap());
+            h.agent_tool(&ex, "read_inbox", &json!({})).unwrap();
+            let t = Self { h, lead, ex, tree: track.join("wt/lane"), dir, server, _fixture: fixture };
+            t.h.update(|s| s.set_state(&t.ex, "idle"));
+            t.task("broken", "failed");
+            let mut status = t.review(&t.ex);
+            assert_eq!(status["handoverRequired"], true, "{status}");
+            status["text"] = json!("Follow up on the build");
+            assert_eq!(t.h.agent_tool(&t.lead, "session_handover", &status).unwrap()["keepWorktree"], true);
+            t
+        }
+
+        /// A task of the executor that its turn's end settles as `state`
+        fn task(&self, id: &str, state: &str) {
+            self.h.update(|s| {
+                // Two tasks of one test can end in the same millisecond
+                for task in s.tasks.values_mut() {
+                    task.finished -= 10;
+                }
+                s.tasks.insert(id.into(), Task { id: id.into(), session: self.ex.clone(), state: "working".into(), created: now_ms(), ..Task::default() });
+                s.finish(&self.ex, state, None);
+            });
+        }
+
+        fn review(&self, id: &str) -> Value {
+            self.h.agent_tool(&self.lead, "supervision_status", &json!({"session": id})).unwrap()
+        }
+
+        fn kept(&self, id: &str) -> bool {
+            lock(&self.h.store).keeps_for_handover(id)
+        }
+
+        /// The end by the lead: what became of the checkout
+        fn end(self, id: &str) -> (Value, bool) {
+            let ended = self.h.agent_tool(&self.lead, "executor_end", &self.review(id)).unwrap();
+            let stands = self.tree.is_dir();
+            stop_test_runner(&self.dir, self.server);
+            (ended["worktree"].clone(), stands)
+        }
+    }
+
+    /// The store keeps `MAX_TASKS` tasks: newer ones elsewhere push the failed one out, and its checkout still stays
     #[test]
     #[cfg(unix)]
-    fn a_checkout_handed_over_is_checked_again_once_nothing_is_unfinished() {
-        let base = crate::ipc::test_socket_dir("mcr807");
-        std::fs::create_dir_all(&base).unwrap();
-        let fixture = tempfile::tempdir_in(base).unwrap();
-        let dir = dunce::canonicalize(fixture.path()).unwrap();
-        let track = dir.join("track");
-        let checkout = track.join("repo");
-        crate::worktrees::tests::init(&checkout);
-        let (_, server) = codex_root_runner(&dir, Arc::new(Mutex::new(Vec::new())));
-        let mut h = Harness::open(&dir);
-        h.launch_home = Some(dir.join("home"));
-        let lead = h.tool("session_create", &json!({"profile": "claude", "cwd": track})).unwrap();
-        let lead = lead["id"].as_str().unwrap();
-        let review = |id: &str| h.agent_tool(lead, "supervision_status", &json!({"session": id})).unwrap();
-        for (branch, dirty) in [("clean", false), ("dirty", true)] {
-            let ex = h.agent_tool(lead, "executor_create", &json!({
-                "profile": "implementer@claude-opus", "worktree": {"repo": checkout, "branch": branch, "base": "main"}
-            })).unwrap();
-            let ex = ex["id"].as_str().unwrap();
-            let tree = track.join("wt").join(branch);
-            if dirty {
-                std::fs::write(tree.join("untracked"), "my work").unwrap();
+    fn a_checkout_handed_over_stays_when_its_failed_task_is_evicted() {
+        let t = HandedOver::new();
+        t.h.update(|s| {
+            for i in 0..MAX_TASKS {
+                let id = format!("n{i}");
+                s.tasks.insert(id.clone(), Task { id, session: t.lead.clone(), state: "completed".into(), created: now_ms() + 1000, ..Task::default() });
             }
-            // It never reads its introduction, and it waits for something
-            h.update(|s| {
-                s.set_state(ex, "idle");
-                s.waits.insert("w".into(), Wait { id: "w".into(), session: ex.into(), created: now_ms(), ..Wait::default() });
-            });
-            let mut status = review(ex);
-            assert_eq!(status["handoverRequired"], true);
-            status["text"] = json!("Follow up on the build");
-            let handed = h.agent_tool(lead, "session_handover", &status).unwrap();
-            assert_eq!(handed["keepWorktree"], true);
-            let ended = h.agent_tool(lead, "executor_end", &handed).unwrap();
-            assert_eq!(ended["worktree"]["reason"], "Unfinished work handed over", "{ended}");
-            assert!(tree.is_dir());
-            h.runner_event(&json!({"event": "exited", "id": ex}));
+        });
+        assert!(!lock(&t.h.store).tasks.contains_key("broken"));
+        let ex = t.ex.clone();
+        assert_eq!(t.review(&ex)["unfinished"], false);
+        let (worktree, stands) = t.end(&ex);
+        assert_eq!((&worktree["reason"], stands), (&json!("Unfinished work handed over"), true), "{worktree}");
+    }
 
-            let status = review(ex);
-            assert!(status["unreadMessages"].as_u64().unwrap() > 0, "still shown");
-            assert_eq!((&status["unfinished"], &status["handoverRequired"], &status["keepWorktree"]), (&json!(false), &json!(false), &json!(false)), "{status}");
-            let ended = h.agent_tool(lead, "executor_end", &status).unwrap();
-            assert_eq!(ended["worktree"]["status"], if dirty { "kept" } else { "removed" }, "{ended}");
-            assert_eq!(tree.exists(), dirty);
-            assert_eq!(dirty, ended["worktree"]["reason"].as_str().is_some_and(|why| why.contains("untracked")), "{ended}");
+    /// A restart moves the checkout to the new id and leaves the failed task with the old one: the mark goes along
+    #[test]
+    #[cfg(unix)]
+    fn a_checkout_handed_over_stays_after_a_restart() {
+        let t = HandedOver::new();
+        let new = t.h.tool("session_restart", &json!({"session": t.ex, "force": true})).unwrap()["id"].as_str().unwrap().to_owned();
+        assert!(t.kept(&new) && !t.kept(&t.ex));
+        t.h.update(|s| s.set_state(&new, "idle"));
+        t.h.agent_tool(&new, "read_inbox", &json!({})).unwrap();
+        assert_eq!(t.review(&new)["unfinished"], false);
+        let (worktree, stands) = t.end(&new);
+        assert_eq!((&worktree["reason"], stands), (&json!("Unfinished work handed over"), true), "{worktree}");
+    }
+
+    /// A handover keeps the checkout for the work it took over, not for good: a later task that completes with nothing
+    /// else open ends that, and the next end checks it as any other, which keeps a dirty one. Neither a failed task,
+    /// nor one that completes while a wait is open, does.
+    #[test]
+    #[cfg(unix)]
+    fn a_checkout_handed_over_is_checked_again_after_a_later_task_completed() {
+        for dirty in [false, true] {
+            let t = HandedOver::new();
+            if dirty {
+                std::fs::write(t.tree.join("untracked"), "my work").unwrap();
+            }
+            t.task("again", "failed");
+            assert!(t.kept(&t.ex));
+            t.h.update(|s| s.waits.insert("w".into(), Wait { id: "w".into(), session: t.ex.clone(), created: now_ms(), ..Wait::default() }));
+            t.task("beside", "completed");
+            assert!(t.kept(&t.ex), "a wait is open");
+            t.h.update(|s| s.clear_wait("w", "done", "").is_some());
+            assert!(t.kept(&t.ex), "no task completed since");
+            t.task("after", "completed");
+            assert!(!t.kept(&t.ex));
+            // Nothing is unfinished, so a further handover marks nothing
+            let mut status = t.review(&t.ex);
+            status["text"] = json!("Nothing left");
+            assert_eq!(t.h.agent_tool(&t.lead, "session_handover", &status).unwrap()["keepWorktree"], false);
+            let ex = t.ex.clone();
+            let (worktree, stands) = t.end(&ex);
+            assert_eq!((&worktree["status"], stands), (&json!(if dirty { "kept" } else { "removed" }), dirty), "{worktree}");
+            assert_eq!(dirty, worktree["reason"].as_str().is_some_and(|why| why.contains("untracked")), "{worktree}");
         }
-        stop_test_runner(&dir, server);
     }
 
     /// An agent takes a few seconds to leave after its hangup: the end waits

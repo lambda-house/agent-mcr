@@ -64,7 +64,7 @@ impl Store {
     /// Whether somebody must take over work of `id` before it ends. An ended
     /// session reads nothing more, so what is unread there is no work of its.
     /// One being restarted still counts: its messages go to its new id.
-    fn unfinished(&self, id: &str) -> bool {
+    pub(super) fn unfinished(&self, id: &str) -> bool {
         let tasks = self.tasks.values().filter(|task| task.session == id);
         tasks.clone().any(Task::open)
             || tasks
@@ -78,10 +78,12 @@ impl Store {
             || self.lives(id) && self.unread(id) > 0
     }
 
-    /// A handover keeps the managed checkout only while work it took over is
-    /// unfinished. After that the end checks the checkout as any other.
+    /// Whether an agent's end keeps the managed checkout for work handed over.
+    /// The mark alone says so: the work itself can leave the store, a failed
+    /// task by `MAX_TASKS` or a restart, a wait by the session's exit. `finish`
+    /// takes the mark away.
     pub(super) fn keeps_for_handover(&self, id: &str) -> bool {
-        self.sessions.get(id).is_some_and(|t| t.handover_keeps_tree) && self.unfinished(id)
+        self.sessions.get(id).is_some_and(|t| t.handover_keeps_tree)
     }
 
     fn supervision_snapshot(&self, me: &str, id: &str) -> Result<Snapshot, String> {
@@ -233,7 +235,7 @@ impl Harness {
             ));
         }
         let note =
-            format!("Supervisor mcr:{me} takes responsibility for unfinished work from mcr:{id}. An executor_end keeps its worktree while that work is unfinished; session_end and Close session can remove a clean, pushed one.\n{text}");
+            format!("Supervisor mcr:{me} takes responsibility for unfinished work from mcr:{id}. An executor_end keeps its worktree until a later task completes with nothing left open; session_end and Close session can remove a clean, pushed one.\n{text}");
         if crate::secret_shape::looks_secret(&note) || super::wait_secret(text) {
             return Err("Describe the work without a token or key.".into());
         }
@@ -247,8 +249,9 @@ impl Harness {
             // A recorded end audit has its text removed by Item::told. File
             // the supervisor's own status so the journal keeps the handover.
             let report = s.report(me, "status", &note)?;
+            let unfinished = s.unfinished(id);
             let t = s.sessions.get_mut(id).ok_or("Unknown session")?;
-            if t.worktree.is_some() {
+            if unfinished && t.worktree.is_some() {
                 t.handover_keeps_tree = true;
             }
             let mut out = s.issue_review(me, id, review, true)?;
@@ -442,6 +445,26 @@ mod tests {
         assert!(s.idle_to_end("ex").unwrap_err().contains("Task t"));
         s.messages.get_mut("q").unwrap().answered = true;
         assert!(s.reviewed("lead", "ex", &after).is_err());
+    }
+
+    /// An ended session reads nothing more, unless a restart gives its messages to a new one
+    #[test]
+    fn what_is_unread_in_an_ended_session_is_no_unfinished_work() {
+        let mut s = Store::default();
+        tree(&mut s);
+        s.messages.insert(
+            "m".into(),
+            Message {
+                id: "m".into(),
+                to: "ex".into(),
+                ..Message::default()
+            },
+        );
+        assert!(s.unfinished("ex"));
+        s.sessions.get_mut("ex").unwrap().state = super::super::ENDED.into();
+        assert!(!s.unfinished("ex"));
+        s.restarting.insert("ex".into());
+        assert!(s.unfinished("ex"));
     }
 
     #[test]

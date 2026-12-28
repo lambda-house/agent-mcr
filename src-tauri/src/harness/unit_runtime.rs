@@ -2216,7 +2216,7 @@ impl Harness {
                 self.notice(&lead.session, format!("{said} and {how}. {until} If it stays, ask the operator to close it in Live."));
                 continue;
             }
-            // Where our hangup did not end it, what is unfinished now decides
+            // Where our hangup did not end it, the mark as it is now decides
             let kept = {
                 let store = super::lock(&self.store);
                 let keep = hung.as_ref().map_or_else(|_| store.keeps_for_handover(id), |keep| *keep);
@@ -6882,7 +6882,7 @@ mod tests {
         assert!(live(&known) && live(&unseen) && !lock(&h.store).sessions.contains_key(&unseen));
         // The runner says that nobody typed in it: the store could not
         h.runner(json!({"op":"test-set","id":unseen,"set":{"viewInputs":0,"inputPending":0}})).unwrap();
-        // The known one's unfinished work was handed over: a wait, which its exit closes
+        // The known one's unfinished work was handed over
         let handed = folder(&known).unwrap();
         h.update(|s| {
             s.sessions.get_mut(&known).unwrap().handover_keeps_tree = true;
