@@ -15825,7 +15825,7 @@ fn agent_tools() -> Value {
             "action": {"type": "string", "enum": ["prepare", "status", "withdraw"]},
             "jira_key": {"type": "string", "description": "prepare: the Jira issue the unit is for, like MCR-12. Beside work_item: the Jira issue of that item"},
             "work_item": {"type": "string", "description": "prepare: the item of the work graph in memory the unit is for, like demo/w-12. One of the two is needed"},
-            "checkout": {"type": "string", "description": "prepare: the full path of the repository's checkout. The form fills it in only if the operator granted that folder before. Left out: the operator chooses it"},
+            "checkout": {"type": "string", "description": "prepare: the full path of the repository's checkout, without .. or a link in it. The form fills it in only if the operator granted that folder before. Left out: the operator chooses it"},
             "base": {"type": "string", "description": "prepare: the base branch as the remote names it, like main. Never a guess: leave out what you don't know, here and below, and the operator fills it in"},
             "local_build": {"type": "string", "description": "prepare: how the project is built and tested locally, in at most 50 characters"},
             "ci_environment": {"type": "string", "description": "prepare: the environment its CI deploys to, or none, in at most 50 characters"},

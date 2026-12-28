@@ -414,7 +414,7 @@ function StartForm({ item, draft, away, onStarted }: { item?: WorkSource; draft?
       <span className="units-start-field">
         <span className="units-launch-value">{binding.repository ? draft ? <code className="units-whole">{binding.repository}</code> : <code title={binding.repository}>{folder}</code> : <span className="units-gap">None chosen for this project yet</span>}
           <Button size="xs" disabled={pending} onClick={() => void choose()}>{binding.repository ? 'Change…' : 'Choose…'}</Button></span>
-        {draft?.checkoutNamed && !binding.repository && <span className="units-gap units-wrap" role="status">The draft names <code>{draft.checkoutNamed}</code>. You have not opened that folder in the app, or it is gone, so choose the checkout yourself.</span>}
+        {draft?.checkoutNamed && !binding.repository && <span className="units-gap units-wrap" role="status">The draft names <code>{draft.checkoutNamed}</code>. You have not opened that folder in the app, or it is gone, or the path leads through a link, so choose the checkout yourself.</span>}
         {!binding.repository && <span className="units-hint">The top folder of a checkout with a remote named origin.</span>}
         {status?.remote && <span className="units-hint units-wrap">The unit pushes to {status.remote}</span>}
       </span>

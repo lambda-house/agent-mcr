@@ -92,6 +92,10 @@ impl Draft {
             return Err("Narrow the scope with the operator first. A draft has at least one line in scope_in and one in criteria.".into());
         }
         let place = [word("checkout")?, word("base")?, word("local_build")?, word("ci_environment")?];
+        // The app compares it with the opened folders by its text
+        if place[0].as_ref().is_some_and(|dir| Path::new(dir).components().any(|part| part == std::path::Component::ParentDir)) {
+            return Err("checkout: the full path of the folder, without ..".into());
+        }
         // The lead reads them as the operator's own words, so a session names none that the app's question would cut
         for (name, value) in [("local_build", &place[2]), ("ci_environment", &place[3])] {
             if value.as_ref().is_some_and(|text| text.chars().count() > LABEL) {
@@ -390,6 +394,8 @@ mod tests {
             (json!({"work_item":"w-12"}), false),
             (json!({"work_item":"demo/../w-12"}), false),
             (json!({"checkout":"relative/path"}), false),
+            (json!({"checkout":if cfg!(windows) { r"C:\opened\repo" } else { "/opened/repo" }}), true),
+            (json!({"checkout":if cfg!(windows) { r"C:\opened\..\other" } else { "/opened/../other" }}), false),
             (json!({"base":"--upload-pack=x"}), false),
             (json!({"local_build":7}), false),
         ] {

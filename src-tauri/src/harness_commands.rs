@@ -590,11 +590,22 @@ pub async fn unit_default_base(repository: String, access: State<'_, AccessState
     .await
 }
 
+/// Whether a path that nobody chose stays, as it is written, in a folder the person opened: then it may be looked at
+fn stays_in_opened(access: &AccessState, path: &std::path::Path) -> bool {
+    if path.components().any(|part| part == std::path::Component::ParentDir) || !access.may_list(path) {
+        return false;
+    }
+    // From the top down, so that no part is asked for through a link. An opened folder's own name has none
+    let mut parts: Vec<_> = path.ancestors().collect();
+    parts.reverse();
+    !parts.into_iter().any(std::path::Path::is_symlink)
+}
+
 /// A session's draft for the start form (MCR-822). Its checkout is a value of the form only where the person opened that
 /// folder before; otherwise it is `checkoutNamed`, a text to show, and the person chooses one. A folder that was not
-/// opened is not looked at
+/// opened is not looked at: neither what `..` nor what a link leads to. It asks the file system, so not on the main thread
 fn unit_draft_shown(mut draft: Value, access: &AccessState) -> Value {
-    let opened = |dir: &str| access.may_list(std::path::Path::new(dir)) && unit_repository(access, dir, None).is_ok();
+    let opened = |dir: &str| stays_in_opened(access, std::path::Path::new(dir)) && unit_repository(access, dir, None).is_ok();
     if let Some(named) = draft["checkout"].as_str().filter(|dir| !opened(dir)).map(str::to_owned) {
         draft["checkout"] = Value::Null;
         draft["checkoutNamed"] = json!(named);
@@ -604,16 +615,16 @@ fn unit_draft_shown(mut draft: Value, access: &AccessState) -> Value {
 
 /// One draft, by the id of its row in Needs you or in Work. It grants nothing and starts nothing
 #[tauri::command]
-pub async fn unit_draft(draft: String, access: State<'_, AccessState>) -> Result<Value, String> {
-    let read = blocking(move || {
+pub async fn unit_draft(app: tauri::AppHandle, draft: String) -> Result<Value, String> {
+    use tauri::Manager;
+    blocking(move || {
         let config = config_dir()?;
         if !crate::features::on(&config, None, crate::features::WORK_UNITS) || runner::consent(&config) != Some(true) {
             return Err("Enable Agent Units and background processes first".into());
         }
-        service(json!({"op":"unit_draft","draft":draft}))
+        Ok(unit_draft_shown(service(json!({"op":"unit_draft","draft":draft}))?, &app.state::<AccessState>()))
     })
-    .await?;
-    Ok(unit_draft_shown(read, &access))
+    .await
 }
 
 /// A request as the page sent it, without what only the app may say: the base commit, the manifest and the approval the
@@ -3441,6 +3452,31 @@ mod tests {
         // Not as named: the same folder through `..`, or one that is gone
         assert_eq!(asked(&inside.join("..")).unwrap_err(), PICK);
         assert!(asked(&dir.join("gone")).is_err());
+    }
+
+    /// MCR-822: from inside an opened folder too, a link or `..` leads to no look at another one, and fills in no form
+    #[cfg(unix)]
+    #[test]
+    fn a_draft_leads_through_no_link_and_no_parent_to_another_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = dunce::canonicalize(tmp.path()).unwrap();
+        let (opened, other) = (dir.join("opened"), dir.join("other"));
+        std::fs::create_dir_all(opened.join("repo")).unwrap();
+        std::fs::create_dir_all(other.join("repo")).unwrap();
+        for (target, name) in [(&other, "out"), (&opened, "back")] {
+            std::os::unix::fs::symlink(target, opened.join(name)).unwrap();
+        }
+        let access = crate::AccessState { access: Default::default(), file: None };
+        access.grant([&opened]);
+        let shown = |checkout: &std::path::Path| unit_draft_shown(json!({"checkout":checkout}), &access);
+        assert_eq!(shown(&opened.join("repo")), json!({"checkout":opened.join("repo")}));
+        assert!(stays_in_opened(&access, &opened) && stays_in_opened(&access, &opened.join("repo")) && !stays_in_opened(&access, &other));
+        for named in ["../other", "../opened/repo", "out", "out/repo", "back", "back/repo"] {
+            assert!(!stays_in_opened(&access, &opened.join(named)), "{named}");
+        }
+        for named in ["../other", "../opened/repo", "out", "out/repo", "back", "back/repo", "gone"] {
+            assert_eq!(shown(&opened.join(named)), json!({"checkout":null,"checkoutNamed":opened.join(named)}), "{named}");
+        }
     }
 
     /// MCR-822: a session can name any folder in a draft, which opens none
