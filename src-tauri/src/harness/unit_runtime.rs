@@ -2527,6 +2527,13 @@ impl Harness {
         if by == By::Operator && r.gives_approval() {
             (book.binding, book.approved) = (Some(consent(r, &r.binding())?), Some(p.digest.clone()));
         }
+        let gave = before != (book.binding.clone(), book.approved.clone());
+        // Where the member may run: what to look for, and what stays
+        let trust = if unit.shown.root.is_some() { format!(" {TRUST_LEFT}.") } else { String::new() };
+        let unconfirmed = |error: &str, session: &str| {
+            let approval = if gave { " The approval it gave stays." } else { "" };
+            format!("{}. Unit launch unconfirmed. Check Live for {session} before proceeding.{approval}{trust}", error.trim_end_matches('.'))
+        };
         let mut req = book.reserve(r, p, &self.runner_sessions()?)?;
         if let Some(grant) = grant.filter(|_| r.action == Action::Start) {
             let run = book.records.last().ok_or("Missing reservation")?.run_id.clone();
@@ -2558,7 +2565,6 @@ impl Harness {
                     book.grants.remove(&gone.run_id);
                     book.manifests.remove(&gone.run_id);
                 }
-                let gave = before != (book.binding.clone(), book.approved.clone());
                 (book.binding, book.approved) = before;
                 return Err(match journal.save(book) {
                     Ok(()) => error,
@@ -2569,13 +2575,7 @@ impl Harness {
                     }
                 });
             }
-            Err(error) => {
-                let trust = if unit.shown.root.is_some() { format!(" {TRUST_LEFT}.") } else { String::new() };
-                return Err(format!(
-                    "{error}. Unit launch unconfirmed. Check Live for {} before proceeding.{trust}",
-                    record.session
-                ))
-            }
+            Err(error) => return Err(unconfirmed(&error, &record.session)),
         };
         if result["id"] != record.session {
             return Err("Unexpected unit session identity".into());
@@ -2584,8 +2584,11 @@ impl Harness {
         let record = book.records.last().ok_or(STALE)?;
         self.attach_unit_lead(record, book);
         self.end_earlier_members(record, book);
-        journal.save(book)?;
-        Ok(book.records.last().ok_or(STALE)?.session.clone())
+        #[cfg(test)]
+        self.pause("launch confirmed");
+        // The history on disk is the one from before the spawn: it has the launch, unconfirmed
+        journal.save(book).map_err(|why| unconfirmed(&format!("The session started, but that could not be saved ({why})"), &record.session))?;
+        Ok(record.session.clone())
     }
 
     fn unit_journal(&self, history: &str) -> Result<Journal<'_>, String> {
@@ -6569,6 +6572,81 @@ mod tests {
         // With the runner back the same start goes through
         raw(&confirmed(&h, &req)).unwrap();
         assert_eq!((given(), lock(&spawned).len()), ((true, true), 1));
+        super::super::tests::stop_test_runner(&dir, server);
+    }
+
+    /// Its session runs, and the history says neither that nor that it does not: the operator is told what to look for (security
+    /// review of fc162795), as after a lost answer
+    #[cfg(unix)]
+    #[test]
+    fn a_start_that_could_not_be_saved_or_heard_says_what_stays() {
+        use std::os::unix::fs::PermissionsExt;
+        use crate::runner::lock;
+        use std::sync::Arc;
+        let base = crate::ipc::test_socket_dir("mcr795s");
+        std::fs::create_dir_all(&base).unwrap();
+        let temp = tempfile::tempdir_in(base).unwrap();
+        let dir = dunce::canonicalize(temp.path()).unwrap();
+        let repo = dir.join("track/repo");
+        fetched(&repo, &crate::worktrees::tests::init(&repo));
+        runner::set_consent(&dir, true).unwrap();
+        std::fs::write(dir.join("features.json"), r#"{"preset":"alpha"}"#).unwrap();
+        let (spawned, server) = super::super::tests::recording_runner(&dir, Arc::new(Mutex::new(Vec::new())), std::time::Duration::ZERO, false);
+        let mut h = Harness::open(&dir);
+        h.launch_home = Some(dir.join("home"));
+        let raw = |req: &Value| h.control(&json!({"op":"unit_runtime","request":req}));
+        let step = |req: &Value, action: &str| {
+            let mut req = req.clone();
+            req["action"] = json!(action);
+            raw(&shown(&req)).unwrap()
+        };
+        let mut req = request(&repo);
+        checked(&raw(&req).unwrap(), &mut req);
+        (req["action"], req["source"]) = (json!("start"), jira("MCR-1"));
+        let given = || {
+            let status = step(&req, "status");
+            (status["optedIn"] == true, status["approved"] == true)
+        };
+        for (unsaved, earlier) in [(true, false), (true, true), (false, false), (false, true)] {
+            if given().0 {
+                step(&req, "revoke");
+            }
+            if earlier {
+                approve(&h, &req);
+            }
+            let mut sent = req.clone();
+            sent["source"] = jira(&format!("MCR-{}", lock(&spawned).len() + 1));
+            let sent = confirmed(&h, &sent);
+            if unsaved {
+                let dir = dir.clone();
+                lock(&h.pauses).insert("launch confirmed", Box::new(move || std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o500)).unwrap()));
+            } else {
+                h.runner(json!({"op":"test-lose-spawn","hide":true})).unwrap();
+            }
+            let said = raw(&sent).unwrap_err();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let id = lock(&spawned).last().unwrap()["id"].as_str().unwrap().to_owned();
+            assert!(said.contains(&format!("Unit launch unconfirmed. Check Live for {id} before proceeding.")), "{said}");
+            assert_eq!((said.contains("The session started, but that could not be saved"), said.contains("The approval it gave stays.")), (unsaved, !earlier), "{said}");
+            assert_eq!(given(), (true, true));
+            // As it says: looked up in Live, the launch is settled
+            h.runner(json!({"op":"test-show"})).unwrap();
+            let launch = |status: &Value| status["runs"].as_array().unwrap().iter().find(|e| e["session"] == json!(id)).unwrap().clone();
+            let status = step(&req, "status");
+            let left = launch(&status);
+            assert_eq!(left["confirmed"], json!(false));
+            let mut found = req.clone();
+            (found["runId"], found["target"]) = (left["runId"].clone(), json!(id));
+            if unsaved {
+                assert_eq!(launch(&step(&found, "reconcile"))["confirmed"], json!(true));
+            } else {
+                // The harness never recorded this one: it is ended, and the launch closed
+                h.runner(json!({"op":"signal","id":id,"signal":"HUP"})).unwrap();
+                h.control(&json!({"op":"forget_ended","id":id})).unwrap();
+                step(&found, "closeMissing");
+            }
+            assert_eq!(step(&req, "status")["blockers"], json!([]));
+        }
         super::super::tests::stop_test_runner(&dir, server);
     }
 

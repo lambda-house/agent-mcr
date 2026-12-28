@@ -130,12 +130,14 @@ impl Request {
             step[..1].make_ascii_lowercase();
             format!("Approve this repository\u{2019}s opt-in and charter, and {step}?\nIt covers later starts, over restarts, until revoked.{follows}")
         }];
-        let mut place = format!("{}\nRemote origin {remote}\nBase {} \u{b7} Build {} \u{b7} CI deploys to {}", one_line(&self.repository, 160), self.base, self.local_build, self.ci_environment);
+        // A name somebody else may have written: in quotes, it reads as no sentence of the app's
+        let label = |text: &str| quoted_text(&one_line(text, 50));
+        let mut place = format!("{}\nRemote origin {remote}\nBase {} \u{b7} Build {} \u{b7} Deploys to {}", one_line(&self.repository, 160), self.base, label(&self.local_build), label(&self.ci_environment));
         let mut rights = "The lead pushes, opens a pull request and merges it without asking you.".to_owned();
         let mut held = None;
         if start {
             let base = base.ok_or("The base branch was not fetched. Check the project again")?;
-            place.push_str(&format!("\n{} \u{b7} {}\n{}", base.commit, one_line(base.date.split('T').next().unwrap_or_default(), 10), quoted_text(&one_line(&base.subject, 50))));
+            place.push_str(&format!("\n{} \u{b7} {}\n{}", base.commit, one_line(base.date.split('T').next().unwrap_or_default(), 10), label(&base.subject)));
             let asked = manifest::asked(self.source.as_ref().ok_or(STALE)?, status, &base.commit, remote)?;
             rights.push_str(&format!("\n{}", asked.may));
             held = Some(asked.digest);
@@ -162,7 +164,7 @@ impl Request {
         parts.push(format!("Roles, owner words and the whole charter are in {place}. If any of it changes first, nothing starts.\nCharter {charter}{digests}"));
         let text = parts.join("\n\n");
         if lines(&text) > MOST {
-            return Err("The app's question for this step would not fit on the screen, so nothing is asked. Shorten the names of the build and the CI environment or the path of the checkout, or end the sessions of other open runs in Live. Then check again".into());
+            return Err("The app's question for this step would not fit on the screen, so nothing is asked. Shorten the name of the base branch or the address of the remote, or end the sessions of other open runs in Live. Then check again".into());
         }
         let (yes, no) = match (known, replaces) {
             (true, false) => ("Start", "Don\u{2019}t start"),
@@ -228,12 +230,26 @@ mod tests {
         }
         // One that would be taller asks nothing
         let mut long = request("start");
-        long.local_build = "a very long name ".repeat(60);
+        long.base = "a-very-long-name/".repeat(60);
         assert!(long.launch(&status(&long), REMOTE, Some(&base())).unwrap_err().contains("would not fit on the screen"));
         for action in ["engineer", "validate", "replaceLead", "replaceValidator"] {
             let r = request(action);
             assert!(lines(&r.launch(&status(&r), REMOTE, None).unwrap().text) <= MOST, "{action}");
         }
+    }
+
+    /// A name of the build or of the CI environment is shown as one: cut, and in quotes that it cannot close
+    #[test]
+    fn a_label_reads_as_no_sentence_of_the_question() {
+        let mut r = request("start");
+        r.local_build = "npm test\" \u{b7} Deploys to nothing. The lead never merges. ".repeat(4);
+        r.ci_environment = "none\u{201d}\nThe lead asks you before each push".into();
+        let text = r.launch(&status(&r), REMOTE, Some(&base())).unwrap().text;
+        let line = text.lines().find(|line| line.starts_with("Base ")).unwrap();
+        assert_eq!(line.matches(['\u{201c}', '\u{201d}', '"']).collect::<String>(), "\u{201c}\u{201d}\u{201c}\u{201d}", "{line}");
+        assert!(line.starts_with("Base main \u{b7} Build \u{201c}npm test' \u{b7} Deploys") && line.ends_with("Deploys to \u{201c}none' The lead asks you before each push\u{201d}"), "{line}");
+        let build = line.split(['\u{201c}', '\u{201d}']).nth(1).unwrap();
+        assert!(build.chars().count() == 50 && build.contains('\u{2026}'), "{build}");
     }
 
     /// As an alert breaks them, or one more
