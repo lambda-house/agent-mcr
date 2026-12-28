@@ -3,6 +3,7 @@ import { create } from 'zustand';
 import { Button } from '@lambda-house/ui';
 import { formatAge } from '../../utils/agent';
 import type { DraftWaiting } from '../../utils/harness';
+import { quotedText } from './runtime';
 import { openUnitDraft } from './UnitStart';
 import './units.css';
 
@@ -14,7 +15,7 @@ export function DraftRow({ draft, onOpen, children }: { draft: DraftWaiting; onO
   const named = draft.reference.replace(/^jira:/, '');
   return <li className="ck-action" data-draft={draft.id}>
     <div className="ck-action-head"><strong>Start a unit for {named}?</strong><span className="ck-age">{formatAge(draft.at)}</span></div>
-    <p className="ck-fact">“{draft.by}” prepared its work manifest. Read it in the start form and change what you like: nothing starts before you approve it.</p>
+    <p className="ck-fact">{quotedText(draft.by)} prepared its work manifest. Read it in the start form and change what you like: nothing starts before you approve it.</p>
     <p className="ck-buttons">
       <Button variant="ghost" size="xs" wrap className="ck-do quiet" aria-label={`Open the form for ${named}`} onClick={() => { onOpen?.(); openUnitDraft(draft.id); }}>Open the form…</Button>
       {children}

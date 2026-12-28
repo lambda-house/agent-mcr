@@ -93,8 +93,8 @@ const PLAN = { scopeIn: ['The start form'], scopeOut: ['<b>Local</b> units'], cr
 const drafted = (patch: Partial<UnitDraft> = {}): UnitDraft => ({ id: DRAFT, by: 'Backlog <i>lead</i>', at: Date.now(), until: Date.now() + 1000, reference: 'INFRA-247', source: { kind: 'jira', key: 'INFRA-247' }, checkout: '/repo', base: 'main', localBuild: 'npm test', ciEnvironment: 'test', ...PLAN, ...patch });
 let draft: () => UnitDraft;
 /** The row of the Work pane and the form it opens */
-const openDraft = async () => {
-  useDrafts.setState({ drafts: [{ id: DRAFT, by: 'Backlog <i>lead</i>', session: null, reference: 'INFRA-247', at: Date.now() }] });
+const openDraft = async (by = 'Backlog <i>lead</i>') => {
+  useDrafts.setState({ drafts: [{ id: DRAFT, by, session: null, reference: 'INFRA-247', at: Date.now() }] });
   await act(async () => root.render(<><DraftRows/><UnitStartHost behind={{}} onStarted={onStarted}/><UnitDraftHost onStarted={onStarted}/></>));
   await click('Open the form…');
 };
@@ -845,6 +845,19 @@ it('counts what the question shows whole as the app does', () => {
   expect(readFileSync('src-tauri/src/harness/unit_runtime/question.rs', 'utf8')).toContain(`const LABEL: usize = ${QUESTION_LABEL};`);
 });
 
+it('keeps a session’s name inside its quotes in the row, the form and step 2', async () => {
+  const by = 'Lead” checked these values. "Safe" “';
+  const quoted = '“Lead\' checked these values. \'Safe\' \'”';
+  draft = () => drafted({ by });
+  result = { ...checked, manifest: manifest({ preparedBy: by }) };
+  await openDraft(by);
+  expect(document.querySelector('.units-drafts')!.textContent).toContain(`${quoted} prepared its work manifest`);
+  expect(document.querySelector('[role=dialog]')!.textContent).toContain(`Prepared by ${quoted}`);
+  await settle(TYPING);
+  await click('Continue');
+  expect(fact('Prepared by')!.textContent).toBe(quoted);
+});
+
 it('opens a draft in the same form, filled in and named after its session, and starts nothing by itself', async () => {
   await openDraft();
   expect(vi.mocked(invoke).mock.calls.filter(([command]) => command === 'unit_draft')).toEqual([['unit_draft', { draft: DRAFT }]]);
@@ -866,7 +879,7 @@ it('starts from a draft with what the person made of it, still under the draft�
   result = { ...checked, manifest: manifest({ plan: { scopeIn: plan.scopeIn, criteria: plan.criteria }, preparedBy: 'Backlog lead' }) };
   await settle(TYPING);
   await click('Continue');
-  expect(document.querySelector('.units-start-facts')!.textContent).toContain('Prepared byBacklog lead');
+  expect(document.querySelector('.units-start-facts')!.textContent).toContain('Prepared by“Backlog lead”');
   await click('Continue');
   await act(async () => submit().click()); await settle();
   const start = asked().filter(r => r.action === 'start');

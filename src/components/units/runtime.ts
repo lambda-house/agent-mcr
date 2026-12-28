@@ -83,6 +83,8 @@ export interface Manifest {
     preparedBy?: string;
   };
 }
+/** Text that is not the app's own, in quotes it cannot close: as `quoted_text` has it in the native questions */
+export const quotedText = (text: string) => `“${text.replace(/[“”"]/g, "'")}”`;
 /** The most characters of a build or environment name that the app's native question shows whole: `LABEL` in unit_runtime/question.rs */
 export const QUESTION_LABEL = 50;
 /** Whether that question cuts the middle out of the name: it shows one line, with single spaces */

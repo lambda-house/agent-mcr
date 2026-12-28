@@ -8,7 +8,7 @@ import { FEATURE, useFeature } from '../../utils/features';
 import { formatAge } from '../../utils/agent';
 import { JIRA_KEY, jiraKey } from '../../utils/work';
 import { useSessionsView } from '../../sessionsView';
-import { bound, cancelled, cutInQuestion, loadSavedUnit, openRuns, readDraft, roleGaps, unitRuntime, type Binding, type Manifest, type PlanLines, type Recovery, type RunSource, type SavedUnit, type Started, type Status, type UnitDraft } from './runtime';
+import { bound, cancelled, cutInQuestion, loadSavedUnit, openRuns, quotedText, readDraft, roleGaps, unitRuntime, type Binding, type Manifest, type PlanLines, type Recovery, type RunSource, type SavedUnit, type Started, type Status, type UnitDraft } from './runtime';
 import UnitRuns from './UnitRuns';
 import { BaseCommit, Charter, useRemoteBase } from './WorkBase';
 import './units.css';
@@ -451,7 +451,7 @@ function StartForm({ item, draft, away, onStarted }: { item?: WorkSource; draft?
     <dd><span className="units-whole">{text}</span>{cutInQuestion(text) && <span className="units-gap">The app’s own question shows this shortened, with its middle left out. Read it here.</span>}</dd></>;
   const rows = approved && status && <>
     <dl className="units-start-facts">
-      {approved.preparedBy && <><dt>Prepared by</dt><dd>{approved.preparedBy}</dd></>}
+      {approved.preparedBy && <><dt>Prepared by</dt><dd>{quotedText(approved.preparedBy)}</dd></>}
       {!!lines?.scopeIn?.length && <><dt>In scope</dt><dd><ul>{agreed('scopeIn')}</ul></dd></>}
       {!!lines?.scopeOut?.length && <><dt>Out of scope</dt><dd><ul>{agreed('scopeOut')}</ul></dd></>}
       <dt>Criteria</dt>
@@ -508,7 +508,7 @@ function StartForm({ item, draft, away, onStarted }: { item?: WorkSource; draft?
     <form ref={body} className="units-start" aria-label={`Start a unit${item ? ` for ${issue}` : ' from a Jira issue'}`} onSubmit={e => { e.preventDefault(); go(); }}>
       {item ? <p className="units-wrap"><code title={draft ? 'Named in the draft, not read' : `From memory ${item.memory}, not checked`}>{issue}</code> {item.title}</p>
         : <p>From a Jira issue. The app does not check it: the lead reads it first, and stops with a report if it is done.</p>}
-      {draft && <p className="units-wrap">Prepared by “{draft.by}” {formatAge(draft.at)}. An agent wrote these values and nobody checked them: change what you like. Nothing starts before you approve it.</p>}
+      {draft && <p className="units-wrap">Prepared by {quotedText(draft.by)} {formatAge(draft.at)}. An agent wrote these values and nobody checked them: change what you like. Nothing starts before you approve it.</p>}
       {notice && <p role="status">{notice}</p>}
       {last?.state === 'failed' && <p role="alert" className="units-error">{last.said}</p>}
       {error && <p role="alert" className="units-error">{error}</p>}
