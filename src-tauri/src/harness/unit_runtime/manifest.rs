@@ -239,12 +239,13 @@ impl PullRequestCi {
 }
 
 /// `[` and `{` in a file, also those in its scripts and expressions
-const OPENS: usize = 4096;
+const OPENS: usize = 1024;
 
 /// Whether a workflow names a pull request as a trigger. None: this is no workflow that can be read, or one that costs too
 /// much to read. The parser has made an event of every node before `Workflow` sees the first, so what bounds it stands here.
 /// It copies the prefix a `%TAG` line gives into each node with that tag: a file under `BYTES` takes gigabytes. And it goes
-/// over the open `[` and `{` again at each token: 256 KiB of them take more than a minute. All else grows with the file
+/// over the open `[` and `{` again at each token: 256 KiB of them take more than a minute. What stays is a cost in time, not
+/// in memory: a file made for it still takes up to about a second, and no lock is held meanwhile
 fn triggers(text: &[u8]) -> Option<bool> {
     // As text, so that no other encoding hides the word. Anywhere in it: YAML ends a line in more ways than one
     let text = std::str::from_utf8(text).ok()?;
