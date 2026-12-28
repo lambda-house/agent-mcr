@@ -18,12 +18,12 @@ Related: [tools.md](tools.md) (callers, messages), [profiles.md](profiles.md) (w
 - `Store::drop_dangling`, at every update, makes executors independent when their supervisor is gone. Nothing restores a relation by itself.
 - The task tools ask `Harness::mine` / `Store::under` first: a session reaches its executors and theirs, nobody else. It has no `terminal_write`; D6 holds.
 - `Task.by` comes from the caller's process, never from a tool argument: it decides whose inbox gets the outcome.
-- `executor_end` reaches executors and theirs, children first, and tells the direct supervisor, except of a quiet one. A worker whose supervisor has ended is independent: neither it nor one above may review, hand over or end it (`Store::supervises`).
-- It takes a `supervision_status` review, at most 5 minutes old, checked again under the writer lock; a changed task, result or wait needs a new one, a draft while it stands. A key in the last 3 s refuses the end, later only a known draft.
-- `session_handover` moves unfinished work to the supervisor. An agent's end then keeps the checkout until a later task completes with nothing open; `session_end` and Close session don't.
+- `executor_end` reaches executors and theirs, children first, and tells the direct supervisor, except of a quiet one. When a supervisor ends, its worker is independent: nobody above may review, hand over or end it (`Store::supervises`). All three need a fresh runner list.
+- It takes a `supervision_status` review under 5 minutes old, rechecked under the writer lock; a changed task, result or wait needs a new one, a draft while it stands. A key in the last 3 s refuses the end, later only a known draft.
+- `session_handover` moves unfinished work to the supervisor. An agent's end then keeps the checkout until a task given later completes with nothing open; `session_end` and Close session don't.
 - A unit lead may ask to end a reviewed engineer; unit cleanup decides. After a charter change the harness saves a member's open work to the new lead's inbox before the hangup; a failed save keeps it running.
-- `canBeEnded` is a hint (MCR-702): no need, and it ends nothing.
-- A wait past its time goes to the supervisor, or to the root Supervisor, and after as long again to the operator (`escalate_waits`). `wait_resolve` is for a supervisor above the waiting session; the root Supervisor may end any.
+- `canBeEnded` is a hint (MCR-702), no need, and ends nothing.
+- A late wait goes to the supervisor or the root Supervisor, and after as long again to the operator (`escalate_waits`). `wait_resolve` is for a supervisor above the session; the root Supervisor may end any.
 
 **To know**
 - An interrupted turn can leave a task open, and `may_end` refuses. A finished turn closes the task; the operator's close in Live fails it.

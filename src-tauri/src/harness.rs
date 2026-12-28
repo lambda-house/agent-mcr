@@ -12863,10 +12863,17 @@ impl Harness {
             }
             // A Feature Delivery member's records and launches (MCR-666)
             "unit" => self.unit_tool(me, args, under).inspect_err(|_| self.unit_step_failed(me))?,
-            "supervision_status" => self.supervision_status(me, args)?,
-            "session_handover" => self.session_handover(me, args)?,
+            // The runner's list first, with no lock held: the service may not have heard yet that the caller, or a
+            // supervisor between the two, ended, and then nobody above may read, take over or end the session (D15)
+            "supervision_status" | "session_handover" | "executor_end" => {
+                self.runner_sessions()?;
+                match name {
+                    "supervision_status" => self.supervision_status(me, args)?,
+                    "session_handover" => self.session_handover(me, args)?,
+                    _ => self.executor_end(me, args)?,
+                }
+            }
             "work_status" => self.work_status(Some(me), args)?,
-            "executor_end" => self.executor_end(me, args)?,
             // A session that has executors directs them with the task tools, and them only (MCR-41)
             "executor_create" => {
                 // What it will work on (MCR-427): parsed first, from the raw arguments
@@ -24815,6 +24822,57 @@ mod tests {
         stop_test_runner(&dir, server);
     }
 
+    /// The service can miss an exit (it was down, or reconnects). The runner's list says it before a supervisor reads,
+    /// takes over or ends anything: nothing goes through one that ended, nor from a caller that did. No list, no answer.
+    #[test]
+    #[cfg(unix)]
+    fn an_exit_the_service_did_not_hear_of_ends_the_right_of_those_above() {
+        for gone in ["between", "caller", "runner"] {
+            let base = crate::ipc::test_socket_dir("mcr807");
+            std::fs::create_dir_all(&base).unwrap();
+            let fixture = tempfile::tempdir_in(base).unwrap();
+            let dir = dunce::canonicalize(fixture.path()).unwrap();
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let (_, server) = codex_root_runner(&dir, events.clone());
+            let mut h = Harness::open(&dir);
+            h.launch_home = Some(dir.join("home"));
+            let top = h.tool("session_create", &json!({"profile": "claude", "cwd": dir})).unwrap()["id"].as_str().unwrap().to_owned();
+            let below = |up: &str| h.agent_tool(up, "executor_create", &json!({"profile": "claude"})).unwrap()["id"].as_str().unwrap().to_owned();
+            let lead = below(&top);
+            let ex = below(&lead);
+            h.agent_tool(&ex, "read_inbox", &json!({})).unwrap();
+            h.update(|s| {
+                s.set_state(&ex, "idle");
+                s.sessions.get_mut(&ex).unwrap().last_message = Some("what it wrote".into());
+            });
+            let mut review = h.agent_tool(&top, "supervision_status", &json!({"session": ex})).unwrap();
+            assert_eq!(review["lastMessage"], "what it wrote");
+            review["text"] = json!("Follow up");
+            let mut server = Some(server);
+            match gone {
+                "runner" => stop_test_runner(&dir, server.take().unwrap()),
+                who => {
+                    let id = if who == "between" { &lead } else { &top };
+                    h.runner(json!({"op": "test-set", "id": id, "set": {"exit": 0}})).unwrap();
+                    assert_ne!(lock(&h.store).sessions[id].state, ENDED, "no event told the service");
+                }
+            }
+            for tool in ["supervision_status", "session_handover", "executor_end"] {
+                // As the first to ask after the exit
+                h.update(|s| [&top, &lead].into_iter().for_each(|id| s.sessions.get_mut(id).unwrap().state = "idle".into()));
+                let refused = h.agent_tool(&top, tool, &review).unwrap_err();
+                assert!(!refused.contains("what it wrote") && (gone == "runner" || refused.starts_with("Refused: ")), "{gone}, {tool}: {refused}");
+            }
+            let store = lock(&h.store);
+            assert!(!lock(&events).iter().any(|e| e.starts_with("signal")), "{gone}");
+            assert!(store.sessions[&ex].end_asked.is_none() && store.sessions[&ex].state == "idle" && store.reports.is_empty(), "{gone}");
+            drop(store);
+            if let Some(server) = server {
+                stop_test_runner(&dir, server);
+            }
+        }
+    }
+
     /// A lead with one executor in a worktree of its own, clean and merged, whose last task failed and was handed over
     #[cfg(unix)]
     struct HandedOver {
@@ -25300,11 +25358,11 @@ mod tests {
 
         let listener = Listener::bind(runner_socket(dir.path())).unwrap();
         let server = std::thread::spawn(move || {
-            for (request, response) in [
-                (json!({"op": "list"}), json!({"sessions": [{"id": "ex", "viewInputs": 0, "inputPending": 0}]})),
-                (json!({"op": "hello"}), json!({"protocol": runner::PROTOCOL})),
-                (json!({"op": "signal", "id": "ex", "signal": "HUP"}), json!({})),
-            ] {
+            let list = (json!({"op": "list"}), json!({"sessions": [{"id": "lead"}, {"id": "ex", "viewInputs": 0, "inputPending": 0}]}));
+            let hello = (json!({"op": "hello"}), json!({"protocol": runner::PROTOCOL}));
+            // Each of the three calls below reads the list, then the end asks for the keys and hangs up
+            let asked = [&hello, &list].repeat(3).into_iter().cloned();
+            for (request, response) in asked.chain([list.clone(), hello.clone(), (json!({"op": "signal", "id": "ex", "signal": "HUP"}), json!({}))]) {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut line = String::new();
                 BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
