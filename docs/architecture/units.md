@@ -13,7 +13,7 @@ Native dialogs confirm Work's opt-in, charter, start and recovery. Consent lasts
 
 ## Review and recovery
 
-The lead starts engineers and a fresh validator for tested work. A missing verdict blocks the next. Four verdicts or lost validators stop review. An open P1 or P2 bars approval; Work needs an issue per open P3. Findings are data, never typed into prompts.
+The lead starts engineers and a fresh validator for tested work. A missing verdict blocks the next. Four verdicts or four lost validators stop review. An open P1 or P2 bars approval; Work needs an issue per open P3. Findings are data, never typed into prompts.
 
 Members attest Git and CI. Work's `check` compares approved and recorded head. It stops nothing: protect the branch.
 
@@ -21,6 +21,6 @@ Revoking damaged history blocks it. Restore only a receipt-matching backup; Work
 
 ## Launch from Live
 
-Live's + starts the saved revision's Local lead where a session may start. At a checkout's top on a branch, members get worktrees. Elsewhere all share the folder: one engineer at a time, no commits, a read-only validator; overlaps aren't held (MCR-682).
+Live's + starts the saved revision's Local lead where a session may start. At a checkout's top on a branch, members get worktrees. Elsewhere all share the folder: one engineer at a time, no commits, a read-only validator; overlaps aren't held.
 
 The form starts Work from a [Work pane](work.md) item at a granted checkout's top. Lead and engineers start at one [app-fetched](backend.md) commit of `origin`'s base. An issue's next run or an ended run's new lead needs all others ended unmerged; the clock orders them.

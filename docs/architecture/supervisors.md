@@ -16,13 +16,13 @@ Related: [tools.md](tools.md) (callers, messages), [profiles.md](profiles.md) (w
 - `Store::bind` sets the relation of a session that exists: no self, no circle, at most `MAX_DEPTH` levels and `MAX_EXECUTORS` each. A launch sets it in the new record and repeats the depth and width checks, and a restart carries the relation over to the new id: change the checks in both places.
 - Only three can ask for one: the operator (`harness_spawn`, or `harness_bind` after a native dialog, because it gives one session tools over another), the root Supervisor for a session it creates, and a hosted agent for an executor it starts in its own folder or below (`executor_folder`).
 - `Store::drop_dangling`, at every update, makes executors independent when their supervisor is gone. Nothing restores a relation by itself.
-- The task tools ask `Harness::mine` / `Store::under` first: a session reaches its executors and theirs, nobody else. It has no `terminal_write`, and D6 holds for it.
+- The task tools ask `Harness::mine` / `Store::under` first: a session reaches its executors and theirs, nobody else. It has no `terminal_write`; D6 holds.
 - `Task.by` comes from the caller's process, never from a tool argument: it decides whose inbox gets the outcome.
 - `executor_end` reaches executors and theirs, children first, and tells the direct supervisor. A worker whose supervisor has ended is independent: neither it nor one above may review, hand over or end it (`Store::supervises`).
-- It takes a `supervision_status` review, at most 5 minutes old, checked again under the writer lock; a changed task, result, wait or draft needs a new one. A key in the last 3 s refuses the end, later only a known draft.
+- It takes a `supervision_status` review, at most 5 minutes old, checked again under the writer lock; a changed task, result or wait needs a new one, a draft while it stands. A key in the last 3 s refuses the end, later only a known draft.
 - `session_handover` moves unfinished work to the supervisor. While something is unfinished an agent's end keeps the checkout; `session_end` and Close session don't.
 - A unit lead may ask to end a reviewed engineer; unit cleanup decides. After a charter change the harness saves a member's open work to the new lead's inbox before the hangup; a failed save keeps it running.
-- `canBeEnded` is a hint (MCR-702): never a need, and nothing ends by it.
+- `canBeEnded` is a hint (MCR-702): no need, and it ends nothing.
 - A wait past its time goes to the supervisor, or to the root Supervisor, and after as long again to the operator (`escalate_waits`). `wait_resolve` is for a supervisor above the waiting session; the root Supervisor may end any.
 
 **To know**
