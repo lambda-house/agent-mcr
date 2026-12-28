@@ -26,6 +26,10 @@ pub enum Step {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         late: bool,
     },
+    /// The operator's confirmation of the start, by the digest over what it named
+    ManifestApproved { digest: String },
+    /// By the lead. Criteria the operator approved are in the manifest
+    CriteriaRecorded { version: u64, count: u64 },
     Launched {
         seat: String,
         /// As the run's record names it
@@ -63,7 +67,7 @@ pub enum Step {
 impl Step {
     /// It stands in the run's record as a fact: they are counted, and never change there.
     fn noted(&self) -> bool {
-        matches!(self, Step::Ready { .. } | Step::PullRequest { .. } | Step::Verdict { .. } | Step::FollowUp { .. } | Step::CheckAllowed { .. } | Step::Merged { .. })
+        matches!(self, Step::CriteriaRecorded { .. } | Step::Ready { .. } | Step::PullRequest { .. } | Step::Verdict { .. } | Step::FollowUp { .. } | Step::CheckAllowed { .. } | Step::Merged { .. })
     }
 }
 
@@ -104,6 +108,9 @@ pub struct Record {
     pub issue: Option<String>,
     pub local: bool,
     pub max: Option<u64>,
+    /// The digest of the manifest the operator approved
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest: Option<String>,
     /// The launches that are confirmed, the lead's first
     pub launches: Vec<Launch>,
     /// Its facts in their order, each a step that is `noted`
@@ -304,6 +311,9 @@ impl Turn {
         if known.started.is_none() {
             let started = Step::Started { issue: record.issue.clone(), local: record.local, max: record.max, late: !record.facts.is_empty() };
             self.step(id, member(&self.state, &first.session), first.at, started);
+            if let Some(digest) = &record.manifest {
+                self.step(id, member(&self.state, &first.session), first.at, Step::ManifestApproved { digest: digest.clone() });
+            }
         }
         let mut launches = record.launches.iter().filter(|l| !known.launched.contains_key(&l.session)).peekable();
         // The facts keep their order, also where the clock contradicts it
@@ -399,7 +409,7 @@ pub(super) fn apply(state: &mut State, id: &str, member: &str, when: u64, step: 
         Step::Ready { .. } => drop(run.ready.get_or_insert(when)),
         Step::PullRequest { pr, .. } => run.pr = Some(*pr),
         Step::Verdict { verdict, p1, p2, p3, .. } => run.verdicts.push(Judged { at: when, member: member.to_owned(), verdict: verdict.clone(), p1: *p1, p2: *p2, p3: *p3 }),
-        Step::FollowUp { .. } | Step::CheckAllowed { .. } => {}
+        Step::ManifestApproved { .. } | Step::CriteriaRecorded { .. } | Step::FollowUp { .. } | Step::CheckAllowed { .. } => {}
         Step::CheckRefused { .. } => run.refused += 1,
         Step::Merged { pr, .. } => (run.pr, run.merged) = (Some(*pr), Some(when)),
         Step::MemberEnded { .. } => {}
@@ -432,7 +442,7 @@ pub mod tests {
     }
 
     pub fn record(launches: Vec<Launch>, facts: Vec<Noted>) -> Record {
-        Record { run: "r1".into(), issue: Some("AB-1".into()), local: false, max: Some(2), launches, facts }
+        Record { run: "r1".into(), issue: Some("AB-1".into()), local: false, max: Some(2), manifest: None, launches, facts }
     }
 
     fn told(record: Record) -> Fact {

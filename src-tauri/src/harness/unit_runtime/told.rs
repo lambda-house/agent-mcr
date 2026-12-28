@@ -33,7 +33,7 @@ impl Book {
     fn shown(&self, run: &str) -> Record {
         let (shared, pin) = (self.shared(run), self.records.iter().find(|e| e.run_id == run).and_then(|e| self.pins.get(&e.digest)));
         // Not known is taken as Local: its task's words stay out
-        let local = pin.is_none_or(|pin| pin["project"].as_str().is_some_and(|p| p.starts_with(super::LOCAL)));
+        let local = self.local(run);
         let commit = |head: &String| (!shared).then(|| head.clone());
         let launches = self.records.iter().filter(|e| e.run_id == run && e.confirmed).map(|e| Launch {
             at: e.at,
@@ -43,7 +43,7 @@ impl Book {
             replaces: e.replaces.clone(),
         });
         let mut round = 0;
-        let facts = self.facts(run).map(|f| {
+        let facts = self.facts(run).filter_map(|f| {
             let step = match &f.what {
                 What::Ready { head } => Step::Ready { head: commit(head) },
                 What::Opened { head, pr } => Step::PullRequest { head: head.clone(), pr: *pr },
@@ -58,15 +58,18 @@ impl Book {
                     Step::Verdict { round, verdict: verdict.into(), p1: of(Severity::P1), p2: of(Severity::P2), p3: of(Severity::P3) }
                 }
                 What::FollowUp { finding, issue } => Step::FollowUp { finding: finding.clone(), issue: issue.clone() },
-                What::Checked { head, pr } => Step::CheckAllowed { head: head.clone(), pr: *pr },
+                What::Checked { head, pr, .. } => Step::CheckAllowed { head: head.clone(), pr: *pr },
                 What::Merged { head, pr, commit } => Step::Merged { head: head.clone(), pr: *pr, commit: commit.clone() },
+                What::Criteria { version, lines, .. } => Step::CriteriaRecorded { version: u64::from(*version), count: lines.len() as u64 },
+                What::ItemChanged { .. } | What::ItemRead { .. } => return None,
             };
-            Noted { at: f.at, session: f.session.clone(), step }
+            Some(Noted { at: f.at, session: f.session.clone(), step })
         });
         Record {
             run: run.to_owned(),
             issue: self.records.iter().find(|e| e.run_id == run && !local).map(|e| e.issue.clone()),
             local,
+            manifest: self.manifests.get(run).map(|kept| kept.digest().to_owned()),
             max: pin.and_then(|pin| self.rounds_of(pin)),
             facts: facts.collect(),
             launches: launches.collect(),
@@ -205,7 +208,8 @@ impl Harness {
 }
 
 #[cfg(all(test, unix))]
-mod tests {
+pub(super) mod tests {
+    use super::super::tests::{plan_for, verdict_of};
     use super::*;
     use crate::harness::tests::{recording_runner, stop_test_runner};
     use crate::harness::{items::Looked, Attention};
@@ -216,20 +220,27 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     /// A project with one started run, over the real unit code and a runner that starts nothing
-    struct Rig {
-        h: Harness,
+    pub(in crate::harness::unit_runtime) struct Rig {
+        pub(in crate::harness::unit_runtime) h: Harness,
         dir: PathBuf,
         repo: PathBuf,
         request: Value,
-        run: String,
-        lead: String,
+        pub(in crate::harness::unit_runtime) run: String,
+        pub(in crate::harness::unit_runtime) lead: String,
         server: std::thread::JoinHandle<()>,
         _temp: tempfile::TempDir,
-        _memory: crate::memory::tests::Rig,
+        pub(in crate::harness::unit_runtime) memory: crate::memory::tests::Rig,
     }
 
     impl Rig {
         fn new(name: &str, local: bool, tracked: bool) -> Self {
+            let rig = Self::started(name, (!local).then(|| super::super::tests::jira("MCR-1234")), tracked);
+            plan_for(&rig.h, &rig.lead);
+            rig
+        }
+
+        /// With no criteria recorded. No source: a Local run
+        pub(in crate::harness::unit_runtime) fn started(name: &str, source: Option<Value>, tracked: bool) -> Self {
             let base = crate::ipc::test_socket_dir(name);
             std::fs::create_dir_all(&base).unwrap();
             let temp = tempfile::tempdir_in(base).unwrap();
@@ -248,39 +259,58 @@ mod tests {
                 h.track(Tracker::open(&dir));
             }
             let mut request = json!({"action":"status","repository":repo,"base":"main","localBuild":"local","ciEnvironment":"test","revision":"shipped"});
-            if local {
+            if source.is_none() {
                 request["local"] = json!(true);
             }
-            let mut rig = Rig { h, dir, repo, request, run: String::new(), lead: String::new(), server, _temp: temp, _memory: memory };
+            let mut rig = Rig { h, dir, repo, request, run: String::new(), lead: String::new(), server, _temp: temp, memory };
             super::super::tests::checked(&rig.operator("status"), &mut rig.request);
-            if local {
-                rig.request["task"] = json!("Correct the words of the operator");
-            } else {
-                rig.request["source"] = super::super::tests::jira("MCR-1234");
+            match source {
+                None => rig.request["task"] = json!("Correct the words of the operator"),
+                Some(source) => {
+                    if source["kind"] == "workItem" {
+                        rig.says("The first text");
+                        rig.request["readUnder"] = json!(rig.h.sign_in());
+                    }
+                    rig.request["source"] = source;
+                }
             }
             let started = rig.operator("start")["started"].clone();
             (rig.run, rig.lead) = (started["runId"].as_str().unwrap().into(), started["session"].as_str().unwrap().into());
             rig
         }
 
-        fn operator(&mut self, action: &str) -> Value {
+        /// What the body of the run's item is from now on
+        pub(in crate::harness::unit_runtime) fn says(&self, body: &str) {
+            let item = json!({"id":"w-3","title":"The item","kind":"task","status":"open","labels":[],"body":body});
+            self.memory.answer("work_show", json!({"content":[],"structuredContent":{"item":item,"links":[],"comments":[],"waitingFor":[],"claim":null}}));
+        }
+
+        /// The run's own record, to change it as another build left it
+        pub(in crate::harness::unit_runtime) fn rewrite(&self, change: impl FnOnce(&mut Book)) {
+            let journal = self.h.unit_journal(&super::super::work_history(self.repo.to_str().unwrap())).unwrap();
+            let Ok(Opened::Ready(mut book)) = journal.open_for(Action::Status, None, "") else { panic!("no history") };
+            change(&mut book);
+            journal.save(&book).unwrap();
+        }
+
+        pub(in crate::harness::unit_runtime) fn operator(&mut self, action: &str) -> Value {
             self.request["action"] = json!(action);
             self.h.control(&json!({"op":"unit_runtime","request":super::super::tests::confirmed(&self.h, &self.request)})).unwrap()
         }
 
-        fn unit(&self, who: &str, args: Value) -> Result<Value, String> {
+        pub(in crate::harness::unit_runtime) fn unit(&self, who: &str, args: Value) -> Result<Value, String> {
             self.h.agent_tool(who, "unit", &args)
         }
 
-        fn engineer(&self) -> String {
+        pub(in crate::harness::unit_runtime) fn engineer(&self) -> String {
             self.unit(&self.lead, json!({"action":"engineer"})).unwrap()["started"].as_str().unwrap().into()
         }
 
-        fn review(&self, head: &str) -> String {
+        pub(in crate::harness::unit_runtime) fn review(&self, head: &str) -> String {
             self.unit(&self.lead, json!({"action":"review","head":head,"pr":7})).unwrap()["validator"].as_str().unwrap().into()
         }
 
-        fn commit(&self) -> String {
+        pub(in crate::harness::unit_runtime) fn commit(&self) -> String {
             git(&self.repo, &["commit", "--allow-empty", "-qm", "work"]);
             git(&self.repo, &["rev-parse", "HEAD"])
         }
@@ -322,7 +352,7 @@ mod tests {
             steps.collect()
         }
 
-        fn stop(self) {
+        pub(in crate::harness::unit_runtime) fn stop(self) {
             stop_test_runner(&self.dir, self.server);
         }
     }
@@ -356,7 +386,7 @@ mod tests {
         tick();
         let title = "Words of the validator";
         let found = json!([{"severity":"P1","title":title,"where":"src/a.rs:1"},{"severity":"P3","title":title,"where":"src/b.rs:2"}]);
-        rig.unit(&strict, json!({"action":"verdict","verdict":"request-changes","findings":found})).unwrap();
+        rig.unit(&strict, verdict_of("request-changes", json!({"findings":found}))).unwrap();
         // The lead waits for the operator at a prompt, and the engineer with a question
         rig.h.update(|s| s.sessions.get_mut(&lead).unwrap().attention = Some(Attention { kind: "permission".into(), text: "a command line".into(), since: now_ms(), ..Attention::default() }));
         tick();
@@ -367,7 +397,7 @@ mod tests {
         let second = rig.commit();
         rig.unit(&engineer, json!({"action":"ready","head":second})).unwrap();
         let last = rig.review(&second);
-        rig.unit(&last, json!({"action":"verdict","verdict":"approve","resolved":["1.1"]})).unwrap();
+        rig.unit(&last, verdict_of("approve", json!({"resolved":["1.1"]}))).unwrap();
         rig.unit(&lead, json!({"action":"followup","finding":"1.2","issue":"jira:MCR-1235"})).unwrap();
         assert_eq!([check(&second), check(&second)], [true, true]);
         tick();
@@ -388,7 +418,7 @@ mod tests {
         assert!(waits.values().all(|(ms, stops)| *ms > 0 && *stops == 1), "{waits:?}");
         assert_eq!(ms(&run["waited"]), waits.values().map(|w| w.0).sum::<u64>());
 
-        let told = ["started", "launched", "launched", "ready", "checkRefused", "pullRequest", "launched", "roundStarted", "memberEnded", "launched", "verdict", "ready", "pullRequest",
+        let told = ["started", "manifestApproved", "launched", "criteriaRecorded", "launched", "ready", "checkRefused", "pullRequest", "launched", "roundStarted", "memberEnded", "launched", "verdict", "ready", "pullRequest",
             "launched", "roundStarted", "verdict", "followUp", "checkAllowed", "merged", "ended"];
         assert_eq!(rig.steps(), told);
         // Ids and counts only
@@ -407,7 +437,7 @@ mod tests {
         let head = rig.commit();
         rig.unit(&engineer, json!({"action":"ready","head":head})).unwrap();
         let validator = rig.unit(&rig.lead, json!({"action":"review","head":head})).unwrap()["validator"].as_str().unwrap().to_owned();
-        rig.unit(&validator, json!({"action":"verdict","verdict":"approve"})).unwrap();
+        rig.unit(&validator, verdict_of("approve", json!({}))).unwrap();
         let run = rig.numbers();
         assert_eq!((&run["local"], &run["issue"], &run["outcome"], &run["rounds"]), (&json!(true), &Value::Null, &Value::Null, &json!(1)));
         assert_eq!(run["unknown"]["verdictToMerge"], "A Local run has no merge");
@@ -439,7 +469,7 @@ mod tests {
             let head = rig.commit();
             assert_eq!(rig.unit(&engineer, json!({"action":"ready","head":head})).unwrap()["recorded"], true);
             let validator = rig.review(&head);
-            assert_eq!(rig.unit(&validator, json!({"action":"verdict","verdict":"approve"})).unwrap()["round"], 1);
+            assert_eq!(rig.unit(&validator, verdict_of("approve", json!({}))).unwrap()["round"], 1);
             assert_eq!(rig.unit(&rig.lead, json!({"action":"check","head":head,"pr":7})).unwrap()["allowed"], true);
             assert_eq!(rig.unit(&rig.lead, json!({"action":"merged","commit":"e".repeat(40)})).unwrap()["merged"], "e".repeat(40));
             rig.stop();
@@ -457,7 +487,7 @@ mod tests {
         rig.h.track(Tracker::open(&rig.dir));
         assert_eq!(rig.steps(), [""; 0]);
         rig.look();
-        let told = ["started", "launched", "launched", "ready"];
+        let told = ["started", "manifestApproved", "launched", "criteriaRecorded", "launched", "ready"];
         assert_eq!(rig.steps(), told);
         // As a new start of the service reads it again
         rig.h.update(|s| s.runs.clear());
@@ -482,7 +512,7 @@ mod tests {
         let track = lock(&rig.h.store).track_of(&rig.lead).unwrap();
         let state = rig.h.tracker.get().unwrap().state(&track);
         rig.h.check_items(&mut Looked { states: BTreeMap::from([(track, state)]), again: None });
-        assert_eq!(rig.steps()[5..], ["merged", "ended"]);
+        assert_eq!(rig.steps()[7..], ["merged", "ended"]);
         rig.stop();
     }
 
@@ -510,7 +540,7 @@ mod tests {
             let ends = events.as_array().unwrap().iter().map(|e| &e["what"]).filter(|w| w["step"] == "memberEnded");
             ends.map(|w| (w["member"].as_str().unwrap().to_owned(), w["lost"] == true)).collect::<Vec<_>>()
         };
-        let told = ["started", "launched", "launched", "ready", "pullRequest", "launched", "roundStarted", "launched", "memberEnded", "memberEnded"];
+        let told = ["started", "manifestApproved", "launched", "criteriaRecorded", "launched", "ready", "pullRequest", "launched", "roundStarted", "launched", "memberEnded", "memberEnded"];
         assert_eq!(rig.steps(), told);
         let events = rig.read()["events"].clone();
         let replaced: Vec<_> = events.as_array().unwrap().iter().map(|e| &e["what"]).filter(|w| w["replaces"].is_string()).collect();

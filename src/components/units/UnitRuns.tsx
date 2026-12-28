@@ -4,6 +4,7 @@ import { incident, useIncidentState } from '../../utils/incidents';
 import { pickDirectory } from '../../utils/tauri';
 import { tildePath } from '../../utils/paths';
 import { FULL_COMMIT, WORK_FIELDS, bound, cancelled, loadSavedUnit, openRuns, shared, unitRuntime, type Action, type Binding, type Delivery, type Recovery, type Run, type SavedUnit, type Status, type Unavailable } from './runtime';
+import { AfterApproval, Criteria, ItemState, Judged } from './RunPlan';
 import { BaseCommit, Charter, useRemoteBase } from './WorkBase';
 import './units.css';
 
@@ -221,7 +222,7 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
     group(run.runId).runs.push(run);
   }
   for (const d of status?.delivery ?? []) {
-    if (d.pullRequest !== null || d.rounds.length > 0 || (binding.local && d.ready?.length)) group(d.runId).delivery = d;
+    if (d.pullRequest !== null || d.rounds.length > 0 || d.plan || d.item?.unread || (binding.local && d.ready?.length)) group(d.runId).delivery = d;
   }
   // The latest run first; a member row's own run alone until the rest is asked for
   const shown = groups.filter(g => g.runs.length || g.delivery).reverse().filter(g => all || g.runId === asked);
@@ -315,14 +316,18 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
           <h4>Run {runId.slice(0, 8)}{lead ? ` · ${lead.issue || 'No task recorded yet'}` : ''}</h4>
           {d && <div className="units-delivery">
             <p>Run {d.runId.slice(0, 8)} · {binding.local ? 'Local review' : d.pullRequest === null ? 'No pull request recorded' : `Pull request #${d.pullRequest}`}
-              {d.merged ? ` · Merged as ${d.merged.slice(0, 12)}` : d.checked ? ` · Merge allowed for ${d.checked.slice(0, 12)}` : ''} · as the members recorded it</p>
+              {d.merged ? ` · Merged as ${d.merged.slice(0, 12)}` : d.checked ? ` · Merge allowed for ${d.checked.slice(0, 12)}` : ''} · the members' own word, not verified</p>
+            <ItemState item={d.item} merged={!!d.merged} checked={!!d.checked || !!d.merged}/>
+            <Criteria plan={d.plan}/>
             {inFolder ? !!d.ready?.length && <p>Recorded as built and tested in the folder: {d.ready.length === 1 ? 'once' : `${d.ready.length} times`}</p>
               : binding.local && d.ready?.map(({ branch, head }) => <p key={branch + head}>Tested <code>{branch}</code> · <code>{head}</code></p>)}
             {d.rounds.map(round => <div key={round.round}>
               <p>Round {round.round} · {round.verdict} · {inFolder ? 'the folder as it was' : round.head.slice(0, 12)} · validator {round.validator}</p>
+              <Judged round={round}/>
               {round.findings.map(f => <p key={f.id}>{f.id} · {f.severity} · {f.title} · {f.where}</p>)}
               {round.resolved.length > 0 && <p>Resolved: {round.resolved.join(', ')}</p>}
             </div>)}
+            <AfterApproval after={d.afterApproval}/>
             {open.length > 0 && <p className="units-gap">Open: {open.map(([finding, severity]) => `${finding} (${severity}${d.followUps[finding] ? ', filed as ' + d.followUps[finding] : ''})`).join(', ')}</p>}
           </div>}
           <ul className="units-run-members">

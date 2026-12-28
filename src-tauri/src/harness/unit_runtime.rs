@@ -9,6 +9,7 @@
 use super::{agent_found, Facts, Harness, Origin, UnitLaunch, ENDED};
 mod cleanup;
 mod manifest;
+mod plan;
 pub(crate) mod question;
 mod told;
 pub(super) use told::Shown;
@@ -101,18 +102,18 @@ fn read_first(reference: &str, member: &str, starts: bool, another: bool) -> Str
 fn tool_guide(member: &str, local: bool, shared: bool) -> &'static str {
     if shared {
         return match member {
-            "supervisor" => " Use the unit tool. Start an engineer with engineer: it works in this folder, one at a time. Once it has recorded ready, tell it to stop changing the folder and run the tests yourself. Then request review with no head and no pr: the validator reads the folder as it is and can run nothing, so send it a message at once with each test command you ran and its result. Keep the folder still while it does: start no engineer and change nothing until the verdict. Read status for the verdict, address findings and request a new review after the next ready as needed. Leave the work in the folder for the operator.",
-            "engineer" => " When the build and the tests pass, call the unit tool with action ready and no head, then tell the lead.",
-            _ => " Your role guide is in the mcr tool guide. You can read files and run nothing: the lead runs the tests and sends you each command and its result. Take them from read_inbox, or ask the lead, before your verdict. Record your verdict with the unit tool, action verdict: approve, request-changes or reject, each finding with a severity P1, P2 or P3, a title and where. List in resolved the earlier finding ids the folder no longer shows. The verdict has no field for test evidence: name the lead's commands and results in your done report, as the lead's word.",
+            "supervisor" => " Use the unit tool. First record what the run has to meet with criteria: a list, each one plain line that can be checked in this folder. A correction is the whole new list with a reason. Start an engineer with engineer: it works in this folder, one at a time. Once it has recorded ready, tell it to stop changing the folder and run the tests yourself. Then request review with no head and no pr: the validator reads the folder as it is and can run nothing, so send it a message at once with each test command you ran and its result. Keep the folder still while it does: start no engineer and change nothing until the verdict. Read status for the verdict, address findings and request a new review after the next ready as needed. Leave the work in the folder for the operator.",
+            "engineer" => " Read the numbered criteria with the unit tool, action status, field plan. When the build and the tests pass, call the unit tool with action ready and no head, then tell the lead.",
+            _ => " Your role guide is in the mcr tool guide. You can read files and run nothing: the lead runs the tests and sends you each command and its result. Take them from read_inbox, or ask the lead, before your verdict. Read the criteria with the unit tool, action status, field plan. Record your verdict with action verdict: approve, request-changes or reject, plan with their version, results with each number as met, not-met or not-checked, omits with what they leave out of the task, and each finding with a severity P1, P2 or P3, a title and where. List in resolved the earlier finding ids the folder no longer shows. The verdict has no field for test evidence: name the lead's commands and results in your done report, as the lead's word.",
         };
     }
     if local && member == "supervisor" {
-        return " Use the unit tool. Start an engineer with engineer. Once ready, request review with the tested head only, without pr. Read status for the verdict, address findings and request a new review on a new commit as needed. Leave the branch for the operator.";
+        return " Use the unit tool. First record what the run has to meet with criteria: a list, each one plain line that can be checked in this checkout. A correction is the whole new list with a reason. Start an engineer with engineer. Once ready, request review with the tested head only, without pr. Read status for the verdict, address findings and request a new review on a new commit as needed. Leave the branch for the operator.";
     }
     match member {
-        "supervisor" => " Use the unit tool. engineer starts an engineer on its own unit branch. When an engineer has recorded a commit as ready, push its branch and open or update the pull request against the branch status names as base, then call review with that head and the pull request number: the harness starts a fresh validator. status shows verdicts and findings. followup records the issue you filed for a P3 finding. When the pull request's CI is green on the merge result of that head, call check with it. Merge only if it allows and the pull request's head is still that commit. After the merge call merged with the merge commit.",
-        "engineer" => " When the build and the tests pass on a commit, call the unit tool with action ready and the full commit id, then tell the lead.",
-        _ => " Record your verdict with the unit tool, action verdict: approve, request-changes or reject, each finding with a severity P1, P2 or P3, a title and where. List in resolved the earlier finding ids this head fixes.",
+        "supervisor" => " Use the unit tool. First record what the run has to meet with criteria: a list, each one plain line that can be checked before the merge. What needs a deployment or the operator goes into your report instead. A correction is the whole new list with a reason. Criteria the operator approved stand already: read status, field plan. engineer starts an engineer on its own unit branch. When an engineer has recorded a commit as ready, push its branch and open or update the pull request against the branch status names as base, then call review with that head and the pull request number: the harness starts a fresh validator. status shows verdicts and findings. followup records the issue you filed for a P3 finding. If you are told that the work item changed, read it again and call item_read with the digest you were given. When the pull request's CI is green on the merge result of that head, call check with it. Merge only if it allows and the pull request's head is still that commit. After the merge call merged with the merge commit.",
+        "engineer" => " Read the numbered criteria with the unit tool, action status, field plan. When the build and the tests pass on a commit, call the unit tool with action ready and the full commit id, then tell the lead.",
+        _ => " Read the numbered criteria with the unit tool, action status, field plan, and compare them with the issue. Record your verdict with action verdict: approve, request-changes or reject, plan with their version, results with each number as met, not-met or not-checked, omits with what they leave out of the issue, and each finding with a severity P1, P2 or P3, a title and where. List in resolved the earlier finding ids this head fixes.",
     }
 }
 /// What a run now does itself: the lead with its role's delivery and the
@@ -1078,12 +1079,37 @@ enum What {
         verdict: Verdict,
         findings: Vec<Found>,
         resolved: Vec<String>,
+        /// The version of the criteria it judged. None: the run had none
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plan: Option<u32>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        results: Vec<plan::Answer>,
+        /// What the criteria leave out of the issue
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        omits: Vec<String>,
     },
     /// The lead: the issue it filed for a P3 finding
     FollowUp { finding: String, issue: String },
     /// The lead said CI is green on the merge result of this head, and the gate allowed its merge
-    Checked { head: String, pr: u64 },
+    Checked {
+        head: String,
+        pr: u64,
+        /// Why the run's workgraph item was not looked at then. None: it was, or the issue is one the app never reads
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item: Option<plan::NotRead>,
+    },
     Merged { head: String, pr: u64, commit: String },
+    /// The lead: what the run has to meet, whole. A version after the first has a reason (MCR-796)
+    Criteria {
+        version: u32,
+        lines: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// The harness, and no member's word: the text of the run's workgraph item is another one now. Kept with the lead's session
+    ItemChanged { digest: String },
+    /// The lead read the item with this text
+    ItemRead { digest: String },
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
@@ -1374,14 +1400,15 @@ impl Book {
     }
 
     /// The head and pull request the last check allowed, unless the lead
-    /// recorded the pull request at another head since, or a verdict came
+    /// recorded the pull request at another head since, a verdict came, the
+    /// criteria were corrected or the item changed
     fn checked(&self, run: &str) -> Option<(String, u64)> {
         let mut last = None;
         for f in self.facts(run) {
             match &f.what {
-                What::Checked { head, pr } => last = Some((head.clone(), *pr)),
+                What::Checked { head, pr, .. } => last = Some((head.clone(), *pr)),
                 What::Opened { head, .. } if last.as_ref().is_some_and(|(at, _)| at != head) => last = None,
-                What::Verdict { .. } => last = None,
+                What::Verdict { .. } | What::Criteria { .. } | What::ItemChanged { .. } => last = None,
                 _ => {}
             }
         }
@@ -1399,7 +1426,7 @@ impl Book {
         let allowed = |head: Option<&str>| {
             self.facts(run)
                 .filter_map(|f| match &f.what {
-                    What::Checked { head: at, pr } if head.is_none_or(|head| head == at) => Some((at.clone(), *pr)),
+                    What::Checked { head: at, pr, .. } if head.is_none_or(|head| head == at) => Some((at.clone(), *pr)),
                     _ => None,
                 })
                 .last()
@@ -1464,18 +1491,26 @@ impl Book {
                     verdict,
                     findings,
                     resolved,
+                    plan,
+                    results,
+                    omits,
                 } => rounds.push(json!({"round":rounds.len()+1,"validator":f.session,"head":head,
-                    "verdict":verdict,"findings":findings,"resolved":resolved})),
+                    "verdict":verdict,"findings":findings,"resolved":resolved,"plan":plan,"results":results,"omits":omits})),
                 What::FollowUp { finding, issue } => {
                     follow_ups.insert(finding, issue);
                 }
-                What::Checked { .. } => {}
+                // Of the plan and the item: `plan_state`
+                What::Checked { .. } | What::Criteria { .. } | What::ItemChanged { .. } | What::ItemRead { .. } => {}
                 What::Merged { commit, .. } => merged = json!(commit),
             }
         }
         // `shared`: a head here is the harness's name for a review of the folder, not a commit
-        json!({"runId":run,"shared":shared,"pullRequest":pr,"head":head,"ready":ready,"rounds":rounds,"open":self.open(run).0,
-            "followUps":follow_ups,"checked":self.checked(run).map(|(head, _)| head),"merged":merged})
+        let mut out = json!({"runId":run,"shared":shared,"pullRequest":pr,"head":head,"ready":ready,"rounds":rounds,"open":self.open(run).0,
+            "followUps":follow_ups,"checked":self.checked(run).map(|(head, _)| head),"merged":merged});
+        if let (Some(out), Value::Object(plan)) = (out.as_object_mut(), self.plan_state(run)) {
+            out.extend(plan);
+        }
+        out
     }
 
     fn ready(&mut self, run: &str, engineer: &str, head: String) {
@@ -1534,7 +1569,7 @@ impl Book {
         }
     }
 
-    fn verdict(&mut self, run: &str, validator: &str, head: &str, args: &Value) -> Result<Value, String> {
+    fn verdict(&mut self, run: &str, validator: &str, head: &str, args: &Value, home: &Path) -> Result<Value, String> {
         if self.judged(run, validator) {
             return Err(if self.shared(run) { "Your verdict is recorded. The next review gets a new validator." } else { "Your verdict is recorded. A new head gets a new validator." }.into());
         }
@@ -1578,6 +1613,7 @@ impl Book {
                 grave.join(", ")
             ));
         }
+        let (plan, results, omits) = self.answers(run, verdict, args, home)?;
         self.note(
             run,
             validator,
@@ -1586,6 +1622,9 @@ impl Book {
                 verdict,
                 findings,
                 resolved,
+                plan,
+                results,
+                omits,
             },
         );
         Ok(json!({"recorded":true,"round":rounds + 1}))
@@ -1610,7 +1649,7 @@ impl Book {
     /// The caller has established the approval, which is the person's grant,
     /// and takes the lead's word that CI is green on the merge result of this head.
     #[allow(clippy::too_many_arguments)]
-    fn gate(&self, run: &str, lead: &str, r: &Request, issue: &str, head: &str, pr: u64, max: usize) -> Vec<String> {
+    fn gate(&self, run: &str, lead: &str, r: &Request, issue: &str, head: &str, pr: u64, max: usize, looked: Option<&plan::Looked>) -> Vec<String> {
         use delivery::{Commit, Outcome, Session};
         let Some(at) = Commit::parse(head) else {
             return vec!["head: a full lowercase Git commit id".into()];
@@ -1625,6 +1664,7 @@ impl Book {
                     verdict,
                     findings,
                     resolved,
+                    ..
                 } => {
                     let outcome = match verdict {
                         Verdict::Approve => Outcome::Passed,
@@ -1732,6 +1772,7 @@ impl Book {
             }
         };
         found.dedup();
+        found.extend(self.plan_blockers(run, looked));
         found
     }
 
@@ -1861,6 +1902,9 @@ impl Book {
                 if lead.issue.is_empty() && matches!(r.action, Action::Engineer | Action::Validate) {
                     return Err("No task is recorded for this run. The lead asks the operator and records it with the unit tool, action task.".into());
                 }
+                if matches!(r.action, Action::Engineer | Action::Validate) && self.wants_criteria(id) {
+                    return Err(plan::NO_CRITERIA.into());
+                }
                 // The issue's work goes on in one run: an ended one is not revived beside a further attempt (MCR-677)
                 if !r.local && self.latest(&lead.issue, lead.jira_key.as_ref()).is_some_and(|e| e.run_id != *id) {
                     return Err("This issue has a later run. Go on in that one".into());
@@ -1910,6 +1954,7 @@ impl Book {
                             asked = Some(self.round(id));
                         }
                         let mut latest = None;
+                        let outdated = self.outdated(id).is_some();
                         // A round is a recorded verdict. A validator that left
                         // none is lost, and counted apart, so it spends no round.
                         let mut lost = 0;
@@ -1918,6 +1963,11 @@ impl Book {
                             // Its verdict is in and it can leave no other, so it may stay open (owner, MCR-742)
                             if active(v) && !judged {
                                 return Err("The previous validator has no verdict yet. The next review waits for its verdict, or for its end without one.".into());
+                            }
+                            // The criteria were corrected since: the same head is judged again, by another one, and it spends a round
+                            if v.head == asked && judged && outdated {
+                                previous.push(v.session.clone());
+                                continue;
                             }
                             if v.head == asked && judged {
                                 return Err("That head already has a verdict. Review a new commit.".into());
@@ -2674,20 +2724,25 @@ impl Harness {
         // unknown fields an earlier build refuses (MCR-702). Asked before the lock: it can wait
         let mode = if (member.as_str(), act) == ("validator", "verdict") { self.mode_at_report(me) } else { None };
         let journal = self.unit_journal(&project)?;
+        let sign_in = refs::Declared::of(&json!({}), under)?.under;
         // A launch and the merge check are held to where the lead pushes now. The rest takes the remote the run was
-        // started with, so that what happened can still be recorded. Git can wait, so it is asked between two locks
-        let remote = if !local && matches!(act, "engineer" | "review" | "check") {
-            let repository = {
+        // started with, so that what happened can still be recorded. The lead's steps look at the run's item too: its text
+        // can have changed since the start (MCR-796). Git and memory can wait, so they are asked between two locks
+        let (pushes, looks) = (matches!(act, "engineer" | "review" | "check"), member == "supervisor" && matches!(act, "status" | "review" | "check" | "item_read"));
+        let (remote, looked) = if !local && (pushes || looks) {
+            let (repository, item) = {
                 let _guard = SERIAL.lock().map_err(|_| "Units state unavailable")?;
                 let Opened::Ready(book) = journal.open_for(Action::Status, None, "")? else {
                     return Err(GONE.into());
                 };
                 let seat = book.records.iter().rfind(|e| e.session == me && e.run_id == run).ok_or(GONE)?;
-                book.pins.get(&seat.digest).and_then(|pin| pin["binding"]["repository"].as_str()).ok_or(GONE)?.to_owned()
+                let repository = book.pins.get(&seat.digest).and_then(|pin| pin["binding"]["repository"].as_str()).ok_or(GONE)?.to_owned();
+                (repository, book.item(&run).filter(|_| looks))
             };
-            Some(crate::git::origin(&repository)?.to_string())
+            let remote = pushes.then(|| crate::git::origin(&repository)).transpose()?.map(|remote| remote.to_string());
+            (remote, item.map(|item| self.item_now(&item, &sign_in)))
         } else {
-            None
+            (None, None)
         };
         let _guard = SERIAL.lock().map_err(|_| "Units state unavailable")?;
         let Opened::Ready(mut book) = journal.open_for(Action::Status, None, "")? else {
@@ -2700,11 +2755,11 @@ impl Harness {
             .ok_or(GONE)?;
         let (charter, mut issue, jira_key, seat_head) = (seat.digest.clone(), seat.issue.clone(), seat.jira_key.clone(), seat.head.clone());
         // A full record still takes the check and the merge, so that a run can end
-        if !matches!(act, "status" | "manifest" | "check" | "merged") && book.full(&run) {
+        if !matches!(act, "status" | "manifest" | "item_read" | "check" | "merged") && book.full(&run) {
             return Err("This run's record is full. Escalate to the operator.".into());
         }
         let pin = book.pins.get(&charter).filter(|pin| pin["project"] == json!(project)).ok_or(GONE)?;
-        let mut r = Request::pinned(pin, remote, &run, refs::Declared::of(&json!({}), under)?.under).ok_or(GONE)?;
+        let mut r = Request::pinned(pin, remote, &run, sign_in).ok_or(GONE)?;
         let (yaml, revision) = units::load_revision(&self.dir)?;
         let p = plan(&self.dir, &r, units::parse_pilot(&yaml)?)?;
         if !covers((&book.binding, &book.approved), &r, &p, &revision, &charter)? {
@@ -2745,6 +2800,12 @@ impl Harness {
         if local && (matches!(act, "followup" | "check" | "merged") || args.get("pr").is_some()) {
             return Err("Local runs stop at review. No pull request or merge is permitted.".into());
         }
+        if let Some(Ok(digest)) = &looked {
+            if book.item_seen(&run, me, digest) {
+                journal.save(&book)?;
+                self.tell_item(&book, &run);
+            }
+        }
         let mut out = match (member.as_str(), act) {
             (_, "status") => json!({"validators":book.validators(&run, &self.runner_sessions()?)}),
             // For every member, and also when the record is full (MCR-796)
@@ -2765,6 +2826,16 @@ impl Harness {
                 }
                 journal.save(&book)?;
                 issue = task.to_owned();
+                json!({"recorded":true})
+            }
+            ("supervisor", "criteria") => {
+                let version = book.record_criteria(&run, me, args, &self.launch_home()?)?;
+                journal.save(&book)?;
+                json!({"recorded":version})
+            }
+            ("supervisor", "item_read") => {
+                book.record_item_read(&run, me, &args["digest"], looked.as_ref())?;
+                journal.save(&book)?;
                 json!({"recorded":true})
             }
             ("supervisor", "engineer") => {
@@ -2803,15 +2874,18 @@ impl Harness {
                 if judged.contains(&true) && judged.last() != Some(&true) {
                     return Err("This head has its verdict and a later head has one too. Review a new commit.".into());
                 }
+                // A verdict on criteria that were corrected since says nothing of the ones in force: the head is judged again
+                let outdated = book.outdated(&run).is_some();
+                let done = judged.contains(&true) && !outdated;
                 if local {
-                    if !book.facts(&run).any(|f| matches!(&f.what, What::Ready { head: h } if h == &head)) {
+                    if !(shared && outdated) && !book.facts(&run).any(|f| matches!(&f.what, What::Ready { head: h } if h == &head)) {
                         return Err(if shared {
                             "Review needs an engineer's ready since the last verdict: the folder as built and tested"
                         } else {
                             "Review needs a commit recorded by an engineer as built and tested"
                         }.into());
                     }
-                    if judged.contains(&true) {
+                    if done {
                         return Err("This local commit already has a verdict".into());
                     }
                 } else {
@@ -2822,7 +2896,7 @@ impl Harness {
                     // Keep the new PR head even when the launch is refused.
                     journal.save(&book)?;
                 }
-                if judged.contains(&true) {
+                if done {
                     json!({"validator":null,"recorded":"This head has its verdict, and the pull request is recorded at it again. That is right only if this commit is the pull request's head: a merge merges whatever it holds."})
                 } else {
                     // A validator that ended without a verdict on this head is replaced
@@ -2836,7 +2910,7 @@ impl Harness {
             }
             ("validator", "verdict") => {
                 let head = seat_head.ok_or(GONE)?;
-                let recorded = book.verdict(&run, me, &head, args)?;
+                let recorded = book.verdict(&run, me, &head, args, &self.launch_home()?)?;
                 journal.save(&book)?;
                 let of = if shared { "the folder".to_owned() } else { head };
                 tell(format!(
@@ -2860,10 +2934,12 @@ impl Harness {
                 if book.merged(&run) {
                     return Err("This run's pull request is merged".into());
                 }
-                let blockers = book.gate(&run, me, &r, &issue, &head, pr, max);
+                let blockers = book.gate(&run, me, &r, &issue, &head, pr, max, looked.as_ref());
                 if blockers.is_empty() {
-                    if book.checked(&run) != Some((head.clone(), pr)) {
-                        book.note(&run, me, What::Checked { head: head.clone(), pr });
+                    // Nothing is known of a change, so a look that failed holds nothing up. The result says why it did
+                    let item = looked.as_ref().and_then(|looked| looked.as_ref().err().copied());
+                    if book.checked(&run) != Some((head.clone(), pr)) || book.unchecked(&run) != item {
+                        book.note(&run, me, What::Checked { head: head.clone(), pr, item });
                         journal.save(&book)?;
                     }
                     json!({"allowed":true,"head":head,"merge":format!("gh pr merge --merge -- {pr}")})
@@ -2879,6 +2955,9 @@ impl Harness {
             }
             _ => return Err(format!("A {member} has no unit action {act}")),
         };
+        if member == "supervisor" {
+            self.tell_item(&book, &run);
+        }
         self.tell_run(&book, &run, told::refused(args, &out).map(|step| (me, step)));
         let state = book.state(&run);
         for (key, value) in state.as_object().into_iter().flatten() {
@@ -3048,6 +3127,8 @@ impl Harness {
         if let Some((_, Some(why))) = asked.as_ref().filter(|_| r.action == Action::Start) {
             return Err(why.clone());
         }
+        // The operator opened Unit runs: whether the items of the runs under way still say the same
+        let looked = if r.action == Action::Status && r.source.is_none() && !local { self.look_at_items(&r.history, &r.sign_in) } else { Vec::new() };
         let _guard = SERIAL.lock().map_err(|_| "Units state unavailable")?;
         let journal = self.unit_journal(&r.history)?;
         self.check_units_on()?;
@@ -3055,6 +3136,13 @@ impl Harness {
             Opened::Ready(book) => book,
             Opened::Recovery(response) => return Ok(response),
         };
+        for (run, digest) in looked {
+            let Some(lead) = book.lead(&run).map(str::to_owned) else { continue };
+            if book.item_seen(&run, &lead, &digest) {
+                journal.save(&book)?;
+            }
+            self.tell_item(&book, &run);
+        }
         let mut unread = Vec::new();
         if r.source.is_some() || r.action == Action::ReplaceLead && !local {
             (book.others, unread) = self.unit_others(&journal.account, &r)?;
@@ -3286,6 +3374,22 @@ mod tests {
         FEATURE_DELIVERY.replace("role: evaluator-claude", "role: backlog")
     }
     /// The digests a check showed, as the page sends them back
+    /// What a run has to meet, which its first engineer or validator waits for
+    pub(super) fn plan_for(h: &Harness, lead: &str) {
+        h.agent_tool(lead, "unit", &json!({"action":"criteria","criteria":["The sum is right"]})).unwrap();
+    }
+
+    fn planned(book: &mut Book, run: &str) {
+        book.record_criteria(run, "lead", &json!({"criteria":["The sum is right"]}), Path::new("/home/me")).unwrap();
+    }
+
+    /// A verdict on a run that `plan_for` gave its criteria
+    pub(super) fn verdict_of(verdict: &str, more: Value) -> Value {
+        let mut args = json!({"action":"verdict","verdict":verdict,"plan":1,"results":[{"n":1,"result":"met"}]});
+        args.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        args
+    }
+
     pub(super) fn checked(status: &Value, request: &mut Value) {
         for name in ["digest", "covered"] {
             request[name] = status[name].clone();
@@ -3669,6 +3773,7 @@ mod tests {
         engineer["runId"] = run.clone();
         // The base goes on between two members, or its ref goes back: the run keeps its commit
         fetched(&repo, &behind);
+        plan_for(&h, &lead);
         call(&engineer).unwrap();
         // Or a fetch prunes it
         git(&["update-ref", "-d", "refs/remotes/origin/main"]);
@@ -3819,6 +3924,7 @@ mod tests {
         let started = call(&req).unwrap()["started"].clone();
         assert!(lock(&spawned)[0]["argv"].to_string().contains("work_show"));
         // A later member is refused too, and its next try goes on without the item
+        plan_for(&h, started["session"].as_str().unwrap());
         (req["action"], req["runId"]) = (json!("engineer"), started["runId"].clone());
         leaves();
         let refused = call(&req).unwrap_err();
@@ -4234,6 +4340,7 @@ mod tests {
         let live = [json!({"id":lead["unitSession"],"exit":null,"meta":{"unitRun":lead["unitRun"]}})];
         (r.action, r.source, r.base_commit) = (Action::Engineer, None, None);
         r.run_id = Some(book.records[0].run_id.clone());
+        planned(&mut book, r.run_id.as_ref().unwrap());
         // No commit to take: nothing is reserved
         assert_eq!(book.reserve(&r, &p, &live).unwrap_err(), MOVED);
         assert_eq!(book.records.len(), 1);
@@ -4357,6 +4464,7 @@ mod tests {
         let lead = json!({"id":first["unitSession"],"meta":{"unitRun":first["unitRun"]}});
         let mut live = vec![lead.clone()];
         r.run_id = Some(book.records[0].run_id.clone());
+        planned(&mut book, r.run_id.as_ref().unwrap());
         r.action = Action::Engineer;
         assert!(book.reserve(&r, &p, &live).is_err());
         book.records[0].confirmed = true;
@@ -4384,7 +4492,7 @@ mod tests {
             assert!(book.reserve(&r, &p, &live).unwrap_err().contains("already has a validator"));
             let (run, session, head) = (r.run_id.clone().unwrap(), v["unitSession"].as_str().unwrap(), r.head.clone().unwrap());
             let found = json!({"verdict":"request-changes","findings":[{"severity":"P2","title":"Broken","where":"a.rs:1"}]});
-            assert_eq!(book.verdict(&run, session, &head, &found).unwrap()["round"], n);
+            assert_eq!(book.verdict(&run, session, &head, &found, Path::new("/home/me")).unwrap()["round"], n);
             // It stays open, and holds neither its own head nor the next one back (MCR-742)
             live.push(json!({"id":session}));
             assert!(book.reserve(&r, &p, &live).unwrap_err().contains("already has a verdict"));
@@ -4438,6 +4546,7 @@ mod tests {
         book.records.last_mut().unwrap().confirmed = true;
         assert!(book.reserve(&r, &p, &[]).is_err());
         let live = [json!({"id":replaced["unitSession"],"meta":{"unitRun":start["unitRun"]}})];
+        planned(&mut book, r.run_id.as_ref().unwrap());
         r.action = Action::Validate;
         r.head = Some("b".repeat(40));
         for _ in 0..4 {
@@ -4466,6 +4575,7 @@ mod tests {
         book.records[0].confirmed = true;
         let run = book.records[0].run_id.clone();
         r.run_id = Some(run.clone());
+        planned(&mut book, &run);
         let live = vec![json!({"id":start["unitSession"],"meta":{"unitRun":run}})];
         let (a, b) = ("a".repeat(40), "b".repeat(40));
         let ask = |book: &mut Book, r: &mut Request, action, head: &str, target: Option<&str>, live: &[Value]| {
@@ -4481,7 +4591,7 @@ mod tests {
         assert_eq!(book.lost_at(&run, &b), None);
         let judge = ask(&mut book, &mut r, Action::Validate, &b, None, &live).unwrap();
         assert!(ask(&mut book, &mut r, Action::ReplaceValidator, &b, Some(&first), &live).unwrap_err().contains("same head"));
-        book.verdict(&run, &judge, &b, &reject).unwrap();
+        book.verdict(&run, &judge, &b, &reject, Path::new("/home/me")).unwrap();
         // The one it replaces must have ended; a later one that left its verdict may still be open (MCR-742)
         let with = |id: &str| [live.clone(), vec![json!({"id":id})]].concat();
         assert!(ask(&mut book, &mut r, Action::ReplaceValidator, &a, Some(&first), &with(&first)).unwrap_err().contains("The next review waits for its verdict"));
@@ -4491,7 +4601,7 @@ mod tests {
         assert_eq!(book.lost_at(&run, &a), Some(again.clone()));
         assert!(ask(&mut book, &mut r, Action::ReplaceValidator, &a, Some(&first), &live).unwrap_err().contains("same head"));
         // Its verdict ends that, for this head as for any
-        book.verdict(&run, &again, &a, &reject).unwrap();
+        book.verdict(&run, &again, &a, &reject, Path::new("/home/me")).unwrap();
         assert_eq!(book.lost_at(&run, &a), None);
         assert!(ask(&mut book, &mut r, Action::ReplaceValidator, &a, Some(&again), &live).unwrap_err().contains("already has a verdict"));
         // Neither limit is passed by going back: one lost and two verdicts here
@@ -4512,7 +4622,7 @@ mod tests {
         let (run, lead, issue) = ("run", "lead", "jira:MCR-1");
         let (a, b, c) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
         let mut book = Book::default();
-        let gate = |book: &Book, head: &str, pr| book.gate(run, lead, &r, issue, head, pr, 4);
+        let gate = |book: &Book, head: &str, pr| book.gate(run, lead, &r, issue, head, pr, 4, None);
         // No review without an engineer's word for that commit, and one pull request per run
         assert!(book.opened(run, lead, &a, 7).unwrap_err().contains("built and tested"));
         assert!(gate(&book, &a, 7)[0].contains("review first"));
@@ -4527,7 +4637,7 @@ mod tests {
         assert!(gate(&book, &a, 8)[0].contains("#7"));
         assert!(gate(&book, "HEAD", 7)[0].contains("commit id"));
         // What a validator may not record
-        let verdict = |book: &mut Book, who: &str, head: &str, v: Value| book.verdict(run, who, head, &v);
+        let verdict = |book: &mut Book, who: &str, head: &str, v: Value| book.verdict(run, who, head, &v, Path::new("/home/me"));
         let finding = |severity: &str, title: &str| json!({"severity":severity,"title":title,"where":"src/a.rs:3"});
         for bad in [
             json!({"verdict":"fine"}),
@@ -4570,7 +4680,7 @@ mod tests {
         assert!(!gate(&book, &c, 7).is_empty());
         // Once the pull request holds a newer head, the approved one may not merge:
         // the command would merge the newer one. An allowed check ends with it.
-        book.note(run, lead, What::Checked { head: b.clone(), pr: 7 });
+        book.note(run, lead, What::Checked { head: b.clone(), pr: 7, item: None });
         assert_eq!(book.checked(run), Some((b.clone(), 7)));
         book.opened(run, lead, &c, 7).unwrap();
         assert!(gate(&book, &b, 7)[0].contains(&format!("last recorded at {c}")));
@@ -4580,7 +4690,7 @@ mod tests {
         assert_eq!(gate(&book, &b, 7), Vec::<String>::new());
         assert_eq!(book.checked(run), None);
         // A verdict that comes after an allowed check ends it as well
-        book.note(run, lead, What::Checked { head: b.clone(), pr: 7 });
+        book.note(run, lead, What::Checked { head: b.clone(), pr: 7, item: None });
         verdict(&mut book, "v3", &c, json!({"verdict":"reject"})).unwrap();
         assert_eq!(book.checked(run), None);
         assert!(gate(&book, &b, 7)[0].contains("another head"));
@@ -4602,7 +4712,7 @@ mod tests {
         book.ready("other", "eng", a.clone());
         assert!(book.opened("other", lead, &a, 7).unwrap_err().contains("another run"));
         // Another run's records count for nothing here
-        assert!(book.gate("other", lead, &r, issue, &b, 7, 4)[0].contains("review first"));
+        assert!(book.gate("other", lead, &r, issue, &b, 7, 4, None)[0].contains("review first"));
         for n in 0..FACTS {
             book.ready("busy", "eng", format!("{n:040}"));
         }
@@ -4631,7 +4741,7 @@ mod tests {
             book.ready("run", "eng", head.clone());
         }
         book.opened("run", "lead", &old, 7).unwrap();
-        assert_eq!(book.gate("run", "lead", &r, "jira:MCR-1", &new, 7, 4), [format!(
+        assert_eq!(book.gate("run", "lead", &r, "jira:MCR-1", &new, 7, 4, None), [format!(
             "The pull request was last recorded at {old}. If it now holds this commit, call review with it. Otherwise check {old}: a merge would merge that head."
         )]);
     }
@@ -4647,11 +4757,11 @@ mod tests {
             book.opened("run", "lead", &head(n), 7).unwrap();
             let found = json!({"verdict":"request-changes","findings":[{"severity":"P2","title":"Again","where":"a.rs"}],
                 "resolved": if n > 1 { json!([format!("{}.1", n - 1)]) } else { json!([]) }});
-            book.verdict("run", &format!("v{n}"), &head(n), &found).unwrap();
+            book.verdict("run", &format!("v{n}"), &head(n), &found, Path::new("/home/me")).unwrap();
         }
-        let blocked = book.gate("run", "lead", &r, "jira:MCR-1", &head(3), 7, 3);
+        let blocked = book.gate("run", "lead", &r, "jira:MCR-1", &head(3), 7, 3, None);
         assert!(blocked[0].contains("Escalate"), "{blocked:?}");
-        assert!(book.gate("run", "lead", &r, "jira:MCR-1", &head(3), 7, 4)[0].contains("does not approve"));
+        assert!(book.gate("run", "lead", &r, "jira:MCR-1", &head(3), 7, 4, None)[0].contains("does not approve"));
     }
 
     #[test]
@@ -5442,6 +5552,7 @@ mod tests {
         let lead = started["runs"][0]["session"].as_str().unwrap();
         let unit = |who: &str, args: Value| h.agent_tool(who, "unit", &args);
         assert_eq!(unit(lead, json!({"action":"status"})).unwrap()["issue"], req["task"]);
+        plan_for(&h, lead);
         let made = unit(lead, json!({"action":"engineer"})).unwrap();
         let engineer = made["started"].as_str().unwrap();
         let review = json!({"action":"review","head":commit});
@@ -5451,7 +5562,7 @@ mod tests {
         let validation = unit(lead, review).unwrap();
         let validator = validation["validator"].as_str().unwrap();
         assert!(lock(&h.store).sessions[validator].supervisor.is_none());
-        let result = unit(validator, json!({"action":"verdict","verdict":"approve"})).unwrap();
+        let result = unit(validator, verdict_of("approve", json!({}))).unwrap();
         assert_eq!(result["rounds"][0]["head"], commit);
         assert!(result["pullRequest"].is_null());
         for action in ["check","merged","followup"] {
@@ -5533,6 +5644,7 @@ mod tests {
         let task = "Correct addition and run the fixture tests";
         assert_eq!(unit(&lead, json!({"action":"task","task":format!(" {task} ")})).unwrap()["issue"], task);
         assert!(unit(&lead, json!({"action":"task","task":"Another task"})).unwrap_err().contains("is recorded"));
+        plan_for(&h, &lead);
         let made = unit(&lead, json!({"action":"engineer"})).unwrap();
         let engineer = made["started"].as_str().unwrap().to_owned();
         assert!(!lock(&spawned)[1]["argv"].to_string().contains("No task is recorded yet"));
@@ -5641,6 +5753,7 @@ mod tests {
         let small = unit(&lead, json!({"action":"manifest"})).unwrap()["manifest"].clone();
         assert_eq!((&small["folder"], &small["branch"], &small["task"]), (&json!("notes"), &Value::Null, &json!("Tidy the notes")));
         assert!(small["digest"].is_null() && small["says"].as_str().unwrap().contains("no approval") && !small.to_string().contains(dir.to_str().unwrap()), "{small}");
+        plan_for(&h, &lead);
         let made = unit(&lead, json!({"action":"engineer"})).unwrap();
         let engineer = made["started"].as_str().unwrap().to_owned();
         assert_eq!((&made["folder"], made.get("branch")), (&json!(folder), None));
@@ -5670,7 +5783,7 @@ mod tests {
         assert!(!typed(0).contains("'--permission-mode' 'manual'") && !typed(1).contains("'--permission-mode' 'manual'"));
         assert!(typed(2).contains("'--tools' 'Read' 'Grep' 'Glob' '--") && typed(2).contains("the lead runs the tests"));
         assert!(status["limitations"].to_string().contains("The validator there gets at most Read, Grep and Glob"));
-        let found = json!({"action":"verdict","verdict":"request-changes","findings":[{"severity":"P2","title":"A note is missing","where":"notes.md"}]});
+        let found = verdict_of("request-changes", json!({"findings":[{"severity":"P2","title":"A note is missing","where":"notes.md"}]}));
         let judged = unit(&first, found).unwrap();
         let round = judged["rounds"][0]["head"].as_str().unwrap().to_owned();
         assert_eq!(judged["ready"][0]["head"], round);
@@ -5681,7 +5794,7 @@ mod tests {
         assert!(typed(3).contains("1 earlier rounds left verdicts"));
         // Still open, it has no say in the round that began (MCR-742)
         let before = unit(&lead, json!({"action":"status"})).unwrap();
-        assert!(unit(&first, json!({"action":"verdict","verdict":"approve"})).unwrap_err().contains("The next review gets a new validator"));
+        assert!(unit(&first, verdict_of("approve", json!({}))).unwrap_err().contains("The next review gets a new validator"));
         assert_eq!(unit(&lead, json!({"action":"status"})).unwrap(), before);
         h.runner(json!({"op":"signal","id":first,"signal":"HUP"})).unwrap();
         // A validator lost before its verdict is replaced for the same review, by the lead or by the operator
@@ -5697,7 +5810,7 @@ mod tests {
         (req["action"], req["runId"], req["target"]) = (json!("replaceValidator"), row(&lead)["runId"].clone(), json!(third));
         assert!(Request::parse(req.clone()).unwrap().question().unwrap().contains("for the folder as it is now"));
         let fourth = call(&req).unwrap()["started"]["session"].as_str().unwrap().to_owned();
-        let closed = unit(&fourth, json!({"action":"verdict","verdict":"approve","resolved":["1.1"]})).unwrap();
+        let closed = unit(&fourth, verdict_of("approve", json!({"resolved":["1.1"]}))).unwrap();
         assert_eq!((closed["rounds"].as_array().unwrap().len(), &closed["open"]), (2, &json!({})));
         // An engineer that ended frees the folder for the next one
         h.runner(json!({"op":"signal","id":engineer,"signal":"HUP"})).unwrap();
@@ -5818,6 +5931,7 @@ mod tests {
         let run = |req: &Value| {
             let lead = start(req).unwrap();
             unit(&lead, json!({"action":"task","task":format!("Task of {lead}")})).unwrap();
+            plan_for(&h, &lead);
             let engineer = unit(&lead, json!({"action":"engineer"})).unwrap()["started"].as_str().unwrap().to_owned();
             let shared = req["base"] == "";
             let head = |action: &str| if shared { json!({"action":action}) } else { json!({"action":action,"head":crate::worktrees::tests::git(Path::new(req["repository"].as_str().unwrap()), &["rev-parse", "HEAD"])}) };
@@ -6439,6 +6553,7 @@ mod tests {
         let status = step(&other, "status").unwrap();
         assert_eq!((&status["approved"], &status["loses"]), (&json!(false), &json!([{"runId":run,"issue":"jira:MCR-1"}])));
         assert_eq!(step(&req, "status").unwrap()["loses"], json!([]));
+        plan_for(&h, &lead);
         // No start under it goes on once those runs are others than the question named
         let sent = confirmed(&h, &other);
         h.runner(json!({"op":"signal","id":lead,"signal":"HUP"})).unwrap();
@@ -6890,12 +7005,13 @@ mod tests {
         assert!(unit("nobody", json!({"action":"status"})).unwrap_err().contains("Only a member"));
         let first = unit(lead, json!({"action":"status"})).unwrap();
         assert_eq!((&first["member"], &first["issue"], &first["runId"]), (&json!("supervisor"), &json!("jira:MCR-666"), &run));
-        assert!(unit(lead, json!({"action":"verdict","verdict":"approve"})).unwrap_err().contains("no unit action"));
+        assert!(unit(lead, verdict_of("approve", json!({}))).unwrap_err().contains("no unit action"));
         let told = |id: &str| lock(&spawned).iter().find(|row| row["id"] == json!(id)).unwrap()["argv"].to_string();
         let first = told(lead);
         assert!(first.contains("Before anything else read Jira issue MCR-666 with your own Jira tools") && first.contains("start no engineer") && !first.contains("work_show"), "{first}");
         assert!(unit(lead, json!({})).is_err());
         // The lead starts its engineer, below itself and without delivery
+        plan_for(&h, lead);
         let made = unit(lead, json!({"action":"engineer"})).unwrap();
         let engineer = made["started"].as_str().unwrap();
         assert_eq!(made["branch"], format!("unit-{engineer}"));
@@ -6974,7 +7090,7 @@ mod tests {
         assert_eq!(seen["delivery"][0]["pullRequest"], 7);
         assert_eq!(unit(lead, json!({"action":"check","head":commit,"pr":7})).unwrap()["blockers"], json!(["No verdict yet"]));
         // Only the validator of that head records its verdict, and once
-        let verdict = json!({"action":"verdict","verdict":"approve","findings":[{"severity":"P3","title":"Slow list","where":"src/list.rs:4"}]});
+        let verdict = verdict_of("approve", json!({"findings":[{"severity":"P3","title":"Slow list","where":"src/list.rs:4"}]}));
         h.update(|s| crate::mode_now::ModeNow::hear(&mut s.sessions.get_mut(validator).unwrap().mode_now, crate::mode_now::Mode::Permission("bypassPermissions"), runner::now_ms()));
         assert!(unit(engineer, verdict.clone()).is_err());
         assert_eq!(unit(validator, verdict.clone()).unwrap()["round"], 1);
@@ -7014,7 +7130,7 @@ mod tests {
         // One verdict each: the open one can judge neither the new head nor its own again, whatever it names,
         // and what the lead sees of the new round stays as it was
         let before = unit(lead, json!({"action":"status"})).unwrap();
-        for late in [json!({"action":"verdict","verdict":"approve"}), json!({"action":"verdict","verdict":"reject","head":newer,"runId":run})] {
+        for late in [verdict_of("approve", json!({})), json!({"action":"verdict","verdict":"reject","head":newer,"runId":run})] {
             assert!(unit(validator, late).unwrap_err().contains("Your verdict is recorded"));
         }
         assert_eq!(unit(lead, json!({"action":"status"})).unwrap(), before);
@@ -7038,7 +7154,7 @@ mod tests {
         assert_eq!(validators()[1], row(validator, &commit, "judged", false));
         looked_at(validator);
         assert!(!inbox(lead).contains("without a verdict"), "it left its verdict");
-        assert_eq!(unit(second, json!({"action":"verdict","verdict":"reject"})).unwrap()["round"], 2);
+        assert_eq!(unit(second, verdict_of("reject", json!({}))).unwrap()["round"], 2);
         // A merge of the earlier head may have been made before that verdict: it is recorded once
         // the lead names the head, which no check allowed for the newer one (MCR-668)
         let ended = unit(lead, json!({"action":"merged","commit":"e".repeat(40)})).unwrap_err();
@@ -7057,7 +7173,7 @@ mod tests {
         // It can hold the head to the run's manifest, the one its lead has (MCR-796)
         let of = |who: &str| unit(who, json!({"action":"manifest"})).unwrap()["manifest"].clone();
         assert_eq!((&of(last), of(last)["approved"]["source"]["reference"].as_str()), (&of(lead), Some("jira:MCR-666")));
-        assert_eq!(unit(last, json!({"action":"verdict","verdict":"approve"})).unwrap()["round"], 3);
+        assert_eq!(unit(last, verdict_of("approve", json!({}))).unwrap()["round"], 3);
         // A full record takes nothing new, and still the check and the merge that end the run (MCR-668)
         let filler = |n: usize| format!("{n:040}");
         let Opened::Ready(mut book) = journal.open_for(Action::Status, None, "").unwrap() else { panic!("no history") };
@@ -7199,6 +7315,7 @@ mod tests {
             }
             let started = call(&shown(&start)).unwrap()["started"].clone();
             let lead = started["session"].as_str().unwrap().to_owned();
+            plan_for(&h, &lead);
             assert!(auto(&lead));
             (req["action"], req["runId"]) = (json!("status"), started["runId"].clone());
             let left = || {
@@ -7325,6 +7442,7 @@ mod tests {
         // The branch is pruned and the settings give more by now
         git(&repo, &["update-ref", "-d", "refs/remotes/origin/main"]);
         roots(&["linear", "jira"]);
+        plan_for(&h, &lead);
         let engineer = h.agent_tool(&lead, "unit", &json!({"action":"engineer"})).unwrap()["started"].as_str().unwrap().to_owned();
         for id in [&lead, &engineer] {
             let row = lock(&spawned).iter().find(|row| row["id"] == json!(id)).unwrap().clone();
@@ -7420,6 +7538,7 @@ mod tests {
         let run = started["runId"].clone();
         let engineer = |lead: &str| h.agent_tool(lead, "unit", &json!({"action":"engineer"})).unwrap()["started"].as_str().unwrap().to_owned();
         let first = started["session"].as_str().unwrap().to_owned();
+        plan_for(&h, &first);
         let [edited, committed, clean] = [(); 3].map(|_| engineer(&first));
 
         // Under the same charter the engineers are the new lead's, and nobody is ended
@@ -7594,6 +7713,7 @@ mod tests {
         checked(&h.control(&json!({"op":"unit_runtime","request":confirmed(h, &req)})).unwrap(), &mut start);
         (start["action"], start["task"]) = (json!("start"), json!("Correct addition"));
         let first = h.control(&json!({"op":"unit_runtime","request":start})).unwrap()["started"]["session"].as_str().unwrap().to_owned();
+        plan_for(h, &first);
         // One ends before the replacement, with work in its checkout: as when the service stops between the hangup and the word
         let left = engineer(&first).unwrap();
         let checkout = |id: &str| lock(&h.store).sessions[id].worktree.clone().unwrap().path;
@@ -7686,6 +7806,7 @@ mod tests {
         };
         let started = ask(json!({"action":"start","task":"Correct addition"}));
         let lead = started["session"].as_str().unwrap().to_owned();
+        plan_for(&h, &lead);
         let engineer = h.agent_tool(&lead, "unit", &json!({"action":"engineer"})).unwrap()["started"].as_str().unwrap().to_owned();
         h.agent_tool(&engineer, "unit", &json!({"action":"ready","head":commit})).unwrap();
         let review = |h: &Harness| h.agent_tool(&lead, "unit", &json!({"action":"review","head":commit})).unwrap()["validator"].as_str().unwrap().to_owned();
@@ -7736,7 +7857,7 @@ mod tests {
 
         // One that left its verdict is no loss
         let judged = review(&h2);
-        h2.agent_tool(&judged, "unit", &json!({"action":"verdict","verdict":"approve"})).unwrap();
+        h2.agent_tool(&judged, "unit", &verdict_of("approve", json!({}))).unwrap();
         h2.agent_tool(&lead, "read_inbox", &json!({})).unwrap();
         close(&h2, &judged);
         assert_eq!(told(&h2, &judged), 0);
@@ -7777,6 +7898,7 @@ mod tests {
         let unchecked = "Check the unconfirmed launch before starting another session";
         let started = ask(json!({"action":"start","task":"Correct addition"})).unwrap();
         let (lead, run) = (started["started"]["session"].as_str().unwrap().to_owned(), started["started"]["runId"].clone());
+        plan_for(&h, &lead);
         let engineer = json!({"action":"engineer","runId":run});
 
         // Only the reply is lost: the runner's list shows the session, and that confirms it
@@ -7893,6 +8015,7 @@ mod tests {
         checked(&call(&req).unwrap(), &mut req);
         (req["action"], req["task"]) = (json!("start"), json!("Correct addition"));
         let lead = call(&req).unwrap()["started"]["session"].as_str().unwrap().to_owned();
+        plan_for(&h, &lead);
         let start = || h.agent_tool(&lead, "unit", &json!({"action":"engineer"})).unwrap()["started"].as_str().unwrap().to_owned();
         let (first, second) = (start(), start());
         for (id, pid) in [(&lead, 101), (&first, 102), (&second, 103)] {
@@ -8002,11 +8125,12 @@ mod tests {
         (req["action"], req["task"]) = (json!("start"), json!("Correct addition"));
         let lead = call(&req).unwrap()["started"]["session"].as_str().unwrap().to_owned();
         let unit = |who: &str, args: Value| h.agent_tool(who, "unit", &args).unwrap();
+        plan_for(&h, &lead);
         let engineer = unit(&lead, json!({"action":"engineer"}))["started"].as_str().unwrap().to_owned();
         let review = |head: &str, verdict: &str| {
             unit(&engineer, json!({"action":"ready","head":head}));
             let validator = unit(&lead, json!({"action":"review","head":head}))["validator"].as_str().unwrap().to_owned();
-            unit(&validator, json!({"action":"verdict","verdict":verdict}));
+            unit(&validator, verdict_of(verdict, json!({})));
             validator
         };
         let first = review(&commit, "reject");
@@ -8084,6 +8208,7 @@ mod tests {
         checked(&call(&req).unwrap(), &mut req);
         (req["action"], req["task"]) = (json!("start"), json!("Tidy the notes"));
         let lead = call(&req).unwrap()["started"]["session"].as_str().unwrap().to_owned();
+        plan_for(&h, &lead);
         let engineer = h.agent_tool(&lead, "unit", &json!({"action":"engineer"})).unwrap()["started"].as_str().unwrap().to_owned();
         for (id, pid) in [(&lead, 101), (&engineer, 102)] {
             h.runner(json!({"op":"test-set","id":id,"set":{"pid":pid}})).unwrap();
@@ -8226,6 +8351,7 @@ mod tests {
         let id = lead["session"].as_str().unwrap();
         assert_eq!(lead["member"], "supervisor");
         req["runId"] = lead["runId"].clone();
+        plan_for(&h, id);
         req["action"] = json!("engineer");
         let engineer = call(&h, &req).unwrap();
         let worker = engineer["runs"][1]["session"].as_str().unwrap();

@@ -151,6 +151,8 @@ function step(who: string, s: Record<string, unknown>): TimelineLine {
   const head = text(s.head) && ` at ${text(s.head).slice(0, 8)}`;
   switch (s.step) {
     case 'started': return line(`Unit run started${text(s.issue) && `: ${text(s.issue)}`}`);
+    case 'manifestApproved': return line(`You approved the run's manifest ${text(s.digest).slice(0, 12)}`);
+    case 'criteriaRecorded': return line(n(s.version) > 1 ? `Corrected the criteria: version ${n(s.version)}, ${count(n(s.count), 'criterion', 'criteria')}` : `Recorded ${count(n(s.count), 'criterion', 'criteria')}`);
     case 'launched': return line(`Launched as the run's ${seatName(text(s.seat))}${s.replaces ? ', in place of one that ended' : ''}`);
     case 'roundStarted': return line(`Review round ${n(s.round)} began${head}`);
     case 'ready': return line(`Reported its work built and tested${head}`);
