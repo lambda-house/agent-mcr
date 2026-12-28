@@ -136,6 +136,8 @@ impl Harness {
     /// The caller holds the unit, lifecycle and member writer locks. An
     /// unsuccessful write or a changed snapshot leaves the member running.
     /// `confirmed`: whether the run's history confirms the member's launch.
+    /// Returns whether its checkout stays for work handed over, asked before
+    /// the exit closes its waits.
     pub(super) fn retire_member(
         &self,
         lead: &str,
@@ -143,7 +145,7 @@ impl Harness {
         id: &str,
         seat: &str,
         confirmed: bool,
-    ) -> Result<serde_json::Value, String> {
+    ) -> Result<bool, String> {
         // A key the app has not told of yet may begin the operator's next line
         let keys = self.keys_so_far(id)?;
         let launch = if confirmed {
@@ -162,14 +164,17 @@ impl Harness {
             Launch::Unknown
         };
         let message = self.record_retirement(lead, run, id, seat, launch)?;
+        let mut keep = false;
         self.hang_up_checked(id, |store| {
             if !store.messages.contains_key(&message.id)
                 || Some(store.retirement(lead, run, id, seat, launch)?) != message.unit_handover
             {
                 return Err("The member changed after its handover".into());
             }
+            keep = store.keeps_for_handover(id);
             Ok(())
-        })
+        })?;
+        Ok(keep)
     }
 
     fn record_retirement(
