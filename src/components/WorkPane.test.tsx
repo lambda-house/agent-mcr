@@ -423,7 +423,8 @@ describe('Work pane', () => {
   // MCR-677 with MCR-777: the rows are filtered and read again around a form that is open
   describe('with a start form open for an item', () => {
     const RUN = 'c'.repeat(32);
-    const checked = { revision: 'saved1', digest: 'abc', charter: 'abc', optedIn: true, approved: true, blockers: [], limitations: [], runs: [], remote: 'https://github.com/acme/app', start: {}, manifest: { digest: 'e'.repeat(64), approved: {
+    const base = { commit: 'a'.repeat(40), date: '2026-12-27T10:00:00+01:00', subject: 'One', behind: 0 };
+    const checked = { revision: 'saved1', base, digest: 'abc', charter: 'abc', optedIn: true, approved: true, blockers: [], limitations: [], runs: [], remote: 'https://github.com/acme/app', start: {}, manifest: { digest: 'e'.repeat(64), approved: {
       repository: { name: 'app', remote: 'https://github.com/acme/app' }, base: { branch: 'main', commit: 'a'.repeat(40), date: '2026-12-27T10:00:00+01:00' },
       checks: { localBuild: 'npm test', environment: 'test', pullRequestCi: { found: 'none' } }, members: { supervisor: { role: 'lead', agent: 'claude' } },
       limits: { engineersAtOnce: 3, engineers: 12, reviewRounds: 4, validatorsWithoutVerdict: 4 }, may: ['lead: push unit branches'], operatorOnly: ['release'], autoMode: { applies: false },
@@ -465,14 +466,19 @@ describe('Work pane', () => {
     it('stays at its step with what was typed while the rows are filtered, moved, renamed and lost', async () => {
       const shown = form();
       await filter('Taken');
-      await poll({ ...claimed, items: project.items.map(i => i.id === 'w-1' ? { ...i, title: 'Renamed one', labels: ['jira:MCR-9'] } : { ...i }) });
+      await poll({ ...claimed, items: project.items.map(i => i.id === 'w-1' ? { ...i, title: 'Renamed one', labels: i.labels } : { ...i }) });
       vi.mocked(harnessApi.work).mockRejectedValueOnce(new Error('timed out'));
       await act(async () => { await refreshWork(); }); await flush();
       expect(form()).toBe(shown);
       expect(shown.textContent).toContain('lead: push unit branches');
       await press('Continue');
       expect(shown.textContent).toContain('The unit works on main/w-1 in app');
-      expect(asked()).toEqual(['status']);
+      expect(asked()).toEqual(['status', 'status']);
+      // The label is a part of what was checked: another one is shown, and checked again
+      await poll({ ...claimed, items: project.items.map(i => i.id === 'w-1' ? { ...i, labels: ['jira:MCR-9'] } : { ...i }) });
+      expect(form()).toBe(shown);
+      expect(field('Jira issue').value).toBe('MCR-9');
+      expect(shown.textContent).not.toContain('The unit works on');
     });
 
     it('says what a start came to on a row that a poll moved meanwhile, and starts once', async () => {
@@ -490,7 +496,7 @@ describe('Work pane', () => {
       expect(rowOf('w-1').textContent).toContain('Run cccccccc works on main/w-1. Its lead is session 0123456789ab.');
       // The start took the item, so the rows are read again
       expect(vi.mocked(harnessApi.work).mock.calls.length).toBeGreaterThan(reads);
-      expect(asked()).toEqual(['status', 'start']);
+      expect(asked()).toEqual(['status', 'status', 'start']);
     });
   });
 

@@ -8,7 +8,7 @@ import { useFeatures } from '../../utils/features';
 import { harnessApi } from '../../utils/harness';
 import { useSessionsView } from '../../sessionsView';
 import UnitFromItem from './UnitFromItem';
-import { TYPING, UnitStartHost, forgetUnitStarts, type WorkSource } from './UnitStart';
+import { TYPING, UnitStartHost, forgetUnitStarts, type WorkBehind, type WorkSource } from './UnitStart';
 import { definition, shipped } from './fixture';
 import type { Manifest, Status } from './runtime';
 
@@ -31,10 +31,12 @@ const manifest = (patch: Partial<Manifest['approved']> = {}): Manifest => ({ dig
   autoMode: { applies: false },
   ...patch,
 } });
-const checked: Status = { revision: 'saved1', digest: 'abc', covered: 'shown', charter: 'abc', optedIn: false, approved: false, blockers: [], limitations: ['A named limit', 'supervisor · lead · claude'], roles: 'supervisor · lead · claude', autoMode: 'Whether a root covers the folder', runs: [], remote: 'https://github.com/acme/app', base: BASE, start: {}, manifest: manifest(), loses: [] };
+const checked: Status = { revision: 'saved1', digest: 'abc', covered: 'shown', charter: 'abc', optedIn: false, approved: false, blockers: [], limitations: ['A named limit', 'supervisor · lead · claude'], roles: 'supervisor · lead · claude', rights: 'supervisor: up to 3 executors, owner words merge, push', autoMode: 'Whether a root covers the folder', runs: [], remote: 'https://github.com/acme/app', base: BASE, start: {}, manifest: manifest(), loses: [] };
 const approved: Status = { ...checked, optedIn: true, approved: true };
 const started: Status = { ...approved, start: undefined, started: { runId: RUN, member: 'supervisor', session: '0123456789ab' } };
 
+/** The pane's own read, where a test gives one */
+let behind: WorkBehind | undefined;
 let root: Root; let host: HTMLDivElement;
 let result: unknown; let revision: string; let gaps: string[]; let remotes: Record<string, string | null>;
 const onStarted = vi.fn();
@@ -53,7 +55,7 @@ const type = (label: string, value: string) => act(async () => {
 });
 const asked = () => vi.mocked(invoke).mock.calls.filter(([command]) => command === 'unit_runtime').map(([, args]) => (args as { request: Record<string, unknown> }).request);
 const actions = () => asked().map(r => r.action);
-const show = (patch: Partial<WorkSource> | null = {}) => act(async () => root.render(<><UnitFromItem item={patch ? { ...item, ...patch } : undefined}/><UnitStartHost onStarted={onStarted}/></>));
+const show = (patch: Partial<WorkSource> | null = {}) => act(async () => root.render(<><UnitFromItem item={patch ? { ...item, ...patch } : undefined}/><UnitStartHost behind={behind ?? { signIn: patch?.signIn ?? item.signIn }} onStarted={onStarted}/></>));
 const again = async (patch: Partial<WorkSource> = {}) => { await act(async () => root.unmount()); root = createRoot(host); await show(patch); };
 const text = () => document.body.textContent!;
 /** The form with all it needs, typed and not yet checked */
@@ -68,6 +70,9 @@ const typedIn = async (patch: Partial<WorkSource> | null = {}) => {
 const filled = async (patch: Partial<WorkSource> | null = {}) => { await typedIn(patch); await settle(TYPING); };
 /** Up to the last step, with nothing asked for it */
 const atStart = async (patch: Partial<WorkSource> | null = {}) => { await filled(patch); await click('Continue'); await click('Continue'); };
+const fetches = () => asked().filter(r => r.fetch).length;
+/** The app names the remote's commit only where it was asked to fetch it */
+const answered = (request: { fetch?: boolean }, status: unknown) => request.fetch || !status ? status : { ...status, base: undefined };
 /** An answer the test gives when it chooses */
 function held<T>() {
   let give!: (value: T) => void; let refuse!: (reason: unknown) => void;
@@ -82,7 +87,7 @@ beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   useFeatures.setState({ status: { preset: 'alpha', chosen: true, features: [{ id: 'work-units', on: true }] } as never });
   host = document.createElement('div'); document.body.append(host); root = createRoot(host);
-  result = checked; revision = 'saved1'; gaps = []; remotes = { '/repo': 'main' }; onStart = () => started;
+  behind = undefined; result = checked; revision = 'saved1'; gaps = []; remotes = { '/repo': 'main' }; onStart = () => started;
   onStarted.mockReset(); forgetUnitStarts();
   // Live's list, for which session can be opened
   vi.mocked(harnessApi.list).mockReset().mockResolvedValue([{ id: '0123456789ab' }] as never);
@@ -91,7 +96,10 @@ beforeEach(() => {
     switch (command) {
       case 'units_load': return { yaml: shipped, revision };
       case 'units_preview': return { definition, gaps };
-      case 'unit_runtime': return (args as { request: { action: string } }).request.action === 'start' ? onStart() : typeof result === 'function' ? result() : result;
+      case 'unit_runtime': {
+        const { request } = args as { request: { action: string; fetch?: boolean } };
+        return request.action === 'start' ? onStart() : answered(request, await (typeof result === 'function' ? result() : result));
+      }
       case 'unit_default_base': return remotes[(args as { repository: string }).repository];
       default: throw new Error(command);
     }
@@ -123,27 +131,31 @@ it('offers no form for an item that is done', async () => {
 
 it('goes through three steps, one open at a time, with one request for the approval and the start', async () => {
   await filled();
-  expect(asked()).toEqual([expect.objectContaining({ action: 'status', fetch: true, repository: '/repo', base: 'main', localBuild: 'npm test', ciEnvironment: 'test', revision: 'saved1', source: { kind: 'workItem', project: 'main', id: 'w-1', jiraKey: 'MCR-426' } })]);
-  expect(asked()[0].local).toBeUndefined();
+  // The check that runs by itself asks no network, and names no commit
+  expect(asked()).toEqual([expect.objectContaining({ action: 'status', repository: '/repo', base: 'main', localBuild: 'npm test', ciEnvironment: 'test', revision: 'saved1', source: { kind: 'workItem', project: 'main', id: 'w-1', jiraKey: 'MCR-426' } })]);
+  expect([asked()[0].local, asked()[0].fetch]).toEqual([undefined, undefined]);
+  expect(text()).not.toContain('a1b2c3d');
+  expect(text()).toContain('Continue reads the newest commit of this branch from the remote.');
   expect(open()).toEqual(['Work']);
   expect(text()).toContain('https://github.com/acme/app');
   // The title is memory's: text, and no markup
   expect(text()).toContain('<b>Ready</b> one');
   expect(document.querySelector('form b')).toBeNull();
   await click('Continue');
+  expect(asked().map(r => r.fetch)).toEqual([undefined, true]);
   expect(open()).toEqual(['What it may do']);
   expect(head('Work').textContent).toContain('main/w-1, repo, main at a1b2c3d');
-  for (const said of ['1 lead, up to 3 engineers at once', 'supervisor: role lead, claude, opus, mode auto', 'lead: push unit branches', '12 engineers in all, 4 review rounds', 'release, tag, force push', 'A named limit', 'Whether a root covers the folder', 'only the lead’s push and merge are allowed beforehand']) expect(text()).toContain(said);
+  for (const said of ['1 lead, up to 3 engineers at once', 'supervisor: role lead, claude, opus, mode auto', 'lead: push unit branches', '12 engineers in all, 4 review rounds', 'release, tag, force push', 'A named limit', 'Whether a root covers the folder', 'only the lead’s push and merge are allowed beforehand', 'supervisor: up to 3 executors, owner words merge, push', 'as manifest eeeeeeeeeeee', 'title above comes from memory: nobody checked it']) expect(text()).toContain(said);
   expect(head('Start').disabled).toBe(true);
   await click('Continue');
   expect(open()).toEqual(['Start']);
   expect(head('What it may do').textContent).toContain('Up to 3 engineers, merges on its own');
   expect(text()).toContain('The unit works on main/w-1 in app, from main at a1b2c3d, and merges its own pull request.');
   expect(text()).toContain('for this project’s opt-in, this charter and this start together');
-  expect(actions()).toEqual(['status']);
+  expect(actions()).toEqual(['status', 'status']);
   await click('Approve and start…');
-  expect(actions()).toEqual(['status', 'start']);
-  expect(asked()[1]).toEqual(expect.objectContaining({ digest: 'abc', covered: 'shown', source: { kind: 'workItem', project: 'main', id: 'w-1', jiraKey: 'MCR-426' }, runId: undefined }));
+  expect(actions()).toEqual(['status', 'status', 'start']);
+  expect(asked()[2]).toEqual(expect.objectContaining({ digest: 'abc', covered: 'shown', source: { kind: 'workItem', project: 'main', id: 'w-1', jiraKey: 'MCR-426' }, runId: undefined }));
   expect(text()).toContain('The unit works on main/w-1');
   expect(text()).toContain('Nothing more is asked. Live shows its lead');
 });
@@ -162,7 +174,7 @@ it('sends the sign-in the row was read under with a check, and the check’s own
   result = { ...checked, source: { kind: 'workItem', reference: 'main/w-1', state: 'open', readWith: 'memory', signIn: 'run-b:1' } };
   await atStart();
   await click('Approve and start…');
-  expect(asked().map(r => [r.action, r.readUnder])).toEqual([['status', 'run-a:1'], ['start', 'run-b:1']]);
+  expect(asked().map(r => [r.action, r.readUnder])).toEqual([['status', 'run-a:1'], ['status', 'run-a:1'], ['start', 'run-b:1']]);
 });
 
 it('shows auto as the members’ mode under an auto-mode root, and the role’s own without one', async () => {
@@ -183,6 +195,9 @@ it('says once why no manifest can be made, also where the auto-mode line has the
   const why = 'Git gave no answer on the workflows at the base commit. Check again.';
   result = { ...checked, autoMode: why, manifest: { refused: why } };
   await filled();
+  // Of a commit nobody fetched yet, that is no reason to stop at
+  expect(text()).not.toContain(why);
+  await click('Continue');
   expect(text().split(why)).toHaveLength(2);
   expect(submit().disabled).toBe(true);
   // Beside another reason it is said too, and not again where that is the same one
@@ -217,7 +232,11 @@ it('opens a finished step again, and goes back to where it was', async () => {
   expect(field('Tests to pass').value).toBe('npm test');
   await act(async () => head('Start').click());
   expect(open()).toEqual(['Start']);
-  expect(actions()).toEqual(['status']);
+  // The way on by the button needs no other fetch either
+  await act(async () => head('Work').click());
+  await click('Continue');
+  expect(open()).toEqual(['What it may do']);
+  expect(actions()).toEqual(['status', 'status']);
 });
 
 it('starts from a Jira issue, says that nobody checked it, and needs its key', async () => {
@@ -228,7 +247,7 @@ it('starts from a Jira issue, says that nobody checked it, and needs its key', a
   await click('Cancel');
   await atStart(null);
   await click('Approve and start…');
-  expect(asked().map(r => r.source)).toEqual([{ kind: 'jira', key: 'INFRA-247' }, { kind: 'jira', key: 'INFRA-247' }]);
+  expect(asked().map(r => r.source)).toEqual(Array(3).fill({ kind: 'jira', key: 'INFRA-247' }));
   await click('Close');
   expect(text()).toContain('Run cccccccc works on INFRA-247. Its lead is session 0123456789ab.');
   // The same Jira project has its fields again, and a new form is a new start
@@ -246,7 +265,6 @@ it('says when the key is not the one of the item, and asks again with the one sh
   await type('Jira issue', 'MCR-9');
   expect(text()).toContain('MCR-9 differs from the item, whose label names MCR-426. The unit gets MCR-9.');
   // What was checked was another question
-  expect(submit().disabled).toBe(true);
   expect(text()).not.toContain('https://github.com/acme/app');
   await settle(TYPING);
   expect(asked()[1].source).toEqual({ kind: 'workItem', project: 'main', id: 'w-1', jiraKey: 'MCR-9' });
@@ -273,13 +291,12 @@ it('checks once the typing rests, and drops an answer for what was there before'
   result = { ...checked, remote: 'https://github.com/acme/later' };
   await act(async () => slow.give(checked));
   expect(text()).not.toContain('acme/app');
-  expect(submit().disabled).toBe(true);
   await settle(TYPING);
   expect(asked().map(r => r.localBuild)).toEqual(['npm test', 'npm run all']);
   expect(text()).toContain('acme/later');
 });
 
-it('fetches once for the same values, and nothing while the form is closed or Unit runs is in its place', async () => {
+it('checks once for the same values, and fetches for a click alone', async () => {
   await filled();
   await type('CI deploys to', 'tes');
   await type('CI deploys to', 'test');
@@ -291,20 +308,58 @@ it('fetches once for the same values, and nothing while the form is closed or Un
   await type('CI deploys to', 'test');
   await settle(TYPING * 3);
   expect(asked().map(r => r.ciEnvironment)).toEqual(['test', 'live']);
-  expect(submit().disabled).toBe(false);
-  // Under way to a check, then another view or none: its fetch never goes out
-  const fetches = () => asked().filter(r => r.fetch).length;
+  // Under way to a check, then another view or none: it never goes out
   await type('CI deploys to', 'later');
   await click('Unit runs…');
   await settle(TYPING * 3);
-  expect(fetches()).toBe(2);
   await click('Back to the start');
   await settle(TYPING);
-  expect(fetches()).toBe(3);
   await type('CI deploys to', 'last');
   await click('Cancel');
   await settle(TYPING * 3);
-  expect(fetches()).toBe(3);
+  expect(fetches()).toBe(0);
+  await click('Start unit…');
+  await settle(TYPING);
+  expect([fetches(), open()]).toEqual([0, ['Work']]);
+  await click('Continue');
+  expect([fetches(), open()]).toEqual([1, ['What it may do']]);
+});
+
+it('fetches for Continue before its own check went out, and says what it waits for', async () => {
+  await typedIn();
+  const slow = held<Status>();
+  result = slow.promise;
+  await click('Continue');
+  expect(asked().map(r => r.fetch)).toEqual([true]);
+  expect(text()).toContain('Reading the newest commit of main from the remote…');
+  expect([open(), submit().disabled]).toEqual([['Work'], true]);
+  await act(async () => slow.give(checked));
+  await settle(TYPING);
+  expect([asked().length, open()]).toEqual([1, ['What it may do']]);
+});
+
+it('goes on for the values Continue was clicked with, and for no others', async () => {
+  await filled();
+  const slow = held<Status>();
+  result = slow.promise;
+  await click('Continue');
+  await type('CI deploys to', 'other');
+  result = checked;
+  await act(async () => slow.give(checked));
+  await settle(TYPING);
+  expect(open()).toEqual(['Work']);
+  expect(asked().map(r => [r.ciEnvironment, r.fetch])).toEqual([['test', undefined], ['test', true], ['other', undefined]]);
+  // The commit fetched for the first ones is not shown with these
+  expect(text()).not.toContain('a1b2c3d');
+});
+
+it('opens no later step on a check that names no fetched commit', async () => {
+  result = { ...checked, base: undefined };
+  await filled();
+  await click('Continue');
+  expect(open()).toEqual(['Work']);
+  expect(text()).toContain('The check named no commit of the remote');
+  expect([submit().disabled, head('What it may do').disabled]).toEqual([true, true]);
 });
 
 it('takes a change in a finished form back to its first step, and does not go on by itself', async () => {
@@ -312,7 +367,7 @@ it('takes a change in a finished form back to its first step, and does not go on
   await act(async () => head('Work').click());
   await type('CI deploys to', 'other');
   await settle(TYPING);
-  expect(open()).toEqual(['Work']);
+  expect([open(), head('What it may do').disabled, head('Start').disabled]).toEqual([['Work'], true, true]);
   expect(submit().disabled).toBe(false);
 });
 
@@ -322,6 +377,8 @@ it('has the rights read again where they changed since', async () => {
   result = { ...checked, digest: 'other', manifest: manifest({ may: ['lead: push unit branches', 'lead: something new'] }) };
   await click('Approve and start…');
   await settle();
+  expect(open()).toEqual(['Work']);
+  await click('Continue');
   expect(open()).toEqual(['What it may do']);
   expect(text()).toContain('What the unit may do changed since you read it');
   expect(text()).toContain('lead: something new');
@@ -331,7 +388,7 @@ it('has the rights read again where they changed since', async () => {
   expect(asked().filter(r => r.action === 'start').map(r => r.digest)).toEqual(['abc', 'other']);
 });
 
-it('stays open after a no in the app’s question, with a fresh check before another start', async () => {
+it('stays open after a no in the app’s question, and starts again only from a commit fetched after it', async () => {
   await atStart();
   onStart = () => { throw 'Cancelled'; };
   const next = held<Status>();
@@ -339,12 +396,16 @@ it('stays open after a no in the app’s question, with a fresh check before ano
   await click('Approve and start…');
   expect(text()).toContain('Cancelled. No unit was started and nothing was approved.');
   expect(document.querySelector('[role=alert]')).toBeNull();
-  expect(open()).toEqual(['Start']);
-  expect(actions()).toEqual(['status', 'start', 'status']);
+  expect(actions()).toEqual(['status', 'status', 'start', 'status']);
   expect(submit().disabled).toBe(true);
-  await act(async () => next.give({ ...checked, manifest: manifest({ base: { branch: 'main', commit: 'b'.repeat(40), date: BASE.date } }) }));
+  result = { ...checked, base: { ...BASE, commit: 'b'.repeat(40) }, manifest: manifest({ base: { branch: 'main', commit: 'b'.repeat(40), date: BASE.date } }) };
+  await act(async () => next.give(checked));
+  // The check after it fetched nothing: the way to the start is a click on Continue
+  expect([open(), fetches(), text().includes('a1b2c3d')]).toEqual([['Work'], 1, false]);
+  await click('Continue');
+  await click('Continue');
   expect(text()).toContain('from main at bbbbbbb');
-  expect(submit().disabled).toBe(false);
+  expect([fetches(), submit().disabled]).toEqual([2, false]);
   expect(onStarted).not.toHaveBeenCalled();
 });
 
@@ -392,7 +453,7 @@ it('says that a start is a further attempt, and names the ended run in it', asyn
   await atStart();
   expect(text()).toContain('This will be a further attempt: run dddddddd for this issue ended with no merge recorded');
   await click('Approve and start…');
-  expect(asked()[1]).toEqual(expect.objectContaining({ action: 'start', runId: EARLIER }));
+  expect(asked()[2]).toEqual(expect.objectContaining({ action: 'start', runId: EARLIER }));
 });
 
 it.each([
@@ -405,14 +466,16 @@ it.each([
 ])('keeps the next step closed for %s, says it, and checks again on a click', async (_, patch, said) => {
   result = { ...checked, ...patch };
   await filled();
+  await click('Continue');
   expect(text()).toContain(said);
   expect([submit().disabled, head('What it may do').disabled]).toEqual([true, true]);
   await act(async () => document.querySelector('form')!.requestSubmit());
   expect(open()).toEqual(['Work']);
   result = checked;
+  const before = fetches();
   await click('Check again');
   expect(text()).not.toContain(said);
-  expect(submit().disabled).toBe(false);
+  expect([fetches(), open()]).toEqual([before + 1, ['What it may do']]);
 });
 
 it('says why a check failed, once, and tries again only when asked', async () => {
@@ -436,7 +499,7 @@ it('sends one start for two clicks in one frame, and none beside one on its way'
   expect(button('Start unit…')!.disabled).toBe(true);
   await act(async () => answer.give(started));
   expect(text()).toContain('Run cccccccc works on main/w-1');
-  expect(actions()).toEqual(['status', 'start']);
+  expect(actions()).toEqual(['status', 'status', 'start']);
   expect(onStarted).toHaveBeenCalledTimes(1);
   // Not for an item of the same name under another sign-in
   await show({ signIn: 'run-a:2' });
@@ -456,7 +519,7 @@ it('checks again after a start whose answer was lost, and names the run that did
   await settle();
   // What was typed is still there, so the check needed no click
   expect(field('Tests to pass').value).toBe('npm test');
-  expect(actions()).toEqual(['status', 'start', 'status']);
+  expect(actions()).toEqual(['status', 'status', 'start', 'status']);
   expect(text()).toContain('Run cccccccc, lead session 0123456789ab');
   const openLive = vi.fn();
   useSessionsView.setState({ openLive });
@@ -465,13 +528,92 @@ it('checks again after a start whose answer was lost, and names the run that did
   expect(dialog()).toBeNull();
 });
 
-it('checks again with the new unit when it was saved meanwhile', async () => {
+it('checks again with the new unit when it was saved meanwhile, and keeps to the click that asked', async () => {
   await typedIn();
   result = { ...checked, revision: 'saved2' }; revision = 'saved2';
   await settle(TYPING);
   await settle(TYPING);
   expect(asked().map(r => r.revision)).toEqual(['saved1', 'saved2']);
   expect(submit().disabled).toBe(false);
+  result = { ...checked, revision: 'saved3' }; revision = 'saved3';
+  await click('Continue');
+  await settle(TYPING);
+  expect(asked().slice(2).map(r => [r.revision, r.fetch])).toEqual([['saved2', true], ['saved3', true]]);
+  expect(open()).toEqual(['What it may do']);
+  // A service that names another one than is saved is not asked for ever
+  result = { ...checked, revision: 'saved9' };
+  await act(async () => head('Work').click());
+  await type('CI deploys to', 'other');
+  await settle(TYPING);
+  await settle(TYPING * 5);
+  expect(asked()).toHaveLength(5);
+  expect(text()).toContain('The saved unit changed');
+});
+
+// Codex on 31d47ca7: what the form shows is what the item is now
+it('follows the item’s label where nobody typed a key, and says so', async () => {
+  behind = { signIn: item.signIn, project: 'main', rows: [{ id: 'w-1', title: 'Renamed', labels: ['jira:MCR-9'] }] };
+  await atStart();
+  await act(async () => head('Work').click());
+  expect(field('Jira issue').value).toBe('MCR-9');
+  behind = { ...behind, rows: [{ id: 'w-1', title: 'Renamed', labels: ['jira:MCR-11'] }] };
+  await show();
+  expect(field('Jira issue').value).toBe('MCR-11');
+  expect(text()).toContain('The item’s label changed since this form opened: it named MCR-9. The unit gets MCR-11.');
+  expect(text()).toContain('main/w-1 Renamed');
+  // What was fetched was for the other key
+  expect([head('What it may do').disabled, text().includes('a1b2c3d')]).toEqual([true, false]);
+  await settle(TYPING);
+  expect(asked().map(r => [(r.source as { jiraKey?: string }).jiraKey, r.fetch])).toEqual([['MCR-9', undefined], ['MCR-9', true], ['MCR-11', undefined]]);
+  // A typed one stays, and the difference is of the label as it is now
+  await type('Jira issue', 'MCR-5');
+  behind = { ...behind, rows: [{ id: 'w-1', title: 'Renamed', labels: ['jira:MCR-12'] }] };
+  await show();
+  expect(field('Jira issue').value).toBe('MCR-5');
+  expect(text()).toContain('MCR-5 differs from the item, whose label names MCR-12. The unit gets MCR-5.');
+  // A row of another project, or one the read left out, says nothing of this item
+  behind = { ...behind, project: 'other', rows: [{ id: 'w-1', title: 'Another', labels: [] }] };
+  await show();
+  expect(text()).not.toContain('Another');
+});
+
+it('counts no check and starts nothing once the pane has another memory sign-in', async () => {
+  await atStart();
+  const before = asked().length;
+  for (const signIn of ['run-a:2', undefined]) {
+    behind = { signIn };
+    await show();
+    await settle(TYPING * 2);
+    expect(text()).toContain('The memory sign-in this item was read under is no longer the Work pane’s');
+    expect([open(), submit().disabled, head('Start').disabled]).toEqual([['Work'], true, true]);
+    await act(async () => document.querySelector('form')!.requestSubmit());
+  }
+  expect(asked()).toHaveLength(before);
+  expect(field('Tests to pass').value).toBe('npm test');
+});
+
+it('fills only what is empty from the last form of a Jira project', async () => {
+  await atStart(null);
+  await click('Cancel');
+  await click('Start a unit from a Jira issue…');
+  await type('Tests to pass', 'npm run all');
+  await type('Jira issue', 'INFRA-9');
+  expect(['Tests to pass', 'CI deploys to', 'Start from'].map(label => field(label).value)).toEqual(['npm run all', 'test', 'main']);
+  expect(text()).toContain('repo');
+});
+
+it('puts the focus on each page that takes the form’s place, and on the step on the way back', async () => {
+  await filled();
+  button('Unit runs…')!.focus();
+  await click('Unit runs…');
+  expect(document.activeElement).toBe(button('Back to the start'));
+  await click('Back to the start');
+  expect(document.activeElement).toBe(head('Work'));
+  await click('Continue');
+  await click('Continue');
+  submit().focus();
+  await click('Approve and start…');
+  expect(document.activeElement).toBe(document.querySelector('.units-start-done'));
 });
 
 it('names the roles this installation lacks, and checks nothing then', async () => {
@@ -557,10 +699,13 @@ it.each([
 ])('shows the commit the members start from, with a local branch %s behind', async (behind, said) => {
   result = { ...checked, base: { ...BASE, behind, own: 'trunk' } };
   await filled();
+  await click('Continue');
   expect(text()).toContain('a1b2c3d4e5f6 of 2026-12-27T10:00:00+01:00: <b>Merge</b> one.');
   expect(text()).toContain(said);
   expect(text()).toContain('The remote calls trunk its own branch now, not main.');
   expect(document.querySelector('form b')).toBeNull();
+  await act(async () => head('Work').click());
+  expect(text()).toContain('Newest on the remote: a1b2c3d4e5f6');
   await type('Start from', 'other');
   expect(text()).not.toContain('a1b2c3d4e5f6');
 });

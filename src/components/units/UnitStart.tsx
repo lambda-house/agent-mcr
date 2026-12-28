@@ -63,19 +63,30 @@ export function LastStartSaid({ item }: { item?: WorkSource }) {
   return null;
 }
 
-/** Where the form shows, once for the Work pane. `onStarted`: a start was confirmed, so the rows are read again */
-export function UnitStartHost({ onStarted }: { onStarted: () => void }) {
+/** What the Work pane shows behind the form: the sign-in it is bound to, and its rows once they are read */
+export interface WorkBehind { signIn?: string; project?: string; rows?: { id: string; title?: string; labels: string[] }[] }
+
+/**
+ * Where the form shows, once for the Work pane. `onStarted`: a start was confirmed, so the rows are read again. The
+ * item keeps up with its row while the form is open: a label changed meanwhile is the one shown and sent
+ */
+export function UnitStartHost({ behind, onStarted }: { behind: WorkBehind; onStarted: () => void }) {
   const on = useFeature(FEATURE.workUnits);
   const open = useForm(form => form.open);
   useEffect(() => close, []);
-  return on && open ? <StartForm key={slot(open.item)} item={open.item} onStarted={onStarted}/> : null;
+  if (!on || !open) return null;
+  const { item } = open;
+  const away = !!item && item.signIn !== behind.signIn;
+  const row = item && !away && item.project === behind.project ? behind.rows?.find(one => one.id === item.id) : undefined;
+  return <StartForm key={slot(item)} item={item && row ? { ...item, title: row.title, labels: row.labels } : item} away={away} onStarted={onStarted}/>;
 }
 
 type StepNumber = 1 | 2 | 3;
 const NO_MANIFEST = 'The check named no manifest, and no unit starts without one. The background service may be of an earlier build: it names one after it restarts. Then check again.';
+const NO_BASE = 'The check named no commit of the remote, and no unit starts without one. Check again.';
 const STEPS: [StepNumber, string][] = [[1, 'Work'], [2, 'What it may do'], [3, 'Start']];
 const count = (n: number, one: string) => `${n} ${one}${n === 1 ? '' : 's'}`;
-/** How long the typing rests before a check goes out: each one fetches the branch */
+/** How long the typing rests before a check goes out */
 export const TYPING = 700;
 
 /** An item may have no Jira issue; a start from Jira is one */
@@ -85,26 +96,32 @@ const missingOf = (item: WorkSource | undefined, b: Binding, key: string) => [
   !b.localBuild.trim() && 'tests', !b.ciEnvironment.trim() && 'where CI deploys',
 ].filter((part): part is string => !!part);
 
-/** What a check said, and of what: it holds for these values and no others */
-interface Told { want: string; values: string; status?: Status; recovery?: Recovery; error?: string }
+/** What a check said, and of what: it holds for these values and no others. `fetched`: a click asked for it, so the app read the base from its remote */
+interface Told { want: string; values: string; fetched: boolean; status?: Status; recovery?: Recovery; error?: string }
 
 /**
- * A Work unit's start (MCR-795): what it works on, what it may do, and the start, one step open at a time. The check
- * runs by itself. The one approval is the app's own question after the form: a click here proves nothing, as plugins
+ * A Work unit's start (MCR-795): what it works on, what it may do, and the start, one step open at a time. A check
+ * runs by itself and asks no network: only the click on Continue, or on Check again, has the app fetch the base, and
+ * no later step opens on a commit nobody fetched. The one approval is the app's own question after the form: a click here proves nothing, as plugins
  * run in this page. The service and the app take each fact again, whatever is shown here.
  */
-function StartForm({ item, onStarted }: { item?: WorkSource; onStarted: () => void }) {
+function StartForm({ item, away, onStarted }: { item?: WorkSource; away: boolean; onStarted: () => void }) {
   const id = useId();
   const at = slot(item);
   const own = item && jiraKey(item.labels);
   const [binding, setBinding] = useState<Binding>(() => (item && typed.get(item.project)) ?? EMPTY);
   const { offer, gap: baseGap } = useRemoteBase(binding, setBinding);
-  const [key, setKey] = useState(own ?? '');
+  /** A field nobody typed in follows the item's label */
+  const [typedKey, setTypedKey] = useState<string>();
+  const key = typedKey ?? own ?? '';
+  const [opened] = useState(own);
   const [saved, setSaved] = useState<SavedUnit>();
   /** The last answer for each set of values: values typed again fetch nothing again */
   const [told, setTold] = useState<Told[]>([]);
   const [busy, setBusy] = useState<'' | 'check' | 'start'>('');
   const [again, setAgain] = useState(0);
+  /** The values Continue or Check again was clicked for: their check fetches, and a good one opens the next step */
+  const [clicked, setClicked] = useState('');
   const [step, setStep] = useState<StepNumber>(1);
   /** The furthest step that was gone on to: a finished one opens again */
   const [reached, setReached] = useState<StepNumber>(1);
@@ -123,11 +140,13 @@ function StartForm({ item, onStarted }: { item?: WorkSource; onStarted: () => vo
   const quick = useRef(!missingOf(item, binding, key).length);
   const heads = useRef<Partial<Record<StepNumber, HTMLButtonElement | null>>>({});
   const body = useRef<HTMLFormElement>(null);
+  const back = useRef<HTMLButtonElement>(null);
+  const works = useRef<HTMLHeadingElement>(null);
 
   // The saved revision: never what an editor holds unsaved
   const load = () => {
     setUnread('');
-    loadSavedUnit().then(unit => { if (mounted.current) setSaved(unit); }, reason => { if (mounted.current) { setSaved(undefined); setUnread(String(reason)); } });
+    loadSavedUnit().then(unit => { if (mounted.current) setSaved(unit); }, reason => { if (mounted.current) { setSaved(undefined); setClicked(''); setUnread(String(reason)); } });
   };
   useEffect(() => {
     mounted.current = true;
@@ -147,34 +166,37 @@ function StartForm({ item, onStarted }: { item?: WorkSource; onStarted: () => vo
   const missing = missingOf(item, binding, key);
 
   const values = JSON.stringify([binding, issueKey]);
-  const want = saved && !gaps.length && !missing.length && bound(binding) ? JSON.stringify([saved.revision, values, again]) : '';
+  const want = saved && !away && !gaps.length && !missing.length && bound(binding) ? JSON.stringify([saved.revision, values, again]) : '';
   // An answer for other values says nothing of these. While the same ones are checked again it stays on show
-  const answer = told.find(one => one.values === values);
+  const answer = away ? undefined : told.find(one => one.values === values);
+  const asking = clicked === values;
   const fresh = !!want && answer?.want === want;
   const status = answer?.status;
   const manifest: Manifest | undefined = status?.manifest && 'approved' in status.manifest && status.manifest.digest ? status.manifest : undefined;
   const start = status?.start;
   const stopped = !!status?.blockers.length || !!start?.refused;
   // Nothing starts without a manifest (MCR-796). Where the check gives no reason for that, another one on show is enough
-  const refused = !status || manifest ? '' : status.manifest && 'refused' in status.manifest ? status.manifest.refused : stopped ? '' : NO_MANIFEST;
+  // What a check without a fetch says of the commit is of the one the checkout knows: a fetch may cure it
+  const refused = !status || !answer?.fetched ? '' : manifest ? status.base || stopped ? '' : NO_BASE : status.manifest && 'refused' in status.manifest ? status.manifest.refused : stopped ? '' : NO_MANIFEST;
   // The same sentence is not said twice. The service joins several blockers into one reason
   const said = !!status && [start?.refused, status.blockers.join('. '), ...status.blockers].includes(refused);
-  const ready = !!status && !!manifest && !status.blockers.length && !start?.refused;
+  const ready = !!answer?.fetched && !!status?.base && !!manifest && !status.blockers.length && !start?.refused;
   const rights = manifest && status ? JSON.stringify([status.digest, status.autoMode, manifest.approved.members, manifest.approved.autoMode.applies, manifest.approved.limits, manifest.approved.may, manifest.approved.operatorOnly]) : '';
   const now: StepNumber = !ready ? 1 : step === 3 && read !== rights ? 2 : step;
   const isLive = useListed(runs || start?.held || done);
 
   useEffect(() => {
     // Unit runs is in the form's place: the way back checks again
-    if (!want || fresh || busy || runs) return;
+    if (!want || busy || runs || (fresh && (!asking || answer?.fetched))) return;
     const check = async () => {
       setBusy('check');
-      const said = (patch: Partial<Told>) => { if (mounted.current) setTold(all => [{ want, values, ...patch }, ...all.filter(one => one.values !== values)]); };
+      const said = (patch: Partial<Told>) => { if (mounted.current) setTold(all => [{ want, values, fetched: asking, ...patch }, ...all.filter(one => one.values !== values)]); };
       try {
-        const next = await unitRuntime({ action: 'status', binding, revision: saved!.revision, source, readUnder: item?.signIn, fetch: true });
+        const next = await unitRuntime({ action: 'status', binding, revision: saved!.revision, source, readUnder: item?.signIn, fetch: asking });
         if (next.revision !== saved!.revision) {
           said({ error: 'The saved unit changed. The project is checked again with the new one.' });
-          if (mounted.current) load();
+          // Its click still holds: the check goes on with the unit as it is saved now
+          if (mounted.current) { setSaved(undefined); load(); }
         } else if ('recovery' in next) said({ recovery: next.recovery });
         else if ('digest' in next) said({ status: next });
         else said({ error: 'The service did not answer the check.' });
@@ -183,31 +205,46 @@ function StartForm({ item, onStarted }: { item?: WorkSource; onStarted: () => vo
         said({ error: incident('units.project.failed', why) });
       } finally { if (mounted.current) setBusy(''); }
     };
-    // At once for what was there or chosen, after a rest for what is typed
-    const wait = setTimeout(() => void check(), quick.current ? 0 : TYPING);
+    // At once for a click and for what was there or chosen, after a rest for what is typed
+    const wait = setTimeout(() => void check(), asking || quick.current ? 0 : TYPING);
     quick.current = false;
     return () => clearTimeout(wait);
-  }, [want, fresh, busy, runs]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [want, fresh, busy, runs, asking]); // eslint-disable-line react-hooks/exhaustive-deps
+  // The click on Continue ends with its answer: a good one opens the next step
+  useEffect(() => {
+    if (!asking || !fresh || !answer?.fetched) return;
+    setClicked('');
+    if (ready) onward();
+  }); // eslint-disable-line react-hooks/exhaustive-deps
 
   // A step that closed by itself is gone on to again by the person: it never opens under their typing
   useEffect(() => { if (now < step) setStep(now); }, [now, step]);
   // The focus follows the open step. Where the page has it, as after a button that was disabled, Tab would leave the dialog
-  const shown = useRef<StepNumber | 0>(0);
+  const shown = useRef<StepNumber | 0 | 'runs' | 'done'>(0);
   useEffect(() => {
-    if (runs || done) return;
+    // Another page in the form's place took the focused control away
+    const page = done ? 'done' : runs && 'runs';
+    if (page) {
+      if (shown.current !== page) (done ? works : back).current?.focus();
+      shown.current = page;
+      return;
+    }
     if (!shown.current) [...body.current?.querySelectorAll('input') ?? []].find(input => !input.value)?.focus();
     else if (shown.current !== now || document.activeElement === document.body) heads.current[now]?.focus();
     shown.current = now;
   });
 
+  // By itself, as after a start that was refused: it asks no network
   const recheck = () => { quick.current = true; setAgain(n => n + 1); };
-  const change = () => { setNotice(''); setError(''); };
+  /** Continue and Check again: the only checks that fetch */
+  const fetch = () => { setNotice(''); setClicked(values); if (answer?.fetched) recheck(); };
+  const change = () => { setNotice(''); setError(''); setClicked(''); };
   const rebind = (patch: Partial<Binding>) => { change(); quick.current = false; setBinding(b => ({ ...b, ...patch })); };
   const rekey = (next: string) => {
-    change(); quick.current = false; setKey(next);
-    // What a Jira project's last form had, never over a checkout chosen here
+    change(); quick.current = false; setTypedKey(next);
+    // What a Jira project's last form had, never over a checkout chosen or a value typed here
     const before = !item && JIRA_KEY.test(next.trim()) && !binding.repository && typed.get(jiraProject(next.trim()));
-    if (before) setBinding(before);
+    if (before) setBinding(b => ({ ...before, base: b.base || before.base, localBuild: b.localBuild || before.localBuild, ciEnvironment: b.ciEnvironment || before.ciEnvironment }));
   };
   const choose = async () => {
     if (sending.current) return;
@@ -251,14 +288,20 @@ function StartForm({ item, onStarted }: { item?: WorkSource; onStarted: () => vo
       if (mounted.current) setBusy('');
     }
   };
+  const onward = () => {
+    if (!item) typed.set(jiraProject(issueKey), binding);
+    setStep(2);
+    if (reached < 2) setReached(2);
+  };
+  // Another reason on show than an old commit is not gone past: Check again stands beside it
+  const halted = stopped || !!answer?.recovery || !!answer?.error || (!!answer?.fetched && !ready);
+  const canGo = !!want && !asking && busy !== 'start' && !halted && (!ready || fresh);
   const go = () => {
     if (now === 3) void launch();
     else if (now === 2) { setRead(rights); setStep(3); setReached(3); }
-    else if (ready && fresh) {
-      if (!item) typed.set(jiraProject(issueKey), binding);
-      setStep(2);
-      if (reached < 2) setReached(2);
-    }
+    else if (!canGo) return;
+    else if (ready) onward();
+    else fetch();
   };
 
   const title = 'Start a unit';
@@ -267,13 +310,13 @@ function StartForm({ item, onStarted }: { item?: WorkSource; onStarted: () => vo
     <Button variant="primary" onClick={close}>Close</Button>
   </>}>
     <div className="units-start" role="status">
-      <h2 className="units-start-done">The unit works on {issue}</h2>
+      <h2 ref={works} tabIndex={-1} className="units-start-done">The unit works on {issue}</h2>
       <p>Nothing more is asked. Live shows its lead, session {done.session}, in run {done.runId.slice(0, 8)}.</p>
     </div>
   </Dialog>;
   if (runs) return <Dialog open size="lg" title="Unit runs" onClose={close} footer={
     /* What was done there may have changed the project: it is checked again */
-    <Button onClick={() => { setRuns(false); recheck(); }}>Back to the start</Button>}>
+    <Button ref={back} onClick={() => { setRuns(false); recheck(); }}>Back to the start</Button>}>
     <UnitRuns binding={binding} isLive={isLive} onOpenSession={session => { close(); openLead(session); }} onLaunched={onStarted}
       onUnconfirmed={said => useStarts.setState({ [at]: { issue, state: 'failed', said: incident('units.project.failed', said) } })}/>
   </Dialog>;
@@ -304,6 +347,7 @@ function StartForm({ item, onStarted }: { item?: WorkSource; onStarted: () => vo
       <span className="units-start-field">
         <input id={`${id}-key`} value={key} disabled={pending} spellCheck={false} placeholder={item ? 'None' : 'For example MCR-1'} onChange={e => rekey(e.target.value)}/>
         {issueKey && !keyOk && <span className="units-gap" role="status">A Jira key looks like MCR-1.{item ? ' Leave the field empty for none.' : ''}</span>}
+        {item && typedKey === undefined && own !== opened && <span className="units-gap" role="status">The item’s label changed since this form opened: it named {opened ?? 'no Jira issue'}. The unit gets {own ?? 'none'}.</span>}
         {item && keyOk && issueKey !== (own ?? '') && <span className="units-gap" role="status">{issueKey
           ? `${issueKey} differs from the item, ${own ? `whose label names ${own}` : 'which has no Jira label'}. The unit gets ${issueKey}.`
           : `The item’s label names ${own}. The unit gets no Jira issue.`}</span>}
@@ -319,24 +363,27 @@ function StartForm({ item, onStarted }: { item?: WorkSource; onStarted: () => vo
       </span>
       {row('base', 'Start from', undefined, !binding.repository ? <span className="units-hint">The branch’s newest commit on the remote shows once a checkout is chosen.</span>
         : baseGap ? <span className="units-gap" role="status">{baseGap}</span>
-        : status?.base ? <span className="units-hint">Newest on the remote: <BaseCommit base={status.base} name={binding.base}/></span>
-        : <span className="units-hint">The newest commit of this branch is read from the remote.</span>)}
+        : answer?.fetched && status?.base ? <span className="units-hint">Newest on the remote: <BaseCommit base={status.base} name={binding.base}/></span>
+        : <span className="units-hint">Continue reads the newest commit of this branch from the remote.</span>)}
       {row('localBuild', 'Tests to pass', 'What must pass before a push')}
       {row('ciEnvironment', 'CI deploys to', 'An environment, or none')}
     </div>
+    {away && <p className="units-gap" role="status">The memory sign-in this item was read under is no longer the Work pane’s. Nothing more is asked for it: close the form and open the item again.</p>}
     {gaps.length > 0 && <p className="units-gap">This installation lacks roles the unit needs: {gaps.join('; ')}</p>}
     {status?.blockers.map(line => <p key={line} className="units-gap" role="status">{line}</p>)}
     {refused && !said && <p className="units-gap" role="status">{refused}</p>}
     {answer?.recovery && <p className="units-gap" role="status">This project’s opt-in is revoked and its history waits for a restore. Open Unit runs to restore it.</p>}
     {answer?.error && <p role="alert" className="units-error">{answer.error}</p>}
     <div className="units-start-go">
-      <Button type="submit" variant="primary" disabled={!ready || !fresh || pending}>Continue</Button>
-      {fresh && !ready && <Button disabled={!!busy} onClick={recheck}>Check again</Button>}
+      <Button type="submit" variant="primary" disabled={!canGo}>Continue</Button>
+      {fresh && halted && <Button disabled={!!busy || asking} onClick={fetch}>Check again</Button>}
     </div>
   </>;
 
   const rows = approved && status && <>
     <dl className="units-start-facts">
+      <dt>Starts from</dt>
+      <dd><BaseCommit base={status.base!} name={binding.base}/></dd>
       <dt>Members</dt>
       <dd>1 lead, up to {count(approved.limits.engineersAtOnce, 'engineer')} at once, a new validator for each commit
         <span className="units-hint">{Object.entries(approved.members).map(([name, m]) => `${name}: ${[`role ${m.role}`, m.agent, m.model ?? 'its default model', approved.autoMode.applies ? 'mode auto' : m.mode && `mode ${m.mode}`].filter(Boolean).join(', ')}`).join(' · ')}</span></dd>
@@ -346,7 +393,10 @@ function StartForm({ item, onStarted }: { item?: WorkSource; onStarted: () => vo
       <dd>{count(approved.limits.engineers, 'engineer')} in all, {count(approved.limits.reviewRounds, 'review round')}, {count(approved.limits.validatorsWithoutVerdict, 'validator')} without a verdict</dd>
       <dt>Stays with you</dt>
       <dd>{approved.operatorOnly.join(', ')}</dd>
+      {status.rights && <><dt>By their roles</dt>
+        <dd><ul>{status.rights.split('\n').map(line => <li key={line}>{line}</li>)}</ul></dd></>}
     </dl>
+    <p className="units-hint">The run is held to all of this, as manifest <code>{manifest!.digest.slice(0, 12)}</code>. If any of it changes before the start, nothing starts.{item && ' The item’s title above comes from memory: nobody checked it.'}</p>
     {status.autoMode && <p className="units-hint">{status.autoMode}</p>}
     <p className="units-hint">Claude Code’s own prompts are apart from this: outside your auto-mode roots only the lead’s push and merge are allowed beforehand, so opening the pull request and other steps can still ask you in its session. Under a root its auto mode decides, and can still stop a command.</p>
     {status.limitations.filter(line => !status.roles?.includes(line)).map(line => <p key={line} className="units-hint">{line}</p>)}
@@ -369,12 +419,12 @@ function StartForm({ item, onStarted }: { item?: WorkSource; onStarted: () => vo
     <div className="units-start-go"><Button type="submit" variant="primary" disabled={!fresh || !!busy}>{status.approved ? 'Start…' : 'Approve and start…'}</Button></div>
   </>;
 
-  const line = pending ? 'Waiting for your answer in the app’s own window, then for the service…'
+  const line = asking && !unread ? `Reading the newest commit of ${binding.base} from the remote…` : pending ? 'Waiting for your answer in the app’s own window, then for the service…'
     : missing.length ? `Still needed: ${missing.join(', ')}` : checking && !unread && !gaps.length ? 'Checking the project…' : '';
   return <Dialog open size="lg" title={title} onClose={close} footerLayout="spread" footer={<>
     <span role="status" className={missing.length && !pending ? 'units-gap' : 'units-hint'}>{line}</span>
     <span className="units-start-end">
-      <Button disabled={!bound(binding) || pending} title="Runs, recovery and this project’s opt-in" onClick={() => { shown.current = 0; setRuns(true); }}>Unit runs…</Button>
+      <Button disabled={!bound(binding) || pending} title="Runs, recovery and this project’s opt-in" onClick={() => { setClicked(''); setRuns(true); }}>Unit runs…</Button>
       <Button onClick={close}>Cancel</Button>
     </span>
   </>}>

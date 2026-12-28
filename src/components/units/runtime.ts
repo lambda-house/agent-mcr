@@ -46,6 +46,8 @@ export interface Status {
   start?: StartCheck;
   /** The members' roles as the charter has them, a line each */
   roles?: string;
+  /** What each role may do at most: its executors and owner words, a line each */
+  rights?: string;
   /** What a Work start would be held to, in the answer to a check that names a source and a commit, or why there is none (MCR-796) */
   manifest?: Manifest | { refused: string };
   /** The open runs whose members lose the unit tool once a launch gives the approval that is missing now (MCR-795) */
@@ -140,7 +142,7 @@ export interface Ask { action: Action; binding: Binding; revision: string; diges
   readUnder?: string;
   /** The ended run of this source, as the check named it, that a start is a further attempt after */
   earlier?: string;
-  /** The app fetches a Work unit's base for this check: the start form's, which runs by itself once it is filled in, and the one of the button in Unit runs. Without it a check asks no network (MCR-794) */
+  /** The app fetches a Work unit's base for this check: only for a click, on Continue or Check again in the start form or on Check project in Unit runs. Without it a check asks no network (MCR-794) */
   fetch?: boolean }
 
 /** One request to the runtime. The app checks the folder and asks the person; the service checks the rest. */

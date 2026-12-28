@@ -591,7 +591,7 @@ pub async fn unit_default_base(repository: String, access: State<'_, AccessState
 }
 
 /// A request as the page sent it, without what only the app may say: the base commit, the manifest and the approval the
-/// operator was shown. And without what is for the app alone: `fetch`, which the start form's own check and the button in Unit runs send (MCR-794).
+/// operator was shown. And without what is for the app alone: `fetch`, which the page sends for a click only: Continue or Check again in the start form, Check project in Unit runs (MCR-794).
 /// Whether it was there.
 fn unit_request(mut request: Value) -> Result<(harness::unit_runtime::Request, Value, bool), String> {
     let fetch = request.as_object_mut().is_some_and(|fields| {
@@ -604,7 +604,7 @@ fn unit_request(mut request: Value) -> Result<(harness::unit_runtime::Request, V
 }
 
 /// One step of a unit once the folder and the consent are checked: what Git says, the question,
-/// then the service. A start always fetches, a check only when the page asks for it: the start form does by itself once it is filled in.
+/// then the service. A start always fetches, a check only when the page asks for it, which it does for a click. The form's own check asks no network.
 fn unit_step(
     checked: &harness::unit_runtime::Request,
     mut request: Value,
@@ -3282,7 +3282,7 @@ mod tests {
         }
     }
 
-    /// Unit runs opening and its later reads ask what is known here; the network is for its button, the start form and the start
+    /// Unit runs opening and its later reads ask what is known here; so does the start form's own check. The network is for a click and the start
     #[cfg(unix)]
     #[test]
     fn a_check_nobody_asked_for_fetches_nothing() {

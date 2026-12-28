@@ -312,7 +312,7 @@ export function WorkPanel() {
   return <Pane as="section" className="hs-board hs-work" aria-label="Work" title="Work">
     <div className="hs-panel-body">
       {/* Outside the gates: a start from a Jira issue asks memory nothing (MCR-795) */}
-      {isTauri() && <><UnitFromItem/><UnitStartHost onStarted={() => void refreshWork()}/></>}
+      {isTauri() && <><UnitFromItem/><UnitStartHost behind={{ signIn: chosenUnder, ...(answer?.state === 'ok' ? { project: answer.project, rows: answer.items } : {}) }} onStarted={() => void refreshWork()}/></>}
       {/* A gate for each that is off, memory's first: the pane is of no use without it */}
       {!on ? <>
         <FeatureGate id={FEATURE.memory}>{null}</FeatureGate>
