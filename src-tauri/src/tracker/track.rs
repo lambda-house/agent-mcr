@@ -4,6 +4,7 @@
 use super::items::{Change, Items};
 use super::runs::{self, Noted, Record, Run, Step};
 use super::tally::{self, Tally};
+use super::work::{Work, WorkRefs};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use teob::runtime::{Aggregate, Effect, TurnContext};
@@ -45,6 +46,8 @@ pub struct Seen {
     pub run: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<Prompt>,
+    #[serde(default, skip_serializing_if = "WorkRefs::empty")]
+    pub refs: WorkRefs,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,7 +66,7 @@ pub enum Leaving {
 #[serde(rename_all = "camelCase", tag = "kind")]
 pub enum Fact {
     Joined {
-        seen: Seen,
+        seen: Box<Seen>,
         /// The track it was in before
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<String>,
@@ -103,6 +106,7 @@ pub enum Fact {
     },
     /// The operator typed a line into its terminal: that, never what
     Typed { member: String },
+    WorkRefs { member: String, refs: WorkRefs },
     /// It wrote to a work item of memory
     Memory { member: String, call: Call },
     /// A unit run as its own record has it now
@@ -184,6 +188,7 @@ pub enum What {
     PromptAnswered { member: String },
     Item { author: String, item: Box<Change> },
     Typed { member: String },
+    WorkRefs { member: String, refs: WorkRefs },
     Memory {
         member: String,
         #[serde(flatten)]
@@ -234,6 +239,8 @@ pub struct Member {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt: Option<Prompt>,
     pub restarts: u64,
+    #[serde(default = "Work::legacy")]
+    pub(super) work: Work,
     /// Milliseconds spent in each state while live
     pub spent: BTreeMap<String, u64>,
     /// How often it entered each state
@@ -382,6 +389,14 @@ impl Turn {
         true
     }
 
+    fn work_refs(&mut self, member: &str, refs: &WorkRefs) -> bool {
+        if self.state.live(member).is_none_or(|m| &m.work.refs == refs) {
+            return false;
+        }
+        self.push(What::WorkRefs { member: member.to_owned(), refs: refs.clone() });
+        true
+    }
+
     fn prompt(&mut self, member: &str, prompt: Option<&Prompt>) -> bool {
         if self.state.live(member).is_none_or(|m| m.prompt.as_ref() == prompt) {
             return false;
@@ -402,8 +417,9 @@ impl Turn {
         }
         let restarted = self.restart(&seen.member, &seen.session);
         let placed = self.place(&seen.member, &seen.profile, seen.under.as_deref());
+        let refs = self.work_refs(&seen.member, &seen.refs);
         let prompt = self.prompt(&seen.member, seen.prompt.as_ref());
-        self.state(&seen.member, &seen.state, None) || restarted || placed || prompt
+        self.state(&seen.member, &seen.state, None) || restarted || placed || prompt || refs
     }
 
     fn told(&mut self, member: &str, what: What) -> bool {
@@ -424,6 +440,7 @@ impl Turn {
             Fact::State { member, to, evidence } => (member, self.state(member, to, evidence.clone())),
             Fact::Prompt { member, prompt } => (member, self.prompt(member, prompt.as_ref())),
             Fact::Item { author, item } => (author, self.item(author, item)),
+            Fact::WorkRefs { member, refs } => (member, self.work_refs(member, refs)),
             Fact::Typed { member } => (member, self.told(member, What::Typed { member: member.clone() })),
             Fact::Memory { member, call } => (member, self.told(member, What::Memory { member: member.clone(), call: call.clone() })),
             Fact::Run { record } => (&root, self.run(record)),
@@ -481,6 +498,7 @@ fn apply(state: &mut State, event: &Event) {
             m.moved_to = None;
             m.came |= from.is_some();
             m.prompt = seen.prompt.clone();
+            m.work.change(&seen.refs, at, event.swept);
             m.enter(&seen.state, at);
             runs::joined(state, seen.run.as_ref());
         }
@@ -491,6 +509,7 @@ fn apply(state: &mut State, event: &Event) {
                 m.prompt = None;
                 if let Leaving::Moved { to } = leaving {
                     m.moved_to = Some(to.clone());
+                    m.work.moved();
                 }
             }
             if matches!(leaving, Leaving::Moved { .. }) {
@@ -522,7 +541,8 @@ fn apply(state: &mut State, event: &Event) {
         }
         What::Ended => state.ended = Some(at),
         What::Reopened => state.ended = None,
-        What::Unread | What::Same { .. } | What::Typed { .. } | What::Memory { .. } => {}
+        What::Unread => state.members.values_mut().for_each(|m| m.work.incomplete = true),
+        What::Same { .. } | What::Typed { .. } | What::Memory { .. } => {}
         What::PromptRaised { member, prompt } => {
             if let Some(m) = state.members.get_mut(member) {
                 m.prompt = Some(prompt.clone());
@@ -533,7 +553,17 @@ fn apply(state: &mut State, event: &Event) {
                 m.prompt = None;
             }
         }
-        What::Item { author, item } => state.items.apply(author, item, at),
+        What::WorkRefs { member, refs } => {
+            if let Some(m) = state.members.get_mut(member) {
+                m.work.change(refs, at, event.swept);
+            }
+        }
+        What::Item { author, item } => {
+            if let Some(m) = state.members.get_mut(author) {
+                m.work.task(item, at, &state.items);
+            }
+            state.items.apply(author, item, at);
+        }
         What::Run { run, member, when, step } => runs::apply(state, run, member, *when, step),
     }
     tally::count(state, event);
@@ -606,7 +636,7 @@ pub(super) mod tests {
     use teob_testkit::BehaviourTest;
 
     pub fn seen(member: &str, session: &str, state: &str) -> Seen {
-        Seen { member: member.into(), session: session.into(), state: state.into(), profile: "claude".into(), under: None, seat: None, run: None, prompt: None }
+        Seen { member: member.into(), session: session.into(), state: state.into(), profile: "claude".into(), under: None, seat: None, run: None, prompt: None, refs: Default::default() }
     }
 
     pub fn event(at: u64, fact: u64, what: What) -> Event {
@@ -641,7 +671,7 @@ pub(super) mod tests {
     #[tokio::test]
     async fn the_first_fact_opens_the_track() {
         BehaviourTest::new(Track)
-            .when(fact(1, 10, Fact::Joined { seen: seen("m1", "a", "working"), from: None }))
+            .when(fact(1, 10, Fact::Joined { seen: Box::new(seen("m1", "a", "working")), from: None }))
             .await
             .then_events(opened())
             .then_reply(ack(2, 1));
@@ -722,7 +752,7 @@ pub(super) mod tests {
         BehaviourTest::new(Track).given(opened()).when(fact(2, 40, left)).await.then_events(ended.clone());
         let outcome = BehaviourTest::new(Track)
             .given(opened().into_iter().chain(ended))
-            .when(fact(3, 90, Fact::Joined { seen: seen("m1", "c", "starting"), from: None }))
+            .when(fact(3, 90, Fact::Joined { seen: Box::new(seen("m1", "c", "starting")), from: None }))
             .await
             .then_events([event(90, 3, What::Reopened), event(90, 3, joined(seen("m1", "c", "starting")))]);
         let m = &outcome.state().members["m1"];
@@ -745,6 +775,16 @@ pub(super) mod tests {
         BehaviourTest::new(Track).given(opened()).when(sweep(50, 1, vec![seen("m1", "a", "working")], false)).await.then_no_events().then_reply(ack(2, 1));
         // A session of the store that no track was opened for, and that has ended
         BehaviourTest::new(Track).when(sweep(50, 0, vec![], false)).await.then_no_events();
+    }
+
+    #[tokio::test]
+    async fn a_sweep_recovers_ref_changes_and_marks_their_time_as_observed() {
+        let mut current = seen("m1", "a", "working");
+        current.refs.linked.push("demo/w-1".into());
+        let refs = current.refs.clone();
+        let recovered = swept(50, None, What::WorkRefs { member: "m1".into(), refs });
+        BehaviourTest::new(Track).given(opened()).when(sweep(50, 1, vec![current.clone()], false)).await.then_events([recovered.clone()]);
+        BehaviourTest::new(Track).given(opened().into_iter().chain([recovered])).when(sweep(60, 1, vec![current], false)).await.then_no_events();
     }
 
     #[tokio::test]
@@ -803,7 +843,7 @@ pub(super) mod tests {
             7 => Fact::Left { member, leaving: Leaving::Moved { to: "trk-other".into() } },
             8..=19 => Fact::Item { author: member, item: Box::new(any_change(seed, at)) },
             0 | 1 => Fact::State { member, to: one.state, evidence: None },
-            2 => Fact::Joined { seen: one, from: None },
+            2 => Fact::Joined { seen: Box::new(one), from: None },
             3 => Fact::Restarted { member, old: "a".into(), new: one.session },
             4 | 5 => Fact::Left { member, leaving: Leaving::Ended },
         };

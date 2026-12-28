@@ -15,6 +15,7 @@ import { Delivery, workViews, activeView } from './WorkDelivery';
 import { FeatureGate } from './FeaturesSettings';
 import { ReferenceLink } from './RowReferences';
 import UnitFromItem from './units/UnitFromItem';
+import { UnitStartHost } from './units/UnitStart';
 import '../styles/harness.css';
 import '../styles/work.css';
 
@@ -22,7 +23,8 @@ import '../styles/work.css';
 // beside Reports and Bulletin. The service reads it with its own sign-in and
 // keeps each answer 30 s (`work.rs`); the pane reads it every 30 s while it is
 // on screen. What memory returns is data: plain text. An opened item can start
-// a unit that works on it (`UnitFromItem`, MCR-677) and ask for its related
+// a unit that works on it, and so can a Jira issue, also with memory off
+// (`UnitFromItem`, MCR-677, MCR-795). An opened item can also ask for its related
 // delivery records (`WorkDelivery.tsx`, MCR-798: four more views, read when the
 // person selects one, and their links inside the pane). The one link out of the
 // pane is a row's Jira issue (owner's decision on the review of PR #95: "keep
@@ -198,7 +200,7 @@ function Opened({ memory, project, row, signIn }: { memory: string; project: str
     </ul>}
     <Button size="xs" variant="ghost" onClick={() => select('work_item:project=' + project + '|id=' + id)}>Related records</Button>
     {/* The one way from here to a run (MCR-677). Its status is this read's, newer than the row's */}
-    <UnitFromItem item={{ memory, project, id, title: row.title, labels: row.labels, status: item.status ?? row.status, signIn }} onStarted={() => void refreshWork()}/>
+    <UnitFromItem item={{ memory, project, id, title: row.title, labels: row.labels, status: item.status ?? row.status, signIn }}/>
   </div>;
 }
 
@@ -309,6 +311,8 @@ export function WorkPanel() {
 
   return <Pane as="section" className="hs-board hs-work" aria-label="Work" title="Work">
     <div className="hs-panel-body">
+      {/* Outside the gates: a start from a Jira issue asks memory nothing (MCR-795) */}
+      {isTauri() && <><UnitFromItem/><UnitStartHost behind={{ signIn: chosenUnder, ...(answer?.state === 'ok' ? { project: answer.project, rows: answer.items } : {}) }} onStarted={() => void refreshWork()}/></>}
       {/* A gate for each that is off, memory's first: the pane is of no use without it */}
       {!on ? <>
         <FeatureGate id={FEATURE.memory}>{null}</FeatureGate>

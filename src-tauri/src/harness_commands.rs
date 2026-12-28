@@ -8,6 +8,7 @@ use crate::auto_roots;
 use crate::harness;
 use crate::runner::{self, Client};
 use crate::session_commands::SessionState;
+use crate::task_copy::{one_line, quoted_text};
 use crate::AccessState;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -441,12 +442,13 @@ struct UnitGround {
     base: Option<crate::git::Base>,
 }
 
-/// What stands in the way of a unit in this repository, or what it starts from. Asked only where
-/// members get checkouts: with no base they work in the folder itself, whatever it is. A Work unit's
+/// What stands in the way of a unit in this repository, or what it starts from. Asked where members
+/// get checkouts (with no base they work in the folder itself, whatever it is) and where the question gives
+/// an approval, which holds for one remote (MCR-795). A Work unit's
 /// base is fetched here, in the app, with no lock held: the service and the runner have no network.
-/// `fetch` finds the folder for that, None for a check the operator did not ask for: no network then.
+/// `fetch` finds the folder for that, None for a check that asks for no fetch: no network then.
 fn unit_ground(checked: &harness::unit_runtime::Request, fetch: Option<&dyn Fn() -> Result<PathBuf, String>>) -> Result<Option<UnitGround>, String> {
-    if !checked.prepares() || checked.shared() {
+    if !(checked.prepares() || checked.gives_approval()) || checked.shared() {
         return Ok(None);
     }
     let repository = &checked.repository;
@@ -474,62 +476,61 @@ fn unit_ground(checked: &harness::unit_runtime::Request, fetch: Option<&dyn Fn()
     Ok(Some(UnitGround { remote, base: Some(base) }))
 }
 
+/// What the app asks for a unit's step
+struct UnitQuestion {
+    text: String,
+    /// The buttons that agree and that do not, for a launch: neither Return nor Escape agrees then. None for another
+    /// step, which gives no approval
+    launch: Option<(&'static str, &'static str)>,
+}
+
 /// What the app asks for a unit's step, or why it asks nothing: a confirmation is never asked for a
 /// step that cannot follow. `ground` is the repository as Git answered for it, with a Work unit's remote.
-/// A Work start is checked by the service first, its item included (MCR-677), and `request` then carries that check
+/// The service checks a launch first, a start's item included (MCR-677), and `request` then carries that check
 fn unit_question(
     checked: &harness::unit_runtime::Request,
     request: &mut Value,
     ground: &Result<Option<UnitGround>, String>,
     ask: impl Fn(Value) -> Result<Value, String>,
-) -> Result<Option<String>, String> {
-    let Some(mut message) = checked.question(ground.as_ref().ok().and_then(|ground| Some(ground.as_ref()?.remote.as_str()))) else {
+) -> Result<Option<UnitQuestion>, String> {
+    let question = checked.question();
+    if question.is_none() && !checked.gives_approval() {
         // A Local start is asked nothing (MCR-676): what would refuse its question refuses the start
         return if checked.unasked_start() { ground.clone().map(|_| None) } else { Ok(None) };
-    };
+    }
     let ground = ground.as_ref().map_err(String::clone)?;
-    if checked.work_start() {
-        let base = ground.as_ref().and_then(|ground| ground.base.as_ref()).ok_or("The base branch was not fetched. Check the project again")?;
-        message.push_str(&format!("\n\nThe lead and every engineer start from this commit of the remote's branch:\n{}\n{}\n{}", base.commit, base.date, quoted_text(&base.subject)));
+    if checked.gives_approval() && ground.is_none() {
+        return Err("The remote of this checkout was not read. Check the project again".into());
     }
-    if checked.prepares() || checked.starts_member() {
-        let mut preview = request.clone();
-        preview["action"] = json!("status");
-        if !checked.prepares() {
-            // The check is of the folder, the charter and what the run's start showed
-            for part in ["target", "head"] {
-                preview.as_object_mut().ok_or("Expected a Units request")?.remove(part);
-            }
-        }
-        let status = ask(json!({"op":"unit_runtime","request":preview}))?;
-        if checked.work_start() {
-            checked.may_start(&status)?;
-        }
-        if let Some(ground) = ground {
-            checked.same_remote(&status, &ground.remote)?;
-        }
-        if checked.approving() {
-            message.push_str("\n\n");
-            message.push_str(&checked.approval_details(&status)?);
-        }
-        if checked.starts_member() {
-            // The launch is held to what this question shows, not to an earlier check of the page
-            request["covered"] = checked.shown(&status)?;
-        }
-        if let Some((ground, base)) = ground.as_ref().and_then(|ground| Some((ground, ground.base.as_ref()?))).filter(|_| checked.work_start()) {
-            // And to the manifest of this same check, made for the commit and the remote read here (MCR-796)
-            let (digest, lines) = checked.manifest(&status, &base.commit, &ground.remote)?;
-            request["manifest"] = json!(digest);
-            message.push_str("\n\n");
-            message.push_str(&lines);
-        }
-        // Whether an auto-mode root covers the members' folder now, as the check says it (MCR-669)
-        if let Some(line) = status["autoMode"].as_str().filter(|_| checked.approving() || checked.starts_member()) {
-            message.push_str("\n\n");
-            message.push_str(line);
+    if checked.work_start() && !ground.as_ref().is_some_and(|ground| ground.base.is_some()) {
+        return Err("The base branch was not fetched. Check the project again".into());
+    }
+    if !checked.starts_member() {
+        return Ok(question.map(|text| UnitQuestion { text, launch: None }));
+    }
+    let mut preview = request.clone();
+    preview["action"] = json!("status");
+    if !checked.prepares() {
+        // The check is of the folder, the charter and what the run's start showed
+        for part in ["target", "head"] {
+            preview.as_object_mut().ok_or("Expected a Units request")?.remove(part);
         }
     }
-    Ok(Some(message))
+    let status = ask(json!({"op":"unit_runtime","request":preview}))?;
+    if let Some(ground) = ground.as_ref().filter(|_| checked.gives_approval()) {
+        // One question for all that is missing (MCR-795). The launch is held to what it shows, not to an earlier check of
+        // the page: the approval, what the members get, and a start's manifest (MCR-796)
+        let launch = checked.launch(&status, &ground.remote, ground.base.as_ref())?;
+        (request["standing"], request["covered"]) = (json!(launch.standing), launch.covered);
+        if let Some(manifest) = launch.manifest {
+            request["manifest"] = json!(manifest);
+        }
+        return Ok(Some(UnitQuestion { text: launch.text, launch: Some((launch.yes, launch.no)) }));
+    }
+    request["covered"] = checked.shown(&status)?;
+    // Whether an auto-mode root covers the members' folder now, as the check says it (MCR-669)
+    let auto = status["autoMode"].as_str().map(|auto| format!("\n\n{auto}")).unwrap_or_default();
+    Ok(question.map(|text| UnitQuestion { text: format!("{text}{auto}"), launch: None }))
 }
 
 /// The branch `repository`'s checkout is on: the base a one-click Local start takes (MCR-676).
@@ -589,31 +590,32 @@ pub async fn unit_default_base(repository: String, access: State<'_, AccessState
     .await
 }
 
-/// A request as the page sent it, without what only the app may say, the base commit and
-/// the digest of the manifest the operator was shown, and without what is for the app alone: `fetch`, which the button of a check sends
-/// (MCR-794). Whether it was there.
+/// A request as the page sent it, without what only the app may say: the base commit, the manifest and the approval the
+/// operator was shown. And without what is for the app alone: `fetch`, which the page sends for a click only: Continue or Check again in the start form, Check project in Unit runs (MCR-794).
+/// Whether it was there.
 fn unit_request(mut request: Value) -> Result<(harness::unit_runtime::Request, Value, bool), String> {
     let fetch = request.as_object_mut().is_some_and(|fields| {
         fields.remove("baseCommit");
         fields.remove("manifest");
+        fields.remove("standing");
         fields.remove("fetch") == Some(json!(true))
     });
     Ok((harness::unit_runtime::Request::parse(request.clone())?, request, fetch))
 }
 
 /// One step of a unit once the folder and the consent are checked: what Git says, the question,
-/// then the service. A start always fetches, a check only when the operator asked for it.
+/// then the service. A start always fetches, a check only when the page asks for it, which it does for a click. The form's own check asks no network.
 fn unit_step(
     checked: &harness::unit_runtime::Request,
     mut request: Value,
     fetch: bool,
     folder: impl Fn() -> Result<PathBuf, String>,
     service: impl Fn(Value) -> Result<Value, String>,
-    confirmed: impl FnOnce(String) -> bool,
+    confirmed: impl FnOnce(UnitQuestion) -> bool,
 ) -> Result<Value, String> {
     let ground = unit_ground(checked, (fetch || checked.work_start()).then_some(&folder as &dyn Fn() -> Result<PathBuf, String>));
-    if let Some(message) = unit_question(checked, &mut request, &ground, &service)? {
-        if !confirmed(message) {
+    if let Some(question) = unit_question(checked, &mut request, &ground, &service)? {
+        if !confirmed(question) {
             return Err("Cancelled".into());
         }
     }
@@ -621,11 +623,29 @@ fn unit_step(
     if let Some(base) = base.filter(|_| checked.work_start()) {
         request["baseCommit"] = json!(base.commit);
     }
+    use harness::unit_runtime::question;
     let mut out = service(json!({"op":"unit_runtime","request":request}))?;
     // A check shows both with the service's own answer; a history in recovery has no blockers to add to
     match ground {
         Ok(Some(ground)) => {
-            if let Some(base) = ground.base {
+            // `origin` can change while the fetch waits: one remote's commit is never shown beside another's name and approval
+            let moved = if ground.base.is_some() && out["remote"] != ground.remote {
+                Some("The remote of this checkout changed during the check. Check the project again")
+            } else if ground.base.as_ref().is_some_and(|base| out["manifest"]["approved"]["base"]["commit"].as_str().is_some_and(|commit| commit != base.commit)) {
+                // Another fetch in this checkout came between: the manifest beside the commit would be of another one
+                Some("The base branch moved during the check. Check the project again")
+            } else {
+                None
+            };
+            if let Some((blockers, why)) = out["blockers"].as_array_mut().zip(moved) {
+                blockers.push(json!(why));
+            }
+            // Said by the check, not first by the launch that would ask nothing
+            let crowded = question::too_many_runs(&out).filter(|_| checked.prepares());
+            if let Some((blockers, why)) = out["blockers"].as_array_mut().zip(crowded) {
+                blockers.push(json!(why));
+            }
+            if let Some(base) = ground.base.filter(|_| moved.is_none()) {
                 out["base"] = json!({"commit":base.commit,"date":base.date,"subject":base.subject,"behind":base.behind,"own":base.own});
             }
         }
@@ -652,7 +672,13 @@ pub async fn unit_runtime(app: tauri::AppHandle, request: Value, access: State<'
         if !crate::features::on(&config, None, crate::features::WORK_UNITS) || runner::consent(&config) != Some(true) {
             return Err("Enable Agent Units and background processes first".into());
         }
-        unit_step(&checked, request, fetch, unit_fetch_folder, service, |message| confirmed(&app, "Experimental Agent Units", message, "Confirm", true))
+        unit_step(&checked, request, fetch, unit_fetch_folder, service, |question| {
+            const TITLE: &str = "Experimental Agent Units";
+            match question.launch {
+                Some((yes, no)) => agreed(&app, TITLE, question.text, yes, no),
+                None => confirmed(&app, TITLE, question.text, "Confirm", true),
+            }
+        })
     }).await
 }
 
@@ -1199,6 +1225,24 @@ pub(crate) fn confirmed(app: &tauri::AppHandle, title: &str, message: String, ok
         dialog = dialog.parent(&window);
     }
     dialog.blocking_show()
+}
+
+/// `confirmed` for what gives a lasting approval: three buttons, so that neither Return nor Escape agrees
+/// (`auto_roots::add::DONT` has the measurement)
+fn agreed(app: &tauri::AppHandle, title: &str, message: String, yes: &str, no: &str) -> bool {
+    use harness::unit_runtime::question::CANCEL;
+    use tauri::Manager;
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind, MessageDialogResult};
+    let mut dialog = app
+        .dialog()
+        .message(message)
+        .title(title)
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::YesNoCancelCustom(no.into(), yes.into(), CANCEL.into()));
+    if let Some(window) = app.get_webview_window("main") {
+        dialog = dialog.parent(&window);
+    }
+    matches!(dialog.blocking_show_with_result(), MessageDialogResult::Custom(pressed) if pressed == yes)
 }
 
 /// What the background question says (MCR-251 S2, Jira 17744 screen 4). It
@@ -2019,28 +2063,10 @@ fn branch_refusal(refusal: String, dir: &std::path::Path) -> String {
     refusal
 }
 
-/// Text an agent chose, for a native dialog: one line, without what cannot be
-/// seen or turns the direction (`task_copy::clean`), so it cannot add a line
-/// of its own to the question. Past `max` characters its middle is cut.
-fn one_line(text: &str, max: usize) -> String {
-    let clean = crate::task_copy::clean(text).replace('\u{61c}', "");
-    let all: Vec<char> = clean.split_whitespace().collect::<Vec<_>>().join(" ").chars().collect();
-    if all.len() <= max {
-        return all.into_iter().collect();
-    }
-    let end = (max - 1) / 2;
-    all[..max - 1 - end].iter().chain(&['\u{2026}']).chain(&all[all.len() - end..]).collect()
-}
-
 /// A session's name in a native dialog, in quotes that it cannot close itself
 fn quoted(name: &str) -> String {
     let name = one_line(name, 60);
     quoted_text(if name.is_empty() { "unnamed" } else { &name })
-}
-
-/// One clean line in quotes that it cannot close itself
-fn quoted_text(line: &str) -> String {
-    format!("\u{201c}{}\u{201d}", line.replace(['\u{201c}', '\u{201d}', '"'], "'"))
 }
 
 /// A session as a native dialog names it. Names are chosen by agents: the
@@ -2118,7 +2144,7 @@ pub async fn harness_bind(app: tauri::AppHandle, id: String, supervisor: Option<
         if let Some(up) = &supervisor {
             let sessions = service(json!({"op": "sessions"}))?;
             let name = |id: &str| named(&sessions, id);
-            let message = format!("{}\n\nwill supervise\n\n{}\n\nIt can give it tasks, read its terminal and its results, and gets its reports. It cannot type into it or answer its permission prompts.", name(up), name(&id));
+            let message = format!("{}\n\nwill supervise\n\n{}\n\nIt can give it tasks, read its terminal and its results, and gets its reports. It or a session above it can also end the supervised session and those below it. It cannot type into it or answer its permission prompts.", name(up), name(&id));
             if !confirmed(&app, "Connect to this supervisor?", message, "Connect", false) {
                 return service(json!({"op": "sessions"})).map(|_| Value::Null);
             }
@@ -2907,15 +2933,15 @@ mod tests {
         let digest = "a".repeat(64);
         let request = |action: &str| json!({"action":action,"repository":repo,"base":"main","localBuild":"local","ciEnvironment":"test","revision":"shipped","digest":digest});
         let of_a_run = |mut request: Value| {
-            if !matches!(request["action"].as_str(), Some("optIn" | "approve" | "start")) {
+            if request["action"] != "start" {
                 (request["runId"], request["target"], request["head"]) = (json!("c".repeat(32)), json!("d".repeat(12)), json!("e".repeat(40)));
             }
             if request["action"] == "start" {
-                request["source"] = json!({"kind":"workItem","project":"sample","id":"w-3"});
+                (request["source"], request["readUnder"]) = (json!({"kind":"workItem","project":"sample","id":"w-3"}), json!("run:1"));
             }
             request
         };
-        let good = json!({"digest":digest,"optedIn":true,"approved":true,"blockers":[],"roles":"The roles","autoMode":"Whether a root covers the folder","covered":"f".repeat(64),"start":{},"remote":"https://github.com/acme/app"});
+        let good = json!({"digest":digest,"optedIn":true,"approved":true,"blockers":[],"roles":"The roles","rights":"The rights","autoMode":"Whether a root covers the folder","autoBrief":"Whether a root covers the folder","covered":"f".repeat(64),"standing":"5".repeat(64),"loses":[],"regains":[],"start":{},"remote":"https://github.com/acme/app"});
         let asked = std::cell::RefCell::new(Vec::new());
         let question = |action: &str, ground: Result<Option<UnitGround>, String>, status: &Value| {
             let mut request = of_a_run(request(action));
@@ -2927,6 +2953,8 @@ mod tests {
                 // A preview is of the folder and of what the run's start showed: the run's other parts stay out of it
                 assert!(["target", "head"].iter().all(|part| sent["request"][part].is_null()) && sent["request"]["runId"] == run);
                 assert_eq!(sent["request"]["source"].is_null(), action != "start");
+                // The check for the question reads the item under the start's own sign-in
+                assert_eq!(sent["request"]["readUnder"], if action == "start" { json!("run:1") } else { Value::Null });
                 asked.borrow_mut().push(sent["request"]["action"].clone());
                 let mut status = status.clone();
                 if status["manifest"].is_null() {
@@ -2937,25 +2965,24 @@ mod tests {
             // Each launch is held to what its own question showed
             let launches = matches!(action, "start" | "engineer" | "validate" | "replaceLead" | "replaceValidator");
             assert_eq!(request["covered"], if launches { status["covered"].clone() } else { json!("0".repeat(64)) }, "{action}");
-            Ok::<_, String>(message)
+            assert_eq!(request["standing"], if launches { status["standing"].clone() } else { Value::Null }, "{action}");
+            assert_eq!(message.as_ref().is_some_and(|asked| asked.launch.is_some()), launches, "{action}");
+            Ok::<_, String>(message.map(|asked| asked.text))
         };
         let base = crate::git::Base { commit: "c".repeat(40), date: "2026-12-27T10:00:00+01:00".into(), subject: "Fix".into(), behind: None, own: None };
         let remote = || Ok(Some(UnitGround { remote: "https://github.com/acme/app".into(), base: Some(base.clone()) }));
         assert!(question("start", remote(), &good).unwrap().unwrap().contains("sample/w-3"));
         assert_eq!(*asked.borrow(), [json!("status")], "the service checks a start before the question");
         // The questions that let members start say whether a root covers them, and those that start none ask nobody (MCR-669)
-        for (action, says) in [("optIn", false), ("approve", true), ("start", true), ("engineer", true), ("validate", true), ("replaceLead", true), ("replaceValidator", true),
+        for (action, says) in [("start", true), ("engineer", true), ("validate", true), ("replaceLead", true), ("replaceValidator", true),
             ("recover", false), ("reconcile", false), ("closeMissing", false), ("revoke", false)] {
             asked.borrow_mut().clear();
             assert_eq!(question(action, remote(), &good).unwrap().unwrap().contains("Whether a root covers the folder"), says, "{action}");
-            // The opt-in asks for the remote it names (MCR-797)
-            assert_eq!(asked.borrow().len(), (says || action == "optIn") as usize, "{action}");
+            assert_eq!(asked.borrow().len(), says as usize, "{action}");
         }
-        for action in ["optIn", "approve", "start"] {
-            asked.borrow_mut().clear();
-            assert_eq!(question(action, Err("No remote".into()), &good).unwrap_err(), "No remote");
-            assert!(asked.borrow().is_empty(), "{action}");
-        }
+        asked.borrow_mut().clear();
+        assert_eq!(question("start", Err("No remote".into()), &good).unwrap_err(), "No remote");
+        assert!(asked.borrow().is_empty());
         for (field, value, why) in [
             ("manifest", json!({"refused":"No date"}), "No date"),
             ("start", json!({"refused":"sample/w-3 is closed in Work"}), "sample/w-3 is closed in Work"),
@@ -2964,8 +2991,8 @@ mod tests {
             ("start", json!({"earlier":"b".repeat(32)}), "changed"),
             // A history in recovery, or a service from before this check
             ("start", Value::Null, "changed"),
-            ("approved", json!(false), "changed"),
-            ("blockers", json!(["Something"]), "changed"),
+            ("standing", Value::Null, "changed"),
+            ("blockers", json!(["Something"]), "Something"),
         ] {
             let mut status = good.clone();
             status[field] = value;
@@ -2986,13 +3013,30 @@ mod tests {
         // The service read another remote than the question would show, at the page's check or now (MCR-797)
         let mut elsewhere = good.clone();
         elsewhere["remote"] = json!("https://github.com/acme/other");
-        for action in ["optIn", "approve", "start"] {
-            for status in [&elsewhere, &other] {
-                assert!(question(action, remote(), status).unwrap_err().contains("changed"), "{action}");
-            }
+        for status in [&elsewhere, &other] {
+            assert!(question("start", remote(), status).unwrap_err().contains("changed"));
         }
-        // An approval starts nobody, and shows that reason
-        assert!(question("approve", remote(), &unread).unwrap().unwrap().contains("The file cannot be used"));
+        // One question for all that is missing (MCR-795): with an approval the start alone, without it also what gives one, for
+        // a run's later member too
+        let mut new = good.clone();
+        (new["optedIn"], new["approved"], new["loses"]) = (json!(false), json!(false), json!([{"runId":"r1","issue":"jira:MCR-9"}]));
+        new["regains"] = json!([{"runId":"r2","issue":"jira:MCR-8"}]);
+        for action in ["start", "engineer", "validate", "replaceLead", "replaceValidator"] {
+            let known = question(action, remote(), &good).unwrap().unwrap();
+            assert!(known.contains("approved already") && !known.contains("Approve"), "{known}");
+            let all = question(action, remote(), &new).unwrap().unwrap();
+            assert!(all.starts_with("Approve this repository\u{2019}s opt-in and charter, and ") && all.contains("lose the unit tool: r1 for jira:MCR-9\n"), "{all}");
+            assert!(all.contains("get the unit tool back: r2 for jira:MCR-8\n") && all.contains(&format!("Charter {digest}")), "{all}");
+            // The remote the approval holds for is read by the app, and the check's is the same (Codex on 31d47ca7)
+            assert!(all.contains("\nRemote origin https://github.com/acme/app\n"), "{action}: {all}");
+            assert!(question(action, remote(), &elsewhere).unwrap_err().contains("changed"), "{action}");
+            asked.borrow_mut().clear();
+            assert!(question(action, Ok(None), &new).is_err() && asked.borrow().is_empty(), "{action}");
+        }
+        // No start goes on from a commit nobody fetched
+        asked.borrow_mut().clear();
+        let unfetched = Ok(Some(UnitGround { remote: "https://github.com/acme/app".into(), base: None }));
+        assert!(question("start", unfetched, &new).unwrap_err().contains("not fetched") && asked.borrow().is_empty());
         // A check asks nothing, and a missing remote stands in its answer instead
         assert_eq!(question("status", Err("No remote".into()), &good).unwrap(), None);
     }
@@ -3013,21 +3057,30 @@ mod tests {
 
     #[cfg(unix)]
     fn step_in(remote: &crate::git::testing::Remote, change: Value, folder: Result<String, String>) -> Step {
+        step_said(remote, change, folder, true)
+    }
+
+    /// `yes`: what the person says to the question
+    #[cfg(unix)]
+    fn step_said(remote: &crate::git::testing::Remote, change: Value, folder: Result<String, String>, yes: bool) -> Step {
         let digest = "a".repeat(64);
         let mut request = json!({"action":"status","fetch":true,"repository":remote.checkout,"base":"main","localBuild":"local","ciEnvironment":"test","revision":"shipped","digest":digest});
+        // As after a revoke, for a test that says so
+        let approved = change["revoked"] != true;
         request.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
         let sent = std::cell::RefCell::new(Vec::new());
         let asked = std::cell::RefCell::new(None);
         let service = |op: Value| {
             sent.borrow_mut().push(op["request"].clone());
             let origin = crate::git::origin(op["request"]["repository"].as_str().unwrap()).map(|origin| origin.to_string());
-            Ok(json!({"digest":digest,"optedIn":true,"approved":true,"blockers":[],"roles":"The roles","covered":"f".repeat(64),"start":{},"remote":origin.as_ref().ok(),
+            Ok(json!({"digest":digest,"optedIn":approved,"approved":approved,"blockers":[],"roles":"The roles","covered":"f".repeat(64),"autoBrief":"Auto mode: no.","standing":"5".repeat(64),"loses":[],"regains":[],"start":{},"remote":origin.as_ref().ok(),
                 "manifest":harness::unit_runtime::sample_manifest(&op["request"], &remote.tracked("main"), &origin.clone().unwrap_or_default())}))
         };
+        request.as_object_mut().unwrap().remove("revoked");
         let answer = unit_request(request).and_then(|(checked, request, fetch)| {
-            unit_step(&checked, request, fetch, || folder.clone().map(|name| remote.root().join(name)), service, |message| {
-                *asked.borrow_mut() = Some(message);
-                true
+            unit_step(&checked, request, fetch, || folder.clone().map(|name| remote.root().join(name)), service, |question| {
+                *asked.borrow_mut() = Some(question.text);
+                yes
             })
         });
         Step { sent: sent.into_inner(), asked: asked.into_inner(), answer }
@@ -3055,7 +3108,7 @@ mod tests {
 
         // Between the check and the start the remote moved again: the question and the request have that one
         let newer = remote.commits("main", "third");
-        let start = step(&remote, json!({"action":"start","source":{"kind":"workItem","project":"sample","id":"w-3"},"baseCommit":old,"manifest":"0".repeat(64)}));
+        let start = step(&remote, json!({"action":"start","source":{"kind":"workItem","project":"sample","id":"w-3"},"readUnder":"run:1","baseCommit":old,"manifest":"0".repeat(64),"standing":"0".repeat(64)}));
         let asked = start.asked.unwrap();
         assert!(asked.contains(&newer) && asked.contains("\u{201c}third\u{201d}") && !asked.contains(&old), "{asked}");
         assert!(asked.contains("\nBase main \u{00b7}"), "{asked}");
@@ -3065,9 +3118,37 @@ mod tests {
         // Held to the manifest of the check made for this question, whatever digest the page names (MCR-796)
         let manifest = harness::unit_runtime::sample_manifest(&start.sent[1], &newer, "https://github.com/acme/app")["digest"].clone();
         assert_eq!((start.sent[0].get("manifest"), &start.sent[1]["manifest"]), (None, &manifest));
-        assert!(asked.contains(manifest.as_str().unwrap()) && asked.contains("no workflow found in .github/workflows"), "{asked}");
+        // And to the approval that check found, whatever the page names (MCR-795)
+        assert_eq!((start.sent[0].get("standing"), &start.sent[1]["standing"]), (None, &json!("5".repeat(64))));
+        assert!(asked.contains(manifest.as_str().unwrap()) && asked.contains("CI: no workflow names"), "{asked}");
         assert_eq!(remote.tracked("main"), newer);
         assert!(start.answer.is_ok());
+    }
+
+    /// MCR-797: a page that names no sign-in for its item is refused before Git, memory and the person are asked
+    #[cfg(unix)]
+    #[test]
+    fn a_start_from_an_item_with_no_sign_in_asks_nobody() {
+        let remote = crate::git::testing::Remote::new();
+        let (old, asked) = (remote.tracked("main"), remote.asked());
+        remote.commits("main", "second");
+        let start = step(&remote, json!({"action":"start","source":{"kind":"workItem","project":"sample","id":"w-3"}}));
+        assert!(start.answer.unwrap_err().contains("Open the item again"));
+        assert!(start.sent.is_empty() && start.asked.is_none());
+        assert_eq!((remote.tracked("main"), remote.asked()), (old, asked));
+    }
+
+    /// MCR-795: the one question gives the opt-in, the approval and the start, so a no sends none of them
+    #[cfg(unix)]
+    #[test]
+    fn a_cancelled_question_sends_nothing_but_its_check() {
+        let remote = crate::git::testing::Remote::new();
+        for change in [json!({"action":"start","source":{"kind":"jira","key":"MCR-1"}}), json!({"action":"engineer","runId":"c".repeat(32)})] {
+            let no = step_said(&remote, change, Ok("fetches".into()), false);
+            assert_eq!(no.answer.unwrap_err(), "Cancelled");
+            assert!(no.asked.is_some());
+            assert_eq!(no.sent.iter().map(|sent| sent["action"].clone()).collect::<Vec<_>>(), [json!("status")]);
+        }
     }
 
     #[cfg(unix)]
@@ -3079,7 +3160,7 @@ mod tests {
         remote.commits("main", "second");
         let refused = |change: Value, why: &str| {
             let mut start = change.clone();
-            start.as_object_mut().unwrap().extend(json!({"action":"start","source":{"kind":"workItem","project":"sample","id":"w-3"}}).as_object().unwrap().clone());
+            start.as_object_mut().unwrap().extend(json!({"action":"start","source":{"kind":"workItem","project":"sample","id":"w-3"},"readUnder":"run:1"}).as_object().unwrap().clone());
             let start = step(&remote, start);
             let said = start.answer.unwrap_err();
             assert!(said.contains(why) && !said.contains("hunter2"), "{said}");
@@ -3113,7 +3194,95 @@ mod tests {
         assert_eq!(remote.asked(), before + 2);
     }
 
-    /// Opening the page and its later reads ask what is known here; the network is for the button and the start
+    /// `origin` is read, then the fetch waits, then the service reads it again (MCR-797)
+    #[cfg(unix)]
+    #[test]
+    fn a_remote_changed_during_the_fetch_shows_no_commit_and_starts_nothing() {
+        for action in ["status", "start"] {
+            let remote = crate::git::testing::Remote::new();
+            remote.commits("main", "second");
+            let digest = "a".repeat(64);
+            let (checked, request, fetch) = unit_request(json!({"action":action,"fetch":true,"repository":remote.checkout,"base":"main","localBuild":"local","ciEnvironment":"test",
+                "revision":"shipped","digest":digest,"source":{"kind":"jira","key":"MCR-1"}})).unwrap();
+            let sent = std::cell::RefCell::new(Vec::new());
+            let answer = unit_step(&checked, request, fetch, || {
+                crate::git::testing::git(&remote.checkout, &["remote", "set-url", "origin", "https://github.com/acme/other"]);
+                Ok(remote.root().join("fetches"))
+            }, |op| {
+                sent.borrow_mut().push(op["request"]["action"].clone());
+                let origin = crate::git::origin(op["request"]["repository"].as_str().unwrap()).unwrap().to_string();
+                Ok(json!({"digest":digest,"approved":true,"blockers":[],"covered":"f".repeat(64),"autoBrief":"Auto mode: no.","standing":"5".repeat(64),"loses":[],"regains":[],"start":{},"remote":origin}))
+            }, |question| panic!("{}", question.text));
+            // A check asks the remote for its own branch too; the start asks for the commit only
+            assert_eq!((sent.into_inner(), remote.asked()), (vec![json!("status")], if action == "status" { 2 } else { 1 }), "{action}");
+            if action == "start" {
+                assert!(answer.unwrap_err().contains("changed"));
+                continue;
+            }
+            let answer = answer.unwrap();
+            assert_eq!((answer.get("base"), &answer["remote"]), (None, &json!("https://github.com/acme/other")));
+            assert!(answer["blockers"][0].as_str().unwrap().contains("changed during the check"), "{answer}");
+        }
+    }
+
+    /// The approval a later member's launch gives after a revoke is for this remote too, read from the checkout itself, with
+    /// no fetch (Codex on 31d47ca7)
+    #[cfg(unix)]
+    #[test]
+    fn a_later_launch_after_a_revoke_names_the_remote_it_approves() {
+        let remote = crate::git::testing::Remote::new();
+        let run = |action: &str| {
+            let mut change = json!({"action":action,"revoked":true,"runId":"c".repeat(32)});
+            if action != "engineer" {
+                (change["target"], change["head"]) = (json!("d".repeat(12)), json!("e".repeat(40)));
+            }
+            change
+        };
+        for action in ["engineer", "validate", "replaceLead", "replaceValidator"] {
+            let step = step(&remote, run(action));
+            let asked = step.asked.unwrap();
+            assert!(asked.starts_with("Approve ") && asked.contains("\nRemote origin https://github.com/acme/app\n"), "{action}: {asked}");
+            assert_eq!((step.sent.len(), &step.sent[1]["standing"]), (2, &json!("5".repeat(64))));
+        }
+        assert_eq!(remote.asked(), 0);
+        // The service reads `origin` as it is after the app did: another project, and nothing is asked
+        for action in ["engineer", "replaceLead"] {
+            let mut request = json!({"repository":remote.checkout,"base":"main","localBuild":"local","ciEnvironment":"test","revision":"shipped","digest":"a".repeat(64)});
+            request.as_object_mut().unwrap().extend(run(action).as_object().unwrap().clone());
+            request.as_object_mut().unwrap().remove("revoked");
+            let (checked, request, fetch) = unit_request(request).unwrap();
+            let answer = unit_step(&checked, request, fetch, || panic!("no fetch"), |op| {
+                assert_eq!(op["request"]["action"], "status");
+                Ok(json!({"digest":"a".repeat(64),"approved":false,"blockers":[],"covered":"f".repeat(64),"autoBrief":"Auto mode: no.","standing":"5".repeat(64),"loses":[],"regains":[],"remote":"https://github.com/acme/other"}))
+            }, |question| panic!("{}", question.text));
+            assert!(answer.unwrap_err().contains("changed"), "{action}");
+        }
+    }
+
+    /// Another fetch in the same checkout can come between the app's and the service's read: the manifest is then of
+    /// another commit than the one beside it
+    #[cfg(unix)]
+    #[test]
+    fn a_manifest_of_another_commit_than_the_fetched_one_asks_for_a_new_check() {
+        let remote = crate::git::testing::Remote::new();
+        let (checked, request, fetch) = unit_request(json!({"action":"status","fetch":true,"repository":remote.checkout,"base":"main","localBuild":"local","ciEnvironment":"test",
+            "revision":"shipped","source":{"kind":"jira","key":"MCR-1"}})).unwrap();
+        let fetched = remote.commits("main", "second");
+        for (commit, same) in [(fetched, true), ("d".repeat(40), false)] {
+            let runs = json!((0..40).map(|n| json!({"runId":format!("{n:032x}"),"issue":"jira:MCR-9"})).collect::<Vec<_>>());
+            let check = |loses: Value| unit_step(&checked, request.clone(), fetch, || Ok(remote.root().join("fetches")), |op| {
+                Ok(json!({"blockers":[],"approved":false,"loses":loses,"regains":[],"remote":"https://github.com/acme/app",
+                    "manifest":harness::unit_runtime::sample_manifest(&op["request"], &commit, "https://github.com/acme/app")}))
+            }, |question| panic!("{}", question.text)).unwrap();
+            let answer = check(json!([]));
+            assert_eq!(answer["base"]["commit"].is_string(), same, "{answer}");
+            assert_eq!(answer["blockers"], if same { json!([]) } else { json!(["The base branch moved during the check. Check the project again"]) });
+            // The check says already that the question could not name all these runs
+            assert!(check(runs)["blockers"].to_string().contains("40 open runs"));
+        }
+    }
+
+    /// Unit runs opening and its later reads ask what is known here; so does the start form's own check. The network is for a click and the start
     #[cfg(unix)]
     #[test]
     fn a_check_nobody_asked_for_fetches_nothing() {
@@ -3130,7 +3299,7 @@ mod tests {
         assert!(answer["blockers"][0].as_str().unwrap().contains("main, not origin/main"), "{answer}");
         assert_eq!((remote.asked(), remote.tracked("main")), (0, old));
         // The start asks for itself, whatever the page sends
-        assert!(step(&remote, json!({"action":"start","source":{"kind":"workItem","project":"sample","id":"w-3"},"fetch":false})).answer.is_ok());
+        assert!(step(&remote, json!({"action":"start","source":{"kind":"workItem","project":"sample","id":"w-3"},"readUnder":"run:1","fetch":false})).answer.is_ok());
         assert_eq!(remote.asked(), 1);
     }
 
@@ -3153,7 +3322,7 @@ mod tests {
         let remote = crate::git::testing::Remote::new();
         remote.commits("main", "second");
         let old = remote.tracked("main");
-        for action in ["optIn", "approve", "revoke", "recover"] {
+        for action in ["revoke", "recover"] {
             assert!(step(&remote, json!({"action":action})).answer.is_ok(), "{action}");
         }
         for action in ["status", "start"] {
@@ -3168,7 +3337,7 @@ mod tests {
         }
         let check = step_in(&remote, json!({}), lost()).answer.unwrap();
         assert!(check["blockers"][0].as_str().unwrap().contains("the cache folder is unknown"), "{check}");
-        let start = step_in(&remote, json!({"action":"start","source":{"kind":"workItem","project":"sample","id":"w-3"}}), lost());
+        let start = step_in(&remote, json!({"action":"start","source":{"kind":"workItem","project":"sample","id":"w-3"},"readUnder":"run:1"}), lost());
         assert!(start.answer.is_err() && start.sent.is_empty() && start.asked.is_none());
         assert_eq!(remote.asked(), 0);
         assert_eq!(remote.tracked("main"), old);
@@ -3185,7 +3354,7 @@ mod tests {
         let global = remote.root().join("global");
         let own = std::fs::read_to_string(&global).unwrap();
         std::fs::write(&global, own.replace("variant = simple", "variant = ssh")).unwrap();
-        let start = step(&remote, json!({"action":"start","source":{"kind":"workItem","project":"sample","id":"w-3"}}));
+        let start = step(&remote, json!({"action":"start","source":{"kind":"workItem","project":"sample","id":"w-3"},"readUnder":"run:1"}));
         assert!(start.asked.unwrap().contains("Remote origin https://github.com/acme/app (SSH user me, port 2222)\n"));
         git(&["remote", "set-url", "--push", "origin", "git@github.com:acme/app"]);
         let check = step(&remote, json!({})).answer.unwrap();
@@ -3194,7 +3363,7 @@ mod tests {
         let check = step(&remote, json!({})).answer.unwrap();
         assert_eq!(check["remote"], "https://github.com/acme/app (SSH port 2200 for the push; SSH user me, port 2222 for the fetch)");
         git(&["remote", "set-url", "origin", "git@github.com:acme/app"]);
-        let start = step(&remote, json!({"action":"start","source":{"kind":"workItem","project":"sample","id":"w-3"}}));
+        let start = step(&remote, json!({"action":"start","source":{"kind":"workItem","project":"sample","id":"w-3"},"readUnder":"run:1"}));
         assert!(start.asked.unwrap().contains("Remote origin https://github.com/acme/app (SSH port 2200 for the push)\n"));
         // The usual port of https is no other project
         git(&["remote", "set-url", "origin", "https://github.com:443/acme/app"]);

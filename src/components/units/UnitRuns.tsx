@@ -3,8 +3,8 @@ import { Button } from '@lambda-house/ui';
 import { incident, useIncidentState } from '../../utils/incidents';
 import { pickDirectory } from '../../utils/tauri';
 import { tildePath } from '../../utils/paths';
-import { FULL_COMMIT, WORK_FIELDS, bound, cancelled, loadSavedUnit, shared, unitRuntime, type Action, type Binding, type Delivery, type Recovery, type Run, type SavedUnit, type Status, type Unavailable } from './runtime';
-import { BaseCommit, useRemoteBase } from './WorkBase';
+import { FULL_COMMIT, WORK_FIELDS, bound, cancelled, loadSavedUnit, openRuns, shared, unitRuntime, type Action, type Binding, type Delivery, type Recovery, type Run, type SavedUnit, type Status, type Unavailable } from './runtime';
+import { BaseCommit, Charter, useRemoteBase } from './WorkBase';
 import './units.css';
 
 export interface UnitRunsProps {
@@ -38,7 +38,7 @@ export interface UnitRunsProps {
 interface Group { runId: string; runs: Run[]; delivery?: Delivery }
 const seat = (member: string) => member === 'supervisor' ? 'lead' : member;
 const LAUNCHES: Action[] = ['engineer', 'validate', 'replaceLead', 'replaceValidator'];
-const unitChanged = (on: Binding) => on.local ? 'The saved unit changed. Check the project again.' : 'The saved unit changed. Check the project again: a changed charter needs a new approval.';
+const unitChanged = (on: Binding) => on.local ? 'The saved unit changed. Check the project again.' : 'The saved unit changed. Check the project again: the next launch asks for the approval of the changed charter.';
 /** A Local unit with no base, as a folder with no branch to start from gives it (MCR-676) */
 const NO_BASE = 'None: the members work in this folder itself';
 /** A folder the service said nothing about: "none" is not stated for a base nobody read */
@@ -48,8 +48,9 @@ const UNREAD_BASE = 'Not read: check the project';
  * A project's unit runs (MCR-670): what its members recorded, links to their sessions, and
  * under Recovery what the lead normally does itself. It needs no task and no live member:
  * a first launch that went missing is closed here and completed work is read here. A Local
- * project has no opt-in and no approval (MCR-676): only a Work unit's are given and
- * revoked here. Every action but the check is asked again in the app's own dialog.
+ * project has no opt-in and no approval (MCR-676). A Work unit's are revoked here, and
+ * given with a launch (MCR-795): the form starts a unit, the launches here are recovery.
+ * Every action but the check is asked again in the app's own dialog.
  */
 export default function UnitRuns({ binding: given, run: asked, bases = [], fresh = 0, unread = '', onReread, home = '', unavailable: why, isLive, onOpenSession, onLaunched, onUnconfirmed }: UnitRunsProps) {
   const id = useId();
@@ -110,7 +111,7 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
       }
       setStatus(undefined); setRecovery(undefined);
       if ('recovery' in next) setRecovery(next.recovery);
-      else if ('restored' in next) setNotice(on.local ? 'History restored. Check the project again.' : 'History restored. Check the project and opt in again before approving the charter.');
+      else if ('restored' in next) setNotice(on.local ? 'History restored. Check the project again.' : 'History restored. Check the project again: the next launch asks for the opt-in and the charter.');
       else if (action === 'revoke') setNotice('Project opt-in revoked.');
       else {
         // A step after a check keeps the commit the check named. Another check says its own or none
@@ -206,7 +207,8 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
   // Through the check: it reads the saved unit where none is held, and says why where it cannot
   const rebase = (base: string) => { const on = { ...binding, base }; forget(); setBinding(on); void check(on); };
 
-  const ready = !!status?.optedIn && status.approved && !status.blockers.length;
+  // A Work unit's launch asks for the approval too, where it is missing (MCR-795)
+  const ready = !!status && !status.blockers.length && (!binding.local || (status.optedIn && status.approved));
   // No commit is named where the members share the folder: a head the service gives there is its name for a review
   const inFolder = shared(binding);
   const latest = new Map<string, Run>();
@@ -250,8 +252,6 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
       <Button key={base} size="xs" disabled={pending} title={base ? `Show the runs started from ${base}` : 'Show the runs started with no base, in the folder itself'} onClick={() => rebase(base)}>{base || 'none (the folder itself)'}</Button>)}</p>}
     <div className="units-launch-actions units-runs-actions">
       <Button size="sm" disabled={pending || !bound(binding)} onClick={() => void check(binding, true)}>Check project</Button>
-      {!binding.local && status && !status.optedIn && <Button size="sm" disabled={pending} onClick={() => void perform('optIn')}>Opt in…</Button>}
-      {!binding.local && status?.optedIn && !status.approved && <Button size="sm" disabled={pending || status.blockers.length > 0} onClick={() => void perform('approve')}>Review charter…</Button>}
       {!binding.local && !recovery && (status?.optedIn || status?.consent || error) && <Button size="sm" disabled={pending || !bound(binding)} onClick={() => void perform('revoke')}>Revoke opt-in…</Button>}
       {/* A Local project has no opt-in to revoke: the same request is only the way to a restore, for a history that cannot be read */}
       {binding.local && !recovery && error && <Button size="sm" disabled={pending || !bound(binding)} title="Only for a history the service says is missing or damaged: one it can read is not blocked" onClick={() => void perform('revoke')}>Block and restore history…</Button>}
@@ -264,7 +264,7 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
     {recovery && <div>
       <p>{binding.local
         ? 'This repository\'s Units history is blocked. Restore the verified backup to keep all runs and review counts.'
-        : 'Project opt-in revoked. Restore the verified backup to keep all runs and review counts. You must opt in and approve again.'}</p>
+        : 'Project opt-in revoked. Restore the verified backup to keep all runs and review counts. The next launch asks for the opt-in and the charter again.'}</p>
       <p>If the local backup is unavailable, place an exact copy of the last saved history in the Agent MCR config folder as <code className="units-wrap">{recovery.backup}</code>. Keep the original file.</p>
       <Button size="sm" disabled={pending} onClick={() => void perform('recover')}>Restore verified history…</Button>
     </div>}
@@ -272,8 +272,11 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
       <p className="units-launch-state">{inFolder ? 'Local review only · no branch to start from: the members work in the folder itself, one engineer at a time' : binding.local ? 'Local review only' : `${status.optedIn ? 'Project opted in' : 'Opt-in required'} · ${status.approved ? 'Charter approved' : 'Approval required'}`} · charter <code>{status.digest.slice(0, 12)}</code></p>
       {status.blockers.map(line => <p key={line} className="units-gap">{line}</p>)}
       {status.autoMode && <p className="units-hint">For a new run: {status.autoMode}</p>}
-      {!binding.local && !status.optedIn && <p className="units-hint">A project's runs are listed while it is opted in. Opting in asks you first and starts nothing.</p>}
-      {status.optedIn && !groups.length && <p className="units-hint">No run is recorded for this project.</p>}
+      {!binding.local && !status.approved && <p className="units-hint">A start or a recovery launch asks for the {status.optedIn ? 'charter' : 'opt-in and the charter'} too, in the app’s own question.</p>}
+      {!binding.local && !!status.loses?.length && <p className="units-gap">Still open under another base, setting or charter: {openRuns(status.loses)}. Once a launch gives the approval, their members cannot use the unit tool.</p>}
+      {!binding.local && !status.approved && !!status.regains?.length && <p className="units-gap">Still open under this charter: {openRuns(status.regains)}. Once a launch gives the approval, also a start for another issue, their members have the unit tool again.</p>}
+      {!binding.local && <details className="units-full-charter"><summary>Full charter</summary><Charter status={status} unit={saved}/></details>}
+      {!groups.length && <p className="units-hint">No run is recorded for this project.</p>}
       {shown.map(({ runId, runs, delivery: d }) => {
         const lead = runs.find(r => r.member === 'supervisor');
         // A lead's launch closed as missing leaves the run without one: the way on is said, and shown open
@@ -336,8 +339,7 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
           {past && <p className="units-hint">This run was saved with another base branch, remote, build or CI setting. It is here to read: nothing starts in it.{uncertain.has(runId) && ' Its unconfirmed launch holds the task until you close it under Recovery. While its session is listed, also after it ended, close it in Live or choose Settings → Harnesses → Forget ended sessions first.'}</p>}
           {leadless && <p className="units-gap" role="status">This run has no lead: its launch was closed as missing. {ready
             ? 'To continue its task, use Replace ended lead… under Recovery.'
-            : binding.local ? 'Replace ended lead… under Recovery continues its task once nothing blocks.'
-              : 'Replace ended lead… under Recovery continues its task once the project is opted in, its charter approved and nothing blocks.'}</p>}
+            : 'Replace ended lead… under Recovery continues its task once nothing blocks.'}</p>}
           {tools.length > 0 && <details className="units-recovery" open={uncertain.has(runId) || leadless}>
             <summary>Recovery</summary>
             <div className="units-recovery-tools">{tools}</div>

@@ -7,6 +7,7 @@ use super::{hex, Grant, Plan, Request, RunSource, ENGINEERS, STALE};
 use crate::changes::{Git, SharedGit};
 use crate::profiles::digest;
 use crate::secret_shape::looks_secret;
+use crate::task_copy::one_line;
 use serde::de::{Error, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
@@ -223,17 +224,19 @@ impl PullRequestCi {
         })
     }
 
-    /// For the native question: what was found and no more
+    /// For the native question: what was found and no more, in few lines. The form has the rest
     fn line(&self) -> String {
         match self {
-            Self::Named { files, complete } => {
-                let more = files.len().saturating_sub(3);
-                let more = if more > 0 { format!(" and {more} more") } else { String::new() };
-                let others = if *complete { "" } else { " Other workflows there were not read or could not be, so there may be more." };
-                format!("Pull request checks: a pull request is named as a trigger in {}{more}. Whether that runs for this base, is required or passes was not checked.{others}", files[..files.len().min(3)].join(", "))
+            Self::Named { files, complete } if !files.is_empty() => {
+                let more = files.len().saturating_sub(1);
+                let (more, name) = if more > 0 { (format!(" and {more} more"), "name") } else { (String::new(), "names") };
+                let others = if *complete { "" } else { " Other workflows were not read." };
+                format!("CI: {}{more} {name} a pull request as trigger. Not checked: whether that runs for this base, is required or passes.{others}", one_line(&files[0], 60))
             }
-            Self::None {} => "Pull request checks: no workflow found in .github/workflows at this commit that names pull_request or pull_request_target as a trigger. Nobody looked further: a workflow that runs on a push, or another CI system, may still check a pull request. If none does, the lead's word that CI is green rests on nothing.".into(),
-            Self::Unread {} => "Pull request checks: not every workflow in .github/workflows at this commit could be read, and those that were name no pull request as a trigger. Whether one runs on a pull request is not known.".into(),
+            // What the operator accepts then (owner, 27 Dec 2026, MCR-795): the merge has no check beside the run's own. Said with
+            // its "if": what was read here cannot show that there is no CI
+            Self::None {} => "CI: no workflow names a pull request as trigger. If nothing else checks it, there is no CI: the merge stands on the unit's own tests and its validator alone.".into(),
+            Self::Named { .. } | Self::Unread {} => "CI: not known. Not every workflow at this commit could be read.".into(),
         }
     }
 }
@@ -463,9 +466,17 @@ pub(super) fn local(r: &Request, task: &str, charter: &str) -> Value {
 /// The check answered without a manifest: nothing about the repository or the preset is wrong
 const NO_MANIFEST: &str = "The background service named no manifest in its check, and no Work run starts without one. Nothing started. It may be of an earlier build: it names one after it restarts. Then check again.";
 
-/// The digest a Work start is held to and the lines the native question says of it, from a check made for that question.
+/// What the native question of a Work start says of its manifest
+pub(crate) struct Asked {
+    /// The start is held to it
+    pub(crate) digest: String,
+    /// What checks its pull request, and its limits
+    pub(crate) may: String,
+}
+
+/// The digest a Work start is held to and what the native question says of it, from a check made for that question.
 /// `commit` and `remote` are what the app itself read: a check of another commit or remote is no check of this start
-pub(super) fn asked(source: &RunSource, status: &Value, commit: &str, remote: &str) -> Result<(String, String), String> {
+pub(super) fn asked(source: &RunSource, status: &Value, commit: &str, remote: &str) -> Result<Asked, String> {
     if let Some(why) = status["manifest"]["refused"].as_str() {
         return Err(why.into());
     }
@@ -480,16 +491,12 @@ pub(super) fn asked(source: &RunSource, status: &Value, commit: &str, remote: &s
     if kept.digest != kept.approved.digest()? || kept.approved.base.commit != commit || kept.approved.repository.remote != remote || *named != source.reference() {
         return Err(STALE.into());
     }
-    let (text, later) = if matches!(source, RunSource::WorkItem { .. }) {
-        ("the item's title and body as they are now, ", " The item is compared as it is read just before the start. The lead reads it after that, and a change to it from then on is not noticed.")
-    } else {
-        ("", "")
-    };
-    let lines = format!(
-        "{}\n\nManifest {}\nThe start is held to it: the issue, {text}the repository and its remote, this commit, the checks, members, limits, auto mode and charter. If one of them changes before the start, nothing starts.{later}",
-        kept.approved.checks.pull_request_ci.line(), kept.digest
+    let Limits { engineers_at_once, engineers, review_rounds, validators_without_verdict } = kept.approved.limits;
+    let may = format!(
+        "{}\nAt most {engineers_at_once} engineers at once, {engineers} in all, {review_rounds} review rounds, {validators_without_verdict} validators without a verdict.",
+        kept.approved.checks.pull_request_ci.line()
     );
-    Ok((kept.digest, lines))
+    Ok(Asked { digest: kept.digest, may })
 }
 
 /// What a check says of a Work start for `source`, for the tests of the app's question
@@ -546,7 +553,8 @@ mod tests {
         assert_eq!(triggers(&wide), None);
         for open in ["[", "{"] {
             let script = |n: usize| triggers(format!("on: push\nx: '{}'", open.repeat(n)).as_bytes());
-            assert_eq!((script(OPENS), script(OPENS + 1)), (Some(false), None), "{open}");
+            // The numbers and not the constant: a raised limit has to fail here
+            assert_eq!((script(1024), script(1025)), (Some(false), None), "{open}");
         }
     }
 
@@ -666,13 +674,14 @@ mod tests {
     #[test]
     fn the_question_tells_none_found_from_not_read() {
         let files = |n: usize, complete| PullRequestCi::Named { files: (0..n).map(|n| format!("{n}.yml")).collect(), complete };
-        assert!(files(1, true).line().contains("trigger in 0.yml. Whether that runs for this base"));
-        assert!(files(5, true).line().contains("0.yml, 1.yml, 2.yml and 2 more."));
-        assert!(!files(1, true).line().contains("not read") && files(1, false).line().contains("Other workflows there were not read"));
-        // What was looked at is said, and that a push workflow and another CI system were not
+        assert!(files(1, true).line().starts_with("CI: 0.yml names a pull request as trigger. Not checked: whether that runs for this base"));
+        assert!(files(5, true).line().contains("0.yml and 4 more name a"));
+        assert!(!files(1, true).line().contains("not read") && files(1, false).line().contains("Other workflows were not read"));
         let none = PullRequestCi::None {}.line();
-        assert!(none.contains("in .github/workflows at this commit that names pull_request or pull_request_target") && none.contains("runs on a push, or another CI system"), "{none}");
-        assert!(PullRequestCi::Unread {}.line().contains("is not known"));
+        assert!(none.contains("no workflow names a pull request as trigger. If nothing else checks it, there is no CI:"), "{none}");
+        assert!(none.ends_with("the merge stands on the unit's own tests and its validator alone."), "{none}");
+        assert!([files(1, true), files(1, false), files(0, true), PullRequestCi::Unread {}].iter().all(|other| !other.line().contains("no CI")));
+        assert!(PullRequestCi::Unread {}.line().contains("not known"));
     }
 
     /// Each approved value is in the digest: a manifest with one of them changed is no manifest of that digest
@@ -688,8 +697,11 @@ mod tests {
         let source: RunSource = serde_json::from_value(json!({"kind":"workItem","project":"sample","id":"w-3","jiraKey":"MCR-1"})).unwrap();
         let (commit, remote) = ("c".repeat(40), "https://github.com/acme/app");
         let good = json!({"manifest":sample(&source, &commit, remote)});
-        let (digest, lines) = asked(&source, &good, &commit, remote).unwrap();
-        assert!(lines.contains(&digest) && lines.contains("title and body as they are now") && lines.contains("a change to it from then on is not noticed") && lines.contains("no workflow found"), "{lines}");
+        let said = asked(&source, &good, &commit, remote).unwrap();
+        assert_eq!(json!(said.digest), good["manifest"]["digest"]);
+        for part in ["there is no CI: the merge stands on the unit's own tests", "At most 2 engineers at once, 12 in all, 4 review rounds, 4 validators without a verdict."] {
+            assert!(said.may.contains(part), "{part}: {}", said.may);
+        }
         let mut paths = Vec::new();
         leaves(&good["manifest"]["approved"], "/manifest/approved", &mut paths);
         assert!(paths.len() > 25, "{paths:?}");
@@ -701,16 +713,16 @@ mod tests {
                 Value::Bool(b) => json!(!b),
                 _ => json!("other"),
             };
-            assert_eq!(asked(&source, &other, &commit, remote).unwrap_err(), STALE, "{path}");
+            assert_eq!(asked(&source, &other, &commit, remote).err().unwrap(), STALE, "{path}");
         }
         // Whole, but of another start
         assert!(asked(&source, &good, &"d".repeat(40), remote).is_err());
         assert!(asked(&source, &good, &commit, "https://github.com/acme/other").is_err());
         assert!(asked(&jira(), &good, &commit, remote).is_err());
         // None at all is another thing than one that can't be read
-        assert_eq!(asked(&source, &json!({}), &commit, remote).unwrap_err(), NO_MANIFEST);
-        assert_eq!(asked(&source, &json!({"manifest":{}}), &commit, remote).unwrap_err(), STALE);
-        assert_eq!(asked(&source, &json!({"manifest":{"refused":"why"}}), &commit, remote).unwrap_err(), "why");
+        assert_eq!(asked(&source, &json!({}), &commit, remote).err().unwrap(), NO_MANIFEST);
+        assert_eq!(asked(&source, &json!({"manifest":{}}), &commit, remote).err().unwrap(), STALE);
+        assert_eq!(asked(&source, &json!({"manifest":{"refused":"why"}}), &commit, remote).err().unwrap(), "why");
     }
 
     /// A member is told what the record is not, and of a charter that came after the start

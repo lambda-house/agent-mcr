@@ -56,7 +56,34 @@
 .units-delivery { display: grid; gap: var(--sp-1); font-size: var(--fs-12); }
 .units-run-members { display: grid; gap: var(--sp-1); list-style: none; font-size: var(--fs-12); }
 .units-run-members li { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-1); }
-.units-recovery summary { cursor: pointer; font-size: var(--fs-12); color: var(--text-muted); }
+.units-recovery summary, .units-full-charter summary { cursor: pointer; font-size: var(--fs-12); color: var(--text-muted); }
 .units-recovery-tools { display: flex; align-items: flex-end; flex-wrap: wrap; gap: var(--sp-2); padding-top: var(--sp-2); }
 .units-recovery-commit { display: grid; gap: var(--sp-1); flex-basis: 100%; font-size: var(--fs-12); color: var(--text-muted); }
 .units-wrap { overflow-wrap: anywhere; }
+
+/* The form that starts a Work unit, in its dialog (MCR-795) */
+.units-start { display: grid; gap: var(--sp-3); min-width: 0; color: var(--text); font-size: var(--fs-13); overflow-wrap: anywhere; }
+.units-start code, .units-charter code { font-family: var(--font-mono); font-size: var(--fs-12); }
+.units-start .units-hint, .units-charter .units-hint { margin: 0; }
+.units-start-done { font-size: var(--fs-16); }
+.units-start-step { border-top: 1px solid var(--line); }
+.units-start-step h2 { font-size: var(--fs-14); }
+.units-start-step h2 button { display: flex; align-items: center; gap: var(--sp-3); width: 100%; min-height: 48px; padding: 0; border: 0; color: var(--text); background: none; font: inherit; text-align: left; cursor: pointer; }
+.units-start-step h2 button:disabled { color: var(--text-muted); cursor: default; }
+.units-start-step h2 button:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.units-start-number { flex: none; width: 20px; color: var(--text-muted); }
+.units-start-name { flex: none; width: 128px; }
+.units-start-summary { min-width: 0; color: var(--text-muted); font-size: var(--fs-12); font-weight: 400; }
+.units-start-body { display: grid; gap: var(--sp-3); min-width: 0; padding: 0 0 var(--sp-4) 32px; }
+.units-start-grid { align-items: start; }
+.units-start-grid > span:first-child, .units-start-grid > label, .units-start-grid > span:not(.units-start-field) { padding-top: var(--sp-2); color: var(--text-muted); font-size: var(--fs-12); }
+.units-start-field { display: grid; gap: var(--sp-1); min-width: 0; }
+.units-start-field .units-launch-value { min-height: 32px; }
+.units-start-go, .units-start-end { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
+.units-start-facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: var(--sp-2) var(--sp-3); }
+.units-start-facts dt { color: var(--text-muted); font-size: var(--fs-12); }
+.units-start-facts dd { display: grid; gap: var(--sp-1); margin: 0; }
+.units-start-facts ul { display: grid; gap: var(--sp-1); list-style: none; }
+.units-start-warn { padding: var(--sp-3); border: 1px solid var(--warn-line); border-radius: var(--r-md); color: var(--warn); background: var(--warn-bg); }
+.units-charter { display: grid; gap: var(--sp-2); min-width: 0; }
+.units-charter pre { max-height: 320px; overflow: auto; padding: var(--sp-2); border-radius: var(--r-md); background: var(--surface-1); font-family: var(--font-mono); font-size: var(--fs-12); white-space: pre-wrap; overflow-wrap: anywhere; }

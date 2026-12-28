@@ -482,7 +482,7 @@ pub mod tests {
         }
 
         fn join(&mut self, at: u64, member: &str, seat: &str) {
-            self.tell(at, Fact::Joined { seen: of_run(member, member, seat), from: None });
+            self.tell(at, Fact::Joined { seen: Box::new(of_run(member, member, seat)), from: None });
         }
 
         fn leave(&mut self, at: u64, member: &str) -> Vec<Step> {
@@ -496,6 +496,22 @@ pub mod tests {
 
     fn ended(outcome: Outcome) -> Step {
         Step::Ended { outcome }
+    }
+
+    #[test]
+    fn work_status_matches_the_unit_issue_and_shows_only_the_selected_seat() {
+        let mut tour = Tour::new();
+        tour.join(12, "v1", "validator");
+        tour.tell(13, told(record(vec![launch(10, "a", "supervisor"), launch(12, "v1", "validator")], vec![])));
+        tour.number += 1;
+        tour.tell(20, Fact::Typed { member: "m1".into() });
+        let status = tour.state.work_status("v1", "v1", Some("jira:AB-1")).unwrap().unwrap();
+        assert_eq!(status["unit"]["issue"], "AB-1");
+        assert_eq!(status["unit"]["member"], "validator");
+        assert_eq!(status["unit"]["gap"], true);
+        assert_eq!(status["gap"], true);
+        assert!(!status.to_string().contains("supervisor"));
+        assert!(tour.state.work_status("v1", "v1", Some("AB-2")).unwrap().is_none());
     }
 
     #[tokio::test]

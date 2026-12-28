@@ -2,7 +2,8 @@
 // action on it. The editor (`Units.tsx`) imports nothing from here: it configures the preset,
 // and only Live starts and manages its runs. A Local unit's `start` asks nothing and sends no
 // task (MCR-676). Each other action but `status` asks the person in a native dialog of the
-// app's own (`harness_commands::unit_runtime`); nothing here confirms one.
+// app's own (`harness_commands::unit_runtime`); nothing here confirms one. A Work unit's launch
+// asks there for the opt-in and the charter too, where they are missing (MCR-795).
 import { invoke } from '@tauri-apps/api/core';
 import type { UnitActivation, UnitRead } from './unit';
 
@@ -14,6 +15,10 @@ export interface Round { round: number; validator: string; head: string; verdict
 export interface Delivery { ready?: { branch?: string; head: string }[]; runId: string; pullRequest: number | null; head: string | null; rounds: Round[]; open: Record<string, string>; followUps: Record<string, string>; checked: string | null; merged: string | null }
 /** The session a start confirmed, in the launch's own words: the page selects this one and guesses none. */
 export interface Started { runId: string; member: string; session: string }
+/** A run with a live session, as the app's question names it */
+export interface OpenRun { runId: string; issue: string }
+/** Such runs in one line */
+export const openRuns = (runs: OpenRun[]) => runs.map(run => `run ${run.runId.slice(0, 8)} for ${run.issue}`).join(', ');
 export interface Status {
   revision: string;
   digest: string;
@@ -39,8 +44,31 @@ export interface Status {
   source?: SourceStatus;
   /** Only in the answer to a check that names a source (MCR-677) */
   start?: StartCheck;
-  /** What such a start would be held to (MCR-796). Read here only for whether there is one: without it nothing starts */
-  manifest?: { digest?: string; refused?: string };
+  /** The members' roles as the charter has them, a line each */
+  roles?: string;
+  /** What each role may do at most: its executors and owner words, a line each */
+  rights?: string;
+  /** What a Work start would be held to, in the answer to a check that names a source and a commit, or why there is none (MCR-796) */
+  manifest?: Manifest | { refused: string };
+  /** The open runs whose members lose the unit tool once a launch gives the approval that is missing now (MCR-795) */
+  loses?: OpenRun[];
+  /** The open runs whose members get it back by that approval, as after a revoke */
+  regains?: OpenRun[];
+}
+/** The service's own words and facts, which the page only shows: a start names the digest, in the app and not here */
+export interface Manifest {
+  digest: string;
+  approved: {
+    repository: { name: string; remote: string };
+    base: { branch: string; commit: string; date: string };
+    checks: { localBuild: string; environment: string; pullRequestCi: { found: 'named'; files: string[]; /** Every workflow there was read */ complete: boolean } | { found: 'none' } | { found: 'unread' } };
+    members: Record<string, { role: string; agent: string; model?: string | null; mode?: string | null }>;
+    limits: { engineersAtOnce: number; engineers: number; reviewRounds: number; validatorsWithoutVerdict: number };
+    may: string[];
+    operatorOnly: string[];
+    /** Whether a root covers the members' folder: they run in auto mode then, whatever mode their role has */
+    autoMode: { applies: boolean };
+  };
 }
 /**
  * A commit of the remote's base branch, and how many commits this checkout's own branch of that name is behind it: null
@@ -57,7 +85,7 @@ export interface SourceStatus { kind: RunSource['kind']; reference: string; jira
 export interface StartCheck { refused?: string; held?: { runId: string; session: string } | null; earlier?: string }
 export interface Recovery { digest: string; backup: string }
 export type Answer = Status | { revision: string; recovery: Recovery } | { revision: string; restored: true };
-export type Action = 'recover' | 'status' | 'optIn' | 'revoke' | 'approve' | 'start' | 'engineer' | 'validate' | 'replaceLead' | 'replaceValidator' | 'reconcile' | 'closeMissing';
+export type Action = 'recover' | 'status' | 'revoke' | 'start' | 'engineer' | 'validate' | 'replaceLead' | 'replaceValidator' | 'reconcile' | 'closeMissing';
 
 /** What a repository is bound to. A local run names no build or environment. */
 export interface Binding { local: boolean; repository: string; base: string; localBuild: string; ciEnvironment: string }
@@ -78,7 +106,7 @@ export const bound = (b: Binding) => !!b.repository && (b.local || [b.base, b.lo
 
 export interface SavedMember { id: string; role: string; activation: UnitActivation; sessions: number }
 /** The one saved unit, as `units_load` and `units_preview` give it. An editor's unsaved text is never here. */
-export interface SavedUnit { revision: string; label: string; summary: string; agent: string; members: SavedMember[]; gaps: string[] | null }
+export interface SavedUnit { revision: string; label: string; summary: string; agent: string; members: SavedMember[]; gaps: string[] | null; /** The file itself, with the members' skills */ text: string }
 
 /** The saved revision and what it says of itself. Live starts this and nothing the editor holds unsaved. */
 export async function loadSavedUnit(): Promise<SavedUnit> {
@@ -86,7 +114,7 @@ export async function loadSavedUnit(): Promise<SavedUnit> {
   const read = await invoke<UnitRead>('units_preview', { text: yaml });
   if ('error' in read) throw new Error(`The saved unit cannot be read: ${read.error}`);
   const { label, summary, agent, members } = read.definition.spec;
-  return { revision, label, summary, agent,
+  return { revision, label, summary, agent, text: yaml,
     members: Object.entries(members).map(([id, m]) => ({ id, role: m.role, activation: m.activation, sessions: m.max_sessions })),
     gaps: read.gaps };
 }
@@ -114,7 +142,7 @@ export interface Ask { action: Action; binding: Binding; revision: string; diges
   readUnder?: string;
   /** The ended run of this source, as the check named it, that a start is a further attempt after */
   earlier?: string;
-  /** The person asked for this check: the app fetches a Work unit's base for it. Without it a check asks no network (MCR-794) */
+  /** The app fetches a Work unit's base for this check: only for a click, on Continue or Check again in the start form or on Check project in Unit runs. Without it a check asks no network (MCR-794) */
   fetch?: boolean }
 
 /** One request to the runtime. The app checks the folder and asks the person; the service checks the rest. */
