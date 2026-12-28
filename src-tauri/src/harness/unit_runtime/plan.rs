@@ -29,18 +29,21 @@ pub(super) struct Agreed {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub(super) enum Met {
+pub(super) enum Judged {
     Met,
     NotMet,
     NotChecked,
 }
+
+/// The version of the criteria a verdict judged, its answer to each, and what they leave out of the issue
+pub(super) type Answers = (Option<u32>, Vec<Answer>, Vec<String>);
 
 /// A validator's answer to one criterion, by its number from 1
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Answer {
     n: usize,
-    result: Met,
+    result: Judged,
 }
 
 /// Why nobody could say whether a run's item changed
@@ -105,7 +108,7 @@ fn lines(v: &Value, name: &str, most: usize, home: &Path) -> Result<Vec<String>,
 }
 
 /// The numbers of `answers` with this result, as words
-fn named(answers: &[Answer], result: Met) -> Option<String> {
+fn named(answers: &[Answer], result: Judged) -> Option<String> {
     let of: Vec<_> = answers.iter().filter(|a| a.result == result).map(|a| a.n.to_string()).collect();
     (!of.is_empty()).then(|| of.join(", "))
 }
@@ -151,6 +154,12 @@ impl Book {
         (judged != now).then_some((judged, now))
     }
 
+    /// Whether two validators judged one head by the same version of the criteria
+    pub(super) fn judged_twice(&self, run: &str) -> bool {
+        let judged: Vec<_> = self.facts(run).filter_map(|f| if let What::Verdict { head, plan, .. } = &f.what { Some((head, plan, &f.session)) } else { None }).collect();
+        judged.iter().any(|a| judged.iter().any(|b| (a.0, a.1) == (b.0, b.1) && a.2 != b.2))
+    }
+
     /// The lead: what the run has to meet, whole each time
     pub(super) fn record_criteria(&mut self, run: &str, lead: &str, args: &Value, home: &Path) -> Result<u32, String> {
         if self.merged(run) {
@@ -181,7 +190,7 @@ impl Book {
 
     /// The part of a verdict on the criteria: the version, an answer to each and what they leave out of the issue. An
     /// approval answers for every one of them
-    pub(super) fn answers(&self, run: &str, verdict: Verdict, args: &Value, home: &Path) -> Result<(Option<u32>, Vec<Answer>, Vec<String>), String> {
+    pub(super) fn answers(&self, run: &str, verdict: Verdict, args: &Value, home: &Path) -> Result<Answers, String> {
         let omits = lines(&args["omits"], "omits", OMITS, home)?;
         let Some(plan) = self.criteria(run) else {
             if !args["plan"].is_null() || !args["results"].is_null() {
@@ -199,10 +208,10 @@ impl Book {
             return Err(format!("results: name each criterion from 1 to {count} exactly once"));
         }
         if verdict == Verdict::Approve {
-            if let Some(unmet) = named(&answers, Met::NotMet) {
+            if let Some(unmet) = named(&answers, Judged::NotMet) {
                 return Err(format!("approve with a criterion that is not met: {unmet}. Give another verdict, or ask the lead to correct the criteria with a reason."));
             }
-            if let Some(unchecked) = named(&answers, Met::NotChecked) {
+            if let Some(unchecked) = named(&answers, Judged::NotChecked) {
                 return Err(format!("approve with a criterion that is not checked: {unchecked}. Check it, or ask the lead to correct the criteria with a reason if it can't be checked before the merge. Or give another verdict."));
             }
         }
@@ -362,7 +371,9 @@ impl Harness {
         let Some(lead) = book.lead(run) else { return };
         let unread = book.item_unread(run).filter(|_| !book.merged(run)).map(|(digest, since)| UnitItem { digest: digest.into(), since });
         let known = lock(&self.store).sessions.get(lead).map(|t| t.unit_item.clone());
-        if known.is_none_or(|known| known == unread) {
+        // By its text alone: a history with no room left finds the same change at another time on each look
+        let digest = |item: &Option<UnitItem>| item.as_ref().map(|item| item.digest.clone());
+        if known.is_none_or(|known| digest(&known) == digest(&unread)) {
             return;
         }
         let told = self.update(|s| {
@@ -455,6 +466,20 @@ mod tests {
         for bad in [json!("one"), json!(["two\nlines"]), json!(lines_of(OMITS + 1))] {
             assert!(book.verdict("run", "w", &head, &json!({"verdict":"reject","plan":1,"results":each("met", "met"),"omits":bad}), home()).is_err());
         }
+    }
+
+    #[test]
+    fn a_second_validator_of_a_head_is_one_for_corrected_criteria() {
+        let mut book = Book::default();
+        let mut judge = |who: &str, head: &str, plan: Option<u32>| {
+            book.note("run", who, What::Verdict { head: head.repeat(40), verdict: Verdict::Approve, findings: vec![], resolved: vec![], plan, results: vec![], omits: vec![] });
+            book.judged_twice("run")
+        };
+        assert!(!judge("v1", "a", None));
+        assert!(!judge("v2", "a", Some(1)));
+        assert!(!judge("v3", "b", Some(1)));
+        assert!(!judge("v4", "a", Some(2)));
+        assert!(judge("v5", "a", Some(2)));
     }
 
     /// What the histories of today hold reads, and is written back as it was
@@ -624,6 +649,34 @@ mod tests {
         assert_eq!(status()["item"]["unchecked"], "memory was not connected");
         step(&rig, &lead, json!({"action":"merged","commit":"e".repeat(40)}));
         assert_eq!(status()["item"]["unchecked"], "memory was not connected");
+        rig.stop();
+    }
+
+    /// A history with no room for the change stays readable, and the change holds the merge all the same
+    #[cfg(unix)]
+    #[test]
+    fn a_full_history_still_shows_a_changed_item() {
+        let mut rig = Rig::started("planfull", Some(json!({"kind":"workItem","project":"sample","id":"w-3"})), false);
+        step(&rig, &rig.lead, json!({"action":"criteria","criteria":["The sum is right"]}));
+        let engineer = rig.engineer();
+        let head = rig.commit();
+        step(&rig, &engineer, json!({"action":"ready","head":head}));
+        let validator = rig.review(&head);
+        step(&rig, &validator, verdict_of("approve", json!({})));
+        assert!(check(&rig, &head).is_empty());
+        rig.rewrite(|book| {
+            book.pins.insert("pad".into(), json!(""));
+            let room = super::super::MAX_BYTES as usize - serde_json::to_vec(book).unwrap().len();
+            book.pins.insert("pad".into(), json!("x".repeat(room - 20)));
+        });
+        rig.says("Another text");
+        assert!(step(&rig, &rig.lead, json!({"action":"status"}))["item"]["unread"]["digest"].is_string());
+        assert!(rig.operator("status")["delivery"][0]["item"]["unread"]["digest"].is_string());
+        let blocked = check(&rig, &head);
+        assert!(blocked.len() == 1 && blocked[0].contains("The work item changed"), "{blocked:?}");
+        // Three looks, one message
+        let told = rig.h.agent_tool(&rig.lead, "read_inbox", &json!({})).unwrap().to_string();
+        assert_eq!(told.matches("the work item changed").count(), 1, "{told}");
         rig.stop();
     }
 

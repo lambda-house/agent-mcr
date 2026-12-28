@@ -1766,7 +1766,11 @@ impl Book {
         };
         let mut found: Vec<String> = match evidence.may_merge(&Session(lead.into())) {
             delivery::Gate::Allowed => Vec::new(),
-            delivery::Gate::Blocked(blockers) => blockers.iter().map(why).collect(),
+            // One validator judges a head. Another one may only for criteria that were corrected since
+            delivery::Gate::Blocked(blockers) => {
+                let twice = self.judged_twice(run);
+                blockers.iter().filter(|b| twice || **b != delivery::Blocker::HeadHasOtherValidator).map(why).collect()
+            }
             delivery::Gate::Escalate(_) => {
                 vec!["The review rounds are used and this head is not approved. Escalate to the operator.".into()]
             }
@@ -2802,7 +2806,8 @@ impl Harness {
         }
         if let Some(Ok(digest)) = &looked {
             if book.item_seen(&run, me, digest) {
-                journal.save(&book)?;
+                // A history with no room left still answers: the change stands in this answer, and each look finds it again
+                let _ = journal.save(&book);
                 self.tell_item(&book, &run);
             }
         }
@@ -3139,7 +3144,8 @@ impl Harness {
         for (run, digest) in looked {
             let Some(lead) = book.lead(&run).map(str::to_owned) else { continue };
             if book.item_seen(&run, &lead, &digest) {
-                journal.save(&book)?;
+                // As in `unit_tool`: a history with no room left stays readable
+                let _ = journal.save(&book);
             }
             self.tell_item(&book, &run);
         }
@@ -4273,6 +4279,7 @@ mod tests {
         let mut ready = book();
         ready.ready(run, "eng", head.clone());
         own.save(&ready).unwrap();
+        plan_for(&h, lead);
         // The history of the other checkout: a run that has #1 of the repository its `origin` named
         let first = "f".repeat(32);
         let elsewhere = |remote: &str| {
@@ -4491,7 +4498,7 @@ mod tests {
             book.records.last_mut().unwrap().confirmed = true;
             assert!(book.reserve(&r, &p, &live).unwrap_err().contains("already has a validator"));
             let (run, session, head) = (r.run_id.clone().unwrap(), v["unitSession"].as_str().unwrap(), r.head.clone().unwrap());
-            let found = json!({"verdict":"request-changes","findings":[{"severity":"P2","title":"Broken","where":"a.rs:1"}]});
+            let found = verdict_of("request-changes", json!({"findings":[{"severity":"P2","title":"Broken","where":"a.rs:1"}]}));
             assert_eq!(book.verdict(&run, session, &head, &found, Path::new("/home/me")).unwrap()["round"], n);
             // It stays open, and holds neither its own head nor the next one back (MCR-742)
             live.push(json!({"id":session}));
@@ -4584,7 +4591,7 @@ mod tests {
             book.records.last_mut().unwrap().confirmed = true;
             Ok::<_, String>(session)
         };
-        let reject = json!({"verdict":"reject"});
+        let reject = verdict_of("reject", json!({}));
         let first = ask(&mut book, &mut r, Action::Validate, &a, None, &live).unwrap();
         // Only that head's own validator is replaced, and only once it ended
         assert_eq!(book.lost_at(&run, &a), Some(first.clone()));
@@ -6098,6 +6105,7 @@ mod tests {
         let led = |req: &Value| {
             let lead = start(req).unwrap();
             unit(&lead, json!({"action":"task","task":format!("Task of {lead}")})).unwrap();
+            plan_for(&h, &lead);
             lead
         };
         let (first, req) = under("third");
@@ -7538,7 +7546,7 @@ mod tests {
         let run = started["runId"].clone();
         let engineer = |lead: &str| h.agent_tool(lead, "unit", &json!({"action":"engineer"})).unwrap()["started"].as_str().unwrap().to_owned();
         let first = started["session"].as_str().unwrap().to_owned();
-        plan_for(&h, &first);
+        plan_for(h, &first);
         let [edited, committed, clean] = [(); 3].map(|_| engineer(&first));
 
         // Under the same charter the engineers are the new lead's, and nobody is ended

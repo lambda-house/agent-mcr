@@ -9,7 +9,7 @@ The [service](harness-service.md) owns the Claude pilot (flag `work-units`).
 
 One native dialog confirms an operator's Work launch, missing opt-in and charter, in one save a refusal before dispatch undoes. Page clicks prove nothing. Until revoked or replaced, consent holds over restarts and sign-ins per repository, remote, base, build, CI and charter. Launches and `check` reread the remote. Only the vault's receipt proves a revoke; a same-user writer can undo it. The launch record names a call's member and run. A run gets only the auto-mode root, servers and trust its start showed.
 
-The form shows the manifest, the question its digest and limits; another digest starts nothing. It gives no rights. A workgraph item's later edit bars `check` until the lead records it read (Jira: unchecked).
+The form shows the manifest, the question its digest and limits; another digest starts nothing. A manifest gives no rights. A workgraph item's later edit bars `check` until the lead records it read (Jira: unchecked).
 
 ## Runs
 

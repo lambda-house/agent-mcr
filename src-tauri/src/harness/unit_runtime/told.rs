@@ -295,7 +295,12 @@ pub(super) mod tests {
 
         pub(in crate::harness::unit_runtime) fn operator(&mut self, action: &str) -> Value {
             self.request["action"] = json!(action);
-            self.h.control(&json!({"op":"unit_runtime","request":super::super::tests::confirmed(&self.h, &self.request)})).unwrap()
+            let mut request = super::super::tests::confirmed(&self.h, &self.request);
+            if action == "status" {
+                // Unit runs names no source: that is the start form's check
+                request.as_object_mut().unwrap().retain(|key, _| key != "source" && key != "readUnder");
+            }
+            self.h.control(&json!({"op":"unit_runtime","request":request})).unwrap()
         }
 
         pub(in crate::harness::unit_runtime) fn unit(&self, who: &str, args: Value) -> Result<Value, String> {
