@@ -571,6 +571,36 @@ it('keeps a click made while a check that is refused ran, for the unit as it is 
   expect(open()).toEqual(['What it may do']);
 });
 
+// The unit is read in two calls: a click made between them waits for the second
+it.each([[true, 'reads'], [false, 'cannot read']])('sends no click with the refused revision while it takes the saved unit again (%s: it %s it)', async reads => {
+  const preview = held<unknown>();
+  result = underSaved;
+  await filled();
+  revision = 'saved2';
+  const answer = vi.mocked(invoke).getMockImplementation()!;
+  vi.mocked(invoke).mockImplementation((command, args) => command === 'units_preview' ? preview.promise : answer(command, args));
+  await click('Continue');
+  expect(asked()).toHaveLength(2);
+  expect(text()).toContain(STALE);
+  expect(button('Check again')!.disabled).toBe(true);
+  // Another value takes the refusal off the form, so Continue is open again
+  await type('Tests to pass', 'npm run all');
+  await click('Continue');
+  await settle(TYPING * 5);
+  expect(asked()).toHaveLength(2);
+  await act(async () => reads ? preview.give({ definition, gaps }) : preview.refuse('Cannot read the unit'));
+  await settle(TYPING * 5);
+  expect(asked().slice(2).map(r => [r.revision, !!r.fetch])).toEqual(reads ? [['saved2', true]] : []);
+  expect(open()).toEqual([reads ? 'What it may do' : 'Work']);
+  if (reads) return;
+  expect(text()).toContain('Cannot read the unit');
+  // Read after all, it is checked: nothing is left waiting
+  vi.mocked(invoke).mockImplementation(answer);
+  await click('Retry');
+  await settle(TYPING * 5);
+  expect(asked().slice(2).map(r => [r.revision, !!r.fetch])).toEqual([['saved2', false]]);
+});
+
 it.each([
   ['the saved unit is the same one', () => {}, STALE],
   ['the saved unit cannot be read', () => { gaps = undefined as never; }, 'Cannot read the unit'],

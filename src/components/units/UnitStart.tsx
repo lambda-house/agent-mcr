@@ -143,10 +143,10 @@ function StartForm({ item, away, onStarted }: { item?: WorkSource; away: boolean
   const back = useRef<HTMLButtonElement>(null);
   const works = useRef<HTMLHeadingElement>(null);
 
-  // The saved revision: never what an editor holds unsaved
+  // The saved revision: never what an editor holds unsaved. It settles when the unit is read, also when it cannot be
   const load = () => {
     setUnread('');
-    loadSavedUnit().then(unit => { if (mounted.current) setSaved(unit); }, reason => { if (mounted.current) { setSaved(undefined); setClicked(''); setUnread(String(reason)); } });
+    return loadSavedUnit().then(unit => { if (mounted.current) setSaved(unit); }, reason => { if (mounted.current) { setSaved(undefined); setClicked(''); setUnread(String(reason)); } });
   };
   useEffect(() => {
     mounted.current = true;
@@ -202,7 +202,8 @@ function StartForm({ item, away, onStarted }: { item?: WorkSource; away: boolean
         if (!mounted.current) return;
         // The unit may have been saved anew, which the service refuses. Its click ends here: another revision is checked without a fetch
         if (asking) setClicked(now => now === values ? '' : now);
-        load();
+        // Busy until it is read: a click made meanwhile would go out with the refused revision and be spent
+        await load();
       } finally { if (mounted.current) setBusy(''); }
     };
     // At once for a click and for what was there or chosen, after a rest for what is typed
