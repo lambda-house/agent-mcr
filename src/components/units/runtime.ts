@@ -39,6 +39,8 @@ export interface Status {
   source?: SourceStatus;
   /** Only in the answer to a check that names a source (MCR-677) */
   start?: StartCheck;
+  /** What such a start would be held to (MCR-796). Read here only for whether there is one: without it nothing starts */
+  manifest?: { digest?: string; refused?: string };
 }
 /**
  * A commit of the remote's base branch, and how many commits this checkout's own branch of that name is behind it: null

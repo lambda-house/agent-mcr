@@ -516,6 +516,13 @@ fn unit_question(
             // The launch is held to what this question shows, not to an earlier check of the page
             request["covered"] = checked.shown(&status)?;
         }
+        if let Some((ground, base)) = ground.as_ref().and_then(|ground| Some((ground, ground.base.as_ref()?))).filter(|_| checked.work_start()) {
+            // And to the manifest of this same check, made for the commit and the remote read here (MCR-796)
+            let (digest, lines) = checked.manifest(&status, &base.commit, &ground.remote)?;
+            request["manifest"] = json!(digest);
+            message.push_str("\n\n");
+            message.push_str(&lines);
+        }
         // Whether an auto-mode root covers the members' folder now, as the check says it (MCR-669)
         if let Some(line) = status["autoMode"].as_str().filter(|_| checked.approving() || checked.starts_member()) {
             message.push_str("\n\n");
@@ -582,12 +589,13 @@ pub async fn unit_default_base(repository: String, access: State<'_, AccessState
     .await
 }
 
-/// A request as the page sent it, without what only the app may say, the base commit the operator
-/// was shown, and without what is for the app alone: `fetch`, which the button of a check sends
+/// A request as the page sent it, without what only the app may say, the base commit and
+/// the digest of the manifest the operator was shown, and without what is for the app alone: `fetch`, which the button of a check sends
 /// (MCR-794). Whether it was there.
 fn unit_request(mut request: Value) -> Result<(harness::unit_runtime::Request, Value, bool), String> {
     let fetch = request.as_object_mut().is_some_and(|fields| {
         fields.remove("baseCommit");
+        fields.remove("manifest");
         fields.remove("fetch") == Some(json!(true))
     });
     Ok((harness::unit_runtime::Request::parse(request.clone())?, request, fetch))
@@ -2920,7 +2928,11 @@ mod tests {
                 assert!(["target", "head"].iter().all(|part| sent["request"][part].is_null()) && sent["request"]["runId"] == run);
                 assert_eq!(sent["request"]["source"].is_null(), action != "start");
                 asked.borrow_mut().push(sent["request"]["action"].clone());
-                Ok(status.clone())
+                let mut status = status.clone();
+                if status["manifest"].is_null() {
+                    status["manifest"] = harness::unit_runtime::sample_manifest(&sent["request"], &"c".repeat(40), "https://github.com/acme/app");
+                }
+                Ok(status)
             })?;
             // Each launch is held to what its own question showed
             let launches = matches!(action, "start" | "engineer" | "validate" | "replaceLead" | "replaceValidator");
@@ -2945,6 +2957,7 @@ mod tests {
             assert!(asked.borrow().is_empty(), "{action}");
         }
         for (field, value, why) in [
+            ("manifest", json!({"refused":"No date"}), "No date"),
             ("start", json!({"refused":"sample/w-3 is closed in Work"}), "sample/w-3 is closed in Work"),
             ("start", json!({"refused":"There is already a run"}), "There is already a run"),
             // It ended since the form's check: a further attempt has to be asked for as one
@@ -3008,7 +3021,8 @@ mod tests {
         let service = |op: Value| {
             sent.borrow_mut().push(op["request"].clone());
             let origin = crate::git::origin(op["request"]["repository"].as_str().unwrap()).map(|origin| origin.to_string());
-            Ok(json!({"digest":digest,"optedIn":true,"approved":true,"blockers":[],"roles":"The roles","covered":"f".repeat(64),"start":{},"remote":origin.ok()}))
+            Ok(json!({"digest":digest,"optedIn":true,"approved":true,"blockers":[],"roles":"The roles","covered":"f".repeat(64),"start":{},"remote":origin.as_ref().ok(),
+                "manifest":harness::unit_runtime::sample_manifest(&op["request"], &remote.tracked("main"), &origin.clone().unwrap_or_default())}))
         };
         let answer = unit_request(request).and_then(|(checked, request, fetch)| {
             unit_step(&checked, request, fetch, || folder.clone().map(|name| remote.root().join(name)), service, |message| {
@@ -3041,13 +3055,17 @@ mod tests {
 
         // Between the check and the start the remote moved again: the question and the request have that one
         let newer = remote.commits("main", "third");
-        let start = step(&remote, json!({"action":"start","source":{"kind":"workItem","project":"sample","id":"w-3"},"baseCommit":old}));
+        let start = step(&remote, json!({"action":"start","source":{"kind":"workItem","project":"sample","id":"w-3"},"baseCommit":old,"manifest":"0".repeat(64)}));
         let asked = start.asked.unwrap();
         assert!(asked.contains(&newer) && asked.contains("\u{201c}third\u{201d}") && !asked.contains(&old), "{asked}");
         assert!(asked.contains("\nBase main \u{00b7}"), "{asked}");
         let actions: Vec<_> = start.sent.iter().map(|r| (r["action"].clone(), r.get("baseCommit").cloned())).collect();
         assert_eq!(actions, [(json!("status"), None), (json!("start"), Some(json!(newer)))]);
         assert_eq!(start.sent[1]["base"], "main");
+        // Held to the manifest of the check made for this question, whatever digest the page names (MCR-796)
+        let manifest = harness::unit_runtime::sample_manifest(&start.sent[1], &newer, "https://github.com/acme/app")["digest"].clone();
+        assert_eq!((start.sent[0].get("manifest"), &start.sent[1]["manifest"]), (None, &manifest));
+        assert!(asked.contains(manifest.as_str().unwrap()) && asked.contains("no workflow found in .github/workflows"), "{asked}");
         assert_eq!(remote.tracked("main"), newer);
         assert!(start.answer.is_ok());
     }

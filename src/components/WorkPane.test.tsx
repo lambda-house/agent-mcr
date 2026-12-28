@@ -399,7 +399,7 @@ describe('Work pane', () => {
   // MCR-677 with MCR-777: the rows are filtered and read again around a form that is open
   describe('with a start form open on a row', () => {
     const RUN = 'c'.repeat(32);
-    const checked = { revision: 'saved1', digest: 'abc', charter: 'abc', optedIn: true, approved: true, blockers: [], limitations: [], runs: [], remote: 'https://github.com/acme/app', start: {} };
+    const checked = { revision: 'saved1', digest: 'abc', charter: 'abc', optedIn: true, approved: true, blockers: [], limitations: [], runs: [], remote: 'https://github.com/acme/app', start: {}, manifest: { digest: 'f'.repeat(64) } };
     const claimed: WorkProject = { ...project, blocked: [...project.blocked, { id: 'w-1', parked: false, waitingFor: [], claim: { holder: 'Claude Code (lead)', since: 1, until: Date.now() + 20 * 60_000 }, gates: [], failed: [] }] };
     const button = (label: string) => [...rowOf('w-1').querySelectorAll('button')].find(b => b.textContent === label);
     const press = async (label: string) => { await act(async () => button(label)!.click()); await flush(); };
