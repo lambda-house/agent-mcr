@@ -344,7 +344,8 @@ impl<'de> Deserialize<'de> for Key {
             fn visit_str<E: Error>(self, name: &str) -> Result<Key, E> {
                 Ok(Key(name == "on"))
             }
-            // A YAML 1.1 reader takes a bare `on` for true
+            // On purpose: `true:` is the triggers' key too. A YAML 1.1 reader takes a bare `on` for true, so a tool that wrote
+            // the file again leaves that. With an `on` beside it nobody can say which one counts, and the file is not read
             fn visit_bool<E: Error>(self, on: bool) -> Result<Key, E> {
                 Ok(Key(on))
             }
