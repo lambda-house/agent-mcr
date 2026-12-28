@@ -87,23 +87,31 @@ impl Store {
             }
             let mut root = place;
             let mut allowed = caller.is_none();
+            let mut settled = false;
             for _ in 0..live.len() {
                 allowed |= caller.is_some_and(|p| p.session() == root.session());
+                // The top, or one whose supervisor ended: independent (D15), and what works below it stays its own
+                let above = root.above.as_deref().filter(|up| self.sessions.get(*up).is_some_and(|t| self.on(up, t)));
+                if above.is_none() {
+                    settled = true;
+                    break;
+                }
                 let Some(up) = root.seen.under.as_ref().and_then(|id| live.get(id)) else { break };
-                if root.above.as_deref() != Some(up.session()) || up.track != place.track {
+                if above != Some(up.session()) || up.track != place.track {
                     break;
                 }
                 root = up;
             }
-            // A cycle or a missing ancestor must not confer access.
-            if place.seen.under.is_some() && root.seen.under.is_some() {
+            // A cycle, or an ancestor that lives but is not placed there, must not confer access.
+            if !settled {
                 allowed = caller.is_none_or(|p| p.session() == place.session());
             }
             if !allowed {
                 continue;
             }
-            let facts = self.sessions.get(root.session()).and_then(|t| t.track.as_ref())
-                .filter(|m| m.track.as_ref() == Some(&place.track)).map_or(0, |m| m.facts);
+            // The top may have ended: any record of the track has its number
+            let marks = self.sessions.values().filter_map(|t| t.track.as_ref());
+            let facts = marks.filter(|m| m.track.as_ref() == Some(&place.track)).map(|m| m.facts).max().unwrap_or(0);
             targets.push(WorkTarget { member: member.clone(), session: place.session().into(), track: place.track.clone(), facts });
         }
         if asked.is_some() && targets.is_empty() {
@@ -650,6 +658,46 @@ mod tests {
         assert!(h.work_status(Some("root"), &json!({"session":"deep"})).is_err());
         assert!(h.work_status(Some("deep"), &json!({})).is_err());
         assert!(h.work_status(None, &json!({"session":"unrelated"})).is_ok());
+    }
+
+    /// A lead goes on after its own supervisor ended, and still reads what works
+    /// for it. The ended one confers nothing on those above, and a circle nothing at all.
+    #[test]
+    fn work_status_reaches_below_a_lead_whose_supervisor_ended_but_not_through_a_circle() {
+        let d = tempfile::tempdir().unwrap();
+        let h = harness(d.path());
+        h.update(|s| {
+            s.sessions.insert("top".into(), row("idle", 1));
+            s.sessions.insert("a".into(), below("top", 2));
+            s.sessions.insert("b".into(), below("a", 3));
+            s.sessions.insert("c".into(), below("b", 4));
+        });
+        let seen = |me: &str| -> Vec<String> {
+            let out = h.work_status(Some(me), &json!({})).unwrap();
+            out["sessions"].as_array().unwrap().iter().map(|row| row["session"].as_str().unwrap().to_owned()).collect()
+        };
+        assert_eq!(seen("top"), ["a", "b", "c", "top"]);
+        h.update(|s| s.set_state_as("a", ENDED, seq::Source::Exit));
+        assert!(lock(&h.store).sessions.contains_key("a"), "still tracked");
+        assert_eq!(seen("b"), ["b", "c"]);
+        assert!(h.work_status(Some("b"), &json!({"session":"mcr:c"})).is_ok());
+        assert_eq!(seen("top"), ["top"]);
+        assert_eq!(seen("c"), ["c"]);
+        assert!(h.work_status(Some("top"), &json!({"session":"c"})).is_err());
+        // The history is still held against what the store counted
+        let track = track_of(&h, "c");
+        let counted = state(&h, &track).facts;
+        assert!(counted > 0 && lock(&h.store).work_scope(Some("b"), None).unwrap().iter().all(|t| t.facts == counted));
+
+        h.update(|s| {
+            s.sessions.insert("x".into(), below("z", 5));
+            s.sessions.insert("y".into(), below("x", 6));
+            s.sessions.insert("z".into(), below("y", 7));
+            s.sessions.insert("leaf".into(), below("x", 8));
+        });
+        for id in ["x", "y", "z", "leaf"] {
+            assert_eq!(seen(id), [id]);
+        }
     }
 
     #[test]
