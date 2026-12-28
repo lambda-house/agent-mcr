@@ -663,6 +663,34 @@ mod tests {
             desk.end();
         }
 
+        /// The operator can open it again: only a start that was confirmed uses it up
+        #[test]
+        fn a_draft_stays_after_a_start_that_was_refused_or_not_confirmed() {
+            let desk = Desk::new("mcr822k");
+            let own = desk.live("claude");
+            let id = desk.prepared(&own, call());
+            let form = desk.form(&id).unwrap();
+            let mut request = desk.request(&id);
+            request["action"] = json!("start");
+            let request = confirmed(&desk.h, &request);
+            let stays = |way: &str| {
+                assert_eq!(desk.form(&id).unwrap(), form, "{way}");
+                assert_eq!(desk.waiting()[0]["id"], json!(id), "{way}");
+                assert_eq!(desk.h.agent_tool(&own, "read_inbox", &json!({})).unwrap()["messages"], json!([]), "{way}");
+            };
+            let before = lock(&desk.spawned).len();
+            let mut other = request.clone();
+            other["digest"] = json!("0".repeat(64));
+            assert!(desk.unit(&other).is_err());
+            assert_eq!(lock(&desk.spawned).len(), before);
+            stays("refused");
+            desk.h.runner(json!({"op":"test-lose-spawn","hide":true})).unwrap();
+            assert!(desk.unit(&request).unwrap_err().contains("Unit launch unconfirmed"));
+            assert_eq!(lock(&desk.spawned).len(), before + 1);
+            stays("not confirmed");
+            desk.end();
+        }
+
         #[test]
         fn a_draft_changed_after_the_check_starts_nothing() {
             let desk = Desk::new("mcr822g");
