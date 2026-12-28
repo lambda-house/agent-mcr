@@ -625,6 +625,13 @@ mod tests {
         state.members.iter().filter(|(_, m)| m.left.is_none()).map(|(key, _)| key.as_str()).collect()
     }
 
+    /// `Harness::work_status` once the journal has all it was given: the product waits a moment only, and then says
+    /// that the history is behind the store
+    fn work_status(h: &Harness, me: Option<&str>, args: &Value) -> Result<Value, String> {
+        assert!(h.tracker.get().unwrap().emptied());
+        h.work_status(me, args)
+    }
+
     /// The kinds of a track's events, in order.
     fn kinds(h: &Harness, track: &str) -> Vec<String> {
         assert!(h.tracker.get().unwrap().emptied());
@@ -644,7 +651,7 @@ mod tests {
             s.sessions.insert("sibling".into(), Tracked { refs: vec!["demo/w-9".into()], ..below("root", 5) });
             s.sessions.insert("unrelated".into(), row("working", 6));
         });
-        let ask = |args: Value| h.work_status(Some("lead"), &args);
+        let ask = |args: Value| work_status(&h, Some("lead"), &args);
         let all = ask(json!({})).unwrap();
         assert_eq!(all["sessions"].as_array().unwrap().len(), 3);
         assert!(!all.to_string().contains("demo/w-9"));
@@ -659,15 +666,15 @@ mod tests {
         }
         h.update(|s| s.sessions.get_mut("child").unwrap().supervisor = Some("sibling".into()));
         assert_eq!(ask(json!({"session":"deep"})).unwrap_err(), denied);
-        assert!(h.work_status(Some("sibling"), &json!({"session":"deep"})).is_ok());
+        assert!(work_status(&h, Some("sibling"), &json!({"session":"deep"})).is_ok());
         close(&h, "deep");
         let filter = json!({"ref":"demo/w-9"});
         h.update(|s| s.sessions.get_mut("sibling").unwrap().state = ENDED.into());
-        assert_eq!(h.work_status(Some("root"), &filter).unwrap()["previous"][0]["session"], "sibling");
+        assert_eq!(work_status(&h, Some("root"), &filter).unwrap()["previous"][0]["session"], "sibling");
         assert_eq!(ask(filter).unwrap()["previous"], json!([]));
-        assert!(h.work_status(Some("root"), &json!({"session":"deep"})).is_err());
-        assert!(h.work_status(Some("deep"), &json!({})).is_err());
-        assert!(h.work_status(None, &json!({"session":"unrelated"})).is_ok());
+        assert!(work_status(&h, Some("root"), &json!({"session":"deep"})).is_err());
+        assert!(work_status(&h, Some("deep"), &json!({})).is_err());
+        assert!(work_status(&h, None, &json!({"session":"unrelated"})).is_ok());
     }
 
     /// A lead goes on after its own supervisor ended, and still reads what works
@@ -683,17 +690,17 @@ mod tests {
             s.sessions.insert("c".into(), below("b", 4));
         });
         let seen = |me: &str| -> Vec<String> {
-            let out = h.work_status(Some(me), &json!({})).unwrap();
+            let out = work_status(&h, Some(me), &json!({})).unwrap();
             out["sessions"].as_array().unwrap().iter().map(|row| row["session"].as_str().unwrap().to_owned()).collect()
         };
         assert_eq!(seen("top"), ["a", "b", "c", "top"]);
         h.update(|s| s.set_state_as("a", ENDED, seq::Source::Exit));
         assert!(lock(&h.store).sessions.contains_key("a"), "still tracked");
         assert_eq!(seen("b"), ["b", "c"]);
-        assert!(h.work_status(Some("b"), &json!({"session":"mcr:c"})).is_ok());
+        assert!(work_status(&h, Some("b"), &json!({"session":"mcr:c"})).is_ok());
         assert_eq!(seen("top"), ["top"]);
         assert_eq!(seen("c"), ["c"]);
-        assert!(h.work_status(Some("top"), &json!({"session":"c"})).is_err());
+        assert!(work_status(&h, Some("top"), &json!({"session":"c"})).is_err());
         // The history is still held against what the store counted
         let track = track_of(&h, "c");
         let counted = state(&h, &track).facts;
@@ -731,7 +738,7 @@ mod tests {
         });
         h.update(|s| s.set_state_as("c", ENDED, seq::Source::Exit));
         let filter = json!({"ref":"demo/w-9"});
-        let previous = |me: Option<&str>| h.work_status(me, &filter).unwrap()["previous"].clone();
+        let previous = |me: Option<&str>| work_status(&h, me, &filter).unwrap()["previous"].clone();
         assert_eq!(previous(None)[0]["session"], "c");
         let kept = state(&h, &track);
         assert_eq!(kept.members[&kept.root].session(), Some("a2"), "the root of the journal");
@@ -778,8 +785,8 @@ mod tests {
         assert_eq!(row["assigned"], json!([]));
         assert_eq!(row["linked"], json!(["demo/w-2"]));
         assert!(!row.to_string().contains("private"));
-        assert_eq!(h.work_status(Some("a"), &json!({"ref":"demo/w-1"})).unwrap()["sessions"][0], row);
-        assert_eq!(h.work_status(Some("a"), &json!({"ref":"demo/w-2"})).unwrap()["sessions"][0]["tasks"], json!([]));
+        assert_eq!(work_status(&h, Some("a"), &json!({"ref":"demo/w-1"})).unwrap()["sessions"][0], row);
+        assert_eq!(work_status(&h, Some("a"), &json!({"ref":"demo/w-2"})).unwrap()["sessions"][0]["tasks"], json!([]));
         assert_eq!(kinds(&h, &track).iter().filter(|k| *k == "workRefs").count(), 1);
     }
 
@@ -848,10 +855,10 @@ mod tests {
             s.sessions.insert("eng".into(), seat("engineer", Some("human"), 4));
         });
         let of = state(&h, &track_of(&h, "lead"));
-        assert!(h.work_status(Some("lead"), &json!({"session":"val"})).is_ok());
-        assert!(h.work_status(Some("lead"), &json!({"session":"eng"})).is_ok());
-        assert!(h.work_status(Some("human"), &json!({"session":"eng"})).is_err());
-        assert!(h.work_status(Some("val"), &json!({"session":"eng"})).is_err());
+        assert!(work_status(&h, Some("lead"), &json!({"session":"val"})).is_ok());
+        assert!(work_status(&h, Some("lead"), &json!({"session":"eng"})).is_ok());
+        assert!(work_status(&h, Some("human"), &json!({"session":"eng"})).is_err());
+        assert!(work_status(&h, Some("val"), &json!({"session":"eng"})).is_err());
         assert_eq!((live(&of), of.members["val"].seat.as_deref()), (vec!["eng", "lead", "val"], Some("validator")));
     }
 
