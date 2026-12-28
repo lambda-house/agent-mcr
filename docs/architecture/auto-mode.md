@@ -39,39 +39,36 @@ Related: [agent-contract.md](agent-contract.md) (rungs), [profiles.md](profiles.
 
 ## Codex: Unix sockets under a root (`codex_sockets.rs`, MCR-162)
 
-On macOS a workspace-write session under a root runs in the permission profile `agent-mcr-sockets` in place of `--sandbox workspace-write` (`codex_socket_words`). `--ask-for-approval on-request` stays. Linux, Windows, read-only profiles and the root Supervisor keep their sandbox: Seatbelt is the only one this was verified against.
+On macOS a workspace-write session under a root runs in the permission profile `agent-mcr-sockets` in place of `--sandbox workspace-write` (`codex_socket_words`). `--ask-for-approval on-request` stays. Linux, Windows, read-only profiles and the root Supervisor keep their sandbox: only Seatbelt was verified.
 
 **Rules**
 - Never `--sandbox` and the profile on one line (`one_sandbox`): Codex then silently ignores the profile.
-- The profile's files are workspace-write's as Codex renders it, with `.git`, `.codex`, `.agents` and `.aws` read-only. Codex's built-in `:workspace` was rejected because it leaves `.git` and `.codex` writable.
-- Sockets only below `CODEX_SOCKETS` (`/private/tmp/agent-mcr-sockets`). The others in `/tmp` and `$TMPDIR` (a browser's, an agent daemon's, a JVM's) are ways out of the sandbox.
+- The profile's files are workspace-write's as Codex renders it, with `.git`, `.codex`, `.agents` and `.aws` read-only. Codex's `:workspace` was rejected: it leaves `.git` and `.codex` writable.
+- Sockets only below `CODEX_SOCKETS` (`/private/tmp/agent-mcr-sockets`). Others in `/tmp` and `$TMPDIR` (a browser's, a JVM's) are ways out of the sandbox.
 - Set `allow_local_binding` and both `dangerously_*` switches on the command line, also when false, so no lower config layer sets them.
+- One read is denied, `CODEX_DENIED_READ` (MCR-707). Without one, Codex runs a command that matches a saved `allow` rule outside the sandbox and asks nobody. With it the command stays inside and, if the operator reviews, fails unasked until the rule is removed. `--sandbox` can't carry the entry: other Codex sessions say in `effectiveMode` that saved rules can leave the sandbox, whatever the rules are.
+- An approved escalation then stays in a wider sandbox, saved rule or not. `ps`, plain `ssh`, other programs' Unix sockets and more fail even approved ([list](../PERMISSION_PROMPTS_DESIGN.md)). The owner accepts that (28 Dec 2026): use a Claude session, or the operator gives full access.
 - The proxy gets no allowed domain. Anything outside, `git push` and `gh` included, is refused there and goes on to whoever reviews.
 - Writable besides that: the build caches of `CODEX_CACHES` (MCR-205). The owner accepts that each holds code later builds run outside any sandbox (17632). What would change every build stays closed (`CODEX_CACHES_CLOSED`), and the check proves it. `~/.cache` and `~/.npm` aren't granted: nothing needed them.
 
 **TCP ports go with the firewall** (owner, 25 Nov 2026, 17284)
-- Seatbelt can allow listening only on every address, and its `localhost` rule doesn't stop an accepted connection: a listener in the profile answered on the Mac's network addresses. The owner accepts that, with the macOS firewall as the mitigation.
-- So a session may listen only if the firewall is on at launch. Only one whole, known answer of `socketfilterfw` counts as on (`firewall_from`, `FIREWALL_ANSWERS`); anything else means no ports.
-- The state is read at launch. A firewall turned off later leaves the ports until a restart.
+- Seatbelt can allow listening only on every address, so a listener answers on the Mac's network addresses. The owner accepts that, mitigated by the macOS firewall.
+- So a session may listen only if the firewall is on at launch: one whole, known answer of `socketfilterfw` (`firewall_from`). Turned off later, the ports stay until a restart.
 
 **The check before each launch** (`codex_sockets::check`)
-- The words are not trusted alone: without Codex's proxy the same words mean the whole network and every Unix socket. So Codex itself runs our probe in this sandbox first, through the session's login shell, in its folder and with its environment. The module docs say what the probe must see.
+- Codex (0.172) passes a profile's Unix sockets only with the network on and its managed proxy running, an experimental feature (`network_proxy`). Without the proxy the same words mean the whole network and every Unix socket. So Codex itself runs our probe in this sandbox first, through the session's login shell, in its folder and with its environment.
 - Everything fits in one `DEADLINE` of 2 s, and is decided before a restart hangs up the old session.
 - A config, rules or managed file that could widen the proxy, or a folder that can't be listed, refuses the profile (`refusal`): Codex could still open by name a layer we didn't see.
 - Only the fixed messages are shown (`MESSAGES`), never text of the probe, of Codex or of a config file.
 - Refused means workspace-write with its network off on the command line (`CODEX_NETWORK_OFF`), never a refused launch. "Network off" is claimed only when a second probe saw it: managed requirements apply after the command line and may still grant it.
 
-**What the check can't prove:** a domain granted by a cloud-managed requirement; exec rules a session saves or loads while it runs; a change between the check and the start, the firewall included; the fallback's network beyond what its probe saw; a difference the terminal makes, since the check runs without one. It trusts the owner's shell startup files, which could forge the probe's line, and the `codex` it finds: agents run as the owner.
-
-**Facts about Codex** (codex-cli 0.172)
-- It passes a profile's Unix sockets only with the network on and its managed proxy running, an experimental feature (`network_proxy`). Only the debug command `codex sandbox --allow-unix-socket` does it with the network off.
-- `codex sandbox` takes the legacy `sandbox_mode` only without `-P` and `--cd` (`off_command`).
+**What the check can't prove:** a domain granted by a cloud-managed requirement; network rules a session saves or loads while it runs; what Codex does with a saved `allow` rule or an approval; a change between the check and the start, the firewall included; the fallback's network beyond what its probe saw; a difference the terminal makes, since the check runs without one. It trusts the owner's shell startup files, which could forge the probe's line, and the `codex` it finds: agents run as the owner.
 
 **In such a session**
 - Run sbt with `--no-server -Dsbt.server.forcestart=true`: its server binds a socket in `$TMPDIR`.
 - Postgres can't start (Seatbelt refuses `shmget`, and Codex has no setting for it). One started outside, with its socket below `CODEX_SOCKETS`, is reachable.
 
-**Not verified live:** a launch that takes ports because the firewall is on, and whether the firewall then asks about a test binary.
+**Not verified live:** a launch with ports, and whether the firewall then asks about a test binary.
 
 ## Codex: approval review under a root (`codex_review.rs`, MCR-518)
 
@@ -94,22 +91,22 @@ The exception to D6 (owner, 15 Dec 2026): an eligible session's sandbox escalati
 
 ## A Codex session's own `TMPDIR` (`session_tmp.rs`, MCR-243)
 
-Codex's sandbox may write the folder that `TMPDIR` names (codex-cli 0.174). That was the per-user temporary folder `T`, where xcrun's cache decides what `/usr/bin/git`, `clang` and `make` run for every program of the user. So on macOS each Codex session gets `<per-user cache folder C>/amcr/<session id>/` (owner, 5 and 6 Dec 2026). With the default profiles it can then write neither `T`, `C` nor a sibling's folder, unless its own working folder, which is writable, covers one of them.
+Codex's sandbox may write the folder that `TMPDIR` names (codex-cli 0.174). That was the per-user temporary folder `T`, where xcrun's cache decides what `/usr/bin/git`, `clang` and `make` run for every program of the user. So on macOS each Codex session gets `<per-user cache folder C>/amcr/<session id>/` (owner, 5 and 6 Dec 2026). With the default profiles it can then write neither `T`, `C` nor a sibling's folder, unless its working folder covers one.
 
 **Rules**
 - `Adapter::private_tmpdir` alone decides which agent gets one: every Codex launch, the root Supervisor included, but no agent install.
 - Set `TMPDIR` in the line too (`session_argv`), for the session and every check line, as the last step before `exec`, after the startup files and the folder change: one that sets its own (a zsh `chpwd` hook) would win otherwise. `&&` starts nothing when a step fails.
-- The root is below `C`, never `T`. Codex resolves the path when it starts, so whoever can rename a folder above it could point the write grant elsewhere; every Codex started outside Agent MCR can write `T`.
+- The root is below `C`, never `T`. Codex resolves the path at its start, so whoever can rename a folder above it could move the write grant; every Codex started outside Agent MCR can write `T`.
 - The folder is made new, 0700, through a checked handle. Right before the spawn its path must still lead to it (`Made::still_named`), else the launch is refused.
 - Keep the path short, in the `/var/folders/…` spelling. A Unix socket's path has at most 103 bytes, which leaves 36 for a name below `TMPDIR` (28 for a tool that writes `/private/var`).
 - The service never deletes, renames or repairs such a folder, not even that of a launch that failed (owner, 18323). Automatic cleanup needs a design first (MCR-343).
 
-**Removing one by hand:** its name is the session id, below `$(getconf DARWIN_USER_CACHE_DIR)amcr/`. First check that no Agent MCR instance runs that session (`scripts/cockpit-demo` shares the folder) and that `lsof +D <folder>` shows nothing. macOS doesn't clean `C` routinely; a safe boot clears it.
+**Removing one by hand:** its name is the session id, below `$(getconf DARWIN_USER_CACHE_DIR)amcr/`. First check that no Agent MCR instance runs that session (`scripts/cockpit-demo` shares the folder) and that `lsof +D <folder>` shows nothing. A safe boot clears `C`.
 
 **Known limits**
 - A writable root added by a profile or the operator that covers the cache folder opens every session's folder, and the path the next session's `TMPDIR` names.
-- A bash or ksh `DEBUG` trap in a startup file runs before `exec` too, and can still set `TMPDIR`.
+- A bash or ksh `DEBUG` trap in a startup file can still set `TMPDIR`.
 - A session started before this build keeps `T` until it restarts.
-- A tool that asks macOS for its temporary folder (`confstr`) and ignores `TMPDIR` can be refused its writes: under the socket profile the answer is still `T`.
-- A startup file that redefines `export` or `exec`, or aliases `codex`, is the operator's own code and isn't covered.
-- Claude Code and Qwen Code keep the runner's `TMPDIR`: the harness gives them no sandbox, so they can write anything the user can. Any unsandboxed program can still poison xcrun's cache, which everything but the harness's own Git trusts ([supervisors.md](supervisors.md)).
+- A tool that asks macOS for its temporary folder (`confstr`), not `TMPDIR`, can be refused its writes: under the socket profile it still gets `T`.
+- Not covered: a startup file that redefines `export` or `exec`, or aliases `codex`.
+- Claude Code and Qwen Code keep the runner's `TMPDIR`: the harness gives them no sandbox, so they can write anything the user can. Any unsandboxed program can still poison xcrun's cache, which all but the harness's own Git trusts ([supervisors.md](supervisors.md)).

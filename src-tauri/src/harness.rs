@@ -19997,9 +19997,9 @@ mod tests {
         }));
         let checks = || lock(&events).iter().filter(|e| *e == "check").count();
         let macos = h.launch_os() == crate::agents::CODEX_SOCKETS_OS;
-        let automatic = if macos { "workspace-write + unix sockets + ports · automatic approval review (root ~/work, macOS firewall on at launch)" } else { "workspace-write · automatic approval review (root ~/work)" };
+        let automatic = if macos { "workspace-write + unix sockets + ports · automatic approval review (root ~/work, macOS firewall on at launch, neither a saved Codex rule nor an approval takes a command out of the sandbox: remove the rule and Codex asks again)" } else { "workspace-write · automatic approval review (root ~/work, saved Codex rules can run commands outside the sandbox)" };
         // This lead holds delivery. Its executor keeps operator review.
-        let under = if macos { "workspace-write + unix sockets + ports (root ~/work, macOS firewall on at launch)" } else { "workspace-write (profile)" };
+        let under = if macos { "workspace-write + unix sockets + ports (root ~/work, macOS firewall on at launch, neither a saved Codex rule nor an approval takes a command out of the sandbox: remove the rule and Codex asks again)" } else { "workspace-write (profile, saved Codex rules can run commands outside the sandbox)" };
 
         let lead = h.tool("session_create", &json!({"profile": "lead@codex", "cwd": "~/work"})).unwrap();
         let lead_id = lead["id"].as_str().unwrap().to_string();
@@ -20017,10 +20017,11 @@ mod tests {
         assert_eq!(bare["effectiveMode"], automatic);
         assert_eq!(checks(), if macos { 3 } else { 0 });
         let outside = h.tool("session_create", &json!({"profile": "codex", "cwd": elsewhere})).unwrap();
-        assert_eq!(outside["effectiveMode"], "workspace-write (adapter default)");
+        // No root, so no denied read: it says what saved rules can do (MCR-707)
+        assert_eq!(outside["effectiveMode"], "workspace-write (adapter default, saved Codex rules can run commands outside the sandbox)");
         assert_eq!(outside["willAsk"], json!(["no_root"]));
         let outside_profile = h.tool("session_create", &json!({"profile": "implementer@codex", "cwd": elsewhere})).unwrap();
-        assert_eq!(outside_profile["effectiveMode"], "workspace-write (profile)");
+        assert_eq!(outside_profile["effectiveMode"], "workspace-write (profile, saved Codex rules can run commands outside the sandbox)");
         // A root gives an implementer sockets on macOS, and nothing elsewhere
         assert_eq!(outside_profile["willAsk"], if macos { json!(["no_root", "operator_reviews"]) } else { json!(["operator_reviews"]) });
         let claude = h.tool("session_create", &json!({"profile": "implementer@claude-opus", "cwd": worktree})).unwrap();
@@ -20034,13 +20035,13 @@ mod tests {
         // The firewall is off: Unix sockets without ports, said with the reason
         *lock(&verdict) = Ok((false, Some("the macOS firewall is off")));
         let no_ports = h.tool("session_create", &json!({"profile": "codex", "cwd": work.join("repo")})).unwrap();
-        let sockets_only = if macos { "workspace-write + unix sockets · automatic approval review (root ~/work, no ports: the macOS firewall is off)" } else { automatic };
+        let sockets_only = if macos { "workspace-write + unix sockets · automatic approval review (root ~/work, no ports: the macOS firewall is off, neither a saved Codex rule nor an approval takes a command out of the sandbox: remove the rule and Codex asks again)" } else { automatic };
         assert_eq!(no_ports["effectiveMode"], sockets_only);
 
         // The check refuses and then shows the plain line has no network
         let reason = "Codex's managed network proxy is not running";
         *lock(&verdict) = Err((reason, true));
-        let refused = if macos { format!("workspace-write · automatic approval review (root ~/work, network off (checked), unix sockets refused: {reason})") } else { automatic.to_string() };
+        let refused = if macos { format!("workspace-write · automatic approval review (root ~/work, network off (checked), unix sockets refused: {reason}, saved Codex rules can run commands outside the sandbox)") } else { automatic.to_string() };
         let fallback = h.tool("session_create", &json!({"profile": "codex", "cwd": work.join("repo")})).unwrap();
         assert_eq!(fallback["effectiveMode"], refused.as_str());
         assert_eq!(fallback["willAsk"], if macos { json!(["sandbox_plain"]) } else { json!([]) });
@@ -20050,7 +20051,7 @@ mod tests {
         // keeps its explicit network_access=false; a restart decides that too
         // before it hangs up
         *lock(&verdict) = Err((reason, false));
-        let unchecked = if macos { format!("workspace-write (root ~/work, network not checked: Codex's managed policy applies, unix sockets refused: {reason})") } else { under.to_string() };
+        let unchecked = if macos { format!("workspace-write (root ~/work, network not checked: Codex's managed policy applies, unix sockets refused: {reason}, saved Codex rules can run commands outside the sandbox)") } else { under.to_string() };
         let restarted = h.tool("session_restart", &json!({"session": replacement_id, "force": true})).unwrap();
         assert_eq!(restarted["effectiveMode"], unchecked.as_str());
         let order: Vec<String> = lock(&events)[before..].to_vec();
@@ -20580,7 +20581,7 @@ mod tests {
                 let bare = h.tool("session_create", &json!({"profile": "codex", "cwd": cwd})).unwrap();
                 let mode = bare["effectiveMode"].as_str().unwrap();
                 // Both socket and review permissions need the configured root.
-                assert_eq!(mode, format!("workspace-write (adapter default, auto-mode roots not used: {kind})"));
+                assert_eq!(mode, format!("workspace-write (adapter default, saved Codex rules can run commands outside the sandbox, auto-mode roots not used: {kind})"));
                 // The file needs a repair, not another root: `effectiveMode` says so (MCR-703)
                 assert_eq!(bare["willAsk"], json!([]));
                 let profiled = h.tool("session_create", &json!({"profile": "implementer@codex", "cwd": cwd})).unwrap();
@@ -20588,7 +20589,7 @@ mod tests {
                 assert_eq!(profiled["willAsk"], json!(["operator_reviews"]));
             }
             let read_only = h.tool("session_create", &json!({"profile": "custom@codex-ro", "cwd": work.join("validate")})).unwrap();
-            assert_eq!(read_only["effectiveMode"], "read-only (profile)");
+            assert_eq!(read_only["effectiveMode"], "read-only (profile, saved Codex rules can run commands outside the sandbox)");
             assert_eq!(read_only["willAsk"], json!(["operator_reviews"]));
             let claude = h.tool("session_create", &json!({"profile": "claude", "cwd": work.clone()}));
             assert_eq!(claude.unwrap_err(), kind);
