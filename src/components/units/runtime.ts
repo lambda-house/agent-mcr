@@ -83,6 +83,10 @@ export interface Manifest {
     preparedBy?: string;
   };
 }
+/** The most characters of a build or environment name that the app's native question shows whole: `LABEL` in unit_runtime/question.rs */
+export const QUESTION_LABEL = 50;
+/** Whether that question cuts the middle out of the name: it shows one line, with single spaces */
+export const cutInQuestion = (text: string) => [...text.trim().replace(/\s+/g, ' ')].length > QUESTION_LABEL;
 /** What a Work start agrees on beside its charter. The criteria become version 1 of the run's own (MCR-822) */
 export interface PlanLines { scopeIn: string[]; scopeOut: string[]; criteria: string[] }
 /** A session's draft of a Work start, for the form. All of it is an agent's text and grants nothing (MCR-822) */

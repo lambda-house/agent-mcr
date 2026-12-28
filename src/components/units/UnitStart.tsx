@@ -8,7 +8,7 @@ import { FEATURE, useFeature } from '../../utils/features';
 import { formatAge } from '../../utils/agent';
 import { JIRA_KEY, jiraKey } from '../../utils/work';
 import { useSessionsView } from '../../sessionsView';
-import { bound, cancelled, loadSavedUnit, openRuns, readDraft, roleGaps, unitRuntime, type Binding, type Manifest, type PlanLines, type Recovery, type RunSource, type SavedUnit, type Started, type Status, type UnitDraft } from './runtime';
+import { bound, cancelled, cutInQuestion, loadSavedUnit, openRuns, readDraft, roleGaps, unitRuntime, type Binding, type Manifest, type PlanLines, type Recovery, type RunSource, type SavedUnit, type Started, type Status, type UnitDraft } from './runtime';
 import UnitRuns from './UnitRuns';
 import { BaseCommit, Charter, useRemoteBase } from './WorkBase';
 import './units.css';
@@ -235,7 +235,7 @@ function StartForm({ item, draft, away, onStarted }: { item?: WorkSource; draft?
   // The same sentence is not said twice. The service joins several blockers into one reason
   const said = !!status && [start?.refused, status.blockers.join('. '), ...status.blockers].includes(refused);
   const ready = !!answer?.fetched && !!status?.base && !!manifest && !status.blockers.length && !start?.refused;
-  const rights = manifest && status ? JSON.stringify([status.digest, status.autoMode, manifest.approved.members, manifest.approved.autoMode.applies, manifest.approved.limits, manifest.approved.may, manifest.approved.operatorOnly, manifest.approved.plan, manifest.approved.preparedBy]) : '';
+  const rights = manifest && status ? JSON.stringify([status.digest, status.autoMode, manifest.approved.members, manifest.approved.autoMode.applies, manifest.approved.limits, manifest.approved.may, manifest.approved.operatorOnly, manifest.approved.checks.localBuild, manifest.approved.checks.environment, manifest.approved.plan, manifest.approved.preparedBy]) : '';
   const now: StepNumber = !ready ? 1 : step === 3 && read !== rights ? 2 : step;
   const isLive = useListed(runs || start?.held || done);
 
@@ -446,6 +446,9 @@ function StartForm({ item, draft, away, onStarted }: { item?: WorkSource; draft?
 
   const lines = approved?.plan;
   const agreed = (list: keyof PlanLines) => lines?.[list]?.map((line, n) => <li key={n}>{line}</li>);
+  // The lead reads each as the operator's own word: whole here, as step 1 clips it and the app's question can cut it
+  const label = (name: string, text: string) => <><dt>{name}</dt>
+    <dd><span className="units-whole">{text}</span>{cutInQuestion(text) && <span className="units-gap">The app’s own question shows this shortened, with its middle left out. Read it here.</span>}</dd></>;
   const rows = approved && status && <>
     <dl className="units-start-facts">
       {approved.preparedBy && <><dt>Prepared by</dt><dd>{approved.preparedBy}</dd></>}
@@ -455,6 +458,8 @@ function StartForm({ item, draft, away, onStarted }: { item?: WorkSource; draft?
       <dd>{lines?.criteria?.length ? <ol>{agreed('criteria')}</ol> : 'None named: the lead records them before the first engineer.'}</dd>
       <dt>Starts from</dt>
       <dd><BaseCommit base={status.base!} name={binding.base}/></dd>
+      {label('Tests to pass', approved.checks.localBuild)}
+      {label('CI deploys to', approved.checks.environment)}
       <dt>Members</dt>
       <dd>1 lead, up to {count(approved.limits.engineersAtOnce, 'engineer')} at once, a new validator for each commit
         <span className="units-hint">{Object.entries(approved.members).map(([name, m]) => `${name}: ${[`role ${m.role}`, m.agent, m.model ?? 'its default model', approved.autoMode.applies ? 'mode auto' : m.mode && `mode ${m.mode}`].filter(Boolean).join(', ')}`).join(' · ')}</span></dd>

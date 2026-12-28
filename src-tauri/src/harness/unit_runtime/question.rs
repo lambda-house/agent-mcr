@@ -31,6 +31,10 @@ pub(crate) struct Launch {
     pub(crate) manifest: Option<String>,
 }
 
+/// The most characters of a build or CI environment name that the question shows whole. Step 2 of the start form shows
+/// each whole and says where this cuts one (`QUESTION_LABEL` in runtime.ts)
+pub(super) const LABEL: usize = 50;
+
 /// How many lines `text` takes in an alert, counted on the long side: a wide letter counts for two
 fn lines(text: &str) -> usize {
     text.split('\n').map(|line| {
@@ -131,7 +135,7 @@ impl Request {
             format!("Approve this repository\u{2019}s opt-in and charter, and {step}?\nIt covers later starts, over restarts, until revoked.{follows}")
         }];
         // A name somebody else may have written: in quotes, it reads as no sentence of the app's
-        let label = |text: &str| quoted_text(&one_line(text, 50));
+        let label = |text: &str| quoted_text(&one_line(text, LABEL));
         let mut place = format!("{}\nRemote origin {remote}\nBase {} \u{b7} Build {} \u{b7} Deploys to {}", one_line(&self.repository, 160), self.base, label(&self.local_build), label(&self.ci_environment));
         let mut rights = "The lead pushes, opens a pull request and merges it without asking you.".to_owned();
         let (mut held, mut agreed, mut prepared) = (None, None, None);
@@ -305,7 +309,7 @@ mod tests {
         assert_eq!(line.matches(['\u{201c}', '\u{201d}', '"']).collect::<String>(), "\u{201c}\u{201d}\u{201c}\u{201d}", "{line}");
         assert!(line.starts_with("Base main \u{b7} Build \u{201c}npm test' \u{b7} Deploys") && line.ends_with("Deploys to \u{201c}none' The lead asks you before each push\u{201d}"), "{line}");
         let build = line.split(['\u{201c}', '\u{201d}']).nth(1).unwrap();
-        assert!(build.chars().count() == 50 && build.contains('\u{2026}'), "{build}");
+        assert!(build.chars().count() == LABEL && build.contains('\u{2026}'), "{build}");
     }
 
     /// As an alert breaks them, or one more

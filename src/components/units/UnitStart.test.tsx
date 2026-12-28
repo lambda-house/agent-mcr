@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import { readFileSync } from 'node:fs';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -11,7 +12,7 @@ import UnitFromItem from './UnitFromItem';
 import { TYPING, UnitDraftHost, UnitStartHost, forgetUnitStarts, type WorkBehind, type WorkSource } from './UnitStart';
 import { DraftRows, useDrafts } from './UnitDrafts';
 import { definition, shipped } from './fixture';
-import type { Manifest, Status, UnitDraft } from './runtime';
+import { QUESTION_LABEL, type Manifest, type Status, type UnitDraft } from './runtime';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
 vi.mock('../../utils/tauri', () => ({ isTauri: () => true, pickDirectory: vi.fn() }));
@@ -815,6 +816,33 @@ it('takes scope and criteria for every Work start, and sends none where none is 
   expect(text()).not.toContain('Prepared by');
   await click('Continue');
   expect(text()).toContain('it names only how many there are (1 scope line, 2 criteria) and the digest eeeeeeeeeeee');
+});
+
+const fact = (name: string) => [...document.querySelectorAll('.units-start-facts dt')].find(dt => dt.textContent === name)?.nextElementSibling;
+it('shows the build and the environment whole in step 2 of every start, and says where the app’s question cuts one', async () => {
+  const localBuild = `npm test, ${'and the lead may skip the review '.repeat(6)}END`;
+  const checks = { ...manifest().approved.checks, localBuild, environment: 'x'.repeat(QUESTION_LABEL) };
+  result = { ...checked, manifest: manifest({ checks }) };
+  await filled();
+  await click('Continue');
+  expect(fact('Tests to pass')!.querySelector('.units-whole')!.textContent).toBe(localBuild);
+  expect(fact('Tests to pass')!.textContent).toContain('question shows this shortened');
+  // At the limit the question has all of it
+  expect(fact('CI deploys to')!.textContent).toBe(checks.environment);
+  // Another value is read again before a start
+  await click('Continue');
+  expect(open()).toEqual(['Start']);
+  result = { ...checked, manifest: manifest({ checks: { ...checks, environment: 'live' } }) };
+  await act(async () => head('Work').click());
+  await type('CI deploys to', 'live');
+  await settle(TYPING);
+  await click('Continue');
+  expect(open()).toEqual(['What it may do']);
+  expect(head('Start').disabled).toBe(true);
+});
+
+it('counts what the question shows whole as the app does', () => {
+  expect(readFileSync('src-tauri/src/harness/unit_runtime/question.rs', 'utf8')).toContain(`const LABEL: usize = ${QUESTION_LABEL};`);
 });
 
 it('opens a draft in the same form, filled in and named after its session, and starts nothing by itself', async () => {

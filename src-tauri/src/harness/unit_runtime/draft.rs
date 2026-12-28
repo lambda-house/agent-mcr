@@ -6,7 +6,7 @@
 //! A draft never changes. Another one for the same source is a new one with a new id, so a start that names the draft its
 //! form was filled from is refused once a later one took its place. `SERIAL` holds a start from its check to its end, and a
 //! draft is stored or taken back under it too
-use super::{plan::{unseen, Agreed}, Harness, Request, RunSource, SERIAL};
+use super::{plan::{unseen, Agreed}, question::LABEL, Harness, Request, RunSource, SERIAL};
 use crate::harness::{current_of, label, registered, Message, Store, Tracked, ENDED};
 use crate::runner::{self, lock, now_ms};
 use crate::{refs, secret_shape::looks_secret};
@@ -92,6 +92,12 @@ impl Draft {
             return Err("Narrow the scope with the operator first. A draft has at least one line in scope_in and one in criteria.".into());
         }
         let place = [word("checkout")?, word("base")?, word("local_build")?, word("ci_environment")?];
+        // The lead reads them as the operator's own words, so a session names none that the app's question would cut
+        for (name, value) in [("local_build", &place[2]), ("ci_environment", &place[3])] {
+            if value.as_ref().is_some_and(|text| text.chars().count() > LABEL) {
+                return Err(format!("{name}: at most {LABEL} characters, which is what the app's question shows whole. Put what else has to pass into criteria"));
+            }
+        }
         // What nobody named is checked as something plain, and stays unnamed
         let or = |n: usize, plain: &str| place[n].clone().unwrap_or_else(|| plain.to_owned());
         let checked = Request::parse(json!({"action":"status","revision":"draft","repository":or(0, if cfg!(windows) { r"C:\draft" } else { "/draft" }),
@@ -388,6 +394,17 @@ mod tests {
             (json!({"local_build":7}), false),
         ] {
             assert_eq!(Draft::asked(&with(change.clone())).is_ok(), taken, "{change}");
+        }
+    }
+
+    /// The operator may type a longer one in the form, which shows it whole. A session's own must fit the native question
+    #[test]
+    fn a_build_or_an_environment_of_a_draft_is_one_the_question_shows_whole() {
+        for name in ["local_build", "ci_environment"] {
+            let fits = "x".repeat(LABEL);
+            assert!(Draft::asked(&with(json!({name: fits}))).is_ok());
+            let why = Draft::asked(&with(json!({name: format!("{fits}x")}))).unwrap_err();
+            assert!(why.starts_with(&format!("{name}: at most 50 characters")) && why.contains("the app's question shows whole"), "{why}");
         }
     }
 
