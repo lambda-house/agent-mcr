@@ -538,26 +538,59 @@ it('checks again after a start whose answer was lost, and names the run that did
   expect(dialog()).toBeNull();
 });
 
-it('checks again with the new unit when it was saved meanwhile, and keeps to the click that asked', async () => {
-  await typedIn();
-  result = { ...checked, revision: 'saved2' }; revision = 'saved2';
-  await settle(TYPING);
-  await settle(TYPING);
-  expect(asked().map(r => r.revision)).toEqual(['saved1', 'saved2']);
-  expect(submit().disabled).toBe(false);
-  result = { ...checked, revision: 'saved3' }; revision = 'saved3';
+// The service's own words for a revision that is no longer the saved one (`STALE` in unit_runtime.rs)
+const STALE = 'The repository, its remote, the preset or the roles changed. Review the current charter again.';
+/** As the service answers: a check under any revision but the saved one is refused */
+const underSaved = () => { if (asked().slice(-1)[0].revision !== revision) throw STALE; return { ...checked, revision }; };
+
+it('takes the unit as it is saved now after a refused check, and the next click goes through with it', async () => {
+  result = underSaved;
+  await filled();
+  revision = 'saved2';
   await click('Continue');
-  await settle(TYPING);
-  expect(asked().slice(2).map(r => [r.revision, r.fetch])).toEqual([['saved2', true], ['saved3', true]]);
-  expect(open()).toEqual(['What it may do']);
-  // A service that names another one than is saved is not asked for ever
-  result = { ...checked, revision: 'saved9' };
-  await act(async () => head('Work').click());
-  await type('CI deploys to', 'other');
-  await settle(TYPING);
   await settle(TYPING * 5);
-  expect(asked()).toHaveLength(5);
-  expect(text()).toContain('The saved unit changed');
+  // The click's fetch was refused. The check with the new unit ran by itself, so without one
+  expect(asked().map(r => [r.revision, !!r.fetch])).toEqual([['saved1', false], ['saved1', true], ['saved2', false]]);
+  expect(open()).toEqual(['Work']);
+  await click('Continue');
+  expect(asked().slice(3).map(r => [r.revision, !!r.fetch])).toEqual([['saved2', true]]);
+  expect(open()).toEqual(['What it may do']);
+});
+
+it('keeps a click made while a check that is refused ran, for the unit as it is saved now', async () => {
+  const first = held<Status>();
+  result = () => asked().length === 1 ? first.promise : underSaved();
+  await filled();
+  revision = 'saved2';
+  await click('Continue');
+  expect(asked()).toHaveLength(1);
+  await act(async () => first.refuse(STALE));
+  await settle(TYPING * 5);
+  expect(fetches()).toBe(1);
+  expect(asked().slice(-1)[0]).toEqual(expect.objectContaining({ revision: 'saved2', fetch: true }));
+  expect(open()).toEqual(['What it may do']);
+});
+
+it.each([
+  ['the saved unit is the same one', () => {}, STALE],
+  ['the saved unit cannot be read', () => { gaps = undefined as never; }, 'Cannot read the unit'],
+])('checks once for each click while a check is refused and %s', async (_, meanwhile, said) => {
+  await filled();
+  result = () => { throw STALE; };
+  meanwhile();
+  const load = vi.mocked(invoke).getMockImplementation()!;
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command === 'units_load' && !gaps) throw 'Cannot read the unit';
+    return load(command, args);
+  });
+  await click('Continue');
+  await settle(TYPING * 5);
+  expect([asked().length, fetches()]).toEqual([2, 1]);
+  expect(text()).toContain(said);
+  if (!gaps) return;
+  await click('Check again');
+  await settle(TYPING * 5);
+  expect([asked().length, fetches()]).toEqual([3, 2]);
 });
 
 // Codex on 31d47ca7: what the form shows is what the item is now

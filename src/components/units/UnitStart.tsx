@@ -193,16 +193,16 @@ function StartForm({ item, away, onStarted }: { item?: WorkSource; away: boolean
       const said = (patch: Partial<Told>) => { if (mounted.current) setTold(all => [{ want, values, fetched: asking, ...patch }, ...all.filter(one => one.values !== values)]); };
       try {
         const next = await unitRuntime({ action: 'status', binding, revision: saved!.revision, source, readUnder: item?.signIn, fetch: asking });
-        if (next.revision !== saved!.revision) {
-          said({ error: 'The saved unit changed. The project is checked again with the new one.' });
-          // Its click still holds: the check goes on with the unit as it is saved now
-          if (mounted.current) { setSaved(undefined); load(); }
-        } else if ('recovery' in next) said({ recovery: next.recovery });
+        if ('recovery' in next) said({ recovery: next.recovery });
         else if ('digest' in next) said({ status: next });
         else said({ error: 'The service did not answer the check.' });
       } catch (reason) {
         const why = reason instanceof Error ? reason.message : String(reason);
         said({ error: incident('units.project.failed', why) });
+        if (!mounted.current) return;
+        // The unit may have been saved anew, which the service refuses. Its click ends here: another revision is checked without a fetch
+        if (asking) setClicked(now => now === values ? '' : now);
+        load();
       } finally { if (mounted.current) setBusy(''); }
     };
     // At once for a click and for what was there or chosen, after a rest for what is typed
