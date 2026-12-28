@@ -7,11 +7,11 @@ The [service](harness-service.md) owns the Claude pilot (flag `work-units`).
 - Local (default): no remote, opt-in, approval, delivery or draft.
 - Work starts from a Jira issue, read by the lead's tools, or a workgraph item: only its check, start and looks ask memory. A new sign-in can mean another item: looks compare the text under any. Until it ends, even revoked, only the lead may push unit branches, open and merge one PR.
 
-One native dialog confirms an operator's Work launch, missing opt-in and charter, in one save, undone by a refusal before dispatch. Until revoked or replaced, consent holds over restarts and sign-ins per repository, remote, base, build, CI and charter. Launches and `check` reread the remote. Only the vault's receipt proves a revoke; a same-user writer can undo it. A run gets only the auto-mode root, servers and trust its start showed.
+One native dialog confirms a Work launch, missing opt-in and charter, in one save a refusal before dispatch undoes. Until revoked or replaced, consent holds over restarts and sign-ins per repository, remote, base, build, CI and charter. Launches and `check` reread the remote. Only the vault's receipt proves a revoke; a same-user writer can undo it. A run gets only the auto-mode root, servers and trust its start showed.
 
-The form shows the manifest, the question its digest and counts, not the criteria; another starts nothing. A manifest gives no rights. A workgraph item's edit bars `check` until the lead records it read (Jira: unchecked).
+The form shows the manifest, the question only its digest and counts; another digest starts nothing. A workgraph item's edit bars `check` until the lead records it read (Jira: unchecked).
 
-A `unit_draft` of the Supervisor, its lead or a session the operator started fills the form and gives no right (MCR-822). Replaced, it starts nothing. Earlier builds drop it.
+A `unit_draft` of the Supervisor, its lead or an operator's own session fills the form (MCR-822); replaced, it starts nothing. It and the manifest give no rights.
 
 ## Runs
 
@@ -19,7 +19,7 @@ The lead records criteria unless the start did, starts engineers and, after test
 
 Members attest Git and CI. Work's `check` compares approved and recorded heads only: protect the branch.
 
-Revoking damaged history blocks it. Restore only receipt-matching backups. History binds to the folder; a run holds its issue and PR number in all checkouts of that remote host and path. A new lead keeps its charter's engineers; earlier ones' and unjudged validators end. An unsent line or any mark but a notification holds them; without a record, any key. An 8 MB history needs a new folder.
+Revoking damaged history blocks it. Restore only receipt-matching backups. History binds to the folder; a run holds its issue and PR number in all checkouts of that remote (an SSH alias differs). Pre-MCR-797 histories hold items by name anywhere. A new lead keeps its charter's engineers; earlier ones' and unjudged validators end. An unsent line or any mark but a notification holds them; without a record, any key. An 8 MB history needs a new folder.
 
 ## Launch
 
