@@ -725,6 +725,28 @@ pub const CODEX_CACHES: &[&str] = &[
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const CODEX_CACHES_CLOSED: &[&str] = &["~", "~/.cargo", "~/.cargo/bin", "~/.sbt", "~/.sbt/1.0", "~/.sbt/1.0/plugins", "~/.ivy2", "~/.ivy2/local", "~/Library/Caches"];
 
+/// The one path the socket profile denies to read (MCR-707). Codex runs a
+/// command that matches a saved `allow` rule without the sandbox and without
+/// asking, unless the profile denies some read: then the rule only spares
+/// the question, and even an approved escalation stays in the sandbox
+/// (codex-cli 0.180, `sandbox_override_for_first_attempt`). Any path does
+/// that. This one is on every Mac and only root can read it, so no build, Git
+/// or `gh` loses anything; and since anyone may otherwise `stat` it, the
+/// launch check can see that the entry is enforced (`codex_sockets`, code
+/// `read-open`)
+pub const CODEX_DENIED_READ: &str = "/private/etc/master.passwd";
+
+/// What `effectiveMode` says of a Codex session without `CODEX_DENIED_READ`:
+/// `--sandbox` can't carry it. The harness doesn't look which rules there
+/// are: one can be saved while the session runs, so a file without any, or
+/// one that can't be read, would prove nothing (MCR-707)
+pub const CODEX_RULES_LEAVE: &str = "saved Codex rules can run commands outside the sandbox";
+
+/// What it says of one with `CODEX_DENIED_READ`: there a command that
+/// matches a saved rule can fail without a question, so the operator has to
+/// know the way out. "Don't ask again" at a Codex prompt saves such a rule
+pub const CODEX_RULES_STAY: &str = "a saved Codex rule no longer takes a command out of the sandbox: remove the rule and Codex asks again";
+
 impl Launch<'_> {
     fn claude_mode(&self) -> &str {
         let surface = adapter(self.profile).envelope().surface;
@@ -828,6 +850,12 @@ impl Launch<'_> {
         self.codex_sockets() && os == CODEX_SOCKETS_OS
     }
 
+    /// What a saved allow rule of the person does in this Codex session: only
+    /// the socket profile denies a read (`CODEX_DENIED_READ`)
+    fn codex_rules_on(&self, os: &str) -> Option<&'static str> {
+        self.takes_sockets().then(|| if self.codex_sockets_on(os) { CODEX_RULES_STAY } else { CODEX_RULES_LEAVE })
+    }
+
     fn profile_mode(&self) -> Option<&str> {
         self.agent.and_then(|p| p.permissions.mode.as_deref())
     }
@@ -893,6 +921,10 @@ impl Launch<'_> {
         // The mode it starts in, not the one it is in later: the operator chooses that at the plan
         if adapter(self.profile).expresses().plan_first && self.plan_first {
             reason = format!("at start, {reason}");
+        }
+        if let Some(rules) = self.codex_rules_on(os) {
+            reason.push_str(", ");
+            reason.push_str(rules);
         }
         for note in notes {
             reason.push_str(", ");
@@ -2444,6 +2476,8 @@ fn one_sandbox(words: &[String]) -> Result<(), String> {
 ///
 /// Besides workspace-write's filesystem, the build caches of `CODEX_CACHES`
 /// are writable (MCR-205): Codex takes `~/` keys and expands them itself.
+/// One denied read keeps commands that match a saved rule in the sandbox
+/// (`CODEX_DENIED_READ`, MCR-707).
 pub fn codex_socket_words(ports: bool) -> Vec<String> {
     let p = CODEX_SOCKET_PROFILE;
     let caches: String = CODEX_CACHES.iter().map(|c| format!(", \"{c}\"=\"write\"")).collect();
@@ -2454,7 +2488,7 @@ pub fn codex_socket_words(ports: bool) -> Vec<String> {
         format!("default_permissions=\"{p}\""),
         "-c".to_owned(),
         format!(
-            "permissions.{p}.filesystem={{\":root\"=\"read\", \":project_roots\"={{\".\"=\"write\", \".git\"=\"read\", \".codex\"=\"read\", \".agents\"=\"read\", \".aws\"=\"read\"}}, \":slash_tmp\"=\"write\", \":tmpdir\"=\"write\"{caches}}}"
+            "permissions.{p}.filesystem={{\":root\"=\"read\", \":project_roots\"={{\".\"=\"write\", \".git\"=\"read\", \".codex\"=\"read\", \".agents\"=\"read\", \".aws\"=\"read\"}}, \":slash_tmp\"=\"write\", \":tmpdir\"=\"write\"{caches}, \"{CODEX_DENIED_READ}\"=\"deny\"}}"
         ),
         "-c".to_owned(),
         format!("permissions.{p}.network.enabled=true"),
@@ -5105,7 +5139,11 @@ mod tests {
                 assert!(cache.starts_with("~/") && !cache.contains("..") && !cache.contains('"'), "{cache}");
             }
             assert_eq!(filesystem.matches("\"~").count(), CODEX_CACHES.len(), "{filesystem}");
-            assert_eq!(filesystem.matches("\"/").count(), 0, "{filesystem}");
+            // One absolute path, and it is denied: what keeps a saved allow
+            // rule from running a command outside the sandbox (MCR-707)
+            assert_eq!(filesystem.matches("\"/").count(), 1, "{filesystem}");
+            assert_eq!(filesystem.matches("\"deny\"").count(), 1, "{filesystem}");
+            assert!(filesystem.contains(&format!("\"{CODEX_DENIED_READ}\"=\"deny\"")), "{filesystem}");
             for closed in CODEX_CACHES_CLOSED {
                 assert!(!filesystem.contains(&format!("\"{closed}\"")), "{closed}: {filesystem}");
                 // A closed folder is never inside a cache
@@ -5186,9 +5224,23 @@ mod tests {
                             (true, false) => "workspace-write + unix sockets".to_owned(),
                             _ => mode.to_owned(),
                         };
-                        assert_eq!(l.effective_mode_on(&[], "macos").unwrap(), format!("{on_mac} ({reason})"));
+                        // The denied read is in the socket profile only, and no
+                        // session without it is described as protected (MCR-707)
+                        let leave = "saved Codex rules can run commands outside the sandbox";
+                        let stay = "a saved Codex rule no longer takes a command out of the sandbox: remove the rule and Codex asks again";
+                        for (os, words) in [("macos", &mac), ("linux", &linux), ("windows", &windows)] {
+                            let denied = words.iter().any(|w| w.contains(&format!("\"{CODEX_DENIED_READ}\"=\"deny\"")));
+                            assert_eq!(denied, widened && os == "macos", "{os}");
+                            assert_eq!(words.iter().any(|w| w.contains("agent-mcr-sockets")), denied, "{os}");
+                            let says = l.effective_mode_on(&[], os).unwrap();
+                            assert_eq!((says.contains(stay), says.contains(leave)), (denied, !denied), "{os}: {says}");
+                        }
+                        let rules = if widened { stay } else { leave };
+                        assert_eq!(l.effective_mode_on(&[], "macos").unwrap(), format!("{on_mac} ({reason}, {rules})"));
                         let elsewhere = if widened { "root ~/work, unix sockets are passed on macos only".to_owned() } else { reason };
-                        assert_eq!(l.effective_mode_on(&[], "windows").unwrap(), format!("{mode} ({elsewhere})"));
+                        for os in ["windows", "linux"] {
+                            assert_eq!(l.effective_mode_on(&[], os).unwrap(), format!("{mode} ({elsewhere}, {leave})"));
+                        }
                         // The launch paths: Unix as this system does it
                         let line = command_line(&l).unwrap();
                         let here = std::env::consts::OS == CODEX_SOCKETS_OS && widened;
@@ -5210,9 +5262,12 @@ mod tests {
         // The root Supervisor never takes them
         let supervisor = Launch { profile: "codex", supervisor: true, ..Default::default() };
         assert!(!supervisor.codex_could_take_sockets("macos"));
+        // and says what saved rules can do; another agent's session says nothing of them
+        assert!(supervisor.effective_mode_on(&[], "macos").unwrap().contains(CODEX_RULES_LEAVE));
         // A Claude launch under a root is not a Codex one
         let claude = Launch { profile: "claude", auto_root: Some("~/work"), settings: "/s", ..Default::default() };
         assert!(!claude.codex_sockets() && claude.claude_uses_auto());
+        assert_eq!(claude.effective_mode_on(&[], "macos").unwrap(), "auto (root ~/work)");
         let codex = Launch { profile: "codex", auto_root: Some("~/work"), ..Default::default() };
         assert!(!codex.claude_uses_auto());
     }
@@ -5236,7 +5291,7 @@ mod tests {
         assert!(Claude.expresses().plan_first);
         // Only another adapter's launch is as before, whatever the harness asks
         let codex = Launch { profile: "codex", plan_first: true, ..Default::default() };
-        assert_eq!(codex.effective_mode_on(&[], "linux").unwrap(), "workspace-write (adapter default)");
+        assert_eq!(codex.effective_mode_on(&[], "linux").unwrap(), "workspace-write (adapter default, saved Codex rules can run commands outside the sandbox)");
         assert_eq!(shell_words(&command_line(&codex).unwrap())[..6], ["exec", "codex", "--sandbox", "workspace-write", "--ask-for-approval", "on-request"]);
     }
 

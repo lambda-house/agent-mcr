@@ -44,28 +44,27 @@ On macOS a workspace-write session under a root runs in the permission profile `
 **Rules**
 - Never `--sandbox` and the profile on one line (`one_sandbox`): Codex then silently ignores the profile.
 - The profile's files are workspace-write's as Codex renders it, with `.git`, `.codex`, `.agents` and `.aws` read-only. Codex's built-in `:workspace` was rejected because it leaves `.git` and `.codex` writable.
-- Sockets only below `CODEX_SOCKETS` (`/private/tmp/agent-mcr-sockets`). The others in `/tmp` and `$TMPDIR` (a browser's, an agent daemon's, a JVM's) are ways out of the sandbox.
+- Sockets only below `CODEX_SOCKETS` (`/private/tmp/agent-mcr-sockets`). Others in `/tmp` and `$TMPDIR` (a browser's, a JVM's) are ways out of the sandbox.
 - Set `allow_local_binding` and both `dangerously_*` switches on the command line, also when false, so no lower config layer sets them.
+- One read is denied, `CODEX_DENIED_READ` (MCR-707). Without one, Codex runs a command that matches a saved `allow` rule outside the sandbox and asks nobody. With it the command stays inside and, if the operator reviews, fails unasked until the rule is removed. `--sandbox` can't carry the entry: other Codex sessions say in `effectiveMode` that saved rules can leave the sandbox, whatever the rules are.
 - The proxy gets no allowed domain. Anything outside, `git push` and `gh` included, is refused there and goes on to whoever reviews.
 - Writable besides that: the build caches of `CODEX_CACHES` (MCR-205). The owner accepts that each holds code later builds run outside any sandbox (17632). What would change every build stays closed (`CODEX_CACHES_CLOSED`), and the check proves it. `~/.cache` and `~/.npm` aren't granted: nothing needed them.
 
 **TCP ports go with the firewall** (owner, 25 Nov 2026, 17284)
-- Seatbelt can allow listening only on every address, and its `localhost` rule doesn't stop an accepted connection: a listener in the profile answered on the Mac's network addresses. The owner accepts that, with the macOS firewall as the mitigation.
-- So a session may listen only if the firewall is on at launch. Only one whole, known answer of `socketfilterfw` counts as on (`firewall_from`, `FIREWALL_ANSWERS`); anything else means no ports.
-- The state is read at launch. A firewall turned off later leaves the ports until a restart.
+- Seatbelt can allow listening only on every address, so a listener answers on the Mac's network addresses. The owner accepts that, mitigated by the macOS firewall.
+- So a session may listen only if the firewall is on at launch: one whole, known answer of `socketfilterfw` (`firewall_from`). Turned off later, the ports stay until a restart.
 
 **The check before each launch** (`codex_sockets::check`)
-- The words are not trusted alone: without Codex's proxy the same words mean the whole network and every Unix socket. So Codex itself runs our probe in this sandbox first, through the session's login shell, in its folder and with its environment. The module docs say what the probe must see.
+- The words are not trusted alone: without Codex's proxy the same words mean the whole network and every Unix socket. So Codex itself runs our probe in this sandbox first, through the session's login shell, in its folder and with its environment.
 - Everything fits in one `DEADLINE` of 2 s, and is decided before a restart hangs up the old session.
 - A config, rules or managed file that could widen the proxy, or a folder that can't be listed, refuses the profile (`refusal`): Codex could still open by name a layer we didn't see.
 - Only the fixed messages are shown (`MESSAGES`), never text of the probe, of Codex or of a config file.
 - Refused means workspace-write with its network off on the command line (`CODEX_NETWORK_OFF`), never a refused launch. "Network off" is claimed only when a second probe saw it: managed requirements apply after the command line and may still grant it.
 
-**What the check can't prove:** a domain granted by a cloud-managed requirement; exec rules a session saves or loads while it runs; a change between the check and the start, the firewall included; the fallback's network beyond what its probe saw; a difference the terminal makes, since the check runs without one. It trusts the owner's shell startup files, which could forge the probe's line, and the `codex` it finds: agents run as the owner.
+**What the check can't prove:** a domain granted by a cloud-managed requirement; network rules a session saves or loads while it runs; what Codex does with a saved `allow` rule; a change between the check and the start, the firewall included; the fallback's network beyond what its probe saw; a difference the terminal makes, since the check runs without one. It trusts the owner's shell startup files, which could forge the probe's line, and the `codex` it finds: agents run as the owner.
 
 **Facts about Codex** (codex-cli 0.172)
-- It passes a profile's Unix sockets only with the network on and its managed proxy running, an experimental feature (`network_proxy`). Only the debug command `codex sandbox --allow-unix-socket` does it with the network off.
-- `codex sandbox` takes the legacy `sandbox_mode` only without `-P` and `--cd` (`off_command`).
+- It passes a profile's Unix sockets only with the network on and its managed proxy running, an experimental feature (`network_proxy`).
 
 **In such a session**
 - Run sbt with `--no-server -Dsbt.server.forcestart=true`: its server binds a socket in `$TMPDIR`.

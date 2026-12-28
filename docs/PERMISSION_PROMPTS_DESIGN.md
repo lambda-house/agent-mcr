@@ -115,7 +115,9 @@ Stopped. The plan was to let a Codex validator below a delivering lead use autom
 - Codex 0.180.0 can't load rules for one session. Only a Codex home that the harness owns could hold them.
 - The rules match the start of a command. They miss `gh api`, `git -C <dir> push`, `env`, scripts and output redirects.
 - A rules file or an `AGENTS.md` in the commit under review can interfere.
-- Where a saved `allow` rule of the person matches such a form, nobody is asked at all, not even Codex's reviewer ([MCR-707](https://teob.atlassian.net/browse/MCR-707)). An earlier version of this section said the reviewer decides then. That was wrong.
+- Where a saved `allow` rule of the person matches such a form, nobody decides. A rule for `gh`, for example, matches every `gh api` call, and Codex then runs it outside the sandbox without asking the operator or its reviewer ([MCR-707](https://teob.atlassian.net/browse/MCR-707)). An earlier version of this section said the reviewer decides then. That was wrong.
+
+Since MCR-707 the socket profile (macOS, under a root) denies one read, and Codex then keeps such a command in the sandbox. With automatic review, an escalation that a rule matches goes to the reviewer. With the operator as reviewer Codex still asks nobody, and the command fails if it needs more than the sandbox gives. Removing the rule and starting the session again brings the question back. "Don't ask again" at a prompt saves such a rule. Every other Codex session (outside a root, read-only, on Linux or Windows, or after a refused launch check) works as described above, and its `effectiveMode` says so.
 
 It comes back only if the [ledger](#7-a-prompt-ledger) shows that too many prompts are left. It is then a redesign with its own Codex home and its own security review.
 
@@ -208,7 +210,7 @@ Built: items 2 to 5 in step A, item 1 with `willAsk` in step C.
 
 ## What still asks
 
-Owner words, sign-ins, plan approval, a new repository's trust, anything the reviewer or classifier refuses, each `terminal_write` of the Supervisor, and the escalations of a Codex session that isn't eligible for automatic review, for example an implementer, a session below a delivering lead or one outside a root. The exception is an escalation that a saved Codex `allow` rule of the person matches: there nobody is asked ([MCR-707](https://teob.atlassian.net/browse/MCR-707), [section 3](#3-validators-below-a-delivering-lead-keep-asking)).
+Owner words, sign-ins, plan approval, a new repository's trust, anything the reviewer or classifier refuses, each `terminal_write` of the Supervisor, and the escalations of a Codex session that isn't eligible for automatic review, for example an implementer, a session below a delivering lead or one outside a root. The exception is an escalation that a saved Codex `allow` rule of the person matches: there nobody is asked. It runs outside the sandbox, or, in the socket profile, stays inside and may fail ([MCR-707](https://teob.atlassian.net/browse/MCR-707), [section 3](#3-validators-below-a-delivering-lead-keep-asking)).
 
 ## Decisions for the owner
 

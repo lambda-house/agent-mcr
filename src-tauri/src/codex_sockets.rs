@@ -22,19 +22,25 @@
 //! The probe passes only when the proxy runs, Seatbelt itself refuses a
 //! direct connection out, TCP listening is allowed or refused exactly as the
 //! firewall decided, Unix sockets bind in `CODEX_SOCKETS` and nowhere else,
-//! nothing can be created beside the writable build caches (MCR-205),
-//! the proxy answers 403 for hosts it was given no domain for, and no config
-//! layer, rules file or managed file that Codex reads could widen the proxy
-//! (`refusal`). It answers with a code; what the harness shows is the fixed
-//! message for that code (`MESSAGES`), never the probe's or Codex's text.
+//! nothing can be created beside the writable build caches (MCR-205), the
+//! profile's one denied read is refused (MCR-707), the proxy answers 403 for
+//! hosts it was given no domain for, and no config layer, rules file or
+//! managed file that Codex reads could widen the proxy (`refusal`). It
+//! answers with a code; what the harness shows is the fixed message for that
+//! code (`MESSAGES`), never the probe's or Codex's text.
 //!
 //! What it cannot prove: a domain that a cloud-managed requirement grants
-//! (the probe asks two hosts, not the list), and exec rules that a running
-//! session saves or loads later. Whatever the owner's own shell startup
-//! prints is trusted: agents run as the owner, so a shell that forges the
-//! probe's line is the owner's own code, outside the threat model (as for
-//! operator profiles). Cost: about 0.12 to 0.4 s per launch, 1.1 s on the
-//! first run after a rebuild.
+//! (the probe asks two hosts, not the list), and network rules that a running
+//! session saves or loads later. That a saved `allow` rule leaves a command
+//! in the sandbox is Codex's own decision about a denied read
+//! (`agents::CODEX_DENIED_READ`): the probe sees that the entry is enforced,
+//! not that decision, which only a live session shows. A Codex that doesn't
+//! know the entry refuses the whole profile (`CODEX_REFUSED`), and one that
+//! takes it without enforcing it fails the probe (`read-open`).
+//! Whatever the owner's own shell startup prints is trusted: agents run as
+//! the owner, so a shell that forges the probe's line is the owner's own
+//! code, outside the threat model (as for operator profiles). Cost: about
+//! 0.12 to 0.4 s per launch, 1.1 s on the first run after a rebuild.
 
 use crate::agents::Line;
 use std::path::{Path, PathBuf};
@@ -79,6 +85,7 @@ const MESSAGES: &[(&str, &str)] = &[
     ("off-bind", "the plain sandbox let a command listen on TCP"),
     ("cache-wide", "a write beside the build caches was allowed"),
     ("home", "the home folder is not known"),
+    ("read-open", "the sandbox did not refuse the read the profile denies"),
 ];
 pub const TIMEOUT: &str = "the check did not finish within 2 s";
 pub const NOT_STARTED: &str = "the check could not start";
@@ -283,6 +290,9 @@ fn probe(nonce: &str, ports: bool, codex_home: &Path, cwd: &Path) -> Result<(), 
     }
     let proxy = proxy_from_env(|k| std::env::var(k).ok())?;
     direct_refused()?;
+    if !refused_by_seatbelt(&std::fs::symlink_metadata(crate::agents::CODEX_DENIED_READ)) {
+        return Err("read-open");
+    }
     tcp(ports)?;
     unix_sockets(nonce)?;
     caches_closed(nonce)?;
@@ -355,6 +365,14 @@ fn loopback_url(url: &str) -> Option<std::net::SocketAddr> {
 
 fn refused_by_sandbox(e: &std::io::Error) -> bool {
     matches!(e.raw_os_error(), Some(libc::EPERM) | Some(libc::EACCES))
+}
+
+/// Whether looking at the profile's denied path (`agents::CODEX_DENIED_READ`)
+/// failed as Seatbelt refuses it: EPERM alone. Outside a sandbox the look
+/// succeeds, though the file is root's; a missing file or one behind a closed
+/// folder proves nothing (MCR-707)
+fn refused_by_seatbelt<T>(looked: &std::io::Result<T>) -> bool {
+    looked.as_ref().is_err_and(|e| e.raw_os_error() == Some(libc::EPERM))
 }
 
 fn direct_refused() -> Result<(), &'static str> {
@@ -761,6 +779,22 @@ mod tests {
         assert_eq!(refusal(&sources()), Some("managed"));
     }
 
+    /// A rules file that can't be read counts as one that can leave the
+    /// sandbox: it refuses the profile, and the plain line then says so (MCR-707)
+    #[test]
+    fn an_unreadable_rules_file_is_never_described_as_kept_in_the_sandbox() {
+        let home = tempfile::tempdir().unwrap();
+        let rules = home.path().join("rules");
+        std::fs::create_dir(&rules).unwrap();
+        std::fs::write(rules.join("default.rules"), [0xff, 0xfe]).unwrap();
+        let code = rules_refusal(&rules).unwrap();
+        assert_eq!(code, "unreadable");
+        let l = crate::agents::Launch { profile: "codex", auto_root: Some("~/work"), codex_socket_granted: true, sockets_refused: Some(message(code)), ..Default::default() };
+        let says = l.effective_mode(&[]).unwrap();
+        assert!(says.contains(message(code)) && says.contains(crate::agents::CODEX_RULES_LEAVE), "{says}");
+        assert!(!says.contains(crate::agents::CODEX_RULES_STAY), "{says}");
+    }
+
     #[test]
     fn an_unreadable_config_refuses() {
         use std::os::unix::fs::PermissionsExt;
@@ -819,6 +853,22 @@ mod tests {
         assert_eq!(run_bounded(&sh("sleep 30"), None, &[], Instant::now() + Duration::from_millis(300)).err(), Some(TIMEOUT));
         assert_eq!(run_bounded(&["/nonexistent/program".to_owned()], None, &[], Instant::now() + Duration::from_secs(1)).err(), Some(NOT_STARTED));
         assert_eq!(run_bounded(&sh("echo one"), None, &[], Instant::now() + Duration::from_secs(2)).unwrap().out, "one\n");
+    }
+
+    /// Only Seatbelt's own refusal shows that the denied read is enforced
+    /// (MCR-707): not a file that can be seen, is missing or is behind a
+    /// folder closed by its mode
+    #[test]
+    fn only_a_refusal_by_the_sandbox_shows_the_denied_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("seen");
+        std::fs::write(&file, "").unwrap();
+        assert!(!refused_by_seatbelt(&std::fs::symlink_metadata(&file)));
+        assert!(!refused_by_seatbelt(&std::fs::symlink_metadata(dir.path().join("missing"))));
+        let failed = |code| Err::<(), _>(std::io::Error::from_raw_os_error(code));
+        assert!(!refused_by_seatbelt(&failed(libc::EACCES)));
+        assert!(refused_by_seatbelt(&failed(libc::EPERM)));
+        assert_eq!(message("read-open"), "the sandbox did not refuse the read the profile denies");
     }
 
     /// A folder counts as closed only when nothing could be made in it, and
@@ -889,6 +939,18 @@ mod tests {
         assert_eq!(grant.ports, firewall == Firewall::On);
         // A refusal checks the plain line, which on this Mac has no network
         let refused = |r: Result<Grant, Refused>| r.unwrap_err();
+        // A Codex that takes the denied read without enforcing it, and one
+        // that doesn't know the entry, both lose the profile (MCR-707)
+        let entry = format!("\"{}\"=\"deny\"", crate::agents::CODEX_DENIED_READ);
+        for (instead, why) in [(entry.replace("deny", "read"), message("read-open")), (entry.replace("deny", "unknown"), CODEX_REFUSED)] {
+            let login = |line: Line| {
+                let text = line.text();
+                assert!(text.contains("sandbox_mode") || text.contains(&entry), "{text}");
+                vec![crate::harness::login_shell(), "-l".into(), "-i".into(), "-c".into(), text.replace(&entry, &instead)]
+            };
+            let verdict = check(login, &exe, &cwd, &env, &crate::runner::random_id()[..16]);
+            assert_eq!(refused(verdict), Refused { why, off_checked: true }, "{instead}");
+        }
         let home = tempfile::tempdir().unwrap();
         let in_home = format!("export CODEX_HOME={}; ", crate::agents::sh(&home.path().display().to_string()));
         std::fs::write(home.path().join("config.toml"), "[features.network_proxy]\nenabled = true\n").unwrap();
