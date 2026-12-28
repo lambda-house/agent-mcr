@@ -102,6 +102,8 @@ const SEGMENT = '[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}';
 const MAX_PARTS = 20;
 const WHOLE_NUMBER = new RegExp(`^${NUMBER}$`);
 const WHOLE_SEGMENT = new RegExp(`^${SEGMENT}$`);
+/** A path that can be written into the pattern: the dialog also tries an address as it is typed */
+const LISTED_PATH = /^[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+$/;
 const COMMIT = /^(?:[0-9a-f]{40}|[0-9a-f]{7,10})$/;
 // A reference stands alone. Before it: no letter, digit or sign that makes it
 // part of a word, a path, an address, a pointer (`mcr:`) or an assignment,
@@ -111,6 +113,12 @@ const COMMIT = /^(?:[0-9a-f]{40}|[0-9a-f]{7,10})$/;
 const BEFORE = '(?<![\\p{L}\\p{N}_/\\\\:#!&@=%$~+-])(?<![\\p{L}\\p{N}]\\.)';
 const AFTER = '(?![\\p{L}\\p{N}_/-]|[.:][\\p{L}\\p{N}_])';
 
+// What may stand between a listed project and its number: white space as
+// Rust's `char::is_whitespace` has it, so a line break in a message or a
+// no-break space can't leave a number that opens the default project
+const BLANKS = '\\p{White_Space}{0,16}';
+const BLANKS_AT_END = /\p{White_Space}{1,16}$/u;
+
 const trimmedSlash = (url: string) => url.replace(/\/+$/, '');
 
 const projects = (rules: ReferenceRules) => rules.repos ?? (rules.repo ? [rules.repo] : []);
@@ -119,17 +127,18 @@ export const projectPath = (repo: ProjectRepo) => trimmedSlash(repo.url).split('
 export const projectNames = (repo: ProjectRepo) =>
   [...new Set([projectPath(repo).split('/').pop(), repo.alias].filter((n): n is string => !!n && WHOLE_SEGMENT.test(n)))];
 
-// Never fall back to the default on a name collision. An unlisted full
-// path can only inherit a host when the whole folder agrees on it.
+// The folder's projects with this name, alias or path. Of two none is meant:
+// a collision never falls back to the default.
+export const listed = (name: string, rules: ReferenceRules) =>
+  projects(rules).filter(r => name.includes('/') ? projectPath(r) === name : projectNames(r).includes(name));
+
+// The project of a name written against its number. An unlisted full path can
+// only inherit a host when the whole folder agrees on it.
 function named(name: string, rules: ReferenceRules): ProjectRepo | null {
-  const repos = projects(rules);
-  if (!name.includes('/')) {
-    const matches = repos.filter(r => projectNames(r).includes(name));
-    return matches.length === 1 ? matches[0] : null;
-  }
+  const repos = projects(rules), exact = listed(name, rules);
+  if (!name.includes('/')) return exact.length === 1 ? exact[0] : null;
   const parts = name.split('/');
   if (parts.length > MAX_PARTS || parts[0].includes('.') || !parts.every(p => WHOLE_SEGMENT.test(p))) return null;
-  const exact = repos.filter(r => projectPath(r) === name);
   const repo = exact[0] ?? repos[0];
   if (!repo || exact.length > 1 || (repo.kind === 'github' && parts.length !== 2)) return null;
   if (exact.length) return repo;
@@ -143,8 +152,10 @@ export function referenceFor(token: string, rules: ReferenceRules): string | nul
   if (at >= 0) {
     const path = token.slice(0, at), mark = token[at], n = token.slice(at + 1);
     if (!WHOLE_NUMBER.test(n)) return null;
-    const name = path.replace(/[ \t]{1,16}$/, '');
-    const repo = path ? named(name, rules) : rules.repo;
+    const name = path.replace(BLANKS_AT_END, '');
+    // Only a project the setting lists may stand apart from its number: `feature/login !42` names none
+    const apart = name !== path ? listed(name, rules) : [];
+    const repo = !path ? rules.repo : name === path ? named(name, rules) : apart.length === 1 ? apart[0] : null;
     if (!repo) return null;
     const base = trimmedSlash(repo.url);
     if (mark === '#') return repo.kind === 'github' ? `${base}/issues/${n}` : `${base}/-/issues/${n}`;
@@ -168,14 +179,18 @@ export function referenceFor(token: string, rules: ReferenceRules): string | nul
  */
 export function referenceMatcher(rules: ReferenceRules): ReferenceMatcher | null {
   const keys = rules.jira.flatMap(j => j.projects).filter(k => KEY.test(k));
-  // Match known names (even ambiguous ones) with their number so a
-  // rejected qualifier cannot expose a bare number to the default.
+  // Match known names and paths (even ambiguous ones) with their number so
+  // a rejected qualifier cannot expose a bare number to the default.
   const repos = projects(rules);
-  const names = [...new Set(repos.flatMap(projectNames))].map(n => n.replace(/\./g, '\\.'));
+  const paths = repos.map(projectPath).filter(p => LISTED_PATH.test(p));
+  const names = [...new Set([...repos.flatMap(projectNames), ...paths])].map(n => n.replace(/\./g, '\\.'));
   const forms = [
-    ...(names.length ? [`(?:${names.join('|')})[ \\t]{0,16}[#!]${NUMBER}`] : []),
+    ...(names.length ? [`(?:${names.join('|')})${BLANKS}[#!]${NUMBER}`] : []),
     ...(keys.length ? [`(?:${keys.join('|')})-${NUMBER}`] : []),
-    ...(repos.length ? [`(?:(?<!\\.)${SEGMENT}(?:/${SEGMENT}){1,${MAX_PARTS - 1}}[ \\t]{0,16})?[#!]${NUMBER}`] : []),
+    // A path starts after no `.` either: inside a run of path characters
+    // (`_._./a_.a/…`) only its first may then start one, so each character
+    // is read by at most one try of up to 20 parts (review of 302b2de)
+    ...(repos.length ? [`(?:(?<!\\.)${SEGMENT}(?:/${SEGMENT}){1,${MAX_PARTS - 1}})?[#!]${NUMBER}`] : []),
     ...(rules.repo ? ['[0-9a-f]{40}|[0-9a-f]{7,10}'] : []),
   ];
   if (!forms.length) return null;

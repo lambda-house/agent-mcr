@@ -37,6 +37,8 @@ const MAX_DIGITS: usize = 7;
 /// every split of a long line (review of 608c032)
 const MAX_SEGMENT: usize = 100;
 const MAX_PARTS: usize = 20;
+/// White space between a listed project and its number, at most
+const MAX_BLANKS: usize = 16;
 
 /// Whose address shapes a repository has
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -56,7 +58,7 @@ pub struct Jira {
     pub projects: Vec<String>,
 }
 
-/// The repository the sessions of a folder work in
+/// One project of a folder: a folder has one row for each
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Repo {
@@ -65,8 +67,10 @@ pub struct Repo {
     pub kind: Kind,
     /// The project's page: `https://github.com/owner/repo`
     pub url: String,
+    /// A second name for it, beside the last part of its address
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alias: Option<String>,
+    /// Bare numbers and hashes open this one: at most one in a folder
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_default: bool,
 }
@@ -80,7 +84,8 @@ pub struct Settings {
     pub repos: Vec<Repo>,
 }
 
-/// What holds in one folder: every Jira site, and the folder's repository
+/// What holds in one folder: every Jira site, and the folder's projects.
+/// `repo`: the only one or the default, which bare numbers and hashes open
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Rules<'a> {
     pub jira: &'a [Jira],
@@ -247,37 +252,46 @@ impl Repo {
 }
 
 impl Rules<'_> {
-    // A name collision must never fall back to the default. For a path
-    // outside the list, retain cross-project links only on a unique host
-    // with a single provider.
+    /// The folder's projects with this name, alias or path
+    fn listed<'n>(&'n self, name: &'n str) -> impl Iterator<Item = &'n Repo> {
+        let path = name.contains('/');
+        let fits = path || (segment(name) && name.len() <= MAX_SEGMENT);
+        self.repos.iter().copied().filter(move |r| fits && if path { r.path() == name } else { r.name() == name || r.alias.as_deref() == Some(name) })
+    }
+
+    /// The one project with this name, alias or path. Of two none is meant:
+    /// a collision never falls back to the default
+    fn only<'n>(&'n self, name: &'n str) -> Option<&'n Repo> {
+        let mut matches = self.listed(name);
+        matches.next().filter(|_| matches.next().is_none())
+    }
+
+    /// The provider and host all the folder's projects share: only there can
+    /// a path outside the list be a project
+    fn shared_host(&self) -> Option<(Kind, String)> {
+        let first = self.repos.first()?;
+        let host = origin(&first.url);
+        self.repos.iter().all(|r| r.kind == first.kind && origin(&r.url) == host).then_some((first.kind, host))
+    }
+
+    /// The project of a name written against its number
     fn named(&self, name: &str) -> Option<(Kind, String)> {
         let path = name.contains('/');
-        if !path && (!segment(name) || name.len() > MAX_SEGMENT) {
-            return None;
+        if self.listed(name).next().is_some() {
+            return self.only(name).filter(|r| !path || project_path(r.kind, name)).map(|r| (r.kind, r.url.clone()));
         }
-        let mut matches = self.repos.iter().filter(|r| {
-            if path { r.path() == name } else { r.name() == name || r.alias.as_deref() == Some(name) }
-        });
-        if let Some(r) = matches.next() {
-            if matches.next().is_some() || (path && !project_path(r.kind, name)) {
-                return None;
-            }
-            return Some((r.kind, r.url.clone()));
-        }
-        let first = self.repos.first()?;
-        if !path || !project_path(first.kind, name) {
-            return None;
-        }
-        let host = origin(&first.url);
-        self.repos.iter().all(|r| r.kind == first.kind && origin(&r.url) == host)
-            .then(|| (first.kind, format!("{host}/{name}")))
+        let (kind, host) = self.shared_host()?;
+        (path && project_path(kind, name)).then(|| (kind, format!("{host}/{name}")))
     }
 
     /// The address a whole token opens, or none: `KEY-N` of a configured
-    /// project; `#N` and, on GitLab, `!N` in the folder's repository;
-    /// `owner/repo#N` on the repository's host; a commit hash of 7 to 10 or
-    /// 40 lower-case hex characters with a letter and a digit among them.
-    /// Only the token's digits, key, hex and path parts enter the address
+    /// Jira project; `#N` and, on GitLab, `!N` in the folder's only or
+    /// default project; the same after a listed project's name, alias or
+    /// path, with up to `MAX_BLANKS` white space between; `owner/repo#N` of
+    /// another project where all the folder's share a host; a commit hash of
+    /// 7 to 10 or 40 lower-case hex characters with a letter and a digit
+    /// among them. Only the token's digits, key, hex and path parts enter
+    /// the address
     pub fn resolve(&self, token: &str) -> Option<String> {
         if let Some(at) = token.find(['#', '!']) {
             let (path, rest) = token.split_at(at);
@@ -289,11 +303,14 @@ impl Rules<'_> {
                 let (kind, url) = self.repo?;
                 (kind, url.to_string())
             } else {
-                let name = path.trim_end_matches([' ', '\t']);
-                if path.len() - name.len() > 16 {
-                    return None;
+                // White space as the page's `\p{White_Space}`: a line break or a no-break space too
+                let name = path.trim_end_matches(char::is_whitespace);
+                match path[name.len()..].chars().count() {
+                    0 => self.named(name)?,
+                    // Only a listed project may stand apart from its number: `feature/login !42` names none
+                    1..=MAX_BLANKS => self.only(name).map(|r| (r.kind, r.url.clone()))?,
+                    _ => return None,
                 }
-                self.named(name)?
             };
             let base = url.trim_end_matches('/');
             return match (kind, mark) {
