@@ -3,6 +3,7 @@ import { Fragment, useEffect, useLayoutEffect, useRef, useState, type RefObject 
 import { createPortal } from 'react-dom';
 import { Button, Notice } from '@lambda-house/ui';
 import { ActionRow, holdRepeatedEnter } from './CockpitPanel';
+import { DraftRow } from './units/UnitDrafts';
 import { useSettleGuard } from './useSettleGuard';
 import { formatAge } from '../utils/agent';
 import { foldRows, named } from '../utils/cockpit';
@@ -77,7 +78,7 @@ export default function NeedsList({ list, read, hosted, label, anchor, focus, on
   list: Needs; read: NeedsRead; hosted: Hosted[]; label: (h: Hosted) => string; anchor: RefObject<HTMLButtonElement | null>; focus: { key: string; at: number } | null;
   onOpen: (id: string) => void; onPlaced: (id: string, shown: boolean) => void; onSeen: (marks: { id: string; since: number }[]) => Promise<void>; onRoots: () => void; onOfferSeen: () => Promise<void>; onClose: () => void;
 }) {
-  const { needs, offer, behind, done } = list;
+  const { needs, offer, drafts, behind, done } = list;
   const total = needsCount(list);
   const cockpit = read.cockpit ?? NOT_READ;
   const box = useRef<HTMLDivElement>(null);
@@ -218,6 +219,13 @@ export default function NeedsList({ list, read, hosted, label, anchor, focus, on
           <ul className="ck-actions" aria-label={g.title}>{g.needs.map(n => row(n.action, n))}</ul>
         </Fragment>)}
         {[...folded].map(([by, n]) => <Button key={by} variant="ghost" size="xs" wrap className="ck-do quiet ck-more" onClick={() => unfold(by)}>{n} more from {named(by, cockpit, hosted, label).name}</Button>)}
+        {drafts.length > 0 && <>
+          <h4>Start a unit</h4>
+          {/* The form is a dialog over the list: the list goes first, so its keys are not the form's */}
+          <ul className="ck-actions" aria-label="Start a unit">{drafts.map(draft => <DraftRow key={draft.id} draft={draft} onOpen={onClose}>
+            {hosted.some(h => h.id === draft.session) && <Button variant="ghost" size="xs" wrap className="ck-do quiet" onClick={() => openSession(draft.session!)}>Open the session</Button>}
+          </DraftRow>)}</ul>
+        </>}
         {offer && <>
           <h4>Set up</h4>
           <ul className="ck-actions" aria-label="Set up"><li className="ck-action" data-offer="auto-mode-root">

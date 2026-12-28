@@ -8,10 +8,12 @@
 //! verified. The merge gate compares those records and stops no command.
 use super::{agent_found, Facts, Harness, Origin, UnitLaunch, ENDED};
 mod cleanup;
+mod draft;
 mod manifest;
 mod plan;
 pub(crate) mod question;
 mod told;
+pub(super) use draft::Draft;
 pub(super) use told::Shown;
 use crate::agents::envelope::Rung;
 use crate::profiles::{self, digest, Launchable};
@@ -197,6 +199,15 @@ pub(crate) struct Request {
     /// What a Work unit is started for: at its start, and at a check that asks whether it can start
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source: Option<RunSource>,
+    /// The scope and the acceptance criteria the operator approves with a Work start (MCR-822): version 1 of the run's plan
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    plan: Option<plan::Agreed>,
+    /// The draft the form was filled from (MCR-822). It has to be there still: its values are not looked at, the ones above are
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    draft: Option<String>,
+    /// The session that prepared that draft: read from the store here, never a caller's word
+    #[serde(skip)]
+    prepared_by: Option<String>,
     /// The operator's words for a Local start. It may have none: its lead asks for them then (MCR-676)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     task: Option<String>,
@@ -228,7 +239,7 @@ pub(crate) struct Request {
 }
 
 /// The one issue a Work run is for (MCR-797). The names are checked in `parse`, and nothing here says the issue exists.
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Debug, PartialEq, Serialize, Deserialize, Clone)]
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]
 enum RunSource {
     Jira {
@@ -304,6 +315,9 @@ impl Request {
             ci_environment: word(&pin["binding"]["ci_environment"])?,
             digest: None,
             source: None,
+            plan: None,
+            draft: None,
+            prepared_by: None,
             task: None,
             run_id: Some(run.to_owned()),
             target: None,
@@ -386,6 +400,13 @@ impl Request {
                 return Err("Only a Work unit's start names an issue".into());
             }
             source.check()?;
+        }
+        if r.source.is_none() && r.plan.is_some() {
+            return Err("Only a Work unit's start names a scope and criteria".into());
+        }
+        r.plan = r.plan.take().map(plan::Agreed::checked).transpose()?.flatten();
+        if r.draft.as_deref().is_some_and(|id| r.source.is_none() || !hex(id, 32)) {
+            return Err("Only a Work unit's start names a draft".into());
         }
         let item = matches!(r.source, Some(RunSource::WorkItem { .. }));
         if r.read_under.is_some() && !item {
@@ -2432,7 +2453,7 @@ impl Harness {
     }
 
     /// What the operator can withdraw at any time, asked at every step. Memory is no part of it (MCR-797)
-    fn check_units_on(&self) -> Result<(), String> {
+    pub(super) fn check_units_on(&self) -> Result<(), String> {
         if runner::consent(&self.dir) != Some(true) || !features::on(&self.dir, None, features::WORK_UNITS) {
             return Err("Enable background processes and the Agent Units experiment".into());
         }
@@ -2507,9 +2528,9 @@ impl Harness {
         self.check_units_on()
     }
 
-    /// Whether the item is open and the digest of its text, as memory has it now under the sign-in the request came in with. The one place where a
+    /// Whether the item is open, the digest of its text, and its title and labels, as memory has it now under the sign-in the request came in with. The one place where a
     /// unit needs memory: a run that started goes on without it
-    fn unit_item(&self, project: &str, id: &str, r: &Request) -> Result<(bool, String), String> {
+    fn unit_item(&self, project: &str, id: &str, r: &Request) -> Result<(bool, String, Value), String> {
         if self.memory.app_connected().is_err() {
             return Err(format!("Memory is not connected, so nobody can read {project}/{id}. Connect it in Settings, or start from the Jira issue"));
         }
@@ -2523,7 +2544,7 @@ impl Harness {
             return Err("Work could not verify this item".into());
         }
         let text = item["item"]["textDigest"].as_str().ok_or("Work could not verify this item")?;
-        Ok((item["item"]["status"] == "open", text.to_owned()))
+        Ok((item["item"]["status"] == "open", text.to_owned(), json!({"title":item["item"]["title"],"labels":item["item"]["labels"]})))
     }
 
     /// Read with the history locked, as a launch reads the sessions too
@@ -3154,9 +3175,11 @@ impl Harness {
         // goes on may outlive its item, which its lead can close. Last before the lock, as the lead reads the item as it is
         // after the start: an edit during the seconds Git took would leave a manifest of a text nobody works from (MCR-796).
         // A later one is noticed as the run goes on (`item_now`)
+        let mut says = Value::Null;
         let asked = match r.source.as_ref() {
             Some(RunSource::WorkItem { project, id, .. }) => match self.unit_item(project, id, &r) {
-                Ok((open, digest)) => {
+                Ok((open, digest, item)) => {
+                    says = item;
                     if let Some(ground) = r.ground.as_mut() {
                         ground.item = Some((digest, runner::now_ms()));
                     }
@@ -3173,6 +3196,11 @@ impl Harness {
         // The operator opened Unit runs: whether the items of the runs under way still say the same
         let looked = if r.action == Action::Status && r.source.is_none() && !local { self.look_at_items(&r.history, &r.sign_in) } else { Vec::new() };
         let _guard = SERIAL.lock().map_err(|_| "Units state unavailable")?;
+        match self.prepared_by(&r) {
+            Ok(by) => r.prepared_by = by,
+            Err(why) if r.action == Action::Start => return Err(why),
+            Err(why) => no_ground = Some(why),
+        }
         let journal = self.unit_journal(&r.history)?;
         self.check_units_on()?;
         let mut book = match journal.open(&r)? {
@@ -3291,6 +3319,9 @@ impl Harness {
                     .iter()
                     .rfind(|e| e.session == session && e.confirmed)
                     .map(|e| json!({"runId":e.run_id,"member":e.member,"session":e.session}));
+                if let Some(run) = started.as_ref().and_then(|started| started["runId"].as_str()) {
+                    self.draft_used(&r, run);
+                }
             }
         }
         self.tell_runs(&book);
@@ -3345,6 +3376,9 @@ impl Harness {
             out["source"] = source.status(open);
             if matches!(source, RunSource::WorkItem { .. }) && open.is_some() {
                 out["source"]["signIn"] = json!(r.sign_in);
+                // For a form filled from a draft, which has no row of the item: whose Jira issue it says it is (MCR-822)
+                out["source"]["title"] = says["title"].take();
+                out["source"]["labels"] = says["labels"].take();
             }
             let attempt = self.runner_sessions().and_then(|live| book.attempt(source, &live));
             out["start"] = match (&attempt, stops) {
@@ -3418,7 +3452,8 @@ impl Harness {
 /// A check's manifest for a start of `request`, for the tests of the app's question
 #[cfg(test)]
 pub(crate) fn sample_manifest(request: &Value, commit: &str, remote: &str) -> Value {
-    serde_json::from_value(request["source"].clone()).map_or(Value::Null, |source| manifest::sample(&source, commit, remote))
+    let plan = serde_json::from_value(request["plan"].clone()).unwrap();
+    serde_json::from_value(request["source"].clone()).map_or(Value::Null, |source| manifest::sample(&source, plan, request["draft"].as_str().map(|_| "Backlog lead".into()), commit, remote))
 }
 
 #[cfg(test)]
@@ -3654,7 +3689,13 @@ mod tests {
         let mut value = request(dir.path());
         (value["digest"], value["action"]) = (json!("a".repeat(64)), json!("start"));
         (value["source"], value["readUnder"]) = (item("w-3", Some("MCR-1")), json!("run:1"));
-        assert!(Request::parse(value.clone()).is_ok());
+        value["plan"] = json!({"scopeOut":["The other page"],"criteria":["The sum is right"]});
+        assert!(Request::parse(value.clone()).unwrap().plan.is_some());
+        for bad in [json!("all"), json!({"criteria":"all"}), json!({"criteria":["one\ntwo"]}), json!({"criteria":[],"approved":true})] {
+            let mut value = value.clone();
+            value["plan"] = bad.clone();
+            assert!(Request::parse(value).is_err(), "{bad}");
+        }
         for (field, bad) in [("runId", "another"), ("source", "MCR-2"), ("action", "approve"), ("revision", "a\nb"), ("revision", "saved, approved")] {
             let mut value = value.clone();
             value[field] = json!(bad);
@@ -3662,9 +3703,12 @@ mod tests {
         }
         let mut local = value.clone();
         local["local"] = json!(true);
-        assert!(Request::parse(local).is_err());
+        assert!(Request::parse(local.clone()).is_err());
+        // Also with no source: a Local unit has no plan the operator approved (MCR-822)
+        local.as_object_mut().unwrap().retain(|part, _| part != "source" && part != "readUnder");
+        assert!(Request::parse(local).err().unwrap().contains("Only a Work unit's start names a scope"));
         // The steps that were a question of their own are gone (MCR-795)
-        value.as_object_mut().unwrap().retain(|part, _| part != "source" && part != "readUnder");
+        value.as_object_mut().unwrap().retain(|part, _| part != "source" && part != "readUnder" && part != "plan");
         for gone in ["optIn", "approve"] {
             value["action"] = json!(gone);
             assert!(Request::parse(value.clone()).is_err(), "{gone}");
@@ -3937,7 +3981,7 @@ mod tests {
         h.launch_home = Some(dir.join("home"));
         let rig = crate::memory::tests::Rig::signed_in();
         h.memory = rig.memory.clone();
-        rig.answer("work_show", json!({"content":[],"structuredContent":{"item":{"id":"w-3","title":"t","kind":"task","status":"open","labels":[]},"links":[],"comments":[],"waitingFor":[],"claim":null}}));
+        rig.answer("work_show", json!({"content":[],"structuredContent":{"item":{"id":"w-3","title":"The sum","kind":"task","status":"open","labels":["jira:MCR-7"]},"links":[],"comments":[],"waitingFor":[],"claim":null}}));
         let call = |req: &Value| h.control(&json!({"op":"unit_runtime","request":confirmed(&h, req)}));
         let mut req = request(&repo);
         checked(&call(&req).unwrap(), &mut req);
@@ -3952,10 +3996,13 @@ mod tests {
         let status = check(&Value::Null);
         let read = status["source"]["signIn"].clone();
         assert_eq!((&read, &status["start"]), (&json!(h.sign_in()), &json!({})));
+        // And what the item says of itself, beside a request that names no Jira issue
+        assert_eq!((&status["source"]["title"], &status["source"]["labels"], status["source"].get("jiraKey")), (&json!("The sum"), &json!(["jira:MCR-7"]), None));
         h.memory.disconnect();
         rig.sign_in();
         let asked = rig.sent("work_show");
-        assert_eq!(check(&read)["start"]["refused"], OTHER_MEMORY);
+        let refused = check(&read);
+        assert_eq!((&refused["start"]["refused"], refused["source"].get("title"), refused["source"].get("labels")), (&json!(OTHER_MEMORY), None, None));
         req["action"] = json!("start");
         for under in [&read, &Value::Null] {
             req["readUnder"] = under.clone();
@@ -7559,6 +7606,13 @@ mod tests {
         match call(&named) {
             Ok(status) => assert!(status["manifest"]["refused"].as_str().unwrap().contains("CI environment's name"), "{status}"),
             Err(why) => panic!("{why}"),
+        }
+        // As in a line of the scope or of the criteria (MCR-822)
+        named["ciEnvironment"] = json!("test");
+        for (field, what) in [("scopeIn", "scope"), ("scopeOut", "scope"), ("criteria", "list of acceptance criteria")] {
+            named["plan"] = json!({field:[format!("Read {}/notes", home.display())]});
+            let status = call(&named).unwrap();
+            assert!(status["manifest"]["refused"].as_str().is_some_and(|why| why.starts_with(&format!("The {what} holds the path"))), "{status}");
         }
         // Written before the spawn is sent, so a run whose start got no answer has its manifest too
         h.runner(json!({"op":"test-lose-spawn","hide":true})).unwrap();

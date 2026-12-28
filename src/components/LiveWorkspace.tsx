@@ -28,6 +28,9 @@ import { EarlierRow, HostedRow, hostedDetail, needsYou, ProgramLine } from './Se
 import { RowReferences } from './RowReferences';
 import UpdateBar from './UpdateBar';
 import UnitRuns from './units/UnitRuns';
+import { useDrafts } from './units/UnitDrafts';
+import { UnitDraftHost } from './units/UnitStart';
+import { refreshWork } from './WorkPane';
 import { loadSavedUnit, localBinding, repositoryContexts, roleGaps, sessionContext, unitRuntime, whoRuns, type Binding, type SavedUnit } from './units/runtime';
 import { UpdateRun } from './UpdateRun';
 import { isUpdateInstall, sessionResolver, branchRequest, keptWorktreeNote, heldCheckoutNote, agentProfileLabel, agentProfileTitle, startAsksText, type StartAsks, canRestart, clearableHold, directorySections, ENDED_ROW_GRACE_MS, endedExecutor, FILE_WATCHERS_TITLE, fileWatchersText, folderVisibility, HIDDEN_REASON, type HiddenReason, executorsBelow, HARNESS_PREFERENCES_CHANGED, AGENTS_CHECKED, harnessApi, LEGACY_SERVICE_HINT, SESSIONS_MOVED, hostedState, isSupervisor, liveSessionLabel, type NeedLinks, maybeOpenElsewhere, notAllowed, relationRows, runningFor, sectionFolders, SESSION_DRAG_TYPE, sessionReference, sessionSummary, shellHealth, shortPath, showHostedRow, STATE_LABEL, storeNoticeLines, subagentActive, subfolderTag, supervisorChoices, tildePath, type AgentCheck, type HarnessStatus, type OnBranch, type RelationRow, type Hosted, type Resumable } from '../utils/harness';
@@ -1229,6 +1232,8 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
   const offersRoots = useFeature(FEATURE.autoModeRoots);
   // One source for the number and the rows, so they cannot disagree
   const needs = useMemo(() => needsList(needsRead.cockpit, hosted, offersRoots), [needsRead.cockpit, hosted, offersRoots]);
+  // The Work pane shows the same drafts, with no read of its own (MCR-822)
+  useEffect(() => useDrafts.setState({ drafts: needs.drafts }), [needs.drafts]);
   // After a read that failed no row claims a board: the last good read may be out of date
   const boards = useMemo(() => boardCounts(cockpitRead.error ? null : cockpitRead.cockpit, hosted), [cockpitRead.cockpit, cockpitRead.error, hosted]);
   // The open needs, as `<part>/<id>`: the same set keeps the same function, so terminals look at their links again only when it changes
@@ -2187,5 +2192,6 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
     </main>
     {needsOpen && active && <NeedsList list={needs} read={needsRead} hosted={hosted} label={sessionLabel} anchor={needsButton} focus={needsOpen.focus} onOpen={openFromList} onPlaced={placedFromList} onSeen={seen}
       onRoots={() => { setNeedsOpen(null); useStore.getState().setSettingsOpen(true, 'auto-mode'); }} onOfferSeen={() => harnessApi.autoRoots.offerSeen().then(cockpitRead.reload)} onClose={() => setNeedsOpen(null)}/>}
+    {isTauri() && active && <UnitDraftHost onStarted={() => { cockpitRead.reload(); void refresh(); void refreshWork(); }}/>}
   </div>;
 }
