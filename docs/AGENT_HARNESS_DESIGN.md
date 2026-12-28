@@ -672,7 +672,7 @@ skills:                     # skills written in the role dialog; a role names th
 | top-level `skills:` | Per skill: `description` (one line: when to load it), `text` (Markdown, at most 64 KB) | Shared: a skill named by two roles is one entry |
 | `agent` | One agent | Any agent (MCR-406: none is turned off). The Supervisor's is one that can supervise (`can_supervise`: C3 and supervision); a save that changes it asks first |
 | `model`, `effort` | What the session starts with | Only what the agent takes; see "Models and efforts from the agents" |
-| `permissions` | `mode`, `plan_first`, `push`, `deny_sets`, `deny`, `only`, `worktree` | `deny_sets` names sets of rules the harness holds (`push-and-merge` is `NO_DELIVERY_DENIES`, `force-push` is the fourteen `FORCE_PUSH_DENIES`), so a fix to a set reaches every role; `deny` is the role's own rules. The chosen agent's own modes. No bypass mode, no `auto`, no allow list, no extra arguments: `profiles::check` decides, as today |
+| `permissions` | `mode`, `plan_first`, `push`, `deny_sets`, `deny`, `only`, `worktree` | `deny_sets` names sets of rules the harness holds (`push-and-merge` is `NO_DELIVERY_DENIES`, with more spellings added at launch, MCR-799; `force-push` is the fourteen `FORCE_PUSH_DENIES`), so a fix to a set reaches every role; `deny` is the role's own rules. The chosen agent's own modes. No bypass mode, no `auto`, no allow list, no extra arguments: `profiles::check` decides, as today |
 
 A role runs on one agent. The same job on two agents is two roles (`validator` on Codex, `validator-claude` on Claude Code), which is what today's nine profiles are.
 
