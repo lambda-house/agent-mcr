@@ -16,6 +16,24 @@ pub const MAX_EXCERPT: usize = 4000;
 /// The most the operator's instruction may hold, in characters.
 pub const MAX_INSTRUCTION: usize = 1000;
 
+/// Text an agent chose, for a native dialog: one line, without what cannot be
+/// seen or turns the direction (`clean`), so it cannot add a line
+/// of its own to the question. Past `max` characters its middle is cut.
+pub fn one_line(text: &str, max: usize) -> String {
+    let clean = clean(text).replace('\u{61c}', "");
+    let all: Vec<char> = clean.split_whitespace().collect::<Vec<_>>().join(" ").chars().collect();
+    if all.len() <= max {
+        return all.into_iter().collect();
+    }
+    let end = (max - 1) / 2;
+    all[..max - 1 - end].iter().chain(&['\u{2026}']).chain(&all[all.len() - end..]).collect()
+}
+
+/// One clean line in quotes that it cannot close itself
+pub fn quoted_text(line: &str) -> String {
+    format!("\u{201c}{}\u{201d}", line.replace(['\u{201c}', '\u{201d}', '"'], "'"))
+}
+
 /// Text as a terminal hands it over, made safe to show and to paste:
 /// escape sequences (CSI, OSC and the rest) go, and so do control characters
 /// but the line break and the tab, carriage returns, direction overrides and

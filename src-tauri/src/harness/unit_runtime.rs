@@ -9,6 +9,7 @@
 use super::{agent_found, Facts, Harness, Origin, UnitLaunch, ENDED};
 mod cleanup;
 mod manifest;
+pub(crate) mod question;
 mod told;
 pub(super) use told::Shown;
 use crate::agents::envelope::Rung;
@@ -16,7 +17,6 @@ use crate::profiles::{self, digest, Launchable};
 use crate::units::{self, charter, definition::Definition, delivery, resolve, skills::Snapshot};
 use crate::worktrees::MainCheckout;
 use crate::{features, refs, runner, vault::Vault};
-use manifest::Asked;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, path::{Path, PathBuf}, sync::Mutex};
@@ -504,42 +504,6 @@ impl Request {
         }
     }
 
-    /// What the question of a Work unit's launch says of the approval, and the standing the launch is then held to. `status`
-    /// is the check made for that question
-    pub(crate) fn approval(&self, status: &Value) -> Result<(String, String), String> {
-        self.unblocked(status)?;
-        let standing = status["standing"].as_str().filter(|s| hex(s, 64)).ok_or(STALE)?;
-        let step = if self.action == Action::Start { "start" } else { "step" };
-        if status["approved"] == true {
-            return Ok((standing.into(), format!("The opt-in and the charter are approved already. This asks for the {step} only.")));
-        }
-        let start = self.action == Action::Start;
-        let mut said = format!("Your yes approves three things: this repository's opt-in, the charter named {}, and this {step}. The opt-in and the charter then hold for later starts, also over a restart of the background service, until you revoke them or the repository, its remote, base, build, CI setting or charter changes. The page shows the whole charter.", if start { "below" } else { "above" });
-        // A start's question names role, agent, model and mode from its manifest. A later member's has none, and its charter
-        // may be another than the run started with
-        let members = status[if start { "rights" } else { "roles" }].as_str().filter(|s| !s.is_empty()).ok_or(STALE)?;
-        said.push_str(&format!("\n\nThe charter gives its members this. An owner word is an action only you may allow:\n{members}"));
-        let named = |part: &str| -> Result<Option<String>, String> {
-            let open = status[part].as_array().ok_or(STALE)?;
-            let runs: Vec<String> = open.iter().take(5).map(|run| format!("run {} for {}", run["runId"].as_str().unwrap_or("?"), run["issue"].as_str().unwrap_or("?"))).collect();
-            let more = if open.len() > runs.len() { format!(" and {} more", open.len() - runs.len()) } else { String::new() };
-            Ok((!runs.is_empty()).then(|| format!("{}{more}", runs.join(", "))))
-        };
-        if let Some(runs) = named("loses")? {
-            said.push_str(&format!("\n\nStill open here under another base, setting or charter: {runs}. Their members cannot use the unit tool after this."));
-        }
-        if let Some(runs) = named("regains")? {
-            said.push_str(&format!("\n\nStill open here under this charter: {runs}. Your yes gives their members the unit tool back: their leads can start members and get a merge allowed again."));
-        }
-        Ok((standing.into(), said))
-    }
-
-    /// The last lines of a Work start's question: what it binds, by digest. A text long enough to hold the charter could not
-    /// be read in a native dialog, so the page shows it beside the same digest
-    pub(crate) fn held_to(&self, asked: &Asked) -> String {
-        format!("{AUTO}\n\nCharter {}\nManifest {}\n{}", self.digest.as_deref().unwrap_or_default(), asked.digest, asked.held)
-    }
-
     /// The question names the remote the app read, and the service holds the step to `digest`, made with the one it read
     /// at the page's check. Both have to be the same, or the operator confirms another remote than they were shown
     pub(crate) fn same_remote(&self, status: &Value, shown: &str) -> Result<(), String> {
@@ -563,21 +527,18 @@ impl Request {
         }
     }
 
-    /// `remote` is where a Work unit's lead pushes, read by the app
-    pub(crate) fn question(&self, remote: Option<&str>) -> Option<String> {
+    /// What the app asks before a step. `launch` has the question of one that `gives_approval`
+    pub(crate) fn question(&self) -> Option<String> {
+        if self.gives_approval() {
+            return None;
+        }
         let action = match self.action {
-            Action::Status => return None,
             // A Local unit starts as a session does, unasked: it holds no delivery rights (owner, 20 Dec 2026, MCR-676)
-            Action::Start if self.local => return None,
+            Action::Status | Action::Start => return None,
             Action::Revoke if self.local => "Block this repository's Units history until it is restored from a verified backup. This does nothing while the history can be read".into(),
             Action::Recover if self.local => "Restore the exact saved history for this repository from its local backup, keeping all runs and limits".into(),
             Action::Revoke => "Revoke approval for future launches and opt out. Members already running lose the unit tool until you approve this charter again, also with a start for another issue. They keep the rights they started with until you end them. If history cannot be read, block this repository until verified recovery".into(),
             Action::Recover => "Restore the exact saved history for this repository from its local backup, keeping all runs and limits. Leave the repository opted out: the next start asks for its approval again".into(),
-            Action::Start => {
-                let source = self.source.as_ref()?;
-                let beside = source.jira_key().filter(|_| !matches!(source, RunSource::Jira { .. })).map(|key| format!(" (Jira issue {key})"));
-                format!("Start a unit on {}{}", source.reference(), beside.unwrap_or_default())
-            }
             Action::Engineer => format!("Start a Claude engineer for run {}", self.run_id.as_deref()?),
             Action::ReplaceLead => format!(
                 "Replace ended lead {} in run {} under the current charter, keeping all counts. Engineers of an earlier charter are ended: work that is not committed, or neither merged nor pushed, stays in its folder. A validator of an earlier charter without a verdict is ended too, and counts as lost",
@@ -633,31 +594,10 @@ impl Request {
         if self.local {
             return Some(format!("{action}\n\nLocal repository {}\nBase {}\n\n{LOCAL_LIMIT} {AUTO}{charter}", self.repository, self.base));
         }
-        let remote = remote.map(|url| format!("Remote origin {url}\n")).unwrap_or_default();
-        let mut start = String::new();
-        if self.action == Action::Start {
-            if let Some(run) = &self.run_id {
-                start = format!("\n\nThis is a further attempt: run {run} for this issue ended with no merge recorded. If it opened a pull request, look at that first.");
-            }
-            if matches!(self.source, Some(RunSource::WorkItem { .. })) {
-                start.push_str("\n\nThe item's title in the form comes from memory: it is not checked and not repeated here.");
-            }
-            if matches!(self.source, Some(RunSource::Jira { .. })) {
-                start.push_str("\n\nAgent MCR has not checked this Jira issue. The lead reads it first, with its own tools, and stops if it cannot or if the issue is done.");
-            }
-            // The app adds what the unit may do, the approval and the digests from the check of this same start
-            return Some(format!("{action}?\n\n{}\n{remote}Base {} · Build {} · CI deploys to {}{start}", self.repository, self.base, self.local_build, self.ci_environment));
-        }
         Some(format!(
-            "{action}?\n{}\n{remote}Base {} · Build {} · CI {}\n\n{LIMIT} {AUTO}{charter}",
+            "{action}?\n{}\nBase {} · Build {} · CI {}\n\n{LIMIT} {AUTO}{charter}",
             self.repository, self.base, self.local_build, self.ci_environment
         ))
-    }
-
-    /// What a Work start's question says of its manifest, and the digest the start is then held to. `base` and `remote` are
-    /// what the app read itself
-    pub(crate) fn manifest(&self, status: &Value, base: &str, remote: &str) -> Result<Asked, String> {
-        manifest::asked(self.source.as_ref().ok_or(STALE)?, status, base, remote)
     }
 
     fn binding(&self) -> charter::Project {
@@ -2152,28 +2092,49 @@ impl Covered {
     }
 }
 
-/// What `covered` found, for the operator to read before they agree: in the check, in both one-click places and in the
-/// app's question. Every member's role has a mode a root promotes, as `limited` refuses plan
-fn auto_line(found: &Result<Covered, String>, roles: &Roles) -> String {
-    let (folder, m, trust) = match found {
-        Ok(Covered { folder, matched, trust }) => (folder.display(), matched, trust),
+/// A path or a name from a file, which can hold a line of its own (MCR-795 security review). Whole, but for one no
+/// file system has
+fn plain(text: &str) -> String {
+    crate::task_copy::one_line(text, 4096)
+}
+
+/// `auto_line` for a Work launch's question, whose room is short: whether, by which root, and what stays afterwards
+fn auto_brief(found: &Result<Covered, String>) -> String {
+    let (root, trust) = match found {
+        Ok(Covered { matched, trust, .. }) => (&matched.root, trust),
         Err(why) => return why.clone(),
     };
-    let Some(root) = &m.root else {
-        let ignored: String = m.rejected.iter().map(|note| format!(" Note: {note}.")).collect();
+    let Some(root) = root else { return "Auto mode: no. Members may ask you.".into() };
+    let what = match trust {
+        Trust::Repository(_) => "this whole repository",
+        Trust::Folder => "the members' folder and all in it",
+        Trust::Uncovered => "each member's own folder",
+    };
+    format!("Auto mode: yes, by your root {}. Each launch tries to record {what} as trusted in Claude Code, which stays.", crate::task_copy::one_line(root, 120))
+}
+
+/// What `covered` found, for the operator to read before they agree: in the check, in both one-click places and in the
+/// app's question of a Local step. Every member's role has a mode a root promotes, as `limited` refuses plan
+fn auto_line(found: &Result<Covered, String>, roles: &Roles) -> String {
+    let (folder, m, trust) = match found {
+        Ok(Covered { folder, matched, trust }) => (plain(&folder.to_string_lossy()), matched, trust),
+        Err(why) => return why.clone(),
+    };
+    let Some(root) = m.root.as_deref().map(plain) else {
+        let ignored: String = m.rejected.iter().map(|note| format!(" Note: {}.", plain(note))).collect();
         return format!("No auto-mode root is used for {folder}, where the members work: they do not run in auto mode and may ask you.{ignored}");
     };
     let without: Vec<&str> = roles.iter().filter(|(_, l)| l.profile.context.inventory.harness_mcp_only).map(|(member, _)| member.as_str()).collect();
     let not_for = if without.is_empty() { String::new() } else { format!(" (not for {})", without.join(", ")) };
     let servers = match m.allowed_servers.as_slice() {
         [] => String::new(),
-        names => format!(" and {}{not_for}", names.join(", ")),
+        names => format!(" and {}{not_for}", names.iter().map(|name| plain(name)).collect::<Vec<_>>().join(", ")),
     };
     let except = if without.is_empty() { String::new() } else { format!(" except {}", without.join(", ")) };
     // Recording is an attempt, and what follows from it reaches past the unit
     let brings = "turns on what the project's own .claude settings bring: hooks, plugins, env values, helper commands, allow rules, additional directories and the .mcp.json servers they approve";
     let trust = match trust {
-        Trust::Repository(main) => format!("Each launch tries to record the member's folder and {} as trusted in Claude Code's own config, both in one write. That covers the whole repository, all its worktrees and sessions outside Agent MCR, stays after the unit ends, and {brings}. If that config is busy or damaged nothing is recorded, and if that checkout has changed only the member's folder is. Claude Code may ask then.", main.display()),
+        Trust::Repository(main) => format!("Each launch tries to record the member's folder and {} as trusted in Claude Code's own config, both in one write. That covers the whole repository, all its worktrees and sessions outside Agent MCR, stays after the unit ends, and {brings}. If that config is busy or damaged nothing is recorded, and if that checkout has changed only the member's folder is. Claude Code may ask then.", plain(&main.to_string_lossy())),
         Trust::Folder => format!("Each launch tries to record this folder as trusted in Claude Code's own config. That covers everything in it, all worktrees of a repository it is or becomes, and sessions outside Agent MCR, stays after the unit ends, and {brings}. If that config is busy or damaged nothing is recorded, and Claude Code may ask."),
         Trust::Uncovered => format!("Claude Code keeps trust by a repository's main checkout. None is recorded for this unit: the root covers none, Git named none, or the unit's start did not show it. Each launch tries to record only the member's own folder, and Claude Code may ask. Your yes covers the whole repository, all its worktrees and sessions outside Agent MCR, stays after the unit ends, and {brings}. If Git gave no answer, the record of the member's own folder may already do all that."),
     };
@@ -3106,7 +3067,7 @@ impl Harness {
             (Some(Err(why)), None) => Err(why.clone()),
             (None, None) => Err(STALE.into()),
         });
-        let auto = covered.map(|found| auto_line(&found, &p.roles));
+        let (auto, brief) = covered.map(|found| (auto_line(&found, &p.roles), auto_brief(&found))).unzip();
         if r.action != Action::Status && r.digest.as_ref() != Some(&p.digest) {
             return Err(STALE.into());
         }
@@ -3187,7 +3148,7 @@ impl Harness {
         // What a revoke would take, also where it was given for other settings than asked for
         let consent = !local && (book.binding.is_some() || book.approved.is_some());
         let mut out = json!({"revision":revision,"digest":p.digest,"charter":p.charter,"optedIn":opted,"consent":consent,
-            "approved":opted && book.approved(&p),"blockers":blockers,"limitations":p.limitations,"roles":p.details,"rights":p.rights,"autoMode":auto,"covered":shown,"runs":runs,
+            "approved":opted && book.approved(&p),"blockers":blockers,"limitations":p.limitations,"roles":p.details,"rights":p.rights,"autoMode":auto,"autoBrief":brief,"covered":shown,"runs":runs,
             "delivery":delivery});
         if let Some(remote) = &r.remote {
             out["remote"] = json!(remote);
@@ -3425,7 +3386,7 @@ mod tests {
             (value["readUnder"], value["source"]) = (under(&source), source);
             let r = Request::parse(value.clone()).unwrap();
             assert_eq!(r.source.as_ref().unwrap().reference(), reference);
-            assert!(r.question(None).unwrap().contains(reference));
+            assert!(r.gives_approval() && r.question().is_none());
         }
         value["task"] = json!("Correct addition");
         assert!(Request::parse(value.clone()).is_err());
@@ -3492,31 +3453,14 @@ mod tests {
         }
     }
 
-    /// MCR-677: what the start's native question names, and that the page's own words cannot shape it
+    /// MCR-677: the page's own words cannot shape what a start asks (`question::launch`)
     #[test]
-    fn a_start_from_an_item_names_it_the_unit_the_remote_and_the_leads_rights() {
-        const REMOTE: &str = "https://github.com/acme/app";
+    fn a_start_takes_its_run_source_and_revision_only_as_the_app_writes_them() {
         let dir = tempfile::tempdir().unwrap();
         let mut value = request(dir.path());
         (value["digest"], value["action"]) = (json!("a".repeat(64)), json!("start"));
         (value["source"], value["readUnder"]) = (item("w-3", Some("MCR-1")), json!("run:1"));
-        let asked = Request::parse(value.clone()).unwrap().question(Some(REMOTE)).unwrap();
-        assert!(asked.starts_with("Start a unit on sample/w-3 (Jira issue MCR-1)?\n"), "{asked}");
-        for part in [dir.path().to_str().unwrap(), "\nRemote origin https://github.com/acme/app\n", "Base main · Build local · CI deploys to test"] {
-            assert!(asked.contains(part), "{part}: {asked}");
-        }
-        assert!(!asked.contains("further attempt") && asked.contains("title in the form comes from memory"), "{asked}");
-        assert!(!asked.contains("has not checked"), "{asked}");
-        // Nobody but the lead looks at a Jira issue, and the question says so
-        let mut key = value.clone();
-        (key["source"], key["readUnder"]) = (jira("MCR-1"), Value::Null);
-        let asked = Request::parse(key).unwrap().question(Some(REMOTE)).unwrap();
-        assert!(asked.contains("Agent MCR has not checked this Jira issue. The lead reads it first"), "{asked}");
-        // The question names the run a further attempt follows
-        let mut again = value.clone();
-        again["runId"] = json!("c".repeat(32));
-        let asked = Request::parse(again).unwrap().question(Some(REMOTE)).unwrap();
-        assert!(asked.contains(&format!("further attempt: run {} for this issue ended with no merge recorded", "c".repeat(32))), "{asked}");
+        assert!(Request::parse(value.clone()).is_ok());
         for (field, bad) in [("runId", "another"), ("source", "MCR-2"), ("action", "approve"), ("revision", "a\nb"), ("revision", "saved, approved")] {
             let mut value = value.clone();
             value[field] = json!(bad);
@@ -3533,61 +3477,15 @@ mod tests {
         }
     }
 
-    /// MCR-795: one question asks for all that is missing and says how long it lasts, or for the start alone
+    /// MCR-795: what a launch is held to comes with a launch alone (`question::launch` has its question)
     #[test]
-    fn the_question_of_a_launch_asks_for_the_approval_where_it_is_missing() {
+    fn only_a_work_members_launch_carries_the_approval_it_was_asked_for() {
         let dir = tempfile::tempdir().unwrap();
         let mut value = request(dir.path());
-        (value["digest"], value["action"], value["source"]) = (json!("a".repeat(64)), json!("start"), jira("MCR-1"));
-        let start = Request::parse(value.clone()).unwrap();
-        value.as_object_mut().unwrap().remove("source");
-        (value["action"], value["runId"]) = (json!("engineer"), json!("c".repeat(32)));
-        let engineer = Request::parse(value.clone()).unwrap();
+        value["action"] = json!("revoke");
+        assert!(Request::parse(value.clone()).unwrap().question().unwrap().contains("until you approve this charter again, also with a start for another issue"));
         let standing = "5".repeat(64);
-        let mut status = json!({"approved":false,"blockers":[],"standing":standing,"loses":[],"regains":[],"roles":"All of each role","rights":"What the manifest leaves out"});
-        for (r, step, charter, says, not) in [
-            (&start, "start", "below", "What the manifest leaves out", "All of each role"),
-            (&engineer, "step", "above", "All of each role", "What the manifest leaves out"),
-        ] {
-            let (held, said) = r.approval(&status).unwrap();
-            assert_eq!(held, standing);
-            for part in [&format!("this repository's opt-in, the charter named {charter}"), says, &format!("and this {step}."), "also over a restart", "until you revoke them or the repository, its remote, base, build, CI setting or charter changes"] {
-                assert!(said.contains(part), "{part}: {said}");
-            }
-            assert!(!said.contains("Still open") && !said.contains(not), "{said}");
-            // No approval of a charter whose members the question cannot name
-            for part in ["roles", "rights"] {
-                let mut status = status.clone();
-                status[part] = json!("");
-                assert_eq!(r.approval(&status).is_err(), (part == "rights") == (step == "start"), "{step} {part}");
-            }
-        }
-        // Whose members lose the tool by it is named
-        status["loses"] = json!((1..=7).map(|n| json!({"runId":format!("r{n}"),"issue":format!("jira:MCR-{n}")})).collect::<Vec<_>>());
-        let said = start.approval(&status).unwrap().1;
-        assert!(!said.contains("the unit tool back"));
-        assert!(said.contains("run r1 for jira:MCR-1, ") && said.contains("run r5 for jira:MCR-5 and 2 more. Their members cannot use the unit tool") && !said.contains("r6"), "{said}");
-        // And whose members get it back
-        status["regains"] = json!([{"runId":"r9","issue":"jira:MCR-9"}]);
-        for r in [&start, &engineer] {
-            assert!(r.approval(&status).unwrap().1.contains("run r9 for jira:MCR-9. Your yes gives their members the unit tool back"));
-        }
-        let mut old = status.clone();
-        old.as_object_mut().unwrap().remove("regains");
-        assert_eq!(start.approval(&old).unwrap_err(), STALE);
-        let mut revoke = request(dir.path());
-        revoke["action"] = json!("revoke");
-        assert!(Request::parse(revoke).unwrap().question(None).unwrap().contains("until you approve this charter again, also with a start for another issue"));
-        // Given already, it asks for no more than the start
-        status["approved"] = json!(true);
-        let said = start.approval(&status).unwrap().1;
-        assert_eq!(said, "The opt-in and the charter are approved already. This asks for the start only.");
-        // Nothing is asked over a blocker, or by a service that says no standing
-        for (part, bad, why) in [("blockers", json!(["One", "Two"]), "One. Two"), ("blockers", Value::Null, STALE), ("standing", Value::Null, STALE), ("standing", json!("x"), STALE)] {
-            let mut status = status.clone();
-            status[part] = bad;
-            assert_eq!(start.approval(&status).unwrap_err(), why, "{part}");
-        }
+        (value["digest"], value["action"], value["runId"]) = (json!("a".repeat(64)), json!("engineer"), json!("c".repeat(32)));
         // Only a launch of a Work unit's member carries one
         value["standing"] = json!(standing);
         assert!(Request::parse(value.clone()).is_ok());
@@ -4882,7 +4780,7 @@ mod tests {
         r.digest = Some("b".repeat(64));
         assert!(journal.open(&r).is_err());
         r.digest = Some(hash.clone());
-        assert!(r.question(None).unwrap().contains("opted out"));
+        assert!(r.question().unwrap().contains("opted out"));
         std::fs::write(&backup, "{}").unwrap();
         assert!(journal.open(&r).is_err());
         std::fs::remove_file(&backup).unwrap();
@@ -5580,10 +5478,11 @@ mod tests {
         checked(&status, &mut req);
         req["action"] = json!("start");
         // The app asks nothing for it, and a Work start is still asked
-        assert_eq!(Request::parse(req.clone()).unwrap().question(None), None);
+        assert_eq!(Request::parse(req.clone()).unwrap().question(), None);
         let mut work = request(&repo);
         (work["action"], work["digest"], work["source"]) = (json!("start"), status["digest"].clone(), jira("MCR-676"));
-        assert!(Request::parse(work).unwrap().question(None).unwrap().starts_with("Start a unit on jira:MCR-676?"));
+        let work = Request::parse(work).unwrap();
+        assert!(work.gives_approval() && !work.unasked_start());
         let started = call(&req).unwrap();
         let lead = started["started"]["session"].as_str().unwrap().to_owned();
         assert_eq!(started["runs"][0]["issue"], "");
@@ -5677,7 +5576,7 @@ mod tests {
         assert!(status["limitations"].to_string().contains("every member works in the folder itself"));
         checked(&status, &mut req);
         req["action"] = json!("start");
-        assert_eq!(Request::parse(req.clone()).unwrap().question(None), None);
+        assert_eq!(Request::parse(req.clone()).unwrap().question(), None);
         // The role guide wins over a member's task, so it says the same of such a folder: an
         // engineer told to branch and commit, or a validator told to keep its checkout free of
         // local changes, would do that to the operator's own folder
@@ -5763,7 +5662,7 @@ mod tests {
         assert_ne!(row(&third)["head"], json!(round));
         h.runner(json!({"op":"signal","id":third,"signal":"HUP"})).unwrap();
         (req["action"], req["runId"], req["target"]) = (json!("replaceValidator"), row(&lead)["runId"].clone(), json!(third));
-        assert!(Request::parse(req.clone()).unwrap().question(None).unwrap().contains("for the folder as it is now"));
+        assert!(Request::parse(req.clone()).unwrap().question().unwrap().contains("for the folder as it is now"));
         let fourth = call(&req).unwrap()["started"]["session"].as_str().unwrap().to_owned();
         let closed = unit(&fourth, json!({"action":"verdict","verdict":"approve","resolved":["1.1"]})).unwrap();
         assert_eq!((closed["rounds"].as_array().unwrap().len(), &closed["open"]), (2, &json!({})));
@@ -6373,7 +6272,7 @@ mod tests {
         (blind["base"], blind["action"]) = (json!(""), json!("revoke"));
         blind.as_object_mut().unwrap().retain(|key, _| !["digest", "runId", "task"].contains(&key.as_str()));
         let stated = |ask: &Value| {
-            let asked = Request::parse(ask.clone()).unwrap().question(None).unwrap();
+            let asked = Request::parse(ask.clone()).unwrap().question().unwrap();
             assert!(asked.contains(&format!("Local folder {}\nIts whole Units history", repo.display())), "{asked}");
             assert!(!asked.contains("Base") && !asked.contains("No branch") && !asked.contains("every member"), "{asked}");
             asked
@@ -7392,12 +7291,12 @@ mod tests {
             checked(&h.control(&json!({"op":"unit_runtime","request":ask})).unwrap(), &mut ask);
             (ask["action"], ask["target"]) = (json!("replaceLead"), json!(target));
             ask["runId"] = json!(lock(&h.store).sessions[target].unit_run);
-            let question = Request::parse(ask.clone()).unwrap().question(None).unwrap();
+            let question = Request::parse(ask.clone()).unwrap().question().unwrap();
             assert!(question.contains("A validator of an earlier charter without a verdict is ended too, and counts as lost"), "{question}");
             // The operator's check of a replacement does the same, and says so
             let mut check = ask.clone();
             check["action"] = json!("reconcile");
-            let question = Request::parse(check).unwrap().question(None).unwrap();
+            let question = Request::parse(check).unwrap().question().unwrap();
             assert!(question.contains("For a replacement lead, engineers of an earlier charter are ended"), "{question}");
             h.control(&json!({"op":"unit_runtime","request":ask})).unwrap()["started"]["session"].as_str().unwrap().to_owned()
         };

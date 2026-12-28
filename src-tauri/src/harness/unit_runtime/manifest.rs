@@ -7,6 +7,7 @@ use super::{hex, Grant, Plan, Request, RunSource, ENGINEERS, STALE};
 use crate::changes::{Git, SharedGit};
 use crate::profiles::digest;
 use crate::secret_shape::looks_secret;
+use crate::task_copy::one_line;
 use serde::de::{Error, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
@@ -223,19 +224,19 @@ impl PullRequestCi {
         })
     }
 
-    /// For the native question: what was found and no more
+    /// For the native question: what was found and no more, in few lines. The form has the rest
     fn line(&self) -> String {
         match self {
-            Self::Named { files, complete } => {
-                let more = files.len().saturating_sub(3);
-                let more = if more > 0 { format!(" and {more} more") } else { String::new() };
-                let others = if *complete { "" } else { " Other workflows there were not read or could not be, so there may be more." };
-                format!("Pull request checks: a pull request is named as a trigger in {}{more}. Whether that runs for this base, is required or passes was not checked.{others}", files[..files.len().min(3)].join(", "))
+            Self::Named { files, complete } if !files.is_empty() => {
+                let more = files.len().saturating_sub(1);
+                let (more, name) = if more > 0 { (format!(" and {more} more"), "name") } else { (String::new(), "names") };
+                let others = if *complete { "" } else { " Other workflows were not read." };
+                format!("CI: {}{more} {name} a pull request as trigger. Not checked: whether that runs for this base, is required or passes.{others}", one_line(&files[0], 60))
             }
             // What the operator accepts then (owner, 27 Dec 2026, MCR-795): the merge has no check beside the run's own. Said with
             // its "if": what was read here cannot show that there is no CI
-            Self::None {} => "Pull request checks: no workflow found in .github/workflows at this commit that names pull_request or pull_request_target as a trigger. Nobody looked further: a workflow that runs on a push, or another CI system, may still check a pull request. If none does, there is no CI: the merge stands on the unit's own tests and the validator's approval alone.".into(),
-            Self::Unread {} => "Pull request checks: not every workflow in .github/workflows at this commit could be read, and those that were name no pull request as a trigger. Whether one runs on a pull request is not known.".into(),
+            Self::None {} => "CI: no workflow names a pull request as trigger. If nothing else checks it, there is no CI: the merge stands on the unit's own tests and its validator alone.".into(),
+            Self::Named { .. } | Self::Unread {} => "CI: not known. Not every workflow at this commit could be read.".into(),
         }
     }
 }
@@ -469,9 +470,8 @@ const NO_MANIFEST: &str = "The background service named no manifest in its check
 pub(crate) struct Asked {
     /// The start is held to it
     pub(crate) digest: String,
-    /// What the unit may do, what it may not, its limits and what checks its pull request
+    /// What checks its pull request, and its limits
     pub(crate) may: String,
-    pub(super) held: String,
 }
 
 /// The digest a Work start is held to and what the native question says of it, from a check made for that question.
@@ -491,24 +491,12 @@ pub(super) fn asked(source: &RunSource, status: &Value, commit: &str, remote: &s
     if kept.digest != kept.approved.digest()? || kept.approved.base.commit != commit || kept.approved.repository.remote != remote || *named != source.reference() {
         return Err(STALE.into());
     }
-    let (text, later) = if matches!(source, RunSource::WorkItem { .. }) {
-        ("the item's title and body as they are now, ", " The item is compared as it is read just before the start. The lead reads it after that, and a change to it from then on is not noticed.")
-    } else {
-        ("", "")
-    };
     let Limits { engineers_at_once, engineers, review_rounds, validators_without_verdict } = kept.approved.limits;
-    // The mode a member runs in: under an auto-mode root that is auto, whatever its role says
-    let auto = kept.approved.auto_mode.applies;
-    let members: Vec<String> = kept.approved.members.iter().map(|(name, m)| {
-        let mode = if auto { "auto, by your auto-mode root" } else { m.mode.as_deref().unwrap_or("not set") };
-        format!("{name}: role {}, {}, {}, mode {mode}", m.role, m.agent, m.model.as_deref().unwrap_or("its default model"))
-    }).collect();
     let may = format!(
-        "It may push its unit branches to that remote, open one pull request and merge it. {}\n\nAt most {engineers_at_once} engineers at once, {engineers} in all, {review_rounds} review rounds and {validators_without_verdict} validators without a verdict.\n{}\n\nThis stays with you: {}.",
-        kept.approved.checks.pull_request_ci.line(), members.join("\n"), kept.approved.operator_only.join(", ")
+        "{}\nAt most {engineers_at_once} engineers at once, {engineers} in all, {review_rounds} review rounds, {validators_without_verdict} validators without a verdict.",
+        kept.approved.checks.pull_request_ci.line()
     );
-    let held = format!("The start is held to both: the issue, {text}the repository and its remote, this commit, the checks, members, limits, auto mode and charter. If one of them changes before the start, nothing starts.{later}");
-    Ok(Asked { digest: kept.digest, may, held })
+    Ok(Asked { digest: kept.digest, may })
 }
 
 /// What a check says of a Work start for `source`, for the tests of the app's question
@@ -686,15 +674,14 @@ mod tests {
     #[test]
     fn the_question_tells_none_found_from_not_read() {
         let files = |n: usize, complete| PullRequestCi::Named { files: (0..n).map(|n| format!("{n}.yml")).collect(), complete };
-        assert!(files(1, true).line().contains("trigger in 0.yml. Whether that runs for this base"));
-        assert!(files(5, true).line().contains("0.yml, 1.yml, 2.yml and 2 more."));
-        assert!(!files(1, true).line().contains("not read") && files(1, false).line().contains("Other workflows there were not read"));
-        // What was looked at is said, and that a push workflow and another CI system were not
+        assert!(files(1, true).line().starts_with("CI: 0.yml names a pull request as trigger. Not checked: whether that runs for this base"));
+        assert!(files(5, true).line().contains("0.yml and 4 more name a"));
+        assert!(!files(1, true).line().contains("not read") && files(1, false).line().contains("Other workflows were not read"));
         let none = PullRequestCi::None {}.line();
-        assert!(none.contains("in .github/workflows at this commit that names pull_request or pull_request_target") && none.contains("runs on a push, or another CI system"), "{none}");
-        assert!(none.ends_with("If none does, there is no CI: the merge stands on the unit's own tests and the validator's approval alone."), "{none}");
-        assert!([files(1, true), files(1, false), PullRequestCi::Unread {}].iter().all(|other| !other.line().contains("no CI")));
-        assert!(PullRequestCi::Unread {}.line().contains("is not known"));
+        assert!(none.contains("no workflow names a pull request as trigger. If nothing else checks it, there is no CI:"), "{none}");
+        assert!(none.ends_with("the merge stands on the unit's own tests and its validator alone."), "{none}");
+        assert!([files(1, true), files(1, false), files(0, true), PullRequestCi::Unread {}].iter().all(|other| !other.line().contains("no CI")));
+        assert!(PullRequestCi::Unread {}.line().contains("not known"));
     }
 
     /// Each approved value is in the digest: a manifest with one of them changed is no manifest of that digest
@@ -712,17 +699,9 @@ mod tests {
         let good = json!({"manifest":sample(&source, &commit, remote)});
         let said = asked(&source, &good, &commit, remote).unwrap();
         assert_eq!(json!(said.digest), good["manifest"]["digest"]);
-        assert!(said.held.contains("title and body as they are now") && said.held.contains("a change to it from then on is not noticed"), "{}", said.held);
-        for part in ["there is no CI: the merge stands on the unit's own tests", "At most 2 engineers at once, 12 in all, 4 review rounds and 4 validators without a verdict.", "supervisor: role lead, claude, its default model, mode auto, by your auto-mode root", "release, tag, deployment, force push, issue closure"] {
+        for part in ["there is no CI: the merge stands on the unit's own tests", "At most 2 engineers at once, 12 in all, 4 review rounds, 4 validators without a verdict."] {
             assert!(said.may.contains(part), "{part}: {}", said.may);
         }
-        // With no root the mode is the role's own
-        let mut own: Manifest = serde_json::from_value(good["manifest"].clone()).unwrap();
-        own.approved.auto_mode.applies = false;
-        own.approved.members.get_mut("supervisor").unwrap().mode = Some("acceptEdits".into());
-        own.digest = own.approved.digest().unwrap();
-        let said = asked(&source, &json!({"manifest":own}), &commit, remote).unwrap();
-        assert!(said.may.contains("its default model, mode acceptEdits\n"), "{}", said.may);
         let mut paths = Vec::new();
         leaves(&good["manifest"]["approved"], "/manifest/approved", &mut paths);
         assert!(paths.len() > 25, "{paths:?}");
