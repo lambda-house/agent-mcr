@@ -7,7 +7,7 @@
 // marks with `error` exactly what `Settings::validate` in reference_links.rs
 // refuses for naming one thing twice: both run `conflicts` in
 // `src-tauri/src/reference_cases.json`.
-import { components, projectNames, projectPath, rulesFor, referenceMatcher, type FolderRepo, type JiraSite, type ReferenceRules, type ReferenceSettings, type RepoKind } from './terminalLinks';
+import { components, listed, projectNames, projectPath, rulesFor, referenceMatcher, type FolderRepo, type JiraSite, type ReferenceRules, type ReferenceSettings, type RepoKind } from './terminalLinks';
 
 export type LinkList = 'jira' | 'repos';
 export type LinkGroup = 'jira' | RepoKind;
@@ -15,7 +15,9 @@ export const GROUPS: { group: LinkGroup; label: string }[] = [{ group: 'jira', l
 export const groupLabel = (group: LinkGroup) => GROUPS.find(g => g.group === group)!.label;
 
 /** One form of an entry: what is written (a Jira site's keys make several) and the address it opens, or null when the terminal would make no link of it */
-export interface LinkForm { writes: string[]; opens: string | null }
+export interface LinkForm { writes: string[]; opens: string | null; /** Why it is no link, where the table knows */ why?: string }
+/** The reason otherwise */
+export const NOT_TAKEN = 'the terminal does not take this key or address';
 /** An entry of the setting as the table shows it */
 export interface LinkEntry {
   group: LinkGroup;
@@ -67,7 +69,8 @@ function repoForms(repo: FolderRepo, settings: ReferenceSettings): LinkForm[] {
   const numbers = (prefix: string) => {
     for (const mark of repo.kind === 'gitlab' ? ['#', '!'] : ['#']) {
       const url = opened(prefix + mark + NUMBER, rules);
-      forms.push({ writes: [prefix + mark + '<n>'], opens: url?.slice(0, -NUMBER.length).concat('<n>') ?? null });
+      const shared = !url && listed(prefix.trim(), rules).length > 1;
+      forms.push({ writes: [prefix + mark + '<n>'], opens: url?.slice(0, -NUMBER.length).concat('<n>') ?? null, ...(shared ? { why: 'several projects in this folder have this name' } : {}) });
     }
   };
   if (repo === rules.repo) {
@@ -117,7 +120,15 @@ export function conflicts(settings: ReferenceSettings): LinkMark[] {
     });
   });
   const parts = repos.map(r => components(r.folder));
+  const inFolder = (index: number) => repos.filter((_, i) => sameParts(parts[i], parts[index]));
   repos.forEach((repo, index) => {
+    const here = inFolder(index);
+    // An alias of its own links the project whatever else shares its name
+    const reached = !!repo.alias && projectNames(repo).includes(repo.alias) && here.every(r => r === repo || !projectNames(r).includes(repo.alias!));
+    // Once for the folder, at its last row: where a second project is added
+    if (here.length > 1 && here[here.length - 1] === repo && !here.some(r => r.isDefault)) {
+      marks.push({ list: 'repos', index, level: 'note', text: 'Several projects in this folder and no default: bare numbers and commit hashes are not links here.' });
+    }
     // The nearest folder above this one that has a repository
     let above = -1;
     repos.forEach((o, other) => {
@@ -127,7 +138,7 @@ export function conflicts(settings: ReferenceSettings): LinkMark[] {
           marks.push({ list: 'repos', index, level: 'error', other, text: 'This repository is already listed in this folder.' });
         } else if (repo.isDefault && o.isDefault) {
           marks.push({ list: 'repos', index, level: 'error', other, text: `${repoName(o.url)} is also the default. Choose one default per folder.` });
-        } else {
+        } else if (!reached) {
           for (const name of projectNames(repo).filter(n => projectNames(o).includes(n))) {
             marks.push({ list: 'repos', index, level: 'warn', other, text: `${name} also names ${repoName(o.url)}. Use a unique alias to link this project.` });
           }
@@ -168,7 +179,8 @@ export type LinkDraft = { kind: 'jira'; site: string; keys: string } | FolderRep
 /**
  * An entry by what it holds, with the place it had. Not by its place alone:
  * the setting may have changed since the table was drawn. Not by its site or
- * folder alone: a file made by hand may name one twice, and each is a row.
+ * folder alone: a folder has a row for each project, and a file made by hand
+ * may name a site twice.
  */
 export type LinkRef = { list: 'jira'; index: number; entry: JiraSite } | { list: 'repos'; index: number; entry: FolderRepo };
 

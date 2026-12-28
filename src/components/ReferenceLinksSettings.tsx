@@ -6,12 +6,12 @@ import { SettingsSection } from '@lambda-house/workbench';
 import { harnessApi, type Hosted } from '../utils/harness';
 import { homePath } from '../utils/paths';
 import { referenceLinksApi, type ReferenceRead } from '../utils/referenceLinks';
-import { applied, conflicts, entries, GROUPS, placeOf, refOf, removed, restored, type LinkDraft, type LinkEntry, type LinkForm, type LinkMark, type LinkRef } from '../utils/linkTable';
+import { applied, conflicts, entries, GROUPS, NOT_TAKEN, placeOf, refOf, removed, restored, type LinkDraft, type LinkEntry, type LinkForm, type LinkMark, type LinkRef } from '../utils/linkTable';
 import type { ReferenceSettings } from '../utils/terminalLinks';
 import ReferenceLinkDialog from './ReferenceLinkDialog';
 
 export const LINKS_DESCRIPTION = 'Name your Jira site and the repositories in each folder, and what agents write in short (MCR-417, #88, a commit hash) is a link in a session\'s terminal.';
-export const LINKS_MORE = 'A click opens the address in your browser. In the cockpit and the list of what needs you a link asks first. On a Jira site named here only the page of one issue, such as /browse/MCR-417, asks without the stronger warning: a board, a filter, a project and any other page there keep it. For an unlisted owner/repo#88, all projects in the folder must share a host and provider. Agent MCR sends nothing to these sites and keeps no key for them. Agents see the forms with whoami. Up to 16 Jira sites and 64 repositories. In a shared folder use the project name or alias (frontend !42). Bare references in a shared folder need a default.';
+export const LINKS_MORE = 'A click opens the address in your browser. In the cockpit and the list of what needs you a link asks first. On a Jira site named here only the page of one issue, such as /browse/MCR-417, asks without the stronger warning: a board, a filter, a project and any other page there keep it. For an unlisted owner/repo#88, all projects in the folder must share a host and provider. Agent MCR sends nothing to these sites and keeps no key for them. Agents see the forms with whoami. Up to 16 Jira sites and 64 repositories. A folder can have several projects: name one by its project name or alias (frontend !42). With a second project and no default, bare numbers and commit hashes in that folder are no longer links.';
 
 const NOTHING: ReferenceSettings = { jira: [], repos: [] };
 const WORST = { error: 2, warn: 1, note: 0 };
@@ -173,7 +173,7 @@ export default function ReferenceLinksSettings() {
             return <tbody key={`${e.list} ${e.index}`} className={`hs-links-entry${level(of) ? ` hs-links-entry--${level(of)}` : ''}`} aria-label={e.name} onClick={() => open(e)}>
               {forms.map((f, i) => <tr key={i}>
                 <td>{f.writes.length ? f.writes.map((w, n) => <code key={n} className="hs-links-token">{w}</code>) : '—'}</td>
-                <td>{f.opens ? <code className="hs-links-address" title={f.opens}>{f.opens.replace(/^https?:\/\//i, '')}</code> : <span className="hs-local-error">{f.writes.length ? 'Not a link: the terminal does not take this key or address' : 'Nothing: the site has no project key'}</span>}</td>
+                <td>{f.opens ? <code className="hs-links-address" title={f.opens}>{f.opens.replace(/^https?:\/\//i, '')}</code> : <span className="hs-local-error">{f.writes.length ? `Not a link: ${f.why ?? NOT_TAKEN}` : 'Nothing: the site has no project key'}</span>}</td>
                 {i === 0 && <td rowSpan={forms.length} className="hs-links-in" title={e.folder}>{e.folder === undefined ? 'every session' : homePath(e.folder)}</td>}
                 {i === 0 && <td rowSpan={forms.length}><Button variant="ghost" size="xs" icon={<Pencil size={13}/>} aria-label={`Edit ${e.name}`} disabled={busy || unread} onClick={ev => { ev.stopPropagation(); open(e); }}/></td>}
               </tr>)}

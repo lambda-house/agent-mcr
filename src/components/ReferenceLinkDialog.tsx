@@ -4,23 +4,23 @@ import { shortPath, type Hosted } from '../utils/harness';
 import { useIncidentState } from '../utils/incidents';
 import { ACTION_BUTTON_FIRST } from '../utils/platform';
 import { referenceLinksApi, type RemoteSuggestion } from '../utils/referenceLinks';
-import { applied, conflicts, entries, GROUPS, groupLabel, parseKeys, placeOf, refOf, type LinkDraft, type LinkForm, type LinkGroup, type LinkRef } from '../utils/linkTable';
+import { applied, conflicts, entries, GROUPS, groupLabel, NOT_TAKEN, parseKeys, placeOf, refOf, type LinkDraft, type LinkForm, type LinkGroup, type LinkRef } from '../utils/linkTable';
 import type { ReferenceSettings } from '../utils/terminalLinks';
 
 /** A form as the dialog says it: what is written, then what it opens */
 function FormLine({ form }: { form: LinkForm }) {
   return <>
     {form.writes.map((w, n) => <code key={n} className="hs-links-token">{w}</code>)}
-    {form.opens ? <> opens <code className="hs-links-address">{form.opens}</code></> : <span className="hs-local-error"> is not a link: the terminal does not take this key or address</span>}
+    {form.opens ? <> opens <code className="hs-links-address">{form.opens}</code></> : <span className="hs-local-error"> is not a link: {form.why ?? NOT_TAKEN}</span>}
   </>;
 }
 
 /**
  * The one form of Settings → Links (MCR-675): a Jira site with its project
- * keys, or a folder's repository on GitHub or GitLab; to add one, or to
+ * keys, or one of a folder's projects on GitHub or GitLab; to add one, or to
  * change or remove the entry `editing` names. It says while one types what
- * the entry will open and whether it names a key or a folder that another
- * entry has, which the service would refuse. It saves nothing itself:
+ * the entry will open, and whether another entry has its key or repository
+ * or is the default too, which the service would refuse. It saves nothing itself:
  * `onSubmit` does, and gives the service's reason when it refused.
  */
 export default function ReferenceLinkDialog({ settings, editing, sessions, onSubmit, onRemove, onEdit, onClose }: {
