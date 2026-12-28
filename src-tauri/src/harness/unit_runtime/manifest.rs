@@ -565,7 +565,8 @@ mod tests {
         assert_eq!(triggers(&wide), None);
         for open in ["[", "{"] {
             let script = |n: usize| triggers(format!("on: push\nx: '{}'", open.repeat(n)).as_bytes());
-            assert_eq!((script(OPENS), script(OPENS + 1)), (Some(false), None), "{open}");
+            // The numbers and not the constant: a raised limit has to fail here
+            assert_eq!((script(1024), script(1025)), (Some(false), None), "{open}");
         }
     }
 
