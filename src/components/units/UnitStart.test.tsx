@@ -72,7 +72,8 @@ const filled = async (patch: Partial<WorkSource> | null = {}) => { await typedIn
 const atStart = async (patch: Partial<WorkSource> | null = {}) => { await filled(patch); await click('Continue'); await click('Continue'); };
 const fetches = () => asked().filter(r => r.fetch).length;
 /** The app names the remote's commit only where it was asked to fetch it */
-const answered = (request: { fetch?: boolean }, status: unknown) => request.fetch || !status ? status : { ...status, base: undefined };
+let named: boolean;
+const answered = (request: { fetch?: boolean }, status: unknown) => request.fetch || !status || named ? status : { ...status, base: undefined };
 /** An answer the test gives when it chooses */
 function held<T>() {
   let give!: (value: T) => void; let refuse!: (reason: unknown) => void;
@@ -87,7 +88,7 @@ beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   useFeatures.setState({ status: { preset: 'alpha', chosen: true, features: [{ id: 'work-units', on: true }] } as never });
   host = document.createElement('div'); document.body.append(host); root = createRoot(host);
-  behind = undefined; result = checked; revision = 'saved1'; gaps = []; remotes = { '/repo': 'main' }; onStart = () => started;
+  behind = undefined; named = false; result = checked; revision = 'saved1'; gaps = []; remotes = { '/repo': 'main' }; onStart = () => started;
   onStarted.mockReset(); forgetUnitStarts();
   // Live's list, for which session can be opened
   vi.mocked(harnessApi.list).mockReset().mockResolvedValue([{ id: '0123456789ab' }] as never);
@@ -351,6 +352,15 @@ it('goes on for the values Continue was clicked with, and for no others', async 
   expect(asked().map(r => [r.ciEnvironment, r.fetch])).toEqual([['test', undefined], ['test', true], ['other', undefined]]);
   // The commit fetched for the first ones is not shown with these
   expect(text()).not.toContain('a1b2c3d');
+});
+
+it('shows no commit of a check that fetched nothing, and goes past none, also where the answer names one', async () => {
+  named = true;
+  await filled();
+  expect(text()).not.toContain('a1b2c3d');
+  expect(head('What it may do').disabled).toBe(true);
+  await click('Continue');
+  expect([fetches(), open()]).toEqual([1, ['What it may do']]);
 });
 
 it('opens no later step on a check that names no fetched commit', async () => {
