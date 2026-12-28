@@ -8,9 +8,10 @@ import { useFeatures } from '../../utils/features';
 import { harnessApi } from '../../utils/harness';
 import { useSessionsView } from '../../sessionsView';
 import UnitFromItem from './UnitFromItem';
-import { TYPING, UnitStartHost, forgetUnitStarts, type WorkBehind, type WorkSource } from './UnitStart';
+import { TYPING, UnitDraftHost, UnitStartHost, forgetUnitStarts, type WorkBehind, type WorkSource } from './UnitStart';
+import { DraftRows, useDrafts } from './UnitDrafts';
 import { definition, shipped } from './fixture';
-import type { Manifest, Status } from './runtime';
+import type { Manifest, Status, UnitDraft } from './runtime';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
 vi.mock('../../utils/tauri', () => ({ isTauri: () => true, pickDirectory: vi.fn() }));
@@ -53,6 +54,11 @@ const type = (label: string, value: string) => act(async () => {
   Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field(label), value);
   field(label).dispatchEvent(new Event('input', { bubbles: true }));
 });
+const area = (label: string) => field(label) as unknown as HTMLTextAreaElement;
+const write = (label: string, value: string) => act(async () => {
+  Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(area(label), value);
+  area(label).dispatchEvent(new Event('input', { bubbles: true }));
+});
 const asked = () => vi.mocked(invoke).mock.calls.filter(([command]) => command === 'unit_runtime').map(([, args]) => (args as { request: Record<string, unknown> }).request);
 const actions = () => asked().map(r => r.action);
 const show = (patch: Partial<WorkSource> | null = {}) => act(async () => root.render(<><UnitFromItem item={patch ? { ...item, ...patch } : undefined}/><UnitStartHost behind={behind ?? { signIn: patch?.signIn ?? item.signIn }} onStarted={onStarted}/></>));
@@ -80,6 +86,18 @@ function held<T>() {
   const promise = new Promise<T>((yes, no) => { give = yes; refuse = no; });
   return { promise, give, refuse };
 }
+const DRAFT = '9'.repeat(32);
+const PLAN = { scopeIn: ['The start form'], scopeOut: ['<b>Local</b> units'], criteria: ['Every field can be edited', 'A used draft starts nothing'] };
+/** A session's draft as the app reads it for the form */
+const drafted = (patch: Partial<UnitDraft> = {}): UnitDraft => ({ id: DRAFT, by: 'Backlog <i>lead</i>', at: Date.now(), until: Date.now() + 1000, reference: 'INFRA-247', source: { kind: 'jira', key: 'INFRA-247' }, checkout: '/repo', base: 'main', localBuild: 'npm test', ciEnvironment: 'test', ...PLAN, ...patch });
+let draft: () => UnitDraft;
+/** The row of the Work pane and the form it opens */
+const openDraft = async () => {
+  useDrafts.setState({ drafts: [{ id: DRAFT, by: 'Backlog <i>lead</i>', session: null, reference: 'INFRA-247', at: Date.now() }] });
+  await act(async () => root.render(<><DraftRows/><UnitStartHost behind={{}} onStarted={onStarted}/><UnitDraftHost onStarted={onStarted}/></>));
+  await click('Open the form…');
+};
+const planOf = (r: Record<string, unknown>) => [r.plan, r.draft];
 /** The next start is answered so, and each check with `result` */
 let onStart: () => unknown;
 
@@ -88,7 +106,7 @@ beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   useFeatures.setState({ status: { preset: 'alpha', chosen: true, features: [{ id: 'work-units', on: true }] } as never });
   host = document.createElement('div'); document.body.append(host); root = createRoot(host);
-  behind = undefined; named = false; result = checked; revision = 'saved1'; gaps = []; remotes = { '/repo': 'main' }; onStart = () => started;
+  behind = undefined; named = false; result = checked; revision = 'saved1'; gaps = []; remotes = { '/repo': 'main' }; onStart = () => started; draft = drafted; useDrafts.setState({ drafts: [] });
   onStarted.mockReset(); forgetUnitStarts();
   // Live's list, for which session can be opened
   vi.mocked(harnessApi.list).mockReset().mockResolvedValue([{ id: '0123456789ab' }] as never);
@@ -101,6 +119,7 @@ beforeEach(() => {
         const { request } = args as { request: { action: string; fetch?: boolean } };
         return request.action === 'start' ? onStart() : answered(request, await (typeof result === 'function' ? result() : result));
       }
+      case 'unit_draft': return draft();
       case 'unit_default_base': return remotes[(args as { repository: string }).repository];
       default: throw new Error(command);
     }
@@ -781,4 +800,93 @@ it.each([
   expect(text()).toContain('Newest on the remote: a1b2c3d4e5f6');
   await type('Start from', 'other');
   expect(text()).not.toContain('a1b2c3d4e5f6');
+});
+
+it('takes scope and criteria for every Work start, and sends none where none is named (MCR-822)', async () => {
+  await filled();
+  expect(asked().map(planOf)).toEqual([[undefined, undefined]]);
+  await write('In scope', '  The start form \n\n');
+  await write('Acceptance criteria', 'One\nTwo');
+  await settle(TYPING);
+  expect(planOf(asked()[asked().length - 1])).toEqual([{ scopeIn: ['The start form'], scopeOut: [], criteria: ['One', 'Two'] }, undefined]);
+  result = { ...checked, manifest: manifest({ plan: { scopeIn: ['The start form'], criteria: ['One', 'Two'] } }) };
+  await click('Continue');
+  expect([...document.querySelectorAll('.units-start-facts ol li')].map(l => l.textContent)).toEqual(['One', 'Two']);
+  expect(text()).not.toContain('Prepared by');
+  await click('Continue');
+  expect(text()).toContain('it names only how many there are (1 scope line, 2 criteria) and the digest eeeeeeeeeeee');
+});
+
+it('opens a draft in the same form, filled in and named after its session, and starts nothing by itself', async () => {
+  await openDraft();
+  expect(vi.mocked(invoke).mock.calls.filter(([command]) => command === 'unit_draft')).toEqual([['unit_draft', { draft: DRAFT }]]);
+  expect(text()).toContain('Prepared by “Backlog <i>lead</i>”');
+  expect(['Jira issue', 'Tests to pass', 'CI deploys to'].map(l => field(l).value)).toEqual(['INFRA-247', 'npm test', 'test']);
+  expect(['In scope', 'Out of scope', 'Acceptance criteria'].map(l => area(l).value)).toEqual(['The start form', '<b>Local</b> units', PLAN.criteria.join('\n')]);
+  expect(document.querySelector('[role=dialog] i, [role=dialog] .units-start b')).toBeNull();
+  await settle(TYPING);
+  expect(asked().map(r => [r.action, r.fetch, r.source, r.repository, r.base])).toEqual([['status', undefined, { kind: 'jira', key: 'INFRA-247' }, '/repo', 'main']]);
+  expect(planOf(asked()[0])).toEqual([PLAN, DRAFT]);
+});
+
+it('starts from a draft with what the person made of it, still under the draft’s id', async () => {
+  await openDraft();
+  await write('Acceptance criteria', 'Only this one');
+  await write('Out of scope', '');
+  await type('Tests to pass', 'npm run check');
+  const plan = { scopeIn: PLAN.scopeIn, scopeOut: [], criteria: ['Only this one'] };
+  result = { ...checked, manifest: manifest({ plan: { scopeIn: plan.scopeIn, criteria: plan.criteria }, preparedBy: 'Backlog lead' }) };
+  await settle(TYPING);
+  await click('Continue');
+  expect(document.querySelector('.units-start-facts')!.textContent).toContain('Prepared byBacklog lead');
+  await click('Continue');
+  await act(async () => submit().click()); await settle();
+  const start = asked().filter(r => r.action === 'start');
+  expect(start.map(r => [r.localBuild, ...planOf(r)])).toEqual([['npm run check', plan, DRAFT]]);
+  expect(onStarted).toHaveBeenCalledTimes(1);
+});
+
+it('reads step 2 again where the check names another plan than the one that was read', async () => {
+  await openDraft();
+  result = { ...checked, manifest: manifest({ plan: PLAN }) };
+  await settle(TYPING);
+  await click('Continue');
+  await click('Continue');
+  expect(open()).toEqual(['Start']);
+  result = { ...checked, manifest: manifest({ plan: { ...PLAN, criteria: ['Another'] } }) };
+  await act(async () => head('Work').click()); await settle();
+  await click('Continue');
+  expect(head('Start').getAttribute('aria-expanded')).toBe('false');
+});
+
+it('leaves the checkout to the person where the draft names one they never opened', async () => {
+  draft = () => drafted({ checkout: null, checkoutNamed: '/elsewhere/app', base: null });
+  await openDraft();
+  await settle(TYPING);
+  expect(asked()).toEqual([]);
+  expect(text()).toContain('The draft names /elsewhere/app.');
+  expect(text()).toContain('Still needed: checkout, branch');
+  await click('Choose…');
+  await settle(TYPING);
+  expect(text()).not.toContain('The draft names');
+  expect(asked().map(r => [r.repository, r.base, r.draft])).toEqual([['/repo', 'main', DRAFT]]);
+});
+
+it('says that a draft is gone, and asks nothing for a Work item of another memory', async () => {
+  draft = () => { throw new Error('The draft this form was filled from was replaced, withdrawn or used'); };
+  await openDraft();
+  expect(dialog()!.querySelector('[role=alert]')!.textContent).toContain('replaced, withdrawn or used');
+  await click('Close');
+  expect(dialog()).toBeNull();
+  draft = () => drafted({ reference: 'main/w-1', source: { kind: 'workItem', project: 'main', id: 'w-1' }, signIn: null });
+  await click('Open the form…');
+  await settle(TYPING);
+  expect(text()).toContain('prepared under another memory sign-in');
+  expect(asked()).toEqual([]);
+  await click('Cancel');
+  draft = () => drafted({ reference: 'main/w-1', source: { kind: 'workItem', project: 'main', id: 'w-1', jiraKey: 'MCR-426' }, signIn: 'run-a:1' });
+  await click('Open the form…');
+  await settle(TYPING);
+  expect(text()).not.toContain('differs from the item');
+  expect(asked().map(r => [r.source, r.readUnder, r.draft])).toEqual([[{ kind: 'workItem', project: 'main', id: 'w-1', jiraKey: 'MCR-426' }, 'run-a:1', DRAFT]]);
 });

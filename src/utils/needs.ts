@@ -1,5 +1,5 @@
 import { needsYouRows, stillAwaits } from './cockpit';
-import type { Cockpit, CockpitAction, CockpitRow, Hosted, RootOffer } from './harness';
+import type { Cockpit, CockpitAction, CockpitRow, DraftWaiting, Hosted, RootOffer } from './harness';
 
 /**
  * What needs the operator (MCR-568): the one source for the number on the
@@ -43,6 +43,8 @@ export interface NeedsList {
   needs: Need[];
   /** The one offer to add an auto-mode root (MCR-703). It counts as one more */
   offer: RootOffer | null;
+  /** Prepared work manifests (MCR-822). Each counts as one more */
+  drafts: DraftWaiting[];
   /** Published, but behind what happened since (`stillAwaits`), and without an unseen report: shown apart, never counted */
   behind: CockpitAction[];
   /** Sessions with a done report or a plain notice, newest first */
@@ -111,13 +113,14 @@ export function needsList(cockpit: Cockpit | null, hosted: Hosted[], offers = fa
   return {
     needs: ranked.filter(a => a.waits).map(need),
     offer: (offers && cockpit?.rootOffer) || null,
+    drafts: cockpit?.drafts ?? [],
     behind: ranked.filter(a => !a.waits),
     done: hosted.filter(h => attentionLevel(h) === 'notice').sort((a, b) => b.harness!.attention!.since - a.harness!.attention!.since || a.id.localeCompare(b.id)),
   };
 }
 
 /** The number on the button and over the rows. */
-export const needsCount = (list: NeedsList) => list.needs.length + (list.offer ? 1 : 0);
+export const needsCount = (list: NeedsList) => list.needs.length + list.drafts.length + (list.offer ? 1 : 0);
 
 /** What of the session list the cockpit's rows follow from: when it changes, the cockpit is read again at once, not at its slow turn. */
 export const marksKey = (hosted: Hosted[]) => hosted.filter(attentionLevel).map(h => `${h.id}:${h.harness!.attention!.kind}:${h.harness!.attention!.since}:${h.exit ? 1 : 0}`).join(' ');

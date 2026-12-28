@@ -706,7 +706,11 @@ export interface Cockpit {
   rows?: CockpitRow[];
   /** The one offer to add an auto-mode root (MCR-703): the session that raised it, and no words of anyone's */
   rootOffer?: RootOffer | null;
+  /** The drafts of a Work start that wait for the operator (MCR-822), oldest first; none from an earlier service */
+  drafts?: DraftWaiting[];
 }
+/** `by` is what the session was called when it prepared it; `session` is its id now, null once it is gone */
+export interface DraftWaiting { id: string; by: string; session: string | null; reference: string; at: number }
 export interface RootOffer { session: string; at: number }
 
 export interface AutoRoot {

@@ -77,8 +77,24 @@ export interface Manifest {
     operatorOnly: string[];
     /** Whether a root covers the members' folder: they run in auto mode then, whatever mode their role has */
     autoMode: { applies: boolean };
+    /** The scope and criteria named in the form, each list only where it has a line (MCR-822) */
+    plan?: Partial<PlanLines>;
+    /** The session whose draft the form was filled from */
+    preparedBy?: string;
   };
 }
+/** What a Work start agrees on beside its charter. The criteria become version 1 of the run's own (MCR-822) */
+export interface PlanLines { scopeIn: string[]; scopeOut: string[]; criteria: string[] }
+/** A session's draft of a Work start, for the form. All of it is an agent's text and grants nothing (MCR-822) */
+export interface UnitDraft extends PlanLines {
+  id: string; by: string; at: number; until: number; reference: string; source: RunSource;
+  /** Only a folder the person opened before; another one is `checkoutNamed`, a text to show */
+  checkout: string | null; checkoutNamed?: string;
+  base: string | null; localBuild: string | null; ciEnvironment: string | null;
+  /** For a Work item: the memory sign-in to check it under, null where memory is another one now */
+  signIn?: string | null;
+}
+export const readDraft = (draft: string) => invoke<UnitDraft>('unit_draft', { draft });
 /**
  * A commit of the remote's base branch, and how many commits this checkout's own branch of that name is behind it: null
  * for none. `own` is the branch the remote calls its own now, where it says one
@@ -151,12 +167,16 @@ export interface Ask { action: Action; binding: Binding; revision: string; diges
   readUnder?: string;
   /** The ended run of this source, as the check named it, that a start is a further attempt after */
   earlier?: string;
+  /** For a Work unit's check or start: its scope and criteria, and the id of the draft its form was filled from */
+  plan?: PlanLines;
+  draft?: string;
   /** The app fetches a Work unit's base for this check: only for a click, on Continue or Check again in the start form or on Check project in Unit runs. Without it a check asks no network (MCR-794) */
   fetch?: boolean }
 
 /** One request to the runtime. The app checks the folder and asks the person; the service checks the rest. */
-export function unitRuntime({ action, binding, revision, digest, run, source, head, earlier, covered, readUnder, fetch }: Ask): Promise<Answer> {
+export function unitRuntime({ action, binding, revision, digest, run, source, head, earlier, covered, readUnder, fetch, plan, draft }: Ask): Promise<Answer> {
   const { local, ...work } = binding;
+  const launch = !!source && (action === 'start' || action === 'status');
   const request = {
     ...work,
     ...(local ? { local: true, localBuild: 'local', ciEnvironment: 'none' } : {}),
@@ -169,6 +189,9 @@ export function unitRuntime({ action, binding, revision, digest, run, source, he
     source: action === 'start' || action === 'status' ? source : undefined,
     covered: action === 'start' ? covered ?? undefined : undefined,
     readUnder: source?.kind === 'workItem' && (action === 'start' || action === 'status') ? readUnder : undefined,
+    // Left out where nothing is named: a service of an earlier build takes neither
+    plan: launch && plan && (plan.scopeIn.length || plan.scopeOut.length || plan.criteria.length) ? plan : undefined,
+    draft: launch ? draft : undefined,
     // Where the members share the folder nobody names a commit: the service names the review
     head: shared(binding) ? undefined : action === 'validate' ? head : action === 'replaceValidator' ? run?.head ?? undefined : undefined,
   };

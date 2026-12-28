@@ -1,13 +1,14 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { Fragment, useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { create } from 'zustand';
 import { Button, Dialog } from '@lambda-house/ui';
 import { incident, useIncidentState } from '../../utils/incidents';
 import { pickDirectory } from '../../utils/tauri';
 import { harnessApi } from '../../utils/harness';
 import { FEATURE, useFeature } from '../../utils/features';
+import { formatAge } from '../../utils/agent';
 import { JIRA_KEY, jiraKey } from '../../utils/work';
 import { useSessionsView } from '../../sessionsView';
-import { bound, cancelled, loadSavedUnit, openRuns, roleGaps, unitRuntime, type Binding, type Manifest, type Recovery, type RunSource, type SavedUnit, type Started, type Status } from './runtime';
+import { bound, cancelled, loadSavedUnit, openRuns, readDraft, roleGaps, unitRuntime, type Binding, type Manifest, type PlanLines, type Recovery, type RunSource, type SavedUnit, type Started, type Status, type UnitDraft } from './runtime';
 import UnitRuns from './UnitRuns';
 import { BaseCommit, Charter, useRemoteBase } from './WorkBase';
 import './units.css';
@@ -29,13 +30,16 @@ const typed = new Map<string, Binding>();
 const EMPTY: Binding = { local: false, repository: '', base: '', localBuild: '', ciEnvironment: '' };
 const jiraProject = (key: string) => `jira:${key.split('-')[0]}`;
 
-/** The one form that is open: for an item, or for a Jira issue. Kept outside the rows, which a poll draws again */
-const useForm = create<{ open?: { item?: WorkSource } }>(() => ({}));
+/** The one form that is open: for an item, for a Jira issue, or for a session's draft by its id (MCR-822). Kept outside the rows, which a poll draws again */
+const useForm = create<{ open?: { item?: WorkSource; draft?: string } }>(() => ({}));
+/** The check the form makes at once says what a failed start came to */
+const settled = (item?: WorkSource) => { if (useStarts.getState()[slot(item)]?.state === 'failed') useStarts.setState({ [slot(item)]: undefined }); };
 export function openUnitStart(item?: WorkSource) {
-  // The check the form makes at once says what a failed start came to
-  if (useStarts.getState()[slot(item)]?.state === 'failed') useStarts.setState({ [slot(item)]: undefined });
+  settled(item);
   useForm.setState({ open: { item } });
 }
+/** Reads the draft and opens the form filled in with it. It starts nothing */
+export const openUnitDraft = (draft: string) => useForm.setState({ open: { draft } });
 const close = () => useForm.setState({ open: undefined });
 export function forgetUnitStarts() { useStarts.setState({}, true); typed.clear(); close(); }
 
@@ -73,15 +77,61 @@ export interface WorkBehind { signIn?: string; project?: string; rows?: { id: st
 export function UnitStartHost({ behind, onStarted }: { behind: WorkBehind; onStarted: () => void }) {
   const on = useFeature(FEATURE.workUnits);
   const open = useForm(form => form.open);
-  useEffect(() => close, []);
-  if (!on || !open) return null;
+  useEffect(() => () => { if (!useForm.getState().open?.draft) close(); }, []);
+  if (!on || !open || open.draft) return null;
   const { item } = open;
   const away = !!item && item.signIn !== behind.signIn;
   const row = item && !away && item.project === behind.project ? behind.rows?.find(one => one.id === item.id) : undefined;
   return <StartForm key={slot(item)} item={item && row ? { ...item, title: row.title, labels: row.labels } : item} away={away} onStarted={onStarted}/>;
 }
 
+/** What a draft names, as the item of the form. Nobody read the item itself: it has no title and no labels here */
+const itemOf = ({ source, signIn }: UnitDraft): WorkSource | undefined =>
+  source.kind === 'workItem' ? { memory: '', project: source.project, id: source.id, labels: [], signIn: signIn ?? undefined } : undefined;
+
+/** Where the form of a draft shows, once for Live: Needs you opens it as well, with no Work pane there */
+export function UnitDraftHost({ onStarted }: { onStarted: () => void }) {
+  const on = useFeature(FEATURE.workUnits);
+  const id = useForm(form => form.open?.draft);
+  const [read, setRead] = useState<{ id: string; draft?: UnitDraft; error?: string }>();
+  useEffect(() => () => { if (useForm.getState().open?.draft) close(); }, []);
+  useEffect(() => {
+    // Read again at each opening: the one before may be replaced or used
+    setRead(undefined);
+    if (!on || !id) return;
+    let current = true;
+    readDraft(id).then(draft => {
+      if (!current) return;
+      settled(itemOf(draft));
+      setRead({ id, draft });
+    }, reason => { if (current) setRead({ id, error: incident('units.read.failed', reason instanceof Error ? reason.message : String(reason)) }); });
+    return () => { current = false; };
+  }, [on, id]);
+  if (!on || !id) return null;
+  if (read?.id !== id || !read.draft) return <Dialog open size="lg" title="Start a unit" onClose={close} footer={<Button onClick={close}>Close</Button>}>
+    {read?.id === id && read.error ? <p role="alert" className="units-error">{read.error}</p> : <p role="status">Reading the draft…</p>}
+  </Dialog>;
+  const item = itemOf(read.draft);
+  return <StartForm key={id} item={item} draft={read.draft} away={!!item && !item.signIn} onStarted={onStarted}/>;
+}
+
 type StepNumber = 1 | 2 | 3;
+/** The three lists as they are typed: one line of text each */
+type PlanText = Record<keyof PlanLines, string>;
+const LISTS: [keyof PlanLines, string, string][] = [
+  ['scopeIn', 'In scope', 'One line each'],
+  ['scopeOut', 'Out of scope', 'One line each'],
+  ['criteria', 'Acceptance criteria', 'One line each, which a validator can check before the merge'],
+];
+const linesOf = (text: string) => text.split('\n').map(line => line.trim()).filter(Boolean);
+/** What a draft leaves open comes from the last form of its project, but for a checkout only where the draft names none or that one */
+function bindingOf(draft: UnitDraft): Binding {
+  const { source } = draft;
+  const last = typed.get(source.kind === 'workItem' ? source.project : jiraProject(source.key));
+  const named = draft.checkout ?? draft.checkoutNamed;
+  const before = last && (!named || named === last.repository) ? last : EMPTY;
+  return { local: false, repository: draft.checkout ?? before.repository, base: draft.base ?? before.base, localBuild: draft.localBuild ?? before.localBuild, ciEnvironment: draft.ciEnvironment ?? before.ciEnvironment };
+}
 const NO_MANIFEST = 'The check named no manifest, and no unit starts without one. The background service may be of an earlier build: it names one after it restarts. Then check again.';
 const NO_BASE = 'The check named no commit of the remote, and no unit starts without one. Check again.';
 const STEPS: [StepNumber, string][] = [[1, 'Work'], [2, 'What it may do'], [3, 'Start']];
@@ -105,14 +155,15 @@ interface Told { want: string; values: string; fetched: boolean; status?: Status
  * no later step opens on a commit nobody fetched. The one approval is the app's own question after the form: a click here proves nothing, as plugins
  * run in this page. The service and the app take each fact again, whatever is shown here.
  */
-function StartForm({ item, away, onStarted }: { item?: WorkSource; away: boolean; onStarted: () => void }) {
+function StartForm({ item, draft, away, onStarted }: { item?: WorkSource; draft?: UnitDraft; away: boolean; onStarted: () => void }) {
   const id = useId();
   const at = slot(item);
   const own = item && jiraKey(item.labels);
-  const [binding, setBinding] = useState<Binding>(() => (item && typed.get(item.project)) ?? EMPTY);
+  const [binding, setBinding] = useState<Binding>(() => draft ? bindingOf(draft) : (item && typed.get(item.project)) ?? EMPTY);
+  const [planned, setPlanned] = useState<PlanText>(() => ({ scopeIn: draft?.scopeIn.join('\n') ?? '', scopeOut: draft?.scopeOut.join('\n') ?? '', criteria: draft?.criteria.join('\n') ?? '' }));
   const { offer, gap: baseGap } = useRemoteBase(binding, setBinding);
   /** A field nobody typed in follows the item's label */
-  const [typedKey, setTypedKey] = useState<string>();
+  const [typedKey, setTypedKey] = useState<string | undefined>(() => draft && (draft.source.kind === 'jira' ? draft.source.key : draft.source.jiraKey ?? ''));
   const key = typedKey ?? own ?? '';
   const [opened] = useState(own);
   const [saved, setSaved] = useState<SavedUnit>();
@@ -151,12 +202,14 @@ function StartForm({ item, away, onStarted }: { item?: WorkSource; away: boolean
   useEffect(() => {
     mounted.current = true;
     load();
+    if (draft && binding.repository && !binding.base) void offer(binding.repository);
     // Modal: the app's shortcuts listen on the window, the dialog's own keys on the document
     const stop = (e: KeyboardEvent) => e.stopPropagation();
     document.addEventListener('keydown', stop);
     return () => { mounted.current = false; document.removeEventListener('keydown', stop); };
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => { if (item) typed.set(item.project, binding); }, [item, binding]);
+  // Not what an agent wrote in a draft, before the person went on with it
+  useEffect(() => { if (item && !draft) typed.set(item.project, binding); }, [item, draft, binding]);
 
   const issueKey = key.trim();
   const keyOk = keyFits(item, key);
@@ -165,7 +218,8 @@ function StartForm({ item, away, onStarted }: { item?: WorkSource; away: boolean
   const gaps = saved ? roleGaps(saved) : [];
   const missing = missingOf(item, binding, key);
 
-  const values = JSON.stringify([binding, issueKey]);
+  const plan: PlanLines = { scopeIn: linesOf(planned.scopeIn), scopeOut: linesOf(planned.scopeOut), criteria: linesOf(planned.criteria) };
+  const values = JSON.stringify([binding, issueKey, plan]);
   const want = saved && !away && !gaps.length && !missing.length && bound(binding) ? JSON.stringify([saved.revision, values, again]) : '';
   // An answer for other values says nothing of these. While the same ones are checked again it stays on show
   const answer = away ? undefined : told.find(one => one.values === values);
@@ -181,7 +235,7 @@ function StartForm({ item, away, onStarted }: { item?: WorkSource; away: boolean
   // The same sentence is not said twice. The service joins several blockers into one reason
   const said = !!status && [start?.refused, status.blockers.join('. '), ...status.blockers].includes(refused);
   const ready = !!answer?.fetched && !!status?.base && !!manifest && !status.blockers.length && !start?.refused;
-  const rights = manifest && status ? JSON.stringify([status.digest, status.autoMode, manifest.approved.members, manifest.approved.autoMode.applies, manifest.approved.limits, manifest.approved.may, manifest.approved.operatorOnly]) : '';
+  const rights = manifest && status ? JSON.stringify([status.digest, status.autoMode, manifest.approved.members, manifest.approved.autoMode.applies, manifest.approved.limits, manifest.approved.may, manifest.approved.operatorOnly, manifest.approved.plan, manifest.approved.preparedBy]) : '';
   const now: StepNumber = !ready ? 1 : step === 3 && read !== rights ? 2 : step;
   const isLive = useListed(runs || start?.held || done);
 
@@ -192,7 +246,7 @@ function StartForm({ item, away, onStarted }: { item?: WorkSource; away: boolean
       setBusy('check');
       const said = (patch: Partial<Told>) => { if (mounted.current) setTold(all => [{ want, values, fetched: asking, ...patch }, ...all.filter(one => one.values !== values)]); };
       try {
-        const next = await unitRuntime({ action: 'status', binding, revision: saved!.revision, source, readUnder: item?.signIn, fetch: asking });
+        const next = await unitRuntime({ action: 'status', binding, revision: saved!.revision, source, readUnder: item?.signIn, plan, draft: draft?.id, fetch: asking });
         if ('recovery' in next) said({ recovery: next.recovery });
         else if ('digest' in next) said({ status: next });
         else said({ error: 'The service did not answer the check.' });
@@ -241,6 +295,7 @@ function StartForm({ item, away, onStarted }: { item?: WorkSource; away: boolean
   const fetch = () => { setNotice(''); setClicked(values); if (answer?.fetched) recheck(); };
   const change = () => { setNotice(''); setError(''); setClicked(''); };
   const rebind = (patch: Partial<Binding>) => { change(); quick.current = false; setBinding(b => ({ ...b, ...patch })); };
+  const replan = (patch: Partial<PlanText>) => { change(); quick.current = false; setPlanned(p => ({ ...p, ...patch })); };
   const rekey = (next: string) => {
     change(); quick.current = false; setTypedKey(next);
     // What a Jira project's last form had, never over a checkout chosen or a value typed here
@@ -270,7 +325,7 @@ function StartForm({ item, away, onStarted }: { item?: WorkSource; away: boolean
     note({ issue, state: 'starting' });
     setBusy('start'); change();
     try {
-      const next = await unitRuntime({ action: 'start', binding, revision: saved.revision, digest: status.digest, covered: status.covered, source, readUnder: status.source?.signIn, earlier: start?.earlier });
+      const next = await unitRuntime({ action: 'start', binding, revision: saved.revision, digest: status.digest, covered: status.covered, source, readUnder: status.source?.signIn, earlier: start?.earlier, plan, draft: draft?.id });
       if (!('started' in next) || !next.started) throw new Error('The service did not name the run it started.');
       // Said whatever became of the form meanwhile
       note({ issue, state: 'started', run: next.started });
@@ -290,7 +345,7 @@ function StartForm({ item, away, onStarted }: { item?: WorkSource; away: boolean
     }
   };
   const onward = () => {
-    if (!item) typed.set(jiraProject(issueKey), binding);
+    if (!item || draft) typed.set(item?.project ?? jiraProject(issueKey), binding);
     setStep(2);
     if (reached < 2) setReached(2);
   };
@@ -349,7 +404,7 @@ function StartForm({ item, away, onStarted }: { item?: WorkSource; away: boolean
         <input id={`${id}-key`} value={key} disabled={pending} spellCheck={false} placeholder={item ? 'None' : 'For example MCR-1'} onChange={e => rekey(e.target.value)}/>
         {issueKey && !keyOk && <span className="units-gap" role="status">A Jira key looks like MCR-1.{item ? ' Leave the field empty for none.' : ''}</span>}
         {item && typedKey === undefined && own !== opened && <span className="units-gap" role="status">The item’s label changed since this form opened: it named {opened ?? 'no Jira issue'}. The unit gets {own ?? 'none'}.</span>}
-        {item && keyOk && issueKey !== (own ?? '') && <span className="units-gap" role="status">{issueKey
+        {item && !draft && keyOk && issueKey !== (own ?? '') && <span className="units-gap" role="status">{issueKey
           ? `${issueKey} differs from the item, ${own ? `whose label names ${own}` : 'which has no Jira label'}. The unit gets ${issueKey}.`
           : `The item’s label names ${own}. The unit gets no Jira issue.`}</span>}
         {start?.refused && <span className="units-gap" role="status">{start.refused}{start.held && <>{' '}(Run {start.held.runId.slice(0, 8)}, lead session {start.held.session}.)
@@ -359,6 +414,7 @@ function StartForm({ item, away, onStarted }: { item?: WorkSource; away: boolean
       <span className="units-start-field">
         <span className="units-launch-value">{binding.repository ? <code title={binding.repository}>{folder}</code> : <span className="units-gap">None chosen for this project yet</span>}
           <Button size="xs" disabled={pending} onClick={() => void choose()}>{binding.repository ? 'Change…' : 'Choose…'}</Button></span>
+        {draft?.checkoutNamed && !binding.repository && <span className="units-gap units-wrap" role="status">The draft names <code>{draft.checkoutNamed}</code>. You have not opened that folder in the app, or it is gone, so choose the checkout yourself.</span>}
         {!binding.repository && <span className="units-hint">The top folder of a checkout with a remote named origin.</span>}
         {status?.remote && <span className="units-hint units-wrap">The unit pushes to {status.remote}</span>}
       </span>
@@ -368,8 +424,15 @@ function StartForm({ item, away, onStarted }: { item?: WorkSource; away: boolean
         : <span className="units-hint">Continue reads the newest commit of this branch from the remote.</span>)}
       {row('localBuild', 'Tests to pass', 'What must pass before a push')}
       {row('ciEnvironment', 'CI deploys to', 'An environment, or none')}
+      {LISTS.map(([list, label, placeholder]) => <Fragment key={list}>
+        <label htmlFor={`${id}-${list}`}>{label}</label>
+        <textarea id={`${id}-${list}`} rows={Math.min(8, Math.max(2, planned[list].split('\n').length))} value={planned[list]} disabled={pending} placeholder={placeholder} onChange={e => replan({ [list]: e.target.value })}/>
+      </Fragment>)}
     </div>
-    {away && <p className="units-gap" role="status">The memory sign-in this item was read under is no longer the Work pane’s. Nothing more is asked for it: close the form and open the item again.</p>}
+    <p className="units-hint">Scope and criteria are optional. The criteria named here are version 1 of the run’s own: the lead works to them, and can correct one only with a reason, which Unit runs shows. With none, the lead records its own before the first engineer.</p>
+    {away && <p className="units-gap" role="status">{draft
+      ? 'This draft was prepared under another memory sign-in than the one the app has now, so its item is not checked and nothing can start from it. Sign in to that memory again, or have the session prepare it anew.'
+      : 'The memory sign-in this item was read under is no longer the Work pane’s. Nothing more is asked for it: close the form and open the item again.'}</p>}
     {gaps.length > 0 && <p className="units-gap">This installation lacks roles the unit needs: {gaps.join('; ')}</p>}
     {status?.blockers.map(line => <p key={line} className="units-gap" role="status">{line}</p>)}
     {refused && !said && <p className="units-gap" role="status">{refused}</p>}
@@ -381,8 +444,15 @@ function StartForm({ item, away, onStarted }: { item?: WorkSource; away: boolean
     </div>
   </>;
 
+  const lines = approved?.plan;
+  const agreed = (list: keyof PlanLines) => lines?.[list]?.map((line, n) => <li key={n}>{line}</li>);
   const rows = approved && status && <>
     <dl className="units-start-facts">
+      {approved.preparedBy && <><dt>Prepared by</dt><dd>{approved.preparedBy}</dd></>}
+      {!!lines?.scopeIn?.length && <><dt>In scope</dt><dd><ul>{agreed('scopeIn')}</ul></dd></>}
+      {!!lines?.scopeOut?.length && <><dt>Out of scope</dt><dd><ul>{agreed('scopeOut')}</ul></dd></>}
+      <dt>Criteria</dt>
+      <dd>{lines?.criteria?.length ? <ol>{agreed('criteria')}</ol> : 'None named: the lead records them before the first engineer.'}</dd>
       <dt>Starts from</dt>
       <dd><BaseCommit base={status.base!} name={binding.base}/></dd>
       <dt>Members</dt>
@@ -412,6 +482,7 @@ function StartForm({ item, away, onStarted }: { item?: WorkSource; away: boolean
     {ci?.found === 'unread' && <p className="units-start-warn"><strong>Not every workflow at this commit could be read.</strong> Those that were name no pull request as a trigger. Whether one runs on a pull request is not known.</p>}
     {ci?.found === 'named' && <p className="units-hint">Pull request checks named in {ci.files.join(', ')}. Whether one runs for this base, is required or passes was not checked.{!ci.complete && ' Other workflows there were not read or could not be, so there may be more.'}</p>}
     {start?.earlier && <p className="units-gap">This will be a further attempt: run {start.earlier.slice(0, 8)} for this issue ended with no merge recorded. If it opened a pull request, look at that first.</p>}
+    {lines && <p>The app’s own question can’t show the scope and the criteria: it names only how many there are ({count((lines.scopeIn?.length ?? 0) + (lines.scopeOut?.length ?? 0), 'scope line')}, {lines.criteria?.length ?? 0} {lines.criteria?.length === 1 ? 'criterion' : 'criteria'}) and the digest <code title={manifest!.digest}>{manifest!.digest.slice(0, 12)}</code> that binds them. Read them in step 2 before you answer it.</p>}
     {!status.approved && !!status.loses?.length && <p className="units-gap">Still open here under another base, setting or charter: {openRuns(status.loses)}. Their members cannot use the unit tool after this start.</p>}
     {!status.approved && !!status.regains?.length && <p className="units-gap">Still open here under this charter: {openRuns(status.regains)}. This start gives their members the unit tool back: their leads can start members and get a merge allowed again.</p>}
     <p className="units-hint">{status.approved
@@ -430,8 +501,9 @@ function StartForm({ item, away, onStarted }: { item?: WorkSource; away: boolean
     </span>
   </>}>
     <form ref={body} className="units-start" aria-label={`Start a unit${item ? ` for ${issue}` : ' from a Jira issue'}`} onSubmit={e => { e.preventDefault(); go(); }}>
-      {item ? <p className="units-wrap"><code title={`From memory ${item.memory}, not checked`}>{issue}</code> {item.title}</p>
+      {item ? <p className="units-wrap"><code title={draft ? 'Named in the draft, not read' : `From memory ${item.memory}, not checked`}>{issue}</code> {item.title}</p>
         : <p>From a Jira issue. The app does not check it: the lead reads it first, and stops with a report if it is done.</p>}
+      {draft && <p className="units-wrap">Prepared by “{draft.by}” {formatAge(draft.at)}. An agent wrote these values and nobody checked them: change what you like. Nothing starts before you approve it.</p>}
       {notice && <p role="status">{notice}</p>}
       {last?.state === 'failed' && <p role="alert" className="units-error">{last.said}</p>}
       {error && <p role="alert" className="units-error">{error}</p>}

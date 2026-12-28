@@ -6,6 +6,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { agents } from '../utils/agents';
 import LiveWorkspace, { EARLIER_RETRY_MS } from './LiveWorkspace';
+import { useDrafts } from './units/UnitDrafts';
 import { AGENTS_CHECKED, HARNESS_PREFERENCES_CHANGED, SESSIONS_MOVED, harnessApi, memoryApi, type AgentCheck, type Cockpit, type CockpitAction, type Hosted } from '../utils/harness';
 import { resetMemoryConnection } from '../memoryConnection';
 import { pickDirectory } from '../utils/tauri';
@@ -1797,6 +1798,22 @@ describe('Live workspace', () => {
     expect(useStore.getState()).toMatchObject({ settingsOpen: true, settingsTarget: 'auto-mode' });
     expect(harnessApi.autoRoots.offerSeen).not.toHaveBeenCalled();
     useStore.getState().setSettingsOpen(false);
+  });
+
+  // MCR-822: one read for the button, the list and the Work pane; a row opens the form and does nothing else
+  it('counts a prepared work manifest, hands it to the Work pane and opens the start form from its row', async () => {
+    useFeatures.setState({ status: { preset: 'stable', chosen: true, features: [{ id: 'work-units', channel: 'alpha', label: '', summary: '', on: true, inUse: false, own: null }] } });
+    vi.mocked(harnessApi.list).mockResolvedValue([running]);
+    const draft = { id: 'd1', by: 'Backlog lead', session: running.id, reference: 'jira:MCR-1', at: 5 };
+    vi.mocked(harnessApi.cockpit).mockResolvedValue({ schema: 2, version: 1, updated: 1, sessions: {}, tracks: [], actions: [], drafts: [draft] });
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+    expect(needsButton().textContent).toBe('1 needs you');
+    expect(useDrafts.getState().drafts).toEqual([draft]);
+    await act(async () => needsButton().click()); await flush();
+    await act(async () => needsBox()!.querySelector<HTMLButtonElement>('[aria-label="Open the form for MCR-1"]')!.click()); await flush();
+    expect(needsBox()).toBeNull();
+    expect([...document.querySelectorAll('[role="dialog"]')].some(box => box.textContent?.includes('Start a unit'))).toBe(true);
+    expect(harnessApi.cockpitAct).not.toHaveBeenCalled();
   });
 
   it('lists what needs the person apart from what is done, and opens the chosen session without dismissing requests', async () => {
