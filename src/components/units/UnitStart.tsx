@@ -72,6 +72,7 @@ export function UnitStartHost({ onStarted }: { onStarted: () => void }) {
 }
 
 type StepNumber = 1 | 2 | 3;
+const NO_MANIFEST = 'The check named no manifest, and no unit starts without one. The background service may be of an earlier build: it names one after it restarts. Then check again.';
 const STEPS: [StepNumber, string][] = [[1, 'Work'], [2, 'What it may do'], [3, 'Start']];
 const count = (n: number, one: string) => `${n} ${one}${n === 1 ? '' : 's'}`;
 /** How long the typing rests before a check goes out: each one fetches the branch */
@@ -152,8 +153,12 @@ function StartForm({ item, onStarted }: { item?: WorkSource; onStarted: () => vo
   const fresh = !!want && answer?.want === want;
   const status = answer?.status;
   const manifest: Manifest | undefined = status?.manifest && 'approved' in status.manifest && status.manifest.digest ? status.manifest : undefined;
-  const refused = status?.manifest && 'refused' in status.manifest ? status.manifest.refused : '';
   const start = status?.start;
+  const stopped = !!status?.blockers.length || !!start?.refused;
+  // Nothing starts without a manifest (MCR-796). Where the check gives no reason for that, another one on show is enough
+  const refused = !status || manifest ? '' : status.manifest && 'refused' in status.manifest ? status.manifest.refused : stopped ? '' : NO_MANIFEST;
+  // The same sentence is not said twice. The service joins several blockers into one reason
+  const said = !!status && [start?.refused, status.blockers.join('. '), ...status.blockers].includes(refused);
   const ready = !!status && !!manifest && !status.blockers.length && !start?.refused;
   const rights = manifest && status ? JSON.stringify([status.digest, status.autoMode, manifest.approved.members, manifest.approved.autoMode.applies, manifest.approved.limits, manifest.approved.may, manifest.approved.operatorOnly]) : '';
   const now: StepNumber = !ready ? 1 : step === 3 && read !== rights ? 2 : step;
@@ -321,8 +326,7 @@ function StartForm({ item, onStarted }: { item?: WorkSource; onStarted: () => vo
     </div>
     {gaps.length > 0 && <p className="units-gap">This installation lacks roles the unit needs: {gaps.join('; ')}</p>}
     {status?.blockers.map(line => <p key={line} className="units-gap" role="status">{line}</p>)}
-    {refused && !status?.blockers.includes(refused) && refused !== start?.refused && <p className="units-gap" role="status">{refused}</p>}
-    {status && !manifest && !refused && !status.blockers.length && !start?.refused && <p className="units-gap" role="status">The check did not say what the unit may do. Check the project again.</p>}
+    {refused && !said && <p className="units-gap" role="status">{refused}</p>}
     {answer?.recovery && <p className="units-gap" role="status">This project’s opt-in is revoked and its history waits for a restore. Open Unit runs to restore it.</p>}
     {answer?.error && <p role="alert" className="units-error">{answer.error}</p>}
     <div className="units-start-go">

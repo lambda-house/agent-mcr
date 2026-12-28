@@ -191,6 +191,16 @@ it('says once why no manifest can be made, also where the auto-mode line has the
     await click('Check again');
     expect(text().split(why)).toHaveLength(2);
   }
+  // The service makes one reason of several blockers
+  result = { ...checked, blockers: ['No remote', 'No build'], manifest: { refused: 'No remote. No build' } };
+  await click('Check again');
+  expect(text()).toContain('No build');
+  expect(text()).not.toContain('No remote. No build');
+  // With no reason given, another one is enough
+  result = { ...checked, blockers: ['No remote'], manifest: undefined };
+  await click('Check again');
+  expect(text()).not.toContain('The check named no manifest');
+  expect(submit().disabled).toBe(true);
 });
 
 it('asks for the start only where the opt-in and the charter are approved', async () => {
@@ -389,9 +399,9 @@ it.each([
   ['a blocker', { blockers: ['/repo has no remote named origin'] }, '/repo has no remote named origin'],
   ['a source that cannot start', { start: { refused: 'main/w-1 is closed in Work.' } }, 'main/w-1 is closed in Work.'],
   ['a manifest that was refused', { manifest: { refused: 'The item is too long' } }, 'The item is too long'],
-  ['no manifest', { manifest: undefined }, 'The check did not say what the unit may do.'],
-  ['a manifest that says nothing', { manifest: {} as never }, 'The check did not say what the unit may do.'],
-  ['a manifest with no digest', { manifest: { ...manifest(), digest: '' } }, 'The check did not say what the unit may do.'],
+  ['no manifest', { manifest: undefined }, 'The check named no manifest'],
+  ['a manifest that says nothing', { manifest: {} as never }, 'The check named no manifest'],
+  ['a manifest with no digest', { manifest: { ...manifest(), digest: '' } }, 'The check named no manifest'],
 ])('keeps the next step closed for %s, says it, and checks again on a click', async (_, patch, said) => {
   result = { ...checked, ...patch };
   await filled();
