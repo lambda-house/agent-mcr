@@ -118,6 +118,15 @@ it('counts the offer of an auto-mode root as one more, and only while its settin
   expect(needsList(null, [], true).offer).toBeNull();
 });
 
+it('counts each prepared work manifest as one more, and none from an earlier service (MCR-822)', () => {
+  const drafts = [{ id: 'u1', by: 'Lead', session: 'a', reference: 'MCR-1', at: 3 }, { id: 'u2', by: 'Lead', session: null, reference: 'MCR-2', at: 4 }];
+  const list = needsList({ ...cockpit(decision('d', 'a')), drafts }, [session('a')]);
+  expect(list.drafts).toEqual(drafts);
+  expect(needsCount(list)).toBe(3);
+  expect(needsList(cockpit(), []).drafts).toEqual([]);
+  expect(needsList(null, []).drafts).toEqual([]);
+});
+
 it('changes the key of the extra read with a mark, its time or the session\'s end, and with nothing else', () => {
   const key = marksKey([session('a', asks), session('b')]);
   expect(marksKey([session('a', asks, { title: 'new', lastOutput: 9 }), session('b'), session('c')])).toBe(key);

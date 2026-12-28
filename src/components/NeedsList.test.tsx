@@ -10,6 +10,8 @@ import { harnessApi, type Cockpit, type CockpitAction, type CockpitLink, type Co
 import { useReferenceLinks } from '../utils/referenceLinks';
 
 vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<object>(), harnessApi: { cockpit: vi.fn(), cockpitAct: vi.fn(), clearDraft: vi.fn() } }));
+const openUnitDraft = vi.hoisted(() => vi.fn());
+vi.mock('./units/UnitStart', () => ({ openUnitDraft }));
 const age = vi.hoisted(() => ({ text: 'a while ago' }));
 vi.mock('../utils/agent', () => ({ formatAge: () => age.text }));
 
@@ -794,5 +796,31 @@ describe('the offer of an auto-mode root (MCR-703)', () => {
     expect(text('Open the session')).toBeUndefined();
     await show(cockpit(), [builder]);
     expect(row()).toBeNull();
+  });
+});
+
+describe('a prepared work manifest (MCR-822)', () => {
+  const draft = { id: 'u1', by: 'Backlog <b>lead</b>', session: 'b1', reference: 'jira:MCR-1', at: 5 };
+  const row = () => box().querySelector<HTMLElement>('[data-draft="u1"]');
+  beforeEach(() => { vi.useFakeTimers({ toFake: ['Date'] }); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  it('is one row whose button closes the list and opens the form, and does nothing else', async () => {
+    await show({ ...cockpit(), drafts: [draft] }, [builder]);
+    expect(opener().textContent).toContain('1');
+    expect(row()!.textContent).toContain('Start a unit for MCR-1?');
+    expect(row()!.textContent).toContain('“Backlog <b>lead</b>” prepared its work manifest');
+    expect([...row()!.querySelectorAll('button')].map(b => b.textContent)).toEqual(['Open the form…', 'Open the session']);
+    await settled(text('Open the form…'));
+    expect(openUnitDraft.mock.calls).toEqual([['u1']]);
+    expect(calls).toEqual({ open: [], placed: [], seen: [], closed: 1, roots: 0, offersSeen: 0 });
+  });
+
+  it('leads to its session only while that is in the list', async () => {
+    await show({ ...cockpit(), drafts: [{ ...draft, session: null }] }, [builder]);
+    expect(text('Open the session')).toBeUndefined();
+    await show({ ...cockpit(), drafts: [draft] }, [builder]);
+    await settled(text('Open the session'));
+    expect(calls.open).toEqual(['b1']);
   });
 });

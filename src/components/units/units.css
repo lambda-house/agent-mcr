@@ -39,11 +39,14 @@
 .units-runs { display: grid; gap: var(--sp-2); min-width: 0; color: var(--text); font-size: var(--fs-13); }
 /* In an opened row of the Work pane (MCR-677): as narrow as the pane */
 .units-from-item { display: grid; gap: var(--sp-2); min-width: 0; font-size: var(--fs-12); overflow-wrap: anywhere; }
+.units-drafts { display: grid; gap: var(--sp-2); min-width: 0; margin: 0; padding: 0; list-style: none; font-size: var(--fs-12); }
+.units-drafts .ck-action { margin-bottom: 0; }
 .units-launch-mode { display: inline-flex; gap: var(--sp-1); }
 .units-launch-grid { display: grid; grid-template-columns: max-content minmax(0, 1fr); align-items: center; gap: var(--sp-2) var(--sp-3); min-width: 0; margin: 0; padding: 0; border: 0; }
 .units-launch-grid > span:first-child, .units-launch-grid > label { color: var(--text-muted); font-size: var(--fs-12); }
-.units-launch-grid input, .units-recovery-commit input { min-width: 0; padding: var(--sp-2); color: var(--text); background: var(--surface-1); border: 1px solid var(--line); border-radius: var(--r-md); }
-.units-launch-grid input:focus-visible, .units-recovery-commit input:focus-visible { border-color: var(--focus); }
+.units-launch-grid input, .units-launch-grid textarea, .units-recovery-commit input { min-width: 0; padding: var(--sp-2); color: var(--text); background: var(--surface-1); border: 1px solid var(--line); border-radius: var(--r-md); }
+.units-launch-grid textarea { font: inherit; line-height: 1.45; resize: vertical; }
+.units-launch-grid input:focus-visible, .units-launch-grid textarea:focus-visible, .units-recovery-commit input:focus-visible { border-color: var(--focus); }
 .units-launch-value { display: flex; align-items: center; gap: var(--sp-2); min-width: 0; }
 .units-launch-value code { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .units-runs code { font-family: var(--font-mono); font-size: var(--fs-12); }
@@ -61,6 +64,8 @@
 .units-recovery-tools { display: flex; align-items: flex-end; flex-wrap: wrap; gap: var(--sp-2); padding-top: var(--sp-2); }
 .units-recovery-commit { display: grid; gap: var(--sp-1); flex-basis: 100%; font-size: var(--fs-12); color: var(--text-muted); }
 .units-wrap { overflow-wrap: anywhere; }
+/* A value the operator approves, with every character it has */
+.units-whole, .units-launch-value .units-whole { white-space: pre-wrap; overflow-wrap: anywhere; }
 
 /* The form that starts a Work unit, in its dialog (MCR-795) */
 .units-start { display: grid; gap: var(--sp-3); min-width: 0; color: var(--text); font-size: var(--fs-13); overflow-wrap: anywhere; }
@@ -85,6 +90,7 @@
 .units-start-facts dt { color: var(--text-muted); font-size: var(--fs-12); }
 .units-start-facts dd { display: grid; gap: var(--sp-1); margin: 0; }
 .units-start-facts ul { display: grid; gap: var(--sp-1); list-style: none; }
+.units-start-facts ol { margin: 0; padding-left: var(--sp-5); }
 .units-start-warn { padding: var(--sp-3); border: 1px solid var(--warn-line); border-radius: var(--r-md); color: var(--warn); background: var(--warn-bg); }
 .units-charter { display: grid; gap: var(--sp-2); min-width: 0; }
 .units-charter pre { max-height: 320px; overflow: auto; padding: var(--sp-2); border-radius: var(--r-md); background: var(--surface-1); font-family: var(--font-mono); font-size: var(--fs-12); white-space: pre-wrap; overflow-wrap: anywhere; }

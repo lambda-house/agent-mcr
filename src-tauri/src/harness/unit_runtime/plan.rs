@@ -10,12 +10,14 @@ use std::path::Path;
 use std::time::Instant;
 
 const CRITERIA: usize = 20;
+/// Of each of the two lists of a scope
+const SCOPE: usize = 10;
 const OMITS: usize = 10;
 /// Every answer of the tool has each version whole
 const VERSIONS: usize = 10;
 pub(super) const NO_CRITERIA: &str = "No criteria are recorded for this run. The lead records them first with the unit tool, action criteria: a list, each one plain line that can be checked before the merge.";
 
-/// The operator's part of a plan, in the approved part of a manifest. No start fills it yet (MCR-822)
+/// The operator's part of a plan: what a Work start sends, and what the approved part of its manifest has (MCR-822)
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Agreed {
@@ -26,6 +28,51 @@ pub(super) struct Agreed {
     /// Version 1 of the run's criteria
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) criteria: Vec<String>,
+}
+
+/// A character that shows nothing, or that moves what comes after it: the operator would read another text than the one
+/// the approval binds
+pub(super) fn unseen(c: char) -> bool {
+    matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0e}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{fff0}'..='\u{fffb}' | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
+}
+
+/// Whether the text shows nothing at all. U+FE0F is left out of `unseen`, as ordinary emoji end in it, but alone it is blank
+pub(super) fn blank(text: &str) -> bool {
+    text.chars().all(|c| c.is_whitespace() || c == '\u{fe0f}' || unseen(c))
+}
+
+impl Agreed {
+    /// Each line checked as if nobody had looked at it: it came from the page, or from a session's draft. None: nothing was
+    /// named, and a manifest without a plan keeps the digest it had before there were plans
+    pub(super) fn checked(self) -> Result<Option<Self>, String> {
+        let list = |lines: Vec<String>, name: &str, most: usize| -> Result<Vec<String>, String> {
+            if lines.len() > most {
+                return Err(format!("{name}: at most {most} lines"));
+            }
+            let one = |(n, text): (usize, String)| {
+                let name = format!("{name}, line {}", n + 1);
+                if text.chars().any(unseen) {
+                    return Err(format!("{name}: leave out characters that show nothing or change the direction of the text"));
+                }
+                line(&json!(if blank(&text) { "" } else { &text }), &name)
+            };
+            lines.into_iter().enumerate().map(one).collect()
+        };
+        let plan = Self {
+            scope_in: list(self.scope_in, "In scope", SCOPE)?,
+            scope_out: list(self.scope_out, "Out of scope", SCOPE)?,
+            criteria: list(self.criteria, "Acceptance criteria", CRITERIA)?,
+        };
+        Ok((plan != Self::default()).then_some(plan))
+    }
+
+    /// Each line, with what it is part of
+    pub(super) fn words(&self) -> impl Iterator<Item = (&'static str, &String)> {
+        let scope = self.scope_in.iter().chain(&self.scope_out).map(|line| ("scope", line));
+        scope.chain(self.criteria.iter().map(|line| ("list of acceptance criteria", line)))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -358,13 +405,15 @@ impl Book {
     /// The plan, the item and what came after an approval, for `state`
     pub(super) fn plan_state(&self, run: &str) -> Value {
         let versions = self.versions(run);
-        let plan = versions.last().map(|now| {
-            let agreed = self.agreed(run);
+        let agreed = self.agreed(run);
+        // An approved scope shows also while nobody has recorded criteria: there is no version then
+        let plan = (!versions.is_empty() || agreed.is_some()).then(|| {
+            let now = versions.last();
             let scope = |of: fn(&Agreed) -> &Vec<String>| agreed.map(of).cloned().unwrap_or_default();
             let all: Vec<_> = versions.iter().map(|v| json!({"version":v.version,"criteria":v.lines,"reason":v.reason,"by":v.recorded.map(|r| r.0),"at":v.recorded.map(|r| r.1)})).collect();
             // By number, as a member names them
-            let numbered: Vec<_> = now.lines.iter().enumerate().map(|(n, text)| json!({"n":n + 1,"text":text})).collect();
-            json!({"version":now.version,"criteria":numbered,"scopeIn":scope(|a| &a.scope_in),"scopeOut":scope(|a| &a.scope_out),"versions":all})
+            let numbered: Vec<_> = now.iter().flat_map(|now| now.lines).enumerate().map(|(n, text)| json!({"n":n + 1,"text":text})).collect();
+            json!({"version":now.map(|now| now.version),"criteria":numbered,"scopeIn":scope(|a| &a.scope_in),"scopeOut":scope(|a| &a.scope_out),"versions":all})
         });
         let (mut changes, mut item_after, mut plan_after) = (0, false, false);
         for f in self.facts(run) {
@@ -702,12 +751,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn criteria_of_the_manifest_are_the_first_version() {
-        let rig = Rig::started("planagreed", Some(json!({"kind":"jira","key":"MCR-1234"})), false);
-        rig.rewrite(|book| {
-            let mut kept = json!(book.manifests[&rig.run]);
-            kept["approved"]["plan"] = json!({"scopeOut":["The other page"],"criteria":["The sum is right"]});
-            book.manifests.insert(rig.run.clone(), serde_json::from_value(kept).unwrap());
-        });
+        let rig = Rig::agreed("planagreed", Some(json!({"kind":"jira","key":"MCR-1234"})), json!({"scopeOut":["The other page"],"criteria":[" The sum is right "]}), false);
+        let before = step(&rig, &rig.lead, json!({"action":"status"}));
+        assert_eq!((&before["plan"]["version"], &before["plan"]["criteria"]), (&json!(1), &json!([{"n":1,"text":"The sum is right"}])));
+        assert_eq!(step(&rig, &rig.lead, json!({"action":"manifest"}))["manifest"]["approved"]["plan"], json!({"scopeOut":["The other page"],"criteria":["The sum is right"]}));
+        // With no record of the lead's
         rig.engineer();
         let refused = rig.unit(&rig.lead, json!({"action":"criteria","criteria":["Less"]})).unwrap_err();
         assert!(refused.contains("The operator approved the criteria, version 1"), "{refused}");
@@ -716,6 +764,50 @@ mod tests {
         assert_eq!((&plan["versions"][0]["criteria"], &plan["versions"][0]["by"]), (&json!(["The sum is right"]), &Value::Null));
         assert_eq!((&plan["versions"][1]["reason"], &plan["versions"][1]["by"]), (&json!("The rest is done"), &json!(rig.lead)));
         rig.stop();
+    }
+
+    /// The scope shows although there is no version of the criteria, and the lead still has to record them
+    #[cfg(unix)]
+    #[test]
+    fn an_approved_scope_alone_shows_and_gives_no_criteria() {
+        let rig = Rig::agreed("planscope", Some(json!({"kind":"jira","key":"MCR-1234"})), json!({"scopeIn":["The sum"]}), false);
+        let plan = step(&rig, &rig.lead, json!({"action":"status"}))["plan"].clone();
+        assert_eq!(plan, json!({"version":null,"criteria":[],"scopeIn":["The sum"],"scopeOut":[],"versions":[]}));
+        assert!(rig.unit(&rig.lead, json!({"action":"engineer"})).unwrap_err().contains(NO_CRITERIA));
+        let plan = step(&rig, &rig.lead, json!({"action":"criteria","criteria":["It adds up"]}))["plan"].clone();
+        assert_eq!((&plan["version"], &plan["scopeIn"], &plan["versions"][0]["by"]), (&json!(1), &json!(["The sum"]), &json!(rig.lead)));
+        rig.stop();
+    }
+
+    #[test]
+    fn a_plan_is_checked_line_by_line() {
+        let of = |plan: Value| serde_json::from_value::<Agreed>(plan).unwrap().checked();
+        assert_eq!(of(json!({"scopeIn":[],"criteria":[]})).unwrap(), None);
+        let kept = of(json!({"scopeIn":["  the sum "],"criteria":["x".repeat(300)]})).unwrap().unwrap();
+        assert_eq!((&kept.scope_in[0][..], kept.criteria[0].len()), ("the sum", 300));
+        let secret = format!("the token is ghp_{}", "a1B2".repeat(9));
+        for (field, name, most) in [("scopeIn", "In scope", SCOPE), ("scopeOut", "Out of scope", SCOPE), ("criteria", "Acceptance criteria", CRITERIA)] {
+            assert!(of(json!({field:vec!["one"; most]})).is_ok());
+            assert_eq!(of(json!({field:vec!["one"; most + 1]})).unwrap_err(), format!("{name}: at most {most} lines"));
+            for bad in ["", "  ", "two\nlines", "a\u{1b}[31mred", "a\u{202e}b", "a\u{2066}b", "a\u{200b}b", "a\u{61c}b", "a\u{2028}b", &"x".repeat(301), &secret] {
+                let why = of(json!({field:["one", bad]})).unwrap_err();
+                assert!(why.starts_with(&format!("{name}, line 2: ")) && !why.contains("ghp_"), "{bad:?}: {why}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_line_holds_no_character_that_shows_nothing() {
+        let of = |text: &str| serde_json::from_value::<Agreed>(json!({"criteria":[text]})).unwrap().checked();
+        for c in "\u{115f}\u{1160}\u{3164}\u{ffa0}\u{2800}\u{34f}\u{180b}\u{180c}\u{180d}\u{180f}\u{fe00}\u{fe0e}\u{17b4}\u{1bca0}\u{1d173}".chars() {
+            assert!(unseen(c) && of(&format!("a{c}b")).unwrap_err().contains("characters that show nothing"), "{c:?}");
+        }
+        // An ordinary emoji ends in U+FE0F, which alone is an empty line
+        let kept = of("Warns with \u{26a0}\u{fe0f} in the list").unwrap().unwrap();
+        assert_eq!(kept.criteria, ["Warns with \u{26a0}\u{fe0f} in the list"]);
+        for empty in ["\u{fe0f}", " \u{fe0f}\u{a0}\u{fe0f} ", "\u{3000}"] {
+            assert_eq!(of(empty).unwrap_err(), of("").unwrap_err(), "{empty:?}");
+        }
     }
 
     /// It had its first engineer before there were criteria: it goes on without any, to its merge
