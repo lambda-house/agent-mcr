@@ -6844,11 +6844,12 @@ mod tests {
             let pin = started["runs"][0]["runId"].as_str().unwrap();
             (history.as_object().unwrap().len(), history[pin].clone())
         };
-        let manifests = || {
+        let book = || {
             let project = lock(&h.store).sessions[started["started"]["session"].as_str().unwrap()].unit_project.clone().unwrap();
             let Opened::Ready(book) = h.unit_journal(&project).unwrap().open_for(Action::Status, None, "").unwrap() else { panic!("no history") };
-            json!(book.manifests)
+            book
         };
+        let manifests = || json!(book().manifests);
         let first = kept(&manifests());
         assert_eq!((first.0, &first.1["approved"]["source"]), (1, &json!({"kind":"jira","reference":"jira:MCR-669","checked":false})));
         assert_eq!((&first.1["approved"]["autoMode"]["servers"], &first.1["itemReadAt"]), (&json!(["linear"]), &Value::Null));
@@ -6900,10 +6901,13 @@ mod tests {
         }
         // Written before the spawn is sent, so a run whose start got no answer has its manifest too
         h.runner(json!({"op":"test-lose-spawn","hide":true})).unwrap();
-        assert!(call(&next).unwrap_err().contains("Unit launch unconfirmed"));
-        let all = manifests();
-        let lost = all.as_object().unwrap().values().find(|kept| kept["approved"]["source"]["reference"] == "jira:MCR-794");
-        assert!(all.as_object().unwrap().len() == 2 && lost.is_some_and(|kept| kept["digest"].is_string()), "{all}");
+        let refused = call(&next).unwrap_err();
+        assert!(refused.contains("Unit launch unconfirmed"), "{refused}");
+        let book = book();
+        let lost = book.records.iter().find(|record| refused.contains(&record.session)).unwrap();
+        let kept = json!(book.manifests[&lost.run_id]);
+        assert_eq!((book.manifests.len(), &kept["approved"]["source"]["reference"]), (2, &json!("jira:MCR-794")));
+        assert!(kept["digest"].as_str().is_some_and(|digest| !digest.is_empty()), "{kept}");
         super::super::tests::stop_test_runner(&dir, server);
     }
 
