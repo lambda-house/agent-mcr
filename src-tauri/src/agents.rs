@@ -1338,7 +1338,8 @@ pub struct Shell;
 /// neither makes nor breaks the match. A menu draws no such box, and where
 /// it marks its choice with the same mark ("❯ 1. Yes") the last line that
 /// starts with the mark is not the mark alone. Output above that only draws
-/// a box does not count: the box must be the last thing but two lines.
+/// a box does not count: the box must be the last thing but two lines. Nor
+/// does a box below a request (`claude_request_above`): an Enter there could answer it.
 fn claude_input_box(screen: &str) -> bool {
     let lines: Vec<&str> = screen.lines().map(str::trim_end).collect();
     let Some(last) = lines.iter().rposition(|l| !l.is_empty()) else { return false };
@@ -1347,6 +1348,81 @@ fn claude_input_box(screen: &str) -> bool {
     let rule = |l: &str| l.chars().count() >= 20 && l.chars().all(|c| c == '\u{2500}');
     let named_rule = |l: &str| l.starts_with("\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}") && l.ends_with('\u{2500}') && l.chars().count() >= 20;
     lines[at] == "\u{276f}" && at >= 1 && named_rule(lines[at - 1]) && lines.get(at + 1).is_some_and(|l| rule(l)) && lines.len() - (at + 2) <= 2
+        && !claude_request_above(&lines[..at - 1])
+}
+
+/// Whether a request stands, or may stand, above Claude Code's input box
+/// (MCR-690). `above` are the rows over the box's upper rule. Claude 2.1.357
+/// and later hold a request there while the box has text; for up to a second
+/// after the box was emptied both are on screen, then the request takes the
+/// keys. A row is told by its columns, as recorded from 2.1.358. A request,
+/// like a panel, starts with a rule in the first column, and all it says is
+/// indented, a command's own text too. Claude's transcript starts each entry
+/// with a mark in the first column, and an answer's own rows have two spaces
+/// or more. So the nearest rule or mark above the box decides: a list or a
+/// quoted request in an answer stands below its mark. Its hints come first
+/// (`claude_hint`): one may stand on a marked row. With no rule, mark or hint
+/// on the screen, only its choices or its keys show a request. Other rows are
+/// taken for a long answer, so a request drawn in a way not known here is missed.
+fn claude_request_above(above: &[&str]) -> bool {
+    let above = &above[..above.iter().rposition(|l| !l.trim().is_empty()).map_or(0, |last| last + 1)];
+    for l in above.iter().rev() {
+        let question = l.starts_with(' ') && !l.starts_with("  ") && l.ends_with('?');
+        if claude_hint(l) || question || claude_named_rule(l) {
+            return true;
+        }
+        if claude_entry(l) {
+            return false;
+        }
+    }
+    // Neither is on screen: a request or a panel longer than the screen, or a
+    // long answer. The answer's own list has two spaces before its numbers
+    let choice = |l: &&str| {
+        let text = l.trim_start();
+        match text.strip_prefix('\u{276f}') {
+            Some(marked) => text.len() < l.len() && claude_choice(marked.trim_start()),
+            None => l.len() - text.len() == 3 && claude_choice(text),
+        }
+    };
+    let keys = above.last().is_some_and(|l| l.contains("esc to cancel") || l.contains("esc to close"));
+    keys || above.iter().rev().take_while(|l| !l.trim().is_empty()).any(choice)
+}
+
+/// Whether Claude Code says on this row that a request is open. Its
+/// fullscreen mode has texts of its own (recorded from 2.1.357): one alone on
+/// a row above the box, before the request is drawn or in its place, and, with
+/// the view scrolled up, a label over the last row of the transcript, whatever
+/// that row says. The label has a space on each side, and names a key or a
+/// click where it has room. The words for a question alone on a row are not
+/// recorded: they stand in the program beside those for a permission. An
+/// answer whose own row is such a text holds work back until a later entry or
+/// the turn's end line stands below it; within a sentence or quotes it does not.
+fn claude_hint(l: &str) -> bool {
+    let whole = ["  You can answer in a moment", "  Waiting for permission\u{2026}", "  Waiting for your answer\u{2026}"].contains(&l);
+    let label = l.match_indices(" Waiting for your answer").any(|(at, words)| {
+        let rest = &l[at + words.len()..];
+        let rest = rest.strip_prefix(" (").and_then(|key| key.split_once(')')).map_or(rest, |(_, rest)| rest);
+        rest.strip_prefix(" \u{2193}").is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+    });
+    whole || label || l.starts_with("  Send or clear your message to answer")
+}
+
+/// Whether a row starts an entry of Claude Code's transcript, or is its
+/// spinner or a turn's end line. A prompt that starts like a choice ("\u{276f}
+/// 1. Yes") is not taken for one: another layout may mark a choice like that.
+fn claude_entry(l: &str) -> bool {
+    let mut chars = l.chars();
+    let (mark, space) = (chars.next(), chars.next().is_some_and(char::is_whitespace));
+    match mark {
+        Some('\u{276f}') => space && !claude_choice(chars.as_str().trim_start()),
+        Some(mark) => space && "\u{23fa}\u{25cf}\u{273b}\u{273d}\u{2736}\u{2733}\u{2722}\u{b7}\u{2237}".contains(mark),
+        None => false,
+    }
+}
+
+/// `claude_request_above` for a whole screen; no box, no answer
+pub(crate) fn claude_box_under_request(screen: &str) -> bool {
+    claude_frame_at(screen).is_some_and(|(lines, at, _)| claude_request_above(&lines[..at - 1]))
 }
 
 /// The frame of `claude_input_box` with anything in it: the rows between its
@@ -1401,9 +1477,10 @@ pub(crate) fn claude_box_words(plain: &str) -> Option<(usize, String)> {
 
 /// Whether the box holds only what `claude_faint_text` proves, and takes a
 /// new message of this conversation: not a choice of a menu, not a
-/// subagent's view, nor a message about to come back into the box.
+/// subagent's view, nor a message about to come back into the box. Not below
+/// a request either (`claude_request_above`).
 pub(crate) fn claude_suggests(plain: &str, styled: &str) -> bool {
-    claude_faint_text(plain, styled).is_some_and(|text| !claude_choice(&text) && !text.starts_with("Message @") && !text.starts_with("Taking your message back"))
+    !claude_box_under_request(plain) && claude_faint_text(plain, styled).is_some_and(|text| !claude_choice(&text) && !text.starts_with("Message @") && !text.starts_with("Taking your message back"))
 }
 
 /// Whether `claude_paste_visible`'s words are not the paste but a suggestion of the same words.
@@ -1444,7 +1521,8 @@ fn claude_input_box_with_text(screen: &str) -> bool {
 /// its input box, whatever is in the box: after an Esc before any answer the
 /// prompt is back there. The box itself proves nothing. With text in it an
 /// approval is drawn above it, and a panel such as /status hides an approval
-/// and leaves the box empty; both stand between the box and any such line. A
+/// and leaves the box empty; both stand between the box and any such line, but
+/// for the label of an open request, which can stand on it (`claude_hint`). A
 /// text that starts like a menu's choice counts for no box, as in
 /// `claude_input_box_with_text`. The footer's "esc to interrupt" says that a
 /// turn runs, but it goes as soon as the box has text: its absence proves nothing.
@@ -1453,6 +1531,7 @@ fn claude_turn_over(screen: &str) -> bool {
     let body = body.join("\n");
     let text = body.trim();
     claude_end_line(&lines[..at - 1])
+        && !claude_request_above(&lines[..at - 1])
         && !claude_choice(text)
         && !text.lines().any(claude_named_rule)
         && claude_below(text, &below)
@@ -1480,12 +1559,13 @@ fn claude_end_line(above: &[&str]) -> bool {
 /// After a paste into an empty box, whether Claude Code shows it there: the
 /// very words sent, however the terminal wrapped them, or the label of a
 /// collapsed paste. The words are compared first and prove the box by
-/// themselves: a task may start with "1. " or fill many rows (MCR-539).
+/// themselves: a task may start with "1. " or fill many rows (MCR-539). Not
+/// below a request that appeared since the paste (MCR-690).
 pub(crate) fn claude_paste_visible(screen: &str, sent: &str) -> bool {
     let Some((body, below)) = claude_frame(screen) else { return false };
     let body = body.join("\n");
     let body = body.trim();
-    if body.is_empty() || !claude_below(body, &below) {
+    if body.is_empty() || !claude_below(body, &below) || claude_box_under_request(screen) {
         return false;
     }
     let words = |s: &str| s.chars().filter(|c| !c.is_whitespace() && *c != '\x1b').collect::<String>();
@@ -3570,6 +3650,96 @@ mod tests {
         // Other programs: Codex by its own marks, a shell never
         assert!(Codex.input_box("\u{203a} Ask Codex to do anything\n\n  ? for shortcuts\n") && !Codex.input_box(&idle(&rule)));
         assert!(!Shell.input_box(&idle(&rule)) && !adapter("agy").input_box(&idle(&rule)));
+    }
+
+    /// MCR-690: `above` over Claude Code's box with `inside` in it, by the
+    /// columns recorded from 2.1.358
+    fn claude_below_rows(above: &str, inside: &str) -> String {
+        let rule = "\u{2500}".repeat(80);
+        format!("{above}\n{rule}\n\u{276f}{inside}\n{rule}\n  \u{23f8} manual mode on\n")
+    }
+
+    #[test]
+    fn claudes_input_box_below_a_request_is_not_empty() {
+        let (rule, dots) = ("\u{2500}".repeat(80), "\u{254c}".repeat(80));
+        let turn = "\u{276f} Create a.txt\n\n\u{23fa} Write(a.txt)\n\n";
+        let choices = "   1. Yes\n   2. Yes, and switch to accept edits\n   3. No";
+        // As recorded between the line that was cleared and the request that takes the keys
+        let recorded = format!("{turn}{rule}\n Create file\n a.txt\n\n{dots}\n  1 hi\n{dots}\n\n Do you want to create a.txt?\n{choices}\n\n  You can answer in a moment\n");
+        // What a command says cannot look like an entry of the transcript: it is indented
+        let forged = format!("{turn}{rule}\n Bash command\n\n{dots}\n \u{23fa} ok\n \u{273b} Brewed for 1s \u{b7} done\n \u{276f} hi\n{dots}\n\n");
+        let (label, notice) = ("Waiting for your answer (click) \u{2193}", format!("{:70}ctrl+y to paste deleted text", ""));
+        let requests = [
+            ("recorded", recorded.clone()),
+            ("its choice has the pointer", recorded.replace("   1. Yes", " \u{276f} 1. Yes")),
+            ("the operator's text was there a moment ago", recorded.replace("You can answer in a moment", "Send or clear your message to answer \u{b7} ctrl+s to stash")),
+            // Each sign alone
+            ("the hint", "\u{23fa} ok\n\n  You can answer in a moment\n".into()),
+            ("the other hint", "\u{23fa} ok\n\n  Send or clear your message to answer\n".into()),
+            ("the question", format!("\u{23fa} ok\n\n Do you want to proceed?\n{choices}\n")),
+            ("the rule", format!("\u{23fa} ok\n\n{rule}\n Bash command\n")),
+            ("the choices, longer than the screen", format!("  the end of a long plan\n\n{choices}\n")),
+            ("the choices with the pointer", "  the end of a long plan\n\n  \u{276f} 1. Yes\n    2. No\n".into()),
+            ("the pointer in the first column", "\u{276f} 1. Yes\n  2. No\n\n  You can answer in a moment\n".into()),
+            ("the same with no sign but its rule", format!("\u{23fa} ok\n\n{rule}\n Bash command\n\u{276f} 1. Yes\n  2. No\n")),
+            ("a command that draws a transcript", forged.clone()),
+            ("the same with its choices", format!("{forged} Do you want to proceed?\n{choices}\n")),
+            // Fullscreen mode, as recorded from 2.1.357: before the request is drawn, and with the view scrolled up
+            ("waiting for permission", format!("{turn}\n\n{notice}\n\n  Waiting for permission\u{2026}")),
+            ("the same after a stash", format!("{turn}  Waiting for permission\u{2026}\n  \u{203a} Stashed (auto-restores after submit)")),
+            ("a label below an answer's rows", format!("\u{276f} hi\n  The last paragraph.\n{:34}{label}\n{notice}", "")),
+            ("a label on a row with a mark", format!("\u{23fa} One is done, now the next.      {label}\n{notice}")),
+            ("a label over the middle of a long row", format!("\u{23fa} One is done, and now the next {label} of them all")),
+            ("a label on a turn's end line", format!("\u{273b} Brewed for 1s \u{b7} done 4:37 PM {label}")),
+            ("a label without room for its key", "\u{23fa} One\n   Waiting for your answer \u{2193}\n  ctrl+y to paste deleted t\u{2026}".into()),
+            // By the program's texts, not recorded
+            ("a label that names a key", format!("\u{23fa} One   {}", label.replace("click", "ctrl+end"))),
+            ("waiting for an answer", format!("{turn}  Waiting for your answer\u{2026}")),
+            // Not a request, but one may stand behind it
+            ("a panel", format!("{turn}{rule}\n  Settings  Status\n\n  Version: 2.1.358\n\n\n")),
+            ("a panel that fills the screen", "  Version: 2.1.358\n\n  \u{2190}/\u{2192} to switch \u{b7} esc to close\n\n\n".into()),
+            ("a dialog that fills the screen", "  one\n\n  enter to confirm \u{b7} esc to cancel\n".into()),
+        ];
+        for (what, above) in requests {
+            let empty = claude_below_rows(&above, "");
+            assert!(!Claude.input_box(&empty) && !Claude.empty_input_box(&empty), "{what}");
+            assert!(claude_box_under_request(&empty), "{what}");
+            // Nor are the harness's own words there proof that an Enter would send them
+            let typed = claude_below_rows(&above, " run the tests");
+            assert!(!claude_paste_visible(&typed, "run the tests"), "{what}");
+            assert!(claude_box_under_request(&typed) && Claude.input_box_with_text(&typed), "{what}");
+            assert!(!Claude.turn_over(&empty) && !Claude.turn_over(&typed), "{what}");
+        }
+    }
+
+    /// MCR-690: words that only look like a request, in the transcript, block nothing
+    #[test]
+    fn claudes_input_box_below_ordinary_output_is_still_empty() {
+        let rule = "\u{2500}".repeat(80);
+        let done = "\n\u{273b} Brewed for 34s \u{b7} done 4:37 PM\n";
+        let quoted = "    Do you want to proceed?\n     \u{276f} 1. Yes\n       2. No\n\n    You can answer in a moment\n    esc to cancel\n";
+        let request = format!("{rule}\n Bash command\n\n Do you want to proceed?\n \u{276f} 1. Yes\n   2. No\n\n  You can answer in a moment\n");
+        let output = [
+            ("a new conversation", " \u{2590}\u{259b}\u{2588}\u{259b}\u{2588}   Claude Code v2.1.358\n\u{259d}\u{259c}\u{2588}\u{2588}\u{2588}\u{2580}  Haiku 5.5\n \u{259d}\u{259d}   \u{259d}\u{259d}   ~/work\n\n".to_string()),
+            ("nothing above", String::new()),
+            ("a list ends the answer", "\u{23fa} Which one?\n\n  1. Yes\n  2. No\n     1. Not now\n     2. Never\n".into()),
+            ("the answer is a list", "\u{23fa} 1. Yes\n  2. No\n".into()),
+            ("a question ends the answer", "\u{23fa} I can do both.\n\n  Do you want to proceed?\n".into()),
+            ("a quoted request", format!("\u{23fa} It says:\n\n{quoted}")),
+            ("a quoted request, and the turn's end", format!("\u{23fa} It says:\n\n{quoted}{done}")),
+            ("a real screen in the answer's first column, and the turn's end", format!("{request}{done}")),
+            ("an answered request higher up", format!("{request}\n\u{23fa} Bash(ls)\n  \u{23bf} \u{a0}ok\n")),
+            ("the operator quoted one", format!("\u{276f} what is this\n{quoted}")),
+            ("a list longer than the screen", "  1. one\n  2. two\n  3. three\n".into()),
+            ("the hints within an answer's rows", "\u{23fa} Waiting for permission\u{2026}\n\n  I am Waiting for permission\u{2026}\n  Waiting for permission\n     Waiting for permission\u{2026}\n  Waiting for your answer.\n  It says \"Waiting for your answer (click) \u{2193}\" there\n".into()),
+            ("an answer that is the hints, and the turn's end", format!("\u{23fa} ok\n\n  Waiting for permission\u{2026}\n  Waiting for your answer (click) \u{2193}\n{done}")),
+            ("a running turn", format!("{quoted}\n\u{273d} Baking\u{2026} (12s \u{b7} esc to interrupt)\n")),
+        ];
+        for (what, above) in output {
+            let empty = claude_below_rows(&above, "");
+            assert!(Claude.input_box(&empty) && Claude.empty_input_box(&empty), "{what}");
+            assert!(claude_paste_visible(&claude_below_rows(&above, " run the tests"), "run the tests"), "{what}");
+        }
     }
 
     #[test]

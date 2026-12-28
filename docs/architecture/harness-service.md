@@ -19,8 +19,8 @@ Related [Feature Delivery runs](units.md), [typing holds](typing-holds.md), [seq
 **Reading the terminal (`look`, MCR-71)**
 - Codex's notify hook misses approval requests, and the first turn until its end.
 - Removing a mark restores `Attention.was`, so idle sessions drain their queues. A Codex title clears a reported mark only if it asked at the last look under it.
-- Claude (MCR-539): only an empty composer clears a mark; look for it before claim and paste, for the sent words before Enter. A suggestion is empty only by its drawing (`claude_faint_text`); an Enter could send it: a raw one goes alone or after plain text.
-- Claude sends no hook for an interrupted turn (MCR-695). Its title (`✳`) rests at an open prompt too, which a panel can hide over an empty box: only its end line right above the box ends a turn, if one began since the last typed task (`turn_heard`). Still `working`: titles off, a menu there, Esc before an answer with `showTurnDuration` false. A lost `Stop` fails its task too.
+- Claude (MCR-539): only an empty composer with no request or panel above it (MCR-690) clears a mark; check it before claim and paste, the sent words before Enter. A suggestion is empty only by its drawing; an Enter could send it: a raw one goes alone or after plain text.
+- Claude sends no hook for an interrupted turn (MCR-695). Its title (`✳`) rests at an open prompt too, which a panel can hide: only its end line right above the box ends a turn, if one began since the last typed task (`turn_heard`). Still `working`: titles off, a menu there, Esc before an answer with `showTurnDuration` false. A lost `Stop` fails its task too.
 - Rejected: `tui.notification_condition` always: Codex announces turn ends too.
 
 **Codex's own hooks (MCR-74)**
@@ -40,7 +40,7 @@ Codex's folder question offers a list of every Codex task on the machine. On 26 
 - Before a Codex session named its conversation, and later for an idle one without hooks of its own (`conversation_unwatched`), text is typed only on proof (`own_conversation_shown`): a fresh screen in its own folder, or its own rollout open in its process and no other but its subagents'. The proof is read again under the writer lock just before the text.
 - The harness doesn't trust folders for Codex (owner, MCR-181).
 
-**Known limits**: only Claude's box is proved again between text and Enter. Raw input trusts the last frame and knows no rebound submit key. An unknown Claude screen delays work; a paste not drawn in 3 s holds it (more blocks the timer). `open_files`: macOS and Linux only.
+**Known limits**: only Claude's box is proved again before Enter. Raw input trusts the last frame, knows no rebound Enter. An unknown Claude box delays work, as does a paste not drawn in 3 s (more blocks the timer); an unknown request is missed. `open_files`: not on Windows.
 
 ## The state file and session ends
 
