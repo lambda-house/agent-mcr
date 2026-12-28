@@ -702,10 +702,12 @@ fn show_item(project: &str, id: &str, shown: Value, sign_in: u64) -> Result<Valu
     if raw["id"] != id {
         return Err(malformed(TOOL, "another item than the one asked for"));
     }
-    // The row already shows the rest; the issue's "opening a row reads work_show
-    // (body, comments, links)": the body, never the close reason. Its status, as
-    // the item may be closed since the row was read (MCR-677)
-    let item = json!({"id": raw["id"], "status": raw["status"], "body": raw["body"].as_str().map(|t| cut_bytes(t, BODY_MAX)), "textDigest": text_digest(raw)?});
+    // The issue's "opening a row reads work_show (body, comments, links)": the
+    // body, never the close reason. Its status, as the item may be closed since
+    // the row was read (MCR-677). Its title and labels, cut as in a row, for the
+    // start form of a draft, which has no row (MCR-822)
+    let row = slim(raw);
+    let item = json!({"id": raw["id"], "title": row["title"], "labels": row["labels"], "status": raw["status"], "body": raw["body"].as_str().map(|t| cut_bytes(t, BODY_MAX)), "textDigest": text_digest(raw)?});
     // The work graph writes both as lists: one that is not there is none; one
     // that is there and is no list, `null` included, is refused, never read as
     // empty (review 19220 P3)
@@ -1184,8 +1186,9 @@ mod tests {
         let shown = item(&rig.memory, &opened(&rig, "w-12")).unwrap();
         assert_eq!(rig.calls("work_show"), vec![json!({"memory": "mcr-agents", "project": "main", "id": "w-12"})]);
         assert_eq!(shown["item"]["body"].as_str().unwrap().chars().count(), BODY_MAX + 1);
-        // The body, the id and whether it is open (MCR-677): the close reason and the rest stay with memory
-        assert_eq!(shown["item"].as_object().unwrap().keys().collect::<Vec<_>>(), ["body", "id", "status", "textDigest"]);
+        // The body, the id, whether it is open (MCR-677), and the title and labels (MCR-822): the close reason and the rest stay with memory
+        assert_eq!(shown["item"].as_object().unwrap().keys().collect::<Vec<_>>(), ["body", "id", "labels", "status", "textDigest", "title"]);
+        assert_eq!((&shown["item"]["title"], &shown["item"]["labels"]), (&json!("Re-entry read"), &json!(["jira:MEM-519"])));
         assert_eq!(shown["item"]["status"], "open");
         assert_eq!((shown["comments"].as_array().unwrap().len(), shown["commentsEarlier"].as_u64()), (COMMENTS_MAX, Some(20)));
         assert!(shown["comments"][0]["text"].as_str().unwrap().starts_with("comment 20 "));

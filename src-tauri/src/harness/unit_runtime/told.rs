@@ -241,6 +241,11 @@ pub(super) mod tests {
 
         /// With no criteria recorded. No source: a Local run
         pub(in crate::harness::unit_runtime) fn started(name: &str, source: Option<Value>, tracked: bool) -> Self {
+            Self::agreed(name, source, Value::Null, tracked)
+        }
+
+        /// With the scope and the criteria the operator approves with the start
+        pub(in crate::harness::unit_runtime) fn agreed(name: &str, source: Option<Value>, plan: Value, tracked: bool) -> Self {
             let base = crate::ipc::test_socket_dir(name);
             std::fs::create_dir_all(&base).unwrap();
             let temp = tempfile::tempdir_in(base).unwrap();
@@ -271,7 +276,7 @@ pub(super) mod tests {
                         rig.says("The first text");
                         rig.request["readUnder"] = json!(rig.h.sign_in());
                     }
-                    rig.request["source"] = source;
+                    (rig.request["source"], rig.request["plan"]) = (source, plan);
                 }
             }
             let started = rig.operator("start")["started"].clone();
@@ -298,7 +303,7 @@ pub(super) mod tests {
             let mut request = super::super::tests::confirmed(&self.h, &self.request);
             if action == "status" {
                 // Unit runs names no source: that is the start form's check
-                request.as_object_mut().unwrap().retain(|key, _| key != "source" && key != "readUnder");
+                request.as_object_mut().unwrap().retain(|key, _| !["source", "readUnder", "plan"].contains(&key.as_str()));
             }
             self.h.control(&json!({"op":"unit_runtime","request":request})).unwrap()
         }
