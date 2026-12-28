@@ -2,24 +2,23 @@
 
 ## What it does
 
-- Agents name a ticket as `MCR-417`, a pull request as `#88`, a GitLab merge request as `!42` and a commit by its hash. With the person's Jira sites and each folder's repository set in Settings → Links, these short forms are links that open the browser (MCR-455).
-- Links work in hosted terminals, Conversation (MCR-506), the cockpit, Live rows (MCR-457) and the Work pane. Journal support awaits MCR-458 in mdviewer-mj.
-- `Rules::resolve` (`reference_links.rs`) and `referenceFor` (`utils/terminalLinks.ts`) are the same function twice. Both run the table in `src-tauri/src/reference_cases.json`: add a case there when you change one.
+- Settings → Links turns short references into browser links (MCR-455) in hosted terminals, Conversation (MCR-506), the cockpit, Live rows (MCR-457) and the Work pane. Journal support awaits MCR-458 in mdviewer-mj.
+- Keep Rust `Rules::resolve` and TypeScript `referenceFor` in sync. Add cases to `src-tauri/src/reference_cases.json`.
 
 Owner's decisions (11 Dec 2026):
 
 - A click only opens the browser. The app makes no request and holds no credentials (MCR-24, D3a).
-- A bare `#N`, `!N` or hash belongs to the repository set for the session's folder.
+- A bare `#N`, `!N` or hash belongs to the folder's repository; with several, to the explicit default, or to none (MCR-829).
 - Agents learn the forms from `guide` and `whoami`. Nothing is typed into a terminal or added to a launch prompt.
 
 ## The setting
 
 - Settings → Links stands behind the Beta feature `reference-links`, which counts as in use while something is set.
-- `reference-links.json` in the config dir. Only the app writes it, through the service's `reference_links` op. It is read through `features::read_capped` and saved whole. A file that can't be read is never written over; one that is read and not valid is shown as its error, and a save replaces it.
-- For a file that is not valid the op also answers `found`: what it holds, unvalidated, never a link. The page marks its rows, keeps a change the service refuses and saves only over the file it showed (MCR-675). `conflicts` in `linkTable.ts` marks as an error what `validate` refuses for a key or folder named twice: both run `reference_cases.json`.
-- `validate` fails closed for the whole setting. An address is http(s) with no user, password, query or fragment and nothing that looks like a credential, and it is kept only as the URL parser writes it back, so there is no second spelling of a host. A project key opens one site.
-- The file is the person's, like `features.json`: any program of theirs can write it, agents included. It is no wall and must not be described as one. What it can do is bounded: the terminal would open the same link if the agent printed the address itself, and the address shows under the mouse.
-- "From a session…" sends a session id, never a path. The app runs `git remote -v` in that session's folder (`reference_links::remotes`) and passes on no user name, password or token from a remote. It saves nothing by itself, and it offers every remote, because `origin` isn't always the project meant.
+- The app saves the whole config file `reference-links.json` through the service's `reference_links` op. Never overwrite an unreadable file (`features::read_capped`). A save replaces one that is read and not valid.
+- For invalid files `found` gives unvalidated rows for repair only. Keep refused edits and save only over the file shown (MCR-675). `conflicts` in `linkTable.ts` and `validate` share test cases.
+- `validate` fails closed for the whole setting. An address is http(s) with no user, password, query, fragment or anything like a credential, kept only as the URL parser writes it back, so a host has no second spelling. A project key opens one site.
+- Any program running as the user can edit this file, including agents: it is no wall and must not be described as one. Hover shows the URL as for a printed address.
+- "From a session…" sends a session id, never a path. The app offers every `git remote -v` project, as `origin` may be wrong, strips credentials and saves nothing itself.
 
 ## What a form opens
 
@@ -28,18 +27,22 @@ Owner's decisions (11 Dec 2026):
 | `KEY-N`, the key one of a site's | `<site>/browse/KEY-N` |
 | `#N`, GitHub | `<url>/issues/N` (GitHub sends a pull request's number on to the pull request) |
 | `#N` and `!N`, GitLab | `<url>/-/issues/N`, `<url>/-/merge_requests/N` |
+| `frontend !N`, `frontend!N`, `frontend #N`, `frontend#N` | the project whose name or alias is `frontend` |
 | `owner/repo#N`; on GitLab `group/…/project#N` and `!N` | the same for that project, on the repository's host |
 | 7 to 10 or 40 lower-case hex characters with a letter and a digit among them | `<url>/commit/<hash>`, on GitLab `<url>/-/commit/<hash>` |
 
-- The text an agent prints never chooses the host. Only digits, a key that the setting names, hex and path parts enter the address, after the setting's own text.
-- A first path part with a `.` is taken for a host and is no reference: `gitlab.com/group/app!3` would open on the setting's host. So a GitLab group whose name has a `.` isn't linked. Nor does this form work for a GitLab that lives below a path: it takes the host only.
-- The repository is that of the longest folder that is the session's or above it, compared by path parts (`Settings::rules`, `rulesFor`). The file system is asked nothing. Known limit: on Windows, a folder in its verbatim form (`\\?\`) or in another case is another folder and gets no repository. Jira keys still link.
+- In a shared folder add one row per project. Its names are the last part of its URL and an optional `alias`, in exact case. A shared name stays plain even with a default (`isDefault`, on one row at most).
+- Up to 16 white space characters, a line break too, may stand before the number, but only after a listed name, alias or path: `feature/login !42` is a bare `!42`. An unlisted path links only if all projects share provider and origin.
+- Known limit: every other bare number opens the default: `Frontend !5`, `frontend: !5`, `frontend (!5)`, a longer path that ends in the name, more white space, the second number in `frontend !1, !2`, and one after a line break that an agent prints in a terminal.
+- The text an agent prints never supplies a host. Only digits, a key that the setting names, hex and path parts enter the address, after the setting's own text.
+- A first path part with a `.` is taken for a host and is no reference: `gitlab.com/group/app!3` would open on the setting's host. So a path in a GitLab group whose name has a `.` isn't linked, unless it is listed and white space follows. Nor does this form work for a GitLab that lives below a path: it takes the host only.
+- The whole set of repositories comes from the longest folder that is the session's or above it, compared by path parts (`Settings::rules`, `rulesFor`). The file system is asked nothing. Known limit: on Windows, a folder in its verbatim form (`\\?\`) or in another case is another folder and gets no repository. Jira keys still link.
 - A 12-character session id, a plain number and a hex word of letters only are no commit.
 
 ## In a terminal
 
-- `referenceMatcher` builds one pattern that says where a reference may stand, and `referenceFor` decides whether it is one. With nothing set, no pattern is built.
-- Keep every repeat in the pattern bounded, and let a path start only where no `.` stands before it. An unbounded part tried every split of a long line: one hover over 32,000 characters took 15 s in the web view.
+- `referenceMatcher` builds one pattern that says where a reference may stand, and `referenceFor` decides whether it is one.
+- Keep every repeat in the pattern bounded, and let a path start only where no `.` stands before it. An unbounded one took 15 s for one hover over 32,000 characters in the web view.
 - A reference stands alone: `mcr-407-ladder`, a path, `mcr:<id>`, `be6884b.rs` and `PR#88` stay plain text; `(MCR-417)` and `be6884b..c72d5e6` link. A form inside a web address belongs to the address.
 - The link is underlined under the mouse only, so a stray `#2` costs nothing. A click goes the way of a web address (`webTarget`, then `open_external`).
 - `useReferenceMatchers` keeps the same function for a folder until the setting changes, so that a terminal doesn't look at its links again.
@@ -62,7 +65,7 @@ A track's `refs`, an item's `ref` and a need's `refs` are agent text that become
 
 - Profile shows explicit work before usage without transcript access. Mentions start collapsed. Search includes tools.
 - `RowReferences` uses the session folder and matching provider for requests, waits and work. Live shows six distinct destinations outside the selection button. Remaining work stays plain text.
-- As in terminals a click asks only for non-ASCII hosts. A local settings rewrite can redirect it. Hover shows the URL.
+- As in terminals a click asks only for non-ASCII hosts. A local settings rewrite can redirect it.
 - `HostedRow` stays plain in Journal, palette and cockpit, where direct links would bypass confirmation.
 
 ## Agents

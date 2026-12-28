@@ -3627,10 +3627,10 @@ mod tests {
         let settings: Result<Settings, String> = Ok(Settings {
             jira: vec![Jira { site: "https://acme.atlassian.net".into(), projects: vec!["MCR".into()] }, Jira { site: "http://jira.example.com".into(), projects: vec!["OLD".into()] }],
             repos: vec![
-                Repo { folder: "/work/mcr".into(), kind: Kind::Github, url: "https://github.com/lambda-house/agent-mcr".into() },
-                Repo { folder: "/work/other".into(), kind: Kind::Github, url: "https://github.com/lambda-house/other".into() },
-                Repo { folder: "/work/home".into(), kind: Kind::Gitlab, url: "http://gitlab.lan:8080/team/app".into() },
-                Repo { folder: "/work/lab".into(), kind: Kind::Gitlab, url: "https://gitlab.example.com/team/app".into() },
+                Repo { folder: "/work/mcr".into(), kind: Kind::Github, url: "https://github.com/lambda-house/agent-mcr".into(), alias: None, is_default: false },
+                Repo { folder: "/work/other".into(), kind: Kind::Github, url: "https://github.com/lambda-house/other".into(), alias: None, is_default: false },
+                Repo { folder: "/work/home".into(), kind: Kind::Gitlab, url: "http://gitlab.lan:8080/team/app".into(), alias: None, is_default: false },
+                Repo { folder: "/work/lab".into(), kind: Kind::Gitlab, url: "https://gitlab.example.com/team/app".into(), alias: None, is_default: false },
             ],
         });
         let at = |cwd: &str, token: &str| reference_link(&settings, std::path::Path::new(cwd), token);
@@ -3682,7 +3682,7 @@ mod tests {
         // A setting meant to be good is one, or every "not known" below would pass for the wrong reason
         let sites = |sites: &[&str]| -> Result<Settings, String> {
             let jira = sites.iter().enumerate().map(|(i, site)| Jira { site: site.to_string(), projects: vec![format!("P{i}")] }).collect();
-            let settings = Settings { jira, repos: vec![Repo { folder: folder.into(), kind: Kind::Gitlab, url: "https://gitlab.example.com/team/app".into() }] };
+            let settings = Settings { jira, repos: vec![Repo { folder: folder.into(), kind: Kind::Gitlab, url: "https://gitlab.example.com/team/app".into(), alias: None, is_default: false }] };
             if let Err(why) = settings.validate() {
                 panic!("the setting with {sites:?} is refused: {why}");
             }

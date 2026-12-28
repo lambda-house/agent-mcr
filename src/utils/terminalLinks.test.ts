@@ -107,7 +107,7 @@ describe('what a web link opens', () => {
 // The shared table (reference_cases.json): the Rust resolver runs the same tokens
 interface Cases {
   rules: Record<string, ReferenceRules>;
-  tokens: { rules: string; token: string; url: string | null }[];
+  tokens: { rules: string; token: string; url: string | null; finds?: string }[];
   lines: { rules: string; text: string; links: string[] }[];
   folders: { os: string; folder: string; cwd: string; holds: boolean }[];
 }
@@ -134,8 +134,10 @@ describe('references in terminal text (MCR-455)', () => {
       if (!c.token || /[\s/?]/.test(c.token.replace(/^[^#!]*[#!]/, ''))) continue;
       for (const [before, after] of [['', ''], ['see ', ' now'], ['(', ').'], ['**', '**,'], ['│ ', ' │']]) {
         const found = referenceMatcher(rules)?.(`${before}${c.token}${after}`) ?? [];
-        const want = c.url ? [{ start: before.length, end: before.length + c.token.length, url: c.url }] : [];
-        // A token that is no reference may still hold one (`MCR-12345678` does not; `a/b/c#7` does not): none is found at all
+        // A token that is no reference holds a shorter one only where the table says so (`feature/login !42`): `a/b/c#7` holds none
+        const form = c.url ? c.token : c.finds, url = c.url ?? (form ? referenceFor(form, rules) : null);
+        const start = before.length + (form ? c.token.indexOf(form) : 0);
+        const want = form ? [{ start, end: start + form.length, url }] : [];
         expect([c.rules, before, c.token, found]).toEqual([c.rules, before, c.token, want]);
       }
     }
@@ -153,18 +155,23 @@ describe('references in terminal text (MCR-455)', () => {
   it('reads a long line of path-like text in linear time (reviews of 608c032 and 302b2de)', () => {
     // An unbounded path part made the pattern try every split of such a
     // line: 32,000 characters took 570 ms in V8 and 15 s in JavaScriptCore
-    const match = referenceMatcher(cases.rules.gitlab)!;
+    const match = referenceMatcher(cases.rules.gitlab)!, shared = referenceMatcher(cases.rules.mixed)!;
     // Runs of 100-character parts joined by `/`: a try from every `_` or `a`
     // after a `.` read up to 20 parts, 1.8 s for 64k characters in
     // JavaScriptCore at 302b2de (review of 302b2de)
     const paths = (unit: string) => (Array(25).fill(unit.repeat(100).slice(0, 100)).join('/') + '/');
     // Lengths at which the old patterns took over a second in node too
-    const lines: [string, number][] = [['_.a', 64_000], ['a/', 64_000], ['a-', 64_000], ['a.b/', 64_000], [paths('_.'), 512_000], [paths('_.a'), 512_000], [paths('_..'), 512_000]];
+    const lines: [string, number][] = [['_.a', 64_000], ['a/', 64_000], ['a-', 64_000], ['a.b/', 64_000], [paths('_.'), 512_000], [paths('_.a'), 512_000], [paths('_..'), 512_000],
+      [' ', 512_000], ['frontend' + ' '.repeat(17), 512_000], ['web.ui' + '\n'.repeat(16), 512_000], ['group/sub/frontend' + '\u00a0'.repeat(16), 512_000]];
     for (const [unit, length] of lines) {
       const line = unit.repeat(Math.ceil(length / unit.length));
       const start = performance.now();
       expect(match(line)).toEqual([]);
       expect([unit.slice(0, 8), performance.now() - start < 250]).toEqual([unit.slice(0, 8), true]);
+      // Names, aliases and listed paths, and the white space after them
+      const several = performance.now();
+      shared(line);
+      expect([unit.slice(0, 8), performance.now() - several < 250]).toEqual([unit.slice(0, 8), true]);
     }
   });
 
@@ -241,4 +248,17 @@ describe('what the cockpit opens (MCR-457)', () => {
       'https://192.168.1.5/a', 'https://[::1]/a', 'https://0x7f.1/a', 'https://github.com/a b', `https://github.com/${'a'.repeat(490)}`, 'not a link',
     ]) expect(cockpitOpens(url), url).toBe(false);
   });
+});
+
+it('takes the complete nearest project set without inheriting an outer default', () => {
+  const repos: ReferenceSettings['repos'] = [
+    { folder: '/work', kind: 'gitlab', url: 'https://gitlab.com/group/outer', isDefault: true },
+    { folder: '/work/shared', kind: 'gitlab', url: 'https://gitlab.com/team/api', alias: 'service' },
+    { folder: '/work/./shared/', kind: 'gitlab', url: 'https://gitlab.com/team/ui' },
+  ];
+  for (const order of [repos, [...repos].reverse()]) {
+    const rules = rulesFor('/work/shared/sub', { jira: [], repos: order });
+    const text = 'outer !1, service !2 and ui!3, !4';
+    expect(referenceMatcher(rules)!(text).map(m => text.slice(m.start, m.end))).toEqual(['service !2', 'ui!3']);
+  }
 });

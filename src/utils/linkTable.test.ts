@@ -55,22 +55,22 @@ describe('the table of Settings → Links (MCR-675)', () => {
   });
 
   // The shared table (reference_cases.json): `Settings::validate` runs the same rows
-  it('marks an error exactly where the service refuses a key or a folder named twice', () => {
+  it('marks an error exactly where the service refuses duplicate keys, repositories or defaults', () => {
     const cases = JSON.parse(readFileSync(new URL('../../src-tauri/src/reference_cases.json', import.meta.url), 'utf8')) as { conflicts: { os?: string; settings: ReferenceSettings; refused: boolean }[] };
     expect(cases.conflicts.filter(c => c.refused).length).toBeGreaterThan(5);
     expect(cases.conflicts.filter(c => !c.refused).length).toBeGreaterThan(5);
     for (const c of cases.conflicts) expect([c.settings, conflicts(c.settings).some(m => m.level === 'error')]).toEqual([c.settings, c.refused]);
   });
 
-  it('names the other entry of a key or a folder that is named twice', () => {
+  it('reports repeated keys and permits distinct repositories in the same folder', () => {
     const keys = conflicts({ jira: [{ site: 'https://teob.atlassian.net', projects: ['MCR', 'MEM'] }, { site: 'https://other.example/', projects: ['OPS', 'MCR'] }], repos: [] });
     expect(texts(keys, 'jira', 0)).toEqual(['error: MCR also opens other.example: a key opens one site.']);
     expect(texts(keys, 'jira', 1)).toEqual(['error: MCR also opens teob.atlassian.net: a key opens one site.']);
     expect(keys.map(m => m.other)).toEqual([1, 0]);
     expect(texts(conflicts({ jira: [{ site: 'https://teob.atlassian.net', projects: ['MCR', 'MCR'] }], repos: [] }), 'jira', 0)).toEqual(['error: MCR is named twice here.']);
     const folders = conflicts({ jira: [], repos: [{ folder: '/work/a', kind: 'github', url: 'https://github.com/o/r' }, { folder: '/work/a/', kind: 'github', url: 'https://github.com/o/other' }] });
-    expect(texts(folders, 'repos', 0)).toEqual(['error: This folder is named twice: a folder has one repository, and o/other is the other.']);
-    expect(texts(folders, 'repos', 1)).toEqual(['error: This folder is named twice: a folder has one repository, and o/r is the other.']);
+    // Allowed, with the note that bare numbers need a default
+    expect(folders.map(m => [m.index, m.level])).toEqual([[1, 'note']]);
   });
 
   it('explains folders inside each other, and notes what is saved but may not be meant', () => {
@@ -138,6 +138,11 @@ describe('the table of Settings → Links (MCR-675)', () => {
     expect(placeOf({ jira: [], repos: [SET.repos[1], SET.repos[0]] }, ref)).toBe(1);
     // It was changed since: no longer there, and no other entry is taken for it
     expect(placeOf({ jira: [], repos: [{ ...SET.repos[0], kind: 'gitlab' }] }, ref)).toBe(-1);
+    // An alias or a default set on another page is a change too
+    const plain = { jira: [], repos: [SET.repos[0]] }, named = { jira: [], repos: [{ ...SET.repos[0], alias: 'app', isDefault: true }] };
+    for (const now of [{ ...SET.repos[0], alias: 'app' }, { ...SET.repos[0], isDefault: true }]) expect(placeOf({ jira: [], repos: [now] }, refOf(plain, 'repos', 0)!)).toBe(-1);
+    for (const now of [{ ...named.repos[0], alias: 'web' }, { ...named.repos[0], isDefault: false }]) expect(placeOf({ jira: [], repos: [now] }, refOf(named, 'repos', 0)!)).toBe(-1);
+    expect(placeOf(named, refOf(named, 'repos', 0)!)).toBe(0);
     const out = removed(SET, ref)!;
     expect(out.settings.repos.map(r => r.folder)).toEqual(['/work/ops']);
     expect(restored(out.settings, out.taken)).toEqual(SET);
@@ -160,4 +165,39 @@ describe('the table of Settings → Links (MCR-675)', () => {
     expect(removed(twice, refOf(twice, 'repos', 1)!)!.taken.index).toBe(1);
     expect(applied(twice, { kind: 'jira', site: 'https://b.example', keys: 'B' }, refOf(twice, 'jira', 1)).settings.jira).toEqual([twice.jira[0], { site: 'https://b.example', projects: ['B'] }]);
   });
+});
+
+it('warns when an alias collides with a project and shows only unambiguous destinations', () => {
+  const settings: ReferenceSettings = { jira: [], repos: [
+    { folder: '/work', kind: 'gitlab', url: 'https://gitlab.com/group/api', alias: 'ui' },
+    { folder: '/work', kind: 'gitlab', url: 'https://gitlab.com/group/ui', isDefault: true },
+  ] };
+  expect(conflicts(settings).map(m => m.level)).toEqual(['warn', 'warn']);
+  const forms = entries(settings).flatMap(e => e.forms);
+  expect(forms.filter(f => f.writes.includes('ui !<n>')).map(f => f.opens)).toEqual([null, null]);
+  expect(forms.find(f => f.writes.includes('group/ui!<n>'))?.opens).toBe('https://gitlab.com/group/ui/-/merge_requests/<n>');
+});
+
+it('asks for a unique alias only where a project has none, and gives the shared name as the reason', () => {
+  const at = (url: string, alias?: string) => ({ folder: '/work', kind: 'gitlab' as const, url, ...(alias ? { alias } : {}) });
+  const warned = (...repos: ReferenceSettings['repos']) => conflicts({ jira: [], repos }).filter(m => m.level === 'warn').map(m => m.index);
+  const a = 'https://gitlab.com/a/frontend', b = 'https://gitlab.com/b/frontend';
+  expect(warned(at(a), at(b))).toEqual([0, 1]);
+  expect(warned(at(a, 'one'), at(b))).toEqual([1]);
+  expect(warned(at(a, 'one'), at(b, 'two'))).toEqual([]);
+  // An alias that repeats the name, or that both have, is not unique
+  expect(warned(at(a, 'frontend'), at(b, 'two'))).toEqual([0]);
+  expect(new Set(warned(at(a, 'one'), at(b, 'one')))).toEqual(new Set([0, 1]));
+  const forms = entries({ jira: [], repos: [at(a, 'one'), at(b, 'two')] }).flatMap(e => e.forms);
+  expect(forms.filter(f => !f.opens).map(f => [f.writes[0], f.why])).toEqual(['#', '!', '#', '!'].map(mark => [`frontend ${mark}<n>`, 'several projects in this folder have this name']));
+  expect(entries({ jira: [], repos: [{ folder: '/work', kind: 'github', url: 'not an address' }] })[0].forms.every(f => f.why === undefined)).toBe(true);
+});
+
+it('says once that a folder with several projects and no default has no bare links (MCR-829)', () => {
+  const repo = (name: string, isDefault = false) => ({ folder: '/work', kind: 'gitlab' as const, url: `https://gitlab.com/g/${name}`, ...(isDefault ? { isDefault } : {}) });
+  const said = (...repos: ReferenceSettings['repos']) => conflicts({ jira: [], repos }).filter(m => m.text.includes('no default')).map(m => [m.index, m.level]);
+  expect(said(repo('a'))).toEqual([]);
+  expect(said(repo('a'), { ...repo('b'), folder: '/other' })).toEqual([]);
+  expect(said(repo('a'), repo('b'), repo('c'))).toEqual([[2, 'note']]);
+  expect(said(repo('a', true), repo('b'))).toEqual([]);
 });

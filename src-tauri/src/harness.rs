@@ -18202,6 +18202,11 @@ mod tests {
         let defaults = |agent: &str, id: &str| json!({"endpoints": [endpoint("name", json!("Local"))["endpoints"][0]], "defaults": {agent: id}});
         let site = |site: &str, projects: Value| json!({"jira": [{"site": "https://a.example", "projects": ["AB"]}, {"site": site, "projects": projects}]});
         let repo = |folder: &str, url: &str| json!({"repos": [{"folder": folder, "kind": "github", "url": url}]});
+        let two = |a: Value, b: Value| json!({"repos": [a["repos"][0], b["repos"][0]]});
+        let with = |mut r: Value, field: &str, value: Value| {
+            r["repos"][0][field] = value;
+            r
+        };
         let link = |field: &str, value: &str| {
             let mut l = json!({"id": secret, "sourceDir": abs, "buildCommand": "x", "buildCwd": abs});
             l[field] = json!(value);
@@ -18230,7 +18235,14 @@ mod tests {
             ("reference_links", repo(secret, "https://a.example/o/r"), "repos[0].folder: "),
             ("reference_links", repo(&abs, &page), "repos[0].url: "),
             ("reference_links", repo(&abs, &format!("https://a.example/{}", &secret[3..])), "repos[0].url: "),
-            ("reference_links", json!({"repos": [repo(&below, "https://a.example/o/r")["repos"][0], repo(&below, "https://a.example/o/r")["repos"][0]]}), "repos[1].folder: "),
+            ("reference_links", repo(&format!("{below}\n"), "https://a.example/o/r"), "repos[0].folder: "),
+            // A folder may hold several projects: what repeats is the address, also in another spelling (MCR-829)
+            ("reference_links", two(repo(&below, "https://a.example/o/r"), repo(&below, "https://a.example/o/r")), "repos[1].url: "),
+            ("reference_links", two(repo(&below, "https://a.example/o/r"), repo(&below, "https://A.example/O/r/")), "repos[1].url: "),
+            ("reference_links", two(repo(&below, "https://a.example/o/r"), repo(&below, &page)), "repos[1].url: "),
+            ("reference_links", two(repo(&below, "https://a.example/o/r"), repo(secret, "https://a.example/o/q")), "repos[1].folder: "),
+            ("reference_links", with(repo(&below, "https://a.example/o/r"), "alias", json!(secret)), "repos[0].alias: "),
+            ("reference_links", two(with(repo(&below, "https://a.example/o/r"), "isDefault", json!(true)), with(repo(&below, "https://a.example/o/q"), "isDefault", json!(true))), "repos[1].isDefault: "),
             ("plugin_links", link("id", &format!("{secret}.")), "links[0].id: "),
             ("plugin_links", link("sourceDir", secret), "links[0].sourceDir: "),
             ("plugin_links", link("buildCwd", secret), "links[0].buildCwd: "),
@@ -33809,8 +33821,8 @@ Esc to cancel";
         crate::reference_links::Settings {
             jira: vec![crate::reference_links::Jira { site: "https://teob.atlassian.net".into(), projects: vec!["MCR".into()] }],
             repos: vec![
-                crate::reference_links::Repo { folder: path(&mcr), kind: crate::reference_links::Kind::Github, url: "https://github.com/lambda-house/agent-mcr".into() },
-                crate::reference_links::Repo { folder: path(&other), kind: crate::reference_links::Kind::Github, url: "https://github.com/lh/other".into() },
+                crate::reference_links::Repo { folder: path(&mcr), kind: crate::reference_links::Kind::Github, url: "https://github.com/lambda-house/agent-mcr".into(), alias: None, is_default: false },
+                crate::reference_links::Repo { folder: path(&other), kind: crate::reference_links::Kind::Github, url: "https://github.com/lh/other".into(), alias: None, is_default: false },
             ],
         }
         .save(&dir)

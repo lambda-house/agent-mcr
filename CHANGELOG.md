@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Settings → Links**: a folder can now have several GitLab or GitHub projects, each with an optional alias. `frontend !123` and `frontend!123` open that project, the same with `#`. With more than one project, bare numbers and commit hashes are links only when one project is the default, and a name that two projects share stays plain text. If you go back to an earlier version, it takes a file with several projects in one folder, an alias or a default as not valid: nothing is a link there, and a save in its Settings → Links replaces the file (MCR-829).
 - Live’s **Work** pane now groups work items by state on a board. Changes, Environments, Pipelines and Releases show what connected memory recorded and link related records. A run ID alone gives no pipeline status (MCR-798).
 - **Agent Units** (experimental): a unit can start from a work item. Open an item in Live's Work pane and choose **Start unit…**: pick the checkout, then opt the project in, approve the charter and start, each confirmed in the app's own dialog. The lead and its members know the item, and the pane shows which run and session work on it. An item gets a further run only after one that ended without a recorded merge (MCR-677)
 - The Work pane (experimental) is easier to use on a large project: a filter finds items by id, Jira key, title or label and says how many of how many it shows, an item that Jira has in progress says so, and after a restart of Agent MCR's service the last project's name waits in the box until you press Show (MCR-777).

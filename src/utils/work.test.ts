@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { describe, expect, it } from 'vitest';
 import type { ReferenceRules } from './terminalLinks';
-import { boundText, filterWords, forgetDropped, inProgressInJira, jiraKey, jiraUrl, keepChoice, keepDropped, keptChoice, matchesFilter, offeredProject, waitsFor, workGroups, type WorkProject, type WorkRow } from './work';
+import { workUrl, boundText, filterWords, forgetDropped, inProgressInJira, jiraKey, jiraUrl, keepChoice, keepDropped, keptChoice, matchesFilter, offeredProject, waitsFor, workGroups, type WorkProject, type WorkRow } from './work';
 
 const row = (id: string, extra: Partial<WorkRow> = {}): WorkRow => ({ id, title: `Title ${id}`, kind: 'task', status: 'open', priority: 2, labels: [], created: 1, ...extra });
 const why = (id: string, extra = {}) => ({ id, parked: false, waitingFor: [], claim: null, gates: [], failed: [], ...extra });
@@ -162,4 +162,14 @@ describe('the sessions behind an item (MCR-427)', () => {
     expect(boundText({ last: { session: 's2', name: '', verb: 'close', at: 1 }, named: [s1, { session: 's3', name: 'lead' }] }, ago)).toBe('last call here: s2, close, just now · assigned to worker, lead');
     expect(boundText({ named: [s1] }, ago)).toBe('assigned to worker');
   });
+});
+
+it('resolves explicit work by provider in a shared folder without a default', () => {
+  const rules: ReferenceRules = { jira: [], repo: null, repos: [
+    { kind: 'github', url: 'https://github.com/org/app' },
+    { kind: 'gitlab', url: 'https://gitlab.example.com/org/app' },
+  ] };
+  expect(workUrl('github:org/app#5', rules)).toBe('https://github.com/org/app/issues/5');
+  expect(workUrl('gitlab:org/app!5', rules)).toBe('https://gitlab.example.com/org/app/-/merge_requests/5');
+  expect(workUrl('github:org/app!5', rules)).toBeNull();
 });

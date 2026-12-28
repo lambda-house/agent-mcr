@@ -548,6 +548,19 @@ it('links the short forms to the addresses the terminal\'s matcher gives, in tex
   }
 });
 
+it('keeps a project and its number together over a line break or a no-break space (MCR-829)', async () => {
+  const app = { folder: '/hub', kind: 'gitlab', url: 'https://gitlab.test/g/backend', isDefault: true } as const;
+  const ui = { folder: '/hub', kind: 'gitlab', url: 'https://gitlab.test/g/frontend' } as const;
+  const text = 'See frontend\n!123 and frontend\u00a0!124, then !5';
+  references = rules('/hub', { jira: [], repos: [app, ui] });
+  expect((await message(text)).map(a => a.title)).toEqual([
+    'https://gitlab.test/g/frontend/-/merge_requests/123', 'https://gitlab.test/g/frontend/-/merge_requests/124', 'https://gitlab.test/g/backend/-/merge_requests/5']);
+  await click('Terminal');
+  // Two projects of that name: none is meant, and never the default
+  references = rules('/hub', { jira: [], repos: [app, ui, { ...ui, url: 'https://gitlab.test/other/frontend' }] });
+  expect((await message(text)).map(a => [a.textContent, a.title])).toEqual([['!5', 'https://gitlab.test/g/backend/-/merge_requests/5']]);
+});
+
 it('keeps as text a form the setting does not name, one in a code block or a refused link, and one cut by markup', async () => {
   const text = `MCR-1 #2 !3 ${HASH}`;
   expect(await message(text)).toEqual([]);

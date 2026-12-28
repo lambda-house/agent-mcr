@@ -82,12 +82,13 @@ export function webTarget(url: string, shown?: string): WebTarget | null {
 export type RepoKind = 'github' | 'gitlab';
 /** A Jira site and the projects whose keys are links to it */
 export interface JiraSite { site: string; projects: string[] }
-/** The repository the sessions of a folder work in: the folder and everything below it */
-export interface FolderRepo { folder: string; kind: RepoKind; url: string }
+/** A project with an optional short name and preference for bare references */
+export interface ProjectRepo { kind: RepoKind; url: string; alias?: string; isDefault?: boolean }
+export interface FolderRepo extends ProjectRepo { folder: string }
 /** reference-links.json, as the service checked it */
 export interface ReferenceSettings { jira: JiraSite[]; repos: FolderRepo[] }
-/** What holds in one folder: every Jira site, and the folder's repository */
-export interface ReferenceRules { jira: JiraSite[]; repo: { kind: RepoKind; url: string } | null }
+/** The nearest folder's projects. repo is the sole project or explicit default. */
+export interface ReferenceRules { jira: JiraSite[]; repo: ProjectRepo | null; repos?: ProjectRepo[] }
 /** A reference in a line of terminal text, and the address it opens */
 export interface ReferenceLink { start: number; end: number; url: string }
 export type ReferenceMatcher = (text: string) => ReferenceLink[];
@@ -101,6 +102,8 @@ const SEGMENT = '[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}';
 const MAX_PARTS = 20;
 const WHOLE_NUMBER = new RegExp(`^${NUMBER}$`);
 const WHOLE_SEGMENT = new RegExp(`^${SEGMENT}$`);
+/** A path that can be written into the pattern: the dialog also tries an address as it is typed */
+const LISTED_PATH = /^[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+$/;
 const COMMIT = /^(?:[0-9a-f]{40}|[0-9a-f]{7,10})$/;
 // A reference stands alone. Before it: no letter, digit or sign that makes it
 // part of a word, a path, an address, a pointer (`mcr:`) or an assignment,
@@ -110,24 +113,51 @@ const COMMIT = /^(?:[0-9a-f]{40}|[0-9a-f]{7,10})$/;
 const BEFORE = '(?<![\\p{L}\\p{N}_/\\\\:#!&@=%$~+-])(?<![\\p{L}\\p{N}]\\.)';
 const AFTER = '(?![\\p{L}\\p{N}_/-]|[.:][\\p{L}\\p{N}_])';
 
+// What may stand between a listed project and its number: white space as
+// Rust's `char::is_whitespace` has it, so a line break in a message or a
+// no-break space can't leave a number that opens the default project
+const BLANKS = '\\p{White_Space}{0,16}';
+const BLANKS_AT_END = /\p{White_Space}{1,16}$/u;
+
 const trimmedSlash = (url: string) => url.replace(/\/+$/, '');
+
+const projects = (rules: ReferenceRules) => rules.repos ?? (rules.repo ? [rules.repo] : []);
+const origin = (url: string) => url.split('/').slice(0, 3).join('/');
+export const projectPath = (repo: ProjectRepo) => trimmedSlash(repo.url).split('/').slice(3).join('/');
+export const projectNames = (repo: ProjectRepo) =>
+  [...new Set([projectPath(repo).split('/').pop(), repo.alias].filter((n): n is string => !!n && WHOLE_SEGMENT.test(n)))];
+
+// The folder's projects with this name, alias or path. Of two none is meant:
+// a collision never falls back to the default.
+export const listed = (name: string, rules: ReferenceRules) =>
+  projects(rules).filter(r => name.includes('/') ? projectPath(r) === name : projectNames(r).includes(name));
+
+// The project of a name written against its number. An unlisted full path can
+// only inherit a host when the whole folder agrees on it.
+function named(name: string, rules: ReferenceRules): ProjectRepo | null {
+  const repos = projects(rules), exact = listed(name, rules);
+  if (!name.includes('/')) return exact.length === 1 ? exact[0] : null;
+  const parts = name.split('/');
+  if (parts.length > MAX_PARTS || parts[0].includes('.') || !parts.every(p => WHOLE_SEGMENT.test(p))) return null;
+  const repo = exact[0] ?? repos[0];
+  if (!repo || exact.length > 1 || (repo.kind === 'github' && parts.length !== 2)) return null;
+  if (exact.length) return repo;
+  const host = origin(repo.url);
+  return repos.every(r => r.kind === repo.kind && origin(r.url) === host) ? { kind: repo.kind, url: host + '/' + name } : null;
+}
 
 /** The address a whole token opens under `rules`, or null (as `Rules::resolve` in reference_links.rs). */
 export function referenceFor(token: string, rules: ReferenceRules): string | null {
   const at = token.search(/[#!]/);
   if (at >= 0) {
     const path = token.slice(0, at), mark = token[at], n = token.slice(at + 1);
-    const repo = rules.repo;
-    if (!repo || !WHOLE_NUMBER.test(n)) return null;
-    let base = trimmedSlash(repo.url);
-    if (path) {
-      const parts = path.split('/');
-      const fits = repo.kind === 'github' ? parts.length === 2 : parts.length >= 2 && parts.length <= MAX_PARTS;
-      // A first part with a `.` is a host (`gitlab.com/group/app!3`), which
-      // would open its path on the setting's host
-      if (!fits || parts[0].includes('.') || !parts.every(p => WHOLE_SEGMENT.test(p))) return null;
-      base = `${repo.url.split('/').slice(0, 3).join('/')}/${path}`;
-    }
+    if (!WHOLE_NUMBER.test(n)) return null;
+    const name = path.replace(BLANKS_AT_END, '');
+    // Only a project the setting lists may stand apart from its number: `feature/login !42` names none
+    const apart = name !== path ? listed(name, rules) : [];
+    const repo = !path ? rules.repo : name === path ? named(name, rules) : apart.length === 1 ? apart[0] : null;
+    if (!repo) return null;
+    const base = trimmedSlash(repo.url);
     if (mark === '#') return repo.kind === 'github' ? `${base}/issues/${n}` : `${base}/-/issues/${n}`;
     return repo.kind === 'gitlab' ? `${base}/-/merge_requests/${n}` : null;
   }
@@ -149,12 +179,19 @@ export function referenceFor(token: string, rules: ReferenceRules): string | nul
  */
 export function referenceMatcher(rules: ReferenceRules): ReferenceMatcher | null {
   const keys = rules.jira.flatMap(j => j.projects).filter(k => KEY.test(k));
+  // Match known names and paths (even ambiguous ones) with their number so
+  // a rejected qualifier cannot expose a bare number to the default.
+  const repos = projects(rules);
+  const paths = repos.map(projectPath).filter(p => LISTED_PATH.test(p));
+  const names = [...new Set([...repos.flatMap(projectNames), ...paths])].map(n => n.replace(/\./g, '\\.'));
   const forms = [
+    ...(names.length ? [`(?:${names.join('|')})${BLANKS}[#!]${NUMBER}`] : []),
     ...(keys.length ? [`(?:${keys.join('|')})-${NUMBER}`] : []),
     // A path starts after no `.` either: inside a run of path characters
     // (`_._./a_.a/…`) only its first may then start one, so each character
     // is read by at most one try of up to 20 parts (review of 302b2de)
-    ...(rules.repo ? [`(?:(?<!\\.)${SEGMENT}(?:/${SEGMENT}){1,${MAX_PARTS - 1}})?[#!]${NUMBER}`, '[0-9a-f]{40}|[0-9a-f]{7,10}'] : []),
+    ...(repos.length ? [`(?:(?<!\\.)${SEGMENT}(?:/${SEGMENT}){1,${MAX_PARTS - 1}})?[#!]${NUMBER}`] : []),
+    ...(rules.repo ? ['[0-9a-f]{40}|[0-9a-f]{7,10}'] : []),
   ];
   if (!forms.length) return null;
   const pattern = new RegExp(`${BEFORE}(?:${forms.join('|')})${AFTER}`, 'gu');
@@ -184,15 +221,19 @@ export function components(path: string): string[] {
   return parts;
 }
 
-/** The rules of a session's folder: every Jira site, and the repository of the longest folder that is the session's or above it. */
+/** The rules of a session's folder: every Jira site, and the repositories of the longest folder that is the session's or above it. */
 export function rulesFor(cwd: string, settings: ReferenceSettings): ReferenceRules {
   const at = components(cwd);
-  let repo: FolderRepo | null = null, depth = 0;
+  let repos: FolderRepo[] = [], depth = 0;
   for (const r of settings.repos) {
     const f = components(r.folder);
-    if (f.length > depth && f.length <= at.length && f.every((part, i) => part === at[i])) { repo = r; depth = f.length; }
+    if (!f.length || f.length < depth || !f.every((part, i) => part === at[i])) continue;
+    if (f.length > depth) { repos = []; depth = f.length; }
+    repos.push(r);
   }
-  return { jira: settings.jira, repo: repo ? { kind: repo.kind, url: repo.url } : null };
+  const defaults = repos.length === 1 ? repos : repos.filter(r => r.isDefault);
+  const repo = defaults.length === 1 ? defaults[0] : null;
+  return { jira: settings.jira, repo, repos };
 }
 
 /** Host endings `web_link` in cockpit.rs takes for this machine or a local network */

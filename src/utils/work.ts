@@ -293,9 +293,10 @@ export function explicitWork(session: Hosted) {
 export function workUrl(key: string, rules: ReferenceRules | null) {
   if (!rules) return null;
   if (key.startsWith('jira:')) return jiraUrl([key], rules) ?? null;
-  const kind = rules.repo?.kind;
-  if (!kind || !key.startsWith(kind + ':')) return null;
+  const kind = key.split(':', 1)[0];
+  if (kind !== 'github' && kind !== 'gitlab') return null;
   const token = key.slice(kind.length + 1);
   if (!token.includes('/') || !token.includes(kind === 'github' ? '#' : '!')) return null;
-  return referenceFor(token, rules);
+  const repos = (rules.repos ?? (rules.repo ? [rules.repo] : [])).filter(r => r.kind === kind);
+  return referenceFor(token, { jira: [], repo: null, repos });
 }
