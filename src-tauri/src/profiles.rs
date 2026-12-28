@@ -126,8 +126,72 @@ pub fn tag_push_denies(cmd_exe: bool) -> Vec<String> {
 }
 
 /// What an executor below a delivering lead is denied where its adapter takes
-/// tool lists: delivery is the lead's and is never handed down (MCR-136)
+/// tool lists: delivery is the lead's and is never handed down (MCR-136).
+/// Profiles, ceilings and pins hold these two and nothing more; an adapter
+/// that reads `*` inside a rule adds `more_delivery_denies` at each launch
 pub const NO_DELIVERY_DENIES: [&str; 2] = ["Bash(git push:*)", "Bash(gh pr merge:*)"];
+
+/// The other spellings of a push or a merge, for a profile that does not
+/// deliver and holds both `NO_DELIVERY_DENIES`; empty for any other
+/// (MCR-799). Added at each launch, so an older pin gets them too and they
+/// take no place in a profile's own list (`MAX_LIST`).
+///
+/// Claude Code 2.1.358 sees through compound commands, quotes, leading
+/// variables, `env`, `xargs` and a path before `git`, but not through an
+/// option before the subcommand, `sh -c` or `eval` (its permission docs, and
+/// a probe of each form here). `*` matches any text, so each rule is as
+/// narrow as reading needs: `git -* push *` would refuse
+/// `git -C dir commit -m "fix push rules"`, and `gh pr -* merge*` a
+/// `--json mergeable`.
+///
+/// Harmless commands whose text fits a rule are refused too, for example:
+/// - after an option of git, a text that ends in push or goes on as a rule
+///   does: `git --no-pager log --grep push`, `git -C dir stash push -q`,
+///   `git -C dir commit -m '... push origin ...'`. Leave the option out
+/// - after an option of `gh pr`, the word merge, create or new:
+///   `gh pr -R o/r comment 5 --body 'add new tests'`
+/// - a `gh api` read with a write's text in it:
+///   `gh api repos/o/r/pulls --jq '.[]|select(.title=="x")'`
+///
+/// Best-effort, and no wall: a command that passes is still not allowed.
+/// Still open, among others: a script file, a here-document or a pipe into a
+/// shell, another language's interpreter, a git alias, `git -C dir push` with
+/// another remote or option first (`push upstream main`, `push -v`), a
+/// `gh api` write by fields alone to another endpoint, from a query file or
+/// with a lower-case method, and other `gh` commands that write. Qwen Code
+/// also passes `git -C dir push 2>&1`, `/usr/bin/git push`, `env git push`
+/// and `/bin/bash -c 'git push'`
+pub fn more_delivery_denies(p: &AgentProfile) -> Vec<String> {
+    if p.delivers() || !NO_DELIVERY_DENIES.iter().all(|r| p.tools.deny.iter().any(|d| d == r)) {
+        return Vec::new();
+    }
+    let mut rules: Vec<String> = Vec::new();
+    // An option before the subcommand: `git -C dir push`, `git -c k=v push`
+    for rest in ["", " origin*", " -* origin*", " --force*", " -f*", " -q*", " --quiet*", " --no-verify*", " --all", " --all *", " --tags*", " --follow-tags*", " --mirror*", " https://*", " git@*"] {
+        rules.push(format!("git -* push{rest}"));
+    }
+    rules.extend(["git send-pack:*", "git subtree push:*"].map(String::from));
+    // Opening a pull request pushes the branch; `new` is gh's alias of `create`
+    rules.extend(["gh pr create:*", "gh pr new:*"].map(String::from));
+    for verb in ["merge", "create", "new"] {
+        for before in ["gh pr -*", "gh -* pr"] {
+            rules.extend([format!("{before} {verb}"), format!("{before} {verb} *")]);
+        }
+    }
+    // A command in a string. The rule starts at the shell's name, so a commit message that quotes one passes
+    for shell in ["sh", "bash", "zsh", "eval"] {
+        for command in ["git push", "git -* push", "gh pr merge", "gh pr create"] {
+            rules.push(format!("{shell} *{command}*"));
+        }
+    }
+    // `gh api` writes: POST, PUT, PATCH and DELETE, a body, a mutation, and the
+    // three endpoints that merge, open a pull request or move a ref by fields alone
+    for flag in ["-X ", "-X", "--method ", "--method="] {
+        rules.extend(["P", "D"].map(|method| format!("gh api *{flag}{method}*")));
+    }
+    rules.extend(["--input*", "graphql*mutation*", "/merges*", "/pulls*title=*", "/git/refs*ref=*"].map(|part| format!("gh api *{part}")));
+    rules.into_iter().map(|r| format!("Bash({r})")).filter(|r| !p.tools.deny.contains(r)).collect()
+}
 
 /// Said wherever the ceiling is shown (L9): it bounds what the harness passes.
 pub const CEILING_NOTE: &str = "The ceiling bounds what the harness passes to an agent. The operator's own ~/.claude/settings.json allow rules and ~/.codex/config.toml still apply under any profile, and a command-line flag wins over a config file where both set the same thing. Deny lists are best-effort: the real boundaries are branch protection, read-only credentials and the operator's prompts.";
@@ -1971,6 +2035,133 @@ mod tests {
             return true;
         }
         go(&pattern.chars().collect::<Vec<_>>(), &command.chars().collect::<Vec<_>>(), mid_empty)
+    }
+
+    // MCR-799. The commands were probed on Claude Code 2.1.358 with other words for push, merge, create and api
+    #[test]
+    fn who_does_not_deliver_is_denied_the_other_spellings_and_still_reads() {
+        use crate::agents::{windows_args, Launch};
+
+        let config = Path::new("/nonexistent-config-dir");
+        let claude_line = |p: &AgentProfile, below: bool| windows_args(&Launch { profile: "claude", agent: Some(p), settings: "/claude-hooks.json", below_delivering_lead: below, ..Default::default() }).unwrap();
+        let denies = |words: &[String]| match words.iter().position(|w| w == "--disallowedTools") {
+            Some(at) => words[at + 1..].iter().take_while(|w| !w.starts_with("--")).filter(|r| r.starts_with("Bash(")).cloned().collect::<Vec<_>>(),
+            None => Vec::new(),
+        };
+        let lead = choose(config, "lead@claude-opus").unwrap();
+        let member = choose(config, "implementer@claude-opus").unwrap();
+        let watcher = choose(config, "backlog@claude-opus").unwrap();
+
+        // The profile holds the two alone, so a version pinned before MCR-799 is this one, and its launch has them all
+        assert_eq!(member.profile.tools.deny, NO_DELIVERY_DENIES);
+        let member_rules = denies(&claude_line(&member.profile, false));
+        assert_eq!(member_rules.len(), 2 + more_delivery_denies(&member.profile).len());
+        // A profile without the denies gets the same rules below a delivering lead, and none elsewhere
+        assert_eq!(denies(&claude_line(&watcher.profile, true)), member_rules);
+        assert!(denies(&claude_line(&watcher.profile, false)).is_empty());
+        // One of the two is the role's own choice and brings nothing with it
+        let mut one = member.profile.clone();
+        one.tools.deny.truncate(1);
+        assert!(more_delivery_denies(&one).is_empty());
+        // A rule the profile lists itself is given once, and a full list loses nothing
+        let mut full = member.profile.clone();
+        full.tools.deny.push("Bash(git send-pack:*)".into());
+        full.tools.deny.extend((full.tools.deny.len()..MAX_LIST).map(|n| format!("Bash(own{n} *)")));
+        let rules = denies(&claude_line(&full, false));
+        assert_eq!(rules.iter().filter(|r| *r == "Bash(git send-pack:*)").count(), 1);
+        assert!(full.tools.deny.iter().chain(&member_rules).all(|r| rules.contains(r)));
+        // A lead that delivers, a Work unit's too, keeps its line; one lowered below another session is a member
+        assert!(more_delivery_denies(&lead.profile).is_empty());
+        let lead_rules = denies(&claude_line(&lead.profile, false));
+        let lowered = below(lead, false).unwrap().0;
+        assert!(!more_delivery_denies(&lowered.profile).is_empty());
+
+        for rule in more_delivery_denies(&member.profile) {
+            // `:*` is a wildcard only at the end, cmd.exe takes no quote and Qwen Code splits at a comma
+            assert!(!rule.trim_end_matches(":*)").contains(":*") && !rule.contains(['"', '%', '\'', ',']), "{rule}");
+            assert!(crate::agents::adapter("qwen").deny_rule_fault(&rule).is_none(), "{rule}");
+            assert!(!lead_rules.contains(&rule), "{rule}");
+        }
+        // In the probe a `*` inside a rule matched no text too (`gh api -X PUT`)
+        let denied = |cmd: &str| member_rules.iter().any(|rule| bash_rule_matches(rule, cmd, true));
+        for cmd in [
+            "git push",
+            "git push origin x",
+            "git -C dir push",
+            "git -C dir push origin main",
+            "git -C dir push -u origin x",
+            "git -C dir push --force",
+            "git -C dir push --all",
+            "git -C dir push -q",
+            "git -C dir push --quiet",
+            "git -C dir push --no-verify upstream x",
+            "git -C dir push --follow-tags",
+            "git -C dir push git@host:o/r x",
+            "git -c k=v push origin HEAD",
+            "git --git-dir=.git push",
+            "git --no-pager push https://host/o/r x",
+            "git subtree push --prefix=a origin b",
+            "git -C dir subtree push --prefix=a origin b",
+            "git send-pack origin x",
+            "sh -c 'git push x'",
+            "bash -lc 'cd . && git -C dir push'",
+            "zsh -c 'gh pr merge 5'",
+            "eval 'git push'",
+            "gh pr merge 5 -R o/r",
+            "gh pr -R o/r merge 5",
+            "gh -R o/r pr merge 5",
+            "gh pr create --fill",
+            "gh pr new --fill",
+            "gh pr -R o/r create",
+            "gh api -X PUT repos/o/r/pulls/5/merge",
+            "gh api repos/o/r/pulls/5/merge -XPUT",
+            "gh api --method=PATCH repos/o/r/git/refs/heads/main -f sha=1",
+            "gh api --method DELETE repos/o/r/git/refs/heads/x",
+            "gh api graphql -f query='mutation { mergePullRequest }'",
+            "gh api repos/o/r/merges -f base=main -f head=x",
+            "gh api repos/o/r/pulls -f title=x -f head=b -f base=main",
+            "gh api repos/o/r/git/refs -f ref=refs/heads/x -f sha=1",
+            "gh api repos/o/r/x --input body.json",
+            // Harmless, and refused: the price the comment of `more_delivery_denies` names
+            "git --no-pager log --grep push",
+            "git -C dir stash push -q",
+            "git -C dir commit -m 'Deny push origin main'",
+            "gh pr -R o/r comment 5 --body 'add new tests'",
+            "gh api repos/o/r/pulls --jq '.[]|select(.title==\"x\")'",
+        ] {
+            assert!(denied(cmd), "{cmd}");
+        }
+        for cmd in [
+            "git status",
+            "git log -1 --grep push",
+            "git -C dir status",
+            "git -C dir log --grep=push",
+            "git -C dir show HEAD:src/push.rs",
+            "git -C dir diff -- src/push.rs",
+            "git -C dir fetch origin main",
+            "git stash push -m x",
+            "git -C dir stash push -m x",
+            "git -C dir add src/push.rs",
+            "git commit -m 'Deny git push origin main'",
+            "git commit -m 'Deny git -C dir push'",
+            "git -C dir commit -m 'fix the push bug'",
+            "bash scripts/x.sh push",
+            "bash -c 'git status'",
+            "grep -rn 'git push' src",
+            "gh pr view 5",
+            "gh pr -R o/r view 5 --json mergeable,mergeStateStatus,createdAt",
+            "gh pr list",
+            "gh pr checks 5",
+            "gh pr diff 5",
+            "gh run view 5 --log",
+            "gh api repos/o/r/pulls/5/comments --paginate",
+            "gh api -X GET repos/o/r/pulls -f head=o:b -f base=main",
+            "gh api graphql -f query='query { viewer { login } }'",
+            "gh api repos/o/r/git/refs/heads/main",
+            "gh api repos/o/r/contents/src/mutation.rs",
+        ] {
+            assert!(!denied(cmd), "{cmd}");
+        }
     }
 
     #[test]

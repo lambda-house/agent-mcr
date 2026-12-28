@@ -65,20 +65,22 @@ Two things stand beside that, and neither is a wall:
 - Codex has no such lists. Its lead keeps the sandbox and `on-request`: each push and merge asks the operator (D6), or Codex's own reviewer under an auto-mode root ([auto-mode.md](auto-mode.md)).
 - The start menu says which roles deliver without asking, and offers them only while the feature `delivering-lead` is on. The features decide what the menu offers, never what the service accepts.
 
-**Decision: few safe deny rules, not exhaustive ones.** A rule matches text, not words. A false deny of an ordinary push is worse than a missed exotic form, because the boundary that holds is the protection of main. `FORCE_PUSH_DENIES` lists the forms it doesn't catch, and the role guide says so too.
+**Decision: few safe deny rules, not exhaustive ones.** A rule matches text, not words. A false deny of an ordinary push is worse than a missed exotic form: the boundary that holds is the protection of main. `FORCE_PUSH_DENIES` lists what it misses.
+
+**Who doesn't deliver** (MCR-799): profiles hold the two `NO_DELIVERY_DENIES`. Claude Code and Qwen Code launches add `more_delivery_denies`, also for old pins. Its comment lists what passes.
 
 **Version tags are the owner's** (MCR-254). `git push origin *` also matched `git push origin v0.2.4`, and a pushed `v*` tag starts the release workflow. `tag_push_denies` therefore denies tags, with one rule per digit: `v*` can't tell `v0.2.4` from the branch `validator-fix`.
 - The price is two names. A branch that starts with `v` and a digit, or with `tags/v`, is pushed as `HEAD:refs/heads/<branch>`.
 
 **Known limits of the tag rules**
-- They see the command text only. Git also picks refs from its config, and `git -C`, `git -c`, aliases and scripts fall outside both the allow and the deny rules.
+- They see the command text only. Git also picks refs from its config; `git -C`, aliases and scripts fall outside a lead's rules.
 - GitHub can't tell an agent from the owner, because they share credentials. The `release` environment stops publishing only after a run has started. A ruleset on `v*` tags is the owner's step ([MCR-195](https://teob.atlassian.net/browse/MCR-195)).
 - On Windows the rules with `"` are left out, because `cmd_line` refuses that character. Whether a plain rule catches a quoted name there isn't verified.
 
 ## Facts about Claude Code's rules
 
 - `*` is the only wildcard and matches any text, spaces included. A trailing ` *` also matches the bare command, but only when it is the rule's only `*`. Deny is evaluated before allow (code.claude.com/docs/en/permissions).
-- 2.1.337 was seen to match deny rules against the parsed arguments too. That isn't documented.
+- Undocumented: denies also match parsed arguments (seen in 2.1.337, 2.1.358).
 - An `Edit` rule with a path covers every file tool that writes. A `Write` rule with a path never matches, and Claude Code warns of it at each start (MCR-494).
 
 ## Not built

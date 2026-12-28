@@ -1969,6 +1969,8 @@ impl Claude {
             w.push("--disallowedTools".into());
             w.extend(p.tools.deny.iter().cloned());
             w.extend(guard.iter().filter(|r| !p.tools.deny.contains(r)).cloned());
+            // The other spellings of a push and a merge, for a profile denied both (MCR-799)
+            w.extend(crate::profiles::more_delivery_denies(p));
             if delivers {
                 // Protect the pre-approved commands even with an older pinned profile.
                 for rule in [
@@ -2523,6 +2525,8 @@ impl Qwen {
             return Err(fault);
         }
         w.extend(guard.map(|r| format!("--exclude-tools={r}")));
+        // Qwen Code 0.30.6 reads a `*` inside a rule as Claude Code does (its matcher, run over these rules, MCR-799)
+        w.extend(crate::profiles::more_delivery_denies(&p).into_iter().map(|r| format!("--exclude-tools={r}")));
         Ok(w)
     }
 
@@ -4127,6 +4131,27 @@ mod tests {
         assert_eq!(with_server, ["claude", "codex", "opencode", "qwen"]);
     }
 
+    /// MCR-799: a role denied push and merge gets every other spelling on its
+    /// line, and the line still fits into cmd.exe with all a launch may add
+    #[test]
+    fn a_windows_line_with_the_delivery_denies_fits_cmd_exe() {
+        const DIR: &str = "C:\\Users\\firstname.lastname\\AppData\\Roaming\\agent-mcr";
+        let claude = crate::profiles::choose(Path::new("/nonexistent-config-dir"), "implementer@claude-opus").unwrap().profile;
+        let mut qwen = crate::profiles::bare("qwen").unwrap().profile;
+        crate::profiles::with_delivery_denies(&mut qwen);
+        qwen.inference.model = Some("qwen3-coder-plus".into());
+        for p in [claude, qwen] {
+            let (settings, mcp) = adapter(&p.adapter).file_names(false, true);
+            let (settings, mcp, plugin) = (format!("{DIR}\\{settings}"), format!("{DIR}\\{mcp}"), format!("{DIR}\\claude-plugin-implementer"));
+            let l = Launch { profile: &p.adapter, agent: Some(&p), exe: "C:\\Program Files\\Agent MCR\\agent-mcr.exe", settings: &settings, mcp: &mcp, plugin: &plugin, note: true, memory: true, agent_session: Some(QWEN_ID), ..Default::default() };
+            let args = with_host_os("windows", || windows_args(&l)).unwrap();
+            let more = crate::profiles::more_delivery_denies(&p);
+            assert!(!more.is_empty() && more.iter().all(|r| args.iter().any(|a| a.ends_with(r.as_str()))), "{args:?}");
+            let length = cmd_line(&args).unwrap().len();
+            assert!(length < 8191, "{}: {length}", p.adapter);
+        }
+    }
+
     #[test]
     fn each_agents_own_notes_are_switched_off_with_its_own_keys() {
         let json = |a: &dyn Adapter, supervisor, memory| -> serde_json::Value { serde_json::from_str(&a.files("/x", supervisor, memory)[0].1).unwrap() };
@@ -4871,7 +4896,11 @@ mod tests {
                             // MCR-400: then the rules that keep it out of the config folder
                             let guard = config_guard(Path::new("/cfg")).unwrap();
                             assert_eq!(&words[end..end + guard.len()], &guard[..], "{}", p.id);
-                            assert!(words[end + guard.len()].starts_with("--"));
+                            // ... and the other spellings of a push and a merge, for a profile denied both (MCR-799)
+                            let more = crate::profiles::more_delivery_denies(p);
+                            let end = end + guard.len();
+                            assert_eq!(&words[end..end + more.len()], &more[..], "{}", p.id);
+                            assert!(words[end + more.len()].starts_with("--"));
                         }
                     }
                     if p.adapter == "codex" {
