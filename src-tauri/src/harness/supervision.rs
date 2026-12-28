@@ -234,9 +234,15 @@ impl Harness {
                 "Describe the unfinished work in text (1 to {MAX_NOTE_TEXT} plain characters)."
             ));
         }
-        let note =
-            format!("Supervisor mcr:{me} takes responsibility for unfinished work from mcr:{id}. An executor_end keeps its worktree until a task given later completes with nothing left open; session_end and Close session can remove a clean, pushed one.\n{text}");
-        if crate::secret_shape::looks_secret(&note) || super::wait_secret(text) {
+        let note = |keeps: bool| {
+            let kept = if keeps {
+                " An executor_end keeps its worktree until a task given later completes with nothing left open; session_end and Close session can remove a clean, pushed one."
+            } else {
+                ""
+            };
+            format!("Supervisor mcr:{me} takes responsibility for unfinished work from mcr:{id}.{kept}\n{text}")
+        };
+        if crate::secret_shape::looks_secret(&note(true)) || super::wait_secret(text) {
             return Err("Describe the work without a token or key.".into());
         }
         let review = runner::random_id();
@@ -246,10 +252,14 @@ impl Harness {
             if s.ending(id) {
                 return Err("The session is already closing".to_string());
             }
+            let unfinished = s.unfinished(id);
+            // The mark this handover sets, or one that still stands
+            let keeps = s.sessions.get(id).is_some_and(|t| {
+                t.worktree.is_some() && (unfinished || t.handed_over.is_some())
+            });
             // A recorded end audit has its text removed by Item::told. File
             // the supervisor's own status so the journal keeps the handover.
-            let report = s.report(me, "status", &note)?;
-            let unfinished = s.unfinished(id);
+            let report = s.report(me, "status", &note(keeps))?;
             // With the clock set back, a task taken over here can be of a later time than now
             let tasks = s.tasks.values().filter(|task| task.session == id);
             let newest = tasks.map(|task| task.created).max();
@@ -468,6 +478,51 @@ mod tests {
         assert!(!s.unfinished("ex"));
         s.restarting.insert("ex".into());
         assert!(s.unfinished("ex"));
+    }
+
+    /// The note promises the worktree only with a mark that keeps one
+    #[test]
+    fn a_handover_says_that_the_worktree_stays_only_when_it_does() {
+        for (tree_there, waits, marked) in [
+            (true, true, false),
+            (true, false, true),
+            (true, false, false),
+            (false, true, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let h = Harness::open(dir.path());
+            h.track(crate::tracker::Tracker::open(dir.path()));
+            h.update(|s| {
+                tree(s);
+                let ex = s.sessions.get_mut("ex").unwrap();
+                ex.handed_over = marked.then_some(1);
+                ex.worktree = tree_there.then(|| {
+                    serde_json::from_value(json!({
+                        "path":"/checkout", "owner":"ex", "repo":"/repo", "admin":"/admin",
+                        "checkout":{"Branch":{"branch":"topic","base":"main"}}
+                    }))
+                    .unwrap()
+                });
+                if waits {
+                    let wait = Wait {
+                        id: "w".into(),
+                        session: "ex".into(),
+                        created: 1,
+                        ..Wait::default()
+                    };
+                    s.waits.insert("w".into(), wait);
+                }
+            });
+            let mut args = json!({"session":"ex","text":"Follow up on the build"});
+            args["review"] = h.supervision_status("lead", &args).unwrap()["review"].clone();
+            let after = h.session_handover("lead", &args).unwrap();
+            let kept = tree_there && (waits || marked);
+            assert_eq!(after["keepWorktree"], kept);
+            let store = lock(&h.store);
+            let note = &store.reports.last().unwrap().text;
+            assert!(note.contains("Follow up on the build"));
+            assert_eq!(note.contains("keeps its worktree"), kept, "{note}");
+        }
     }
 
     #[test]
