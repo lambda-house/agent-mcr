@@ -85,7 +85,7 @@ export function UnitStartHost({ behind, onStarted }: { behind: WorkBehind; onSta
   return <StartForm key={slot(item)} item={item && row ? { ...item, title: row.title, labels: row.labels } : item} away={away} onStarted={onStarted}/>;
 }
 
-/** What a draft names, as the item of the form. Nobody read the item itself: it has no title and no labels here */
+/** What a draft names, as the item of the form. Nobody read the item itself, so it has no title and no labels here: the form's check names them */
 const itemOf = ({ source, signIn }: UnitDraft): WorkSource | undefined =>
   source.kind === 'workItem' ? { memory: '', project: source.project, id: source.id, labels: [], signIn: signIn ?? undefined } : undefined;
 
@@ -226,6 +226,13 @@ function StartForm({ item, draft, away, onStarted }: { item?: WorkSource; draft?
   const asking = clicked === values;
   const fresh = !!want && answer?.want === want;
   const status = answer?.status;
+  // The item of a draft as the last check read it: until then nobody knows what its label says
+  const seen = draft && item ? told.find(one => one.status?.source?.labels)?.status?.source : undefined;
+  const itemKey = draft ? jiraKey(seen?.labels ?? []) : own;
+  const itemTitle = item?.title ?? seen?.title;
+  const differs = !item || (draft && !seen) || !keyOk || issueKey === (itemKey ?? '') ? ''
+    : issueKey ? `${issueKey} differs from the item, ${itemKey ? `whose label names ${itemKey}` : 'which has no Jira label'}. The unit gets ${issueKey}.`
+    : `The item’s label names ${itemKey}. The unit gets no Jira issue.`;
   const manifest: Manifest | undefined = status?.manifest && 'approved' in status.manifest && status.manifest.digest ? status.manifest : undefined;
   const start = status?.start;
   const stopped = !!status?.blockers.length || !!start?.refused;
@@ -235,7 +242,7 @@ function StartForm({ item, draft, away, onStarted }: { item?: WorkSource; draft?
   // The same sentence is not said twice. The service joins several blockers into one reason
   const said = !!status && [start?.refused, status.blockers.join('. '), ...status.blockers].includes(refused);
   const ready = !!answer?.fetched && !!status?.base && !!manifest && !status.blockers.length && !start?.refused;
-  const rights = manifest && status ? JSON.stringify([status.digest, status.autoMode, manifest.approved.members, manifest.approved.autoMode.applies, manifest.approved.limits, manifest.approved.may, manifest.approved.operatorOnly, manifest.approved.checks.localBuild, manifest.approved.checks.environment, manifest.approved.plan, manifest.approved.preparedBy]) : '';
+  const rights = manifest && status ? JSON.stringify([status.digest, status.autoMode, manifest.approved.members, manifest.approved.autoMode.applies, manifest.approved.limits, manifest.approved.may, manifest.approved.operatorOnly, manifest.approved.checks.localBuild, manifest.approved.checks.environment, manifest.approved.plan, manifest.approved.preparedBy, draft ? differs : '']) : '';
   const now: StepNumber = !ready ? 1 : step === 3 && read !== rights ? 2 : step;
   const isLive = useListed(runs || start?.held || done);
 
@@ -404,9 +411,7 @@ function StartForm({ item, draft, away, onStarted }: { item?: WorkSource; draft?
         <input id={`${id}-key`} value={key} disabled={pending} spellCheck={false} placeholder={item ? 'None' : 'For example MCR-1'} onChange={e => rekey(e.target.value)}/>
         {issueKey && !keyOk && <span className="units-gap" role="status">A Jira key looks like MCR-1.{item ? ' Leave the field empty for none.' : ''}</span>}
         {item && typedKey === undefined && own !== opened && <span className="units-gap" role="status">The item’s label changed since this form opened: it named {opened ?? 'no Jira issue'}. The unit gets {own ?? 'none'}.</span>}
-        {item && !draft && keyOk && issueKey !== (own ?? '') && <span className="units-gap" role="status">{issueKey
-          ? `${issueKey} differs from the item, ${own ? `whose label names ${own}` : 'which has no Jira label'}. The unit gets ${issueKey}.`
-          : `The item’s label names ${own}. The unit gets no Jira issue.`}</span>}
+        {differs && <span className="units-gap" role="status">{differs}</span>}
         {start?.refused && <span className="units-gap" role="status">{start.refused}{start.held && <>{' '}(Run {start.held.runId.slice(0, 8)}, lead session {start.held.session}.)
           {isLive(start.held.session) && <> <Button size="xs" onClick={() => { close(); openLead(start.held!.session); }}>Show its lead</Button></>}</>}</span>}
       </span>
@@ -450,6 +455,8 @@ function StartForm({ item, draft, away, onStarted }: { item?: WorkSource; draft?
   const label = (name: string, text: string) => <><dt>{name}</dt>
     <dd><span className="units-whole">{text}</span>{cutInQuestion(text) && <span className="units-gap">The app’s own question shows this shortened, with its middle left out. Read it here.</span>}</dd></>;
   const rows = approved && status && <>
+    {/* Continue can go on before the first check says it in step 1 */}
+    {draft && differs && <p className="units-gap units-wrap" role="status">{differs}</p>}
     <dl className="units-start-facts">
       {approved.preparedBy && <><dt>Prepared by</dt><dd>{quotedText(approved.preparedBy)}</dd></>}
       {!!lines?.scopeIn?.length && <><dt>In scope</dt><dd><ul>{agreed('scopeIn')}</ul></dd></>}
@@ -472,7 +479,7 @@ function StartForm({ item, draft, away, onStarted }: { item?: WorkSource; draft?
       {status.rights && <><dt>By their roles</dt>
         <dd><ul>{status.rights.split('\n').map(line => <li key={line}>{line}</li>)}</ul></dd></>}
     </dl>
-    <p className="units-hint">The run is held to all of this, as manifest <code>{manifest!.digest.slice(0, 12)}</code>. If any of it changes before the start, nothing starts.{item && ' The item’s title above comes from memory: nobody checked it.'}</p>
+    <p className="units-hint">The run is held to all of this, as manifest <code>{manifest!.digest.slice(0, 12)}</code>. If any of it changes before the start, nothing starts.{itemTitle && ' The item’s title above comes from memory: nobody checked it.'}</p>
     {status.autoMode && <p className="units-hint">{status.autoMode}</p>}
     <p className="units-hint">Claude Code’s own prompts are apart from this: outside your auto-mode roots only the lead’s push and merge are allowed beforehand, so opening the pull request and other steps can still ask you in its session. Under a root its auto mode decides, and can still stop a command.</p>
     {status.limitations.filter(line => !status.roles?.includes(line)).map(line => <p key={line} className="units-hint">{line}</p>)}
@@ -506,7 +513,7 @@ function StartForm({ item, draft, away, onStarted }: { item?: WorkSource; draft?
     </span>
   </>}>
     <form ref={body} className="units-start" aria-label={`Start a unit${item ? ` for ${issue}` : ' from a Jira issue'}`} onSubmit={e => { e.preventDefault(); go(); }}>
-      {item ? <p className="units-wrap"><code title={draft ? 'Named in the draft, not read' : `From memory ${item.memory}, not checked`}>{issue}</code> {item.title}</p>
+      {item ? <p className="units-wrap"><code title={!draft ? `From memory ${item.memory}, not checked` : seen ? 'Named in the draft. The title is from memory, not checked' : 'Named in the draft, not read'}>{issue}</code> {itemTitle}</p>
         : <p>From a Jira issue. The app does not check it: the lead reads it first, and stops with a report if it is done.</p>}
       {draft && <p className="units-wrap">Prepared by {quotedText(draft.by)} {formatAge(draft.at)}. An agent wrote these values and nobody checked them: change what you like. Nothing starts before you approve it.</p>}
       {notice && <p role="status">{notice}</p>}

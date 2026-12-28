@@ -111,7 +111,9 @@ export type RunSource = { kind: 'jira'; key: string } | { kind: 'workItem'; proj
 /** `state` is null where nobody read it, as for every Jira issue: only the lead reads that one, with its own tools */
 export interface SourceStatus { kind: RunSource['kind']; reference: string; jiraKey?: string; state: 'open' | 'closed' | null; readWith: 'jira' | 'memory';
   /** The memory sign-in a Work item was read under. The start sends it back, and is refused under another one */
-  signIn?: string }
+  signIn?: string;
+  /** What a Work item says of itself, only where memory was read. An earlier service leaves both out */
+  title?: string | null; labels?: string[] }
 /** Whether a run can start for a source now: why not, with the run that holds it, or the ended run a further attempt follows */
 export interface StartCheck { refused?: string; held?: { runId: string; session: string } | null; earlier?: string }
 export interface Recovery { digest: string; backup: string }

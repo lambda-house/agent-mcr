@@ -869,6 +869,37 @@ it('shows the whole path of the checkout a draft filled in, and of the one chose
   expect(value().textContent).toBe('/work/mine/repo');
 });
 
+it('names the item of a draft, and says where its label names another Jira issue than the unit gets', async () => {
+  const of = (jiraKey?: string) => drafted({ reference: 'main/w-1', source: { kind: 'workItem', project: 'main', id: 'w-1', jiraKey }, signIn: 'run-a:1' });
+  const read = (labels?: string[]): Status => ({ ...checked, source: { kind: 'workItem', reference: 'main/w-1', state: 'open', readWith: 'memory', signIn: 'run-a:1', ...(labels && { title: 'The sum is wrong', labels }) } });
+  const notice = 'MCR-9 differs from the item, whose label names MCR-1. The unit gets MCR-9.';
+  draft = () => of('MCR-9');
+  result = read(['size:s', 'jira:MCR-1']);
+  await openDraft();
+  await settle(TYPING);
+  expect(text()).toContain(notice);
+  expect(dialog()!.textContent).toContain('main/w-1 The sum is wrong');
+  // Also for who went on without a look at step 1
+  await click('Continue');
+  expect(open()).toEqual(['What it may do']);
+  expect(text()).toContain(notice);
+  expect(text()).toContain('title above comes from memory');
+  await act(async () => head('Work').click());
+  await type('Jira issue', '');
+  expect(text()).toContain('The item’s label names MCR-1. The unit gets no Jira issue.');
+  await type('Jira issue', 'MCR-1');
+  expect(text()).not.toContain('The unit gets');
+  await click('Cancel');
+  // A service that names no labels: nothing is said of them, nor of a title
+  result = read();
+  await click('Open the form…');
+  await settle(TYPING);
+  await click('Continue');
+  expect(open()).toEqual(['What it may do']);
+  expect(text()).not.toContain('differs from the item');
+  expect(text()).not.toContain('title above');
+});
+
 it('opens a draft in the same form, filled in and named after its session, and starts nothing by itself', async () => {
   await openDraft();
   expect(vi.mocked(invoke).mock.calls.filter(([command]) => command === 'unit_draft')).toEqual([['unit_draft', { draft: DRAFT }]]);

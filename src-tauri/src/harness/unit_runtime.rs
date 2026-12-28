@@ -2528,9 +2528,9 @@ impl Harness {
         self.check_units_on()
     }
 
-    /// Whether the item is open and the digest of its text, as memory has it now under the sign-in the request came in with. The one place where a
+    /// Whether the item is open, the digest of its text, and its title and labels, as memory has it now under the sign-in the request came in with. The one place where a
     /// unit needs memory: a run that started goes on without it
-    fn unit_item(&self, project: &str, id: &str, r: &Request) -> Result<(bool, String), String> {
+    fn unit_item(&self, project: &str, id: &str, r: &Request) -> Result<(bool, String, Value), String> {
         if self.memory.app_connected().is_err() {
             return Err(format!("Memory is not connected, so nobody can read {project}/{id}. Connect it in Settings, or start from the Jira issue"));
         }
@@ -2544,7 +2544,7 @@ impl Harness {
             return Err("Work could not verify this item".into());
         }
         let text = item["item"]["textDigest"].as_str().ok_or("Work could not verify this item")?;
-        Ok((item["item"]["status"] == "open", text.to_owned()))
+        Ok((item["item"]["status"] == "open", text.to_owned(), json!({"title":item["item"]["title"],"labels":item["item"]["labels"]})))
     }
 
     /// Read with the history locked, as a launch reads the sessions too
@@ -3175,9 +3175,11 @@ impl Harness {
         // goes on may outlive its item, which its lead can close. Last before the lock, as the lead reads the item as it is
         // after the start: an edit during the seconds Git took would leave a manifest of a text nobody works from (MCR-796).
         // A later one is noticed as the run goes on (`item_now`)
+        let mut says = Value::Null;
         let asked = match r.source.as_ref() {
             Some(RunSource::WorkItem { project, id, .. }) => match self.unit_item(project, id, &r) {
-                Ok((open, digest)) => {
+                Ok((open, digest, item)) => {
+                    says = item;
                     if let Some(ground) = r.ground.as_mut() {
                         ground.item = Some((digest, runner::now_ms()));
                     }
@@ -3374,6 +3376,9 @@ impl Harness {
             out["source"] = source.status(open);
             if matches!(source, RunSource::WorkItem { .. }) && open.is_some() {
                 out["source"]["signIn"] = json!(r.sign_in);
+                // For a form filled from a draft, which has no row of the item: whose Jira issue it says it is (MCR-822)
+                out["source"]["title"] = says["title"].take();
+                out["source"]["labels"] = says["labels"].take();
             }
             let attempt = self.runner_sessions().and_then(|live| book.attempt(source, &live));
             out["start"] = match (&attempt, stops) {
@@ -3976,7 +3981,7 @@ mod tests {
         h.launch_home = Some(dir.join("home"));
         let rig = crate::memory::tests::Rig::signed_in();
         h.memory = rig.memory.clone();
-        rig.answer("work_show", json!({"content":[],"structuredContent":{"item":{"id":"w-3","title":"t","kind":"task","status":"open","labels":[]},"links":[],"comments":[],"waitingFor":[],"claim":null}}));
+        rig.answer("work_show", json!({"content":[],"structuredContent":{"item":{"id":"w-3","title":"The sum","kind":"task","status":"open","labels":["jira:MCR-7"]},"links":[],"comments":[],"waitingFor":[],"claim":null}}));
         let call = |req: &Value| h.control(&json!({"op":"unit_runtime","request":confirmed(&h, req)}));
         let mut req = request(&repo);
         checked(&call(&req).unwrap(), &mut req);
@@ -3991,10 +3996,13 @@ mod tests {
         let status = check(&Value::Null);
         let read = status["source"]["signIn"].clone();
         assert_eq!((&read, &status["start"]), (&json!(h.sign_in()), &json!({})));
+        // And what the item says of itself, beside a request that names no Jira issue
+        assert_eq!((&status["source"]["title"], &status["source"]["labels"], status["source"].get("jiraKey")), (&json!("The sum"), &json!(["jira:MCR-7"]), None));
         h.memory.disconnect();
         rig.sign_in();
         let asked = rig.sent("work_show");
-        assert_eq!(check(&read)["start"]["refused"], OTHER_MEMORY);
+        let refused = check(&read);
+        assert_eq!((&refused["start"]["refused"], refused["source"].get("title"), refused["source"].get("labels")), (&json!(OTHER_MEMORY), None, None));
         req["action"] = json!("start");
         for under in [&read, &Value::Null] {
             req["readUnder"] = under.clone();
