@@ -151,6 +151,18 @@ it('goes one step at a click: check, opt in, charter, start', async () => {
   expect(asked()[3]).toEqual(expect.objectContaining({ action: 'start', digest: 'abc', covered: 'shown', source: { kind: 'workItem', project: 'main', id: 'w-1', jiraKey: 'MCR-426' }, runId: undefined }));
 });
 
+it('sends the sign-in the row was read under with a check, and the check’s own with the start', async () => {
+  result = { ...checked, source: { kind: 'workItem', reference: 'main/w-1', state: 'open', readWith: 'memory', signIn: 'run-b:1' } } as never;
+  await filled();
+  await click('Check project');
+  // The steps between ask nothing of memory, and their answers name no source
+  result = { ...ready, start: undefined };
+  await click('Opt in…');
+  result = started;
+  await act(async () => primary().click());
+  expect(asked().map(r => [r.action, r.readUnder])).toEqual([['status', 'run-a:1'], ['optIn', undefined], ['start', 'run-b:1']]);
+});
+
 it('shows the run and its lead after the start, opens the lead, and has the pane read again', async () => {
   const openLive = vi.fn();
   useSessionsView.setState({ openLive });
