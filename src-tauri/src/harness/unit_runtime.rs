@@ -280,6 +280,38 @@ impl RunSource {
 }
 
 impl Request {
+    /// The check that a run's pin was approved by, for a member of the run. `now` is where its `origin` leads, where that
+    /// was asked: else the remote is the pin's own. None for a pin that lacks a part
+    fn pinned(pin: &Value, now: Option<String>, run: &str, sign_in: String) -> Option<Self> {
+        let word = |v: &Value| v.as_str().map(str::to_owned);
+        let history = word(&pin["project"])?;
+        let local = history.starts_with(LOCAL);
+        Some(Self {
+            action: Action::Status,
+            local,
+            revision: word(&pin["revision"])?,
+            remote: if local { None } else { Some(now.or_else(|| word(&pin["remote"]))?) },
+            history,
+            sign_in,
+            repository: word(&pin["binding"]["repository"])?,
+            base: word(&pin["binding"]["base"])?,
+            local_build: word(&pin["binding"]["local_build"])?,
+            ci_environment: word(&pin["binding"]["ci_environment"])?,
+            digest: None,
+            source: None,
+            task: None,
+            run_id: Some(run.to_owned()),
+            target: None,
+            head: None,
+            covered: None,
+            base_commit: None,
+            manifest: None,
+            standing: None,
+            ground: None,
+            read_under: None,
+        })
+    }
+
     pub(crate) fn parse(value: Value) -> Result<Self, String> {
         if !value.is_object() {
             return Err("Expected a Units request".into());
@@ -747,9 +779,10 @@ fn consent(r: &Request, what: &impl Serialize) -> Result<String, String> {
 struct Standing {
     binding: Option<String>,
     approved: Option<String>,
-    /// The open runs whose members have no unit tool under the approval this launch would give. Empty where it gives none
+    /// The open runs with a member that can use the unit tool now, and not under the approval this launch would give.
+    /// Empty where it gives none
     loses: Vec<OpenRun>,
-    /// The open runs that have none now and get it back by that approval, as after a revoke
+    /// The open runs with a member that cannot now, and can under that approval, as after a revoke
     regains: Vec<OpenRun>,
 }
 
@@ -758,6 +791,20 @@ struct Standing {
 struct OpenRun {
     run_id: String,
     issue: String,
+}
+
+/// An opt-in and an approval, as a history holds them or as a launch would give them
+type Given<'a> = (&'a Option<String>, &'a Option<String>);
+
+/// A Local unit needs no opt-in and no approval (owner, 20 Dec 2026, MCR-676): only what blocks a launch stops it
+fn approves((binding, approved): Given, p: &Plan) -> bool {
+    (p.local || (binding.is_some() && approved.as_ref() == Some(&p.digest))) && p.blockers.is_empty()
+}
+
+/// Whether the members under `charter` can use the unit tool. `r` is the check of that charter's own pin (`Request::pinned`),
+/// and `p` and `revision` are what the preset and the roles make of it now
+fn covers(given: Given, r: &Request, p: &Plan, revision: &str, charter: &str) -> Result<bool, String> {
+    Ok(revision == r.revision && (r.local || given.0.as_ref() == Some(&consent(r, &r.binding())?)) && approves(given, p) && charter == p.charter)
 }
 
 impl Standing {
@@ -1243,9 +1290,8 @@ impl Book {
         self.texts.iter().all(|(name, text)| *name == digest(text.as_bytes())) && self.pins.values().filter_map(|pin| pin.get("texts")).all(named)
     }
 
-    /// A Local unit needs no opt-in and no approval (owner, 20 Dec 2026, MCR-676): only what blocks a launch stops it
     fn approved(&self, p: &Plan) -> bool {
-        (p.local || (self.binding.is_some() && self.approved.as_ref() == Some(&p.digest))) && p.blockers.is_empty()
+        approves((&self.binding, &self.approved), p)
     }
 
     fn in_scope(&self, e: &Record, r: &Request) -> bool {
@@ -2401,16 +2447,26 @@ impl Harness {
     /// Read with the history locked, as a launch reads the sessions too
     fn standing(&self, book: &Book, r: &Request, p: &Plan) -> Result<Standing, String> {
         let (mut loses, mut regains) = (Vec::<OpenRun>::new(), Vec::<OpenRun>::new());
-        let approved = book.binding == Some(consent(r, &r.binding())?) && book.approved.as_ref() == Some(&p.digest);
-        if !approved && !book.records.is_empty() {
+        let given = (Some(consent(r, &r.binding())?), Some(p.digest.clone()));
+        if (&book.binding, &book.approved) != (&given.0, &given.1) && !book.records.is_empty() {
             let live = self.runner_sessions()?;
-            for e in book.records.iter().filter(|e| active(&live, &e.session)) {
-                let runs = if e.digest == p.charter && book.in_scope(e, r) {
-                    &mut regains
-                } else if r.run_id.as_ref() != Some(&e.run_id) {
-                    &mut loses
-                } else {
-                    continue;
+            let (yaml, revision) = units::load_revision(&self.dir)?;
+            let unit = units::parse_pilot(&yaml)?;
+            // For each charter: whether its members can use the tool now, and after this launch. What cannot be read is refused
+            // to them as well
+            let mut tools = BTreeMap::<&str, (bool, bool)>::new();
+            for e in book.records.iter().filter(|e| e.confirmed && !e.closed && active(&live, &e.session)) {
+                let (now, then) = *tools.entry(&e.digest).or_insert_with(|| {
+                    let Some(own) = book.pins.get(&e.digest).and_then(|pin| Request::pinned(pin, None, &e.run_id, String::new())) else { return (false, false) };
+                    let Ok(its) = plan(&self.dir, &own, unit.clone()) else { return (false, false) };
+                    let can = |given: Given| covers(given, &own, &its, &revision, &e.digest).unwrap_or(false);
+                    (can((&book.binding, &book.approved)), can((&given.0, &given.1)))
+                });
+                let runs = match (now, then) {
+                    (false, true) => &mut regains,
+                    // The step's own words say what becomes of its run's members under an earlier charter
+                    (true, false) if r.run_id.as_ref() != Some(&e.run_id) => &mut loses,
+                    _ => continue,
                 };
                 if !runs.iter().any(|run| run.run_id == e.run_id) {
                     runs.push(OpenRun { run_id: e.run_id.clone(), issue: e.issue.clone() });
@@ -2645,43 +2701,10 @@ impl Harness {
             return Err("This run's record is full. Escalate to the operator.".into());
         }
         let pin = book.pins.get(&charter).filter(|pin| pin["project"] == json!(project)).ok_or(GONE)?;
-        let word = |v: &Value| v.as_str().map(str::to_owned).ok_or(GONE);
-        let mut r = Request {
-            action: Action::Status,
-            local,
-            revision: word(&pin["revision"])?,
-            history: project,
-            remote: match remote {
-                Some(now) => Some(now),
-                None if local => None,
-                None => Some(word(&pin["remote"])?),
-            },
-            sign_in: refs::Declared::of(&json!({}), under)?.under,
-            repository: word(&pin["binding"]["repository"])?,
-            base: word(&pin["binding"]["base"])?,
-            local_build: word(&pin["binding"]["local_build"])?,
-            ci_environment: word(&pin["binding"]["ci_environment"])?,
-            digest: None,
-            source: None,
-            task: None,
-            run_id: Some(run.clone()),
-            target: None,
-            head: None,
-            covered: None,
-            base_commit: None,
-            manifest: None,
-            standing: None,
-            ground: None,
-            read_under: None,
-        };
-        let binding = consent(&r, &r.binding())?;
+        let mut r = Request::pinned(pin, remote, &run, refs::Declared::of(&json!({}), under)?.under).ok_or(GONE)?;
         let (yaml, revision) = units::load_revision(&self.dir)?;
         let p = plan(&self.dir, &r, units::parse_pilot(&yaml)?)?;
-        if revision != r.revision
-            || (!local && book.binding.as_ref() != Some(&binding))
-            || !book.approved(&p)
-            || charter != p.charter
-        {
+        if !covers((&book.binding, &book.approved), &r, &p, &revision, &charter)? {
             return Err(GONE.into());
         }
         r.digest = Some(p.digest.clone());
@@ -6490,6 +6513,69 @@ mod tests {
             step(&close, "closeMissing").unwrap();
             assert_eq!(step(&req, "status").unwrap()["blockers"], json!([]));
         }
+        super::super::tests::stop_test_runner(&dir, server);
+    }
+
+    /// A run loses the unit tool only where it has it, by the rule the tool itself goes by (Codex on fc162795)
+    #[cfg(unix)]
+    #[test]
+    fn an_approval_takes_the_unit_tool_only_from_a_run_that_has_it() {
+        use crate::runner::lock;
+        use std::sync::Arc;
+        let base = crate::ipc::test_socket_dir("mcr795l");
+        std::fs::create_dir_all(&base).unwrap();
+        let temp = tempfile::tempdir_in(base).unwrap();
+        let dir = dunce::canonicalize(temp.path()).unwrap();
+        let repo = dir.join("track/repo");
+        fetched(&repo, &crate::worktrees::tests::init(&repo));
+        runner::set_consent(&dir, true).unwrap();
+        std::fs::write(dir.join("features.json"), r#"{"preset":"alpha"}"#).unwrap();
+        let (spawned, server) = super::super::tests::recording_runner(&dir, Arc::new(Mutex::new(Vec::new())), std::time::Duration::ZERO, false);
+        let mut h = Harness::open(&dir);
+        h.launch_home = Some(dir.join("home"));
+        let raw = |req: &Value| h.control(&json!({"op":"unit_runtime","request":req}));
+        let step = |req: &Value, action: &str| {
+            let mut req = req.clone();
+            req["action"] = json!(action);
+            raw(&shown(&req)).unwrap()
+        };
+        // Three settings of one checkout, so three charters
+        let [a, b, c] = [("a", "MCR-1"), ("b", "MCR-2"), ("c", "MCR-3")].map(|(environment, key)| {
+            let mut req = request(&repo);
+            req["ciEnvironment"] = json!(environment);
+            checked(&raw(&req).unwrap(), &mut req);
+            (req["action"], req["source"]) = (json!("start"), jira(key));
+            req
+        });
+        let start = |req: &Value| {
+            let started = raw(&confirmed(&h, req)).unwrap()["started"].clone();
+            (started["session"].as_str().unwrap().to_owned(), json!({"runId":started["runId"],"issue":format!("jira:{}", req["source"]["key"].as_str().unwrap())}))
+        };
+        let can = |lead: &str| h.agent_tool(lead, "unit", &json!({"action":"status"})).is_ok();
+        let changes = |req: &Value| {
+            let status = step(req, "status");
+            (status["loses"].clone(), status["regains"].clone())
+        };
+
+        let (lead_a, run_a) = start(&a);
+        assert!(can(&lead_a));
+        assert_eq!(changes(&b), (json!([run_a]), json!([])));
+        // Taken back, the run has no tool to lose. It gets it back by its own charter alone
+        step(&a, "revoke");
+        assert!(!can(&lead_a));
+        assert_eq!(changes(&b), (json!([]), json!([])));
+        assert_eq!(changes(&a), (json!([]), json!([run_a])));
+
+        // Nor has the run of an earlier charter one, while the approval is another's
+        let (lead_b, run_b) = start(&b);
+        assert_eq!((can(&lead_a), can(&lead_b)), (false, true));
+        assert_eq!(changes(&c), (json!([run_b]), json!([])));
+        assert_eq!(changes(&a), (json!([run_b]), json!([run_a])));
+        assert_eq!(changes(&b), (json!([]), json!([])));
+
+        // What was said is what the start does
+        let (lead_c, _) = start(&c);
+        assert_eq!((can(&lead_a), can(&lead_b), can(&lead_c), lock(&spawned).len()), (false, false, true, 3));
         super::super::tests::stop_test_runner(&dir, server);
     }
 
