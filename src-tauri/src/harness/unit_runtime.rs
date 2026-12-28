@@ -6670,8 +6670,12 @@ mod tests {
         // With one reason, which the form then says once
         assert_eq!(call(&req).unwrap()["manifest"], start);
         req["action"] = json!("start");
+        assert_eq!(call(&req).unwrap_err(), OTHER_MEMORY);
+        // Memory gone after the check that read the item: the reason is that one
+        req["readUnder"] = json!("the sign-in of that check");
         assert!(call(&req).unwrap_err().contains("Memory is not connected"));
         assert!(lock(&spawned).is_empty());
+        req.as_object_mut().unwrap().remove("readUnder");
         req["source"] = jira("MCR-666");
         // Between the question and the click the lead would push elsewhere: nothing starts, and nothing is kept of it
         let points = |project: &str| crate::worktrees::tests::git(&repo, &["config", "remote.origin.url", &format!("https://github.com/acme/{project}")]);
