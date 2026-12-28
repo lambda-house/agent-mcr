@@ -472,9 +472,13 @@ pub(super) fn asked(source: &RunSource, status: &Value, commit: &str, remote: &s
     if kept.digest != kept.approved.digest()? || kept.approved.base.commit != commit || kept.approved.repository.remote != remote || *named != source.reference() {
         return Err(STALE.into());
     }
-    let text = if matches!(source, RunSource::WorkItem { .. }) { "the item's title and body as they are now, " } else { "" };
+    let (text, later) = if matches!(source, RunSource::WorkItem { .. }) {
+        ("the item's title and body as they are now, ", " The item is compared as it is read just before the start. The lead reads it after that, and a change to it from then on is not noticed.")
+    } else {
+        ("", "")
+    };
     let lines = format!(
-        "{}\n\nManifest {}\nThe start is held to it: the issue, {text}the repository and its remote, this commit, the checks, members, limits, auto mode and charter. If one of them changes before the start, nothing starts.",
+        "{}\n\nManifest {}\nThe start is held to it: the issue, {text}the repository and its remote, this commit, the checks, members, limits, auto mode and charter. If one of them changes before the start, nothing starts.{later}",
         kept.approved.checks.pull_request_ci.line(), kept.digest
     );
     Ok((kept.digest, lines))
@@ -677,7 +681,7 @@ mod tests {
         let (commit, remote) = ("c".repeat(40), "https://github.com/acme/app");
         let good = json!({"manifest":sample(&source, &commit, remote)});
         let (digest, lines) = asked(&source, &good, &commit, remote).unwrap();
-        assert!(lines.contains(&digest) && lines.contains("title and body as they are now") && lines.contains("no workflow found"), "{lines}");
+        assert!(lines.contains(&digest) && lines.contains("title and body as they are now") && lines.contains("a change to it from then on is not noticed") && lines.contains("no workflow found"), "{lines}");
         let mut paths = Vec::new();
         leaves(&good["manifest"]["approved"], "/manifest/approved", &mut paths);
         assert!(paths.len() > 25, "{paths:?}");
