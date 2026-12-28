@@ -6516,6 +6516,62 @@ mod tests {
         super::super::tests::stop_test_runner(&dir, server);
     }
 
+    /// Nothing reached the runner, so nothing is left to settle: no reservation, and the approval as it was (Codex on fc162795)
+    #[cfg(unix)]
+    #[test]
+    fn a_start_without_a_runner_leaves_no_launch_and_no_approval() {
+        use crate::runner::lock;
+        use std::sync::Arc;
+        let base = crate::ipc::test_socket_dir("mcr795r");
+        std::fs::create_dir_all(&base).unwrap();
+        let temp = tempfile::tempdir_in(base).unwrap();
+        let dir = dunce::canonicalize(temp.path()).unwrap();
+        let repo = dir.join("track/repo");
+        fetched(&repo, &crate::worktrees::tests::init(&repo));
+        runner::set_consent(&dir, true).unwrap();
+        std::fs::write(dir.join("features.json"), r#"{"preset":"alpha"}"#).unwrap();
+        let (spawned, server) = super::super::tests::recording_runner(&dir, Arc::new(Mutex::new(Vec::new())), std::time::Duration::ZERO, false);
+        let mut h = Harness::open(&dir);
+        h.launch_home = Some(dir.join("home"));
+        let raw = |req: &Value| h.control(&json!({"op":"unit_runtime","request":req}));
+        let step = |req: &Value, action: &str| {
+            let mut req = req.clone();
+            req["action"] = json!(action);
+            raw(&shown(&req)).unwrap()
+        };
+        let mut req = request(&repo);
+        checked(&raw(&req).unwrap(), &mut req);
+        (req["action"], req["source"]) = (json!("start"), jira("MCR-1"));
+        let given = || {
+            let status = step(&req, "status");
+            (status["optedIn"] == true, status["approved"] == true)
+        };
+        let trees = || crate::worktrees::tests::git(&repo, &["worktree", "list", "--porcelain"]).matches("worktree ").count();
+        let (socket, away) = (dir.join("runner.sock"), dir.join("runner.away"));
+        // The approval is this start's own, or was there before it
+        for earlier in [false, true] {
+            if earlier {
+                approve(&h, &req);
+            }
+            let (sent, before) = (confirmed(&h, &req), trees());
+            lock(&h.pauses).insert("may spawn", Box::new({
+                let (socket, away) = (socket.clone(), away.clone());
+                move || std::fs::rename(socket, away).unwrap()
+            }));
+            let refused = raw(&sent).unwrap_err();
+            std::fs::rename(&away, &socket).unwrap();
+            // A test starts no runner
+            assert!(refused.starts_with(runner::NOT_ALLOWED) && !refused.contains("unconfirmed") && !refused.contains("Kept"), "{refused}");
+            assert_eq!((given(), trees(), lock(&spawned).len()), ((earlier, earlier), before, 0));
+            let status = step(&req, "status");
+            assert_eq!((&status["blockers"], &status["runs"]), (&json!([]), &json!([])));
+        }
+        // With the runner back the same start goes through
+        raw(&confirmed(&h, &req)).unwrap();
+        assert_eq!((given(), lock(&spawned).len()), ((true, true), 1));
+        super::super::tests::stop_test_runner(&dir, server);
+    }
+
     /// A run loses the unit tool only where it has it, by the rule the tool itself goes by (Codex on fc162795)
     #[cfg(unix)]
     #[test]

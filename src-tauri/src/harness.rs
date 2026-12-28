@@ -8301,9 +8301,17 @@ impl Harness {
     }
 
     fn runner(&self, req: Value) -> Result<Value, String> {
+        self.runner_after(req, || ())
+    }
+
+    /// `runner`, with `connected` run once the connection stands, before a byte of the request is written: an error
+    /// without it means that the runner got nothing
+    fn runner_after(&self, req: Value, connected: impl FnOnce()) -> Result<Value, String> {
         let socket = runner_socket(&self.dir);
         runner::ensure(&socket)?;
-        Client::connect(&socket)?.call(req)
+        let mut client = Client::connect(&socket)?;
+        connected();
+        client.call(req)
     }
 
     fn runner_list_for_worktree(&self, timeout: Duration) -> Result<Vec<Value>, String> {
@@ -10119,17 +10127,18 @@ impl Harness {
         if let Some(made) = &tmp {
             made.still_named().map_err(|e| format!("Codex's temporary folder changed before its launch: {e}"))?;
         }
-        if let Origin::Unit(unit) = origin {
-            may_spawn().map_err(|e| if trusts { format!("{}. {}", e.trim_end_matches('.'), unit_runtime::TRUST_LEFT) } else { e })?;
+        // A unit's launch that sent nothing says what it may have left
+        let unsent = |e: String| if trusts { format!("{}. {}", e.trim_end_matches('.'), unit_runtime::TRUST_LEFT) } else { e };
+        if let Origin::Unit(_) = origin {
+            may_spawn().map_err(unsent)?;
             meta["unitRun"] = req["unitRun"].clone();
             meta["unitMember"] = req["role"].clone();
-            unit.sent.set(true);
         }
         // Before the process exists: any conversation it creates is younger (MCR-179)
         let launched = now_ms();
         // And its first hook finds where it is kept (MCR-465)
         lock(&self.store).early.insert(id.clone(), Early::default());
-        let spawn = self.runner(json!({
+        let spawn = self.runner_after(json!({
             "op": "spawn",
             "id": id,
             "argv": argv,
@@ -10138,8 +10147,12 @@ impl Harness {
             "meta": meta,
             "cols": req["cols"].as_u64().unwrap_or(120),
             "rows": req["rows"].as_u64().unwrap_or(32),
-        }));
+        }), || if let Origin::Unit(unit) = origin { unit.sent.set(true) });
         if let Err(reason) = spawn {
+            // No runner was reached, so no process can be using the checkout
+            if matches!(origin, Origin::Unit(unit) if !unit.sent.get()) {
+                return Err(unsent(reason));
+            }
             if pending.is_none() {
                 return Err(reason);
             }
