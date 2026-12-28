@@ -40,7 +40,7 @@ Codex's folder question offers a list of every Codex task on the machine. On 26 
 - Before a Codex session named its conversation, and later for an idle one without hooks of its own (`conversation_unwatched`), text is typed only on proof (`own_conversation_shown`): a fresh screen in its own folder, or its own rollout open in its process and no other but its subagents'. The proof is read again under the writer lock just before the text.
 - The harness doesn't trust folders for Codex (owner, MCR-181).
 
-**Known limits**: only Claude's box is proved again between text and Enter. Raw input trusts the last frame and knows no rebound submit key. An unknown Claude screen delays work; a paste not drawn in 3 s holds it (more blocks the timer). `open_files`: macOS and Linux only.
+**Known limits**: only Claude's box is proved again before Enter. Raw input trusts the last frame, knows no rebound Enter. An unknown Claude box delays work, as does a paste not drawn in 3 s (more blocks the timer); an unknown request is missed. `open_files`: not on Windows.
 
 ## The state file and session ends
 
