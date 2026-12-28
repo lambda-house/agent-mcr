@@ -6899,7 +6899,7 @@ mod tests {
             Err(why) => panic!("{why}"),
         }
         // Written before the spawn is sent, so a run whose start got no answer has its manifest too
-        h.runner(json!({"op":"test-lose-spawn"})).unwrap();
+        h.runner(json!({"op":"test-lose-spawn","hide":true})).unwrap();
         assert!(call(&next).unwrap_err().contains("Unit launch unconfirmed"));
         let all = manifests();
         let lost = all.as_object().unwrap().values().find(|kept| kept["approved"]["source"]["reference"] == "jira:MCR-794");
