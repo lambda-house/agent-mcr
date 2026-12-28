@@ -382,6 +382,12 @@ impl Store {
         self.sessions.get(self.top_of(session)?)?.track.as_ref()?.track.clone()
     }
 
+    /// The track `session` may read whole: its own, while it is at the top of it
+    fn own_track(&self, session: &str) -> Option<String> {
+        self.top_of(session).filter(|top| *top == session)?;
+        self.track_of(session)
+    }
+
     /// The session at the top of the track that `session` is in
     fn top_of(&self, session: &str) -> Option<&str> {
         let (id, _) = self.sessions.get_key_value(session)?;
@@ -528,17 +534,21 @@ impl Harness {
             }
         }
         // A nested lead may never read siblings, including those that already left.
+        // The store says who is at the top, as for `track_read`: the journal's root
+        // can have come back below another session.
+        let own = me.and_then(|id| lock(&self.store).own_track(id));
         let mut previous = Vec::new();
         if let (Some(key), None) = (key, asked) {
-            for state in tracks.values() {
-                if me.is_none_or(|id| state.members.get(&state.root).is_some_and(|root| root.session() == Some(id) && root.left.is_none())) {
+            for (track, state) in &tracks {
+                if me.is_none() || own.as_ref() == Some(*track) {
                     previous.extend(state.previous_work(key));
                 }
             }
         }
-        if me.is_some() {
-            let current = lock(&self.store).work_scope(me, asked)?;
-            if targets.iter().any(|t| !current.iter().any(|c| c.member == t.member && c.session == t.session && c.track == t.track)) {
+        if let Some(id) = me {
+            let store = lock(&self.store);
+            let current = store.work_scope(me, asked)?;
+            if store.own_track(id) != own || targets.iter().any(|t| !current.iter().any(|c| c.member == t.member && c.session == t.session && c.track == t.track)) {
                 return Err("Session supervision changed, retry work_status".into());
             }
         }
@@ -698,6 +708,35 @@ mod tests {
         for id in ["x", "y", "z", "leaf"] {
             assert_eq!(seen(id), [id]);
         }
+    }
+
+    /// The conversation that opened the track comes back below the session that
+    /// goes on in it: it is the root of the journal still, and no longer the top.
+    #[test]
+    fn work_status_shows_former_members_to_the_top_only_not_to_the_root_that_came_back_below() {
+        let d = tempfile::tempdir().unwrap();
+        let h = harness(d.path());
+        h.update(|s| {
+            s.sessions.insert("a".into(), Tracked { agent_session: Some("conv".into()), ..row("idle", 1) });
+            s.sessions.insert("b".into(), below("a", 2));
+        });
+        let track = track_of(&h, "a");
+        h.update(|s| s.set_state_as("a", ENDED, seq::Source::Exit));
+        h.update(|s| {
+            let mark = s.mark_for(None, Some("conv"));
+            s.sessions.insert("a2".into(), Tracked { agent_session: Some("conv".into()), track: mark, ..below("b", 3) });
+        });
+        h.update(|s| {
+            s.sessions.insert("c".into(), Tracked { refs: vec!["demo/w-9".into()], ..below("b", 4) });
+        });
+        h.update(|s| s.set_state_as("c", ENDED, seq::Source::Exit));
+        let filter = json!({"ref":"demo/w-9"});
+        let previous = |me: Option<&str>| h.work_status(me, &filter).unwrap()["previous"].clone();
+        assert_eq!(previous(None)[0]["session"], "c");
+        let kept = state(&h, &track);
+        assert_eq!(kept.members[&kept.root].session(), Some("a2"), "the root of the journal");
+        assert!(h.track_read(Some("a2"), &json!({})).is_err());
+        assert_eq!(previous(Some("a2")), json!([]));
     }
 
     #[test]
