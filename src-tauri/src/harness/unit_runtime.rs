@@ -6629,6 +6629,10 @@ mod tests {
             assert!(said.contains(&format!("Unit launch unconfirmed. Check Live for {id} before proceeding.")), "{said}");
             assert_eq!((said.contains("The session started, but that could not be saved"), said.contains("The approval it gave stays.")), (unsaved, !earlier), "{said}");
             assert_eq!(given(), (true, true));
+            // A process may work in its checkout, which stays as its reservation does. A lost answer names it
+            let cwd = PathBuf::from(lock(&spawned).last().unwrap()["cwd"].as_str().unwrap());
+            assert!(cwd.join(".git").exists(), "{said}");
+            assert_eq!(said.contains(&format!("Kept {} because the launch could not be confirmed. Unit launch unconfirmed.", cwd.display())), !unsaved, "{said}");
             // As it says: looked up in Live, the launch is settled
             h.runner(json!({"op":"test-show"})).unwrap();
             let launch = |status: &Value| status["runs"].as_array().unwrap().iter().find(|e| e["session"] == json!(id)).unwrap().clone();
@@ -6644,6 +6648,8 @@ mod tests {
                 h.runner(json!({"op":"signal","id":id,"signal":"HUP"})).unwrap();
                 h.control(&json!({"op":"forget_ended","id":id})).unwrap();
                 step(&found, "closeMissing");
+                // Closing it removes nothing: the operator looks into the folder first
+                assert!(cwd.join(".git").exists());
             }
             assert_eq!(step(&req, "status")["blockers"], json!([]));
         }

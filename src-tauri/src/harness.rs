@@ -10159,10 +10159,11 @@ impl Harness {
             // If the spawn reply was lost, the new process may be using the checkout.
             match self.runner_list_for_worktree(Duration::from_secs(1)) {
                 Ok(sessions) if sessions.iter().any(|s| s["id"] == id) => {}
-                // A missing row can still be a slow launch. A Unit retains
-                // its reservation until the operator confirms the outcome.
-                Ok(_) => return Err(reason),
-                Err(_) => {
+                Ok(_) if !matches!(origin, Origin::Unit(_)) => return Err(reason),
+                // A missing row can still be a slow launch: the runner lists a session after its process started.
+                // A Unit retains its reservation until the operator confirms the outcome, and so its checkout, also
+                // where the runner answered with an error: it can give one after the process started too.
+                _ => {
                     let tree = pending.take().unwrap().keep();
                     // The checkout stays, and its branch is in use there
                     *branch_made = None;
