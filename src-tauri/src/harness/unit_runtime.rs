@@ -4280,6 +4280,8 @@ mod tests {
                     .all(|d| l.profile.tools.deny.iter().any(|x| x == d)),
                 id != "supervisor"
             );
+            // Its launch adds the other spellings, for the members only (MCR-799)
+            assert_eq!(profiles::more_delivery_denies(&l.profile).is_empty(), id == "supervisor");
             assert!(l.profile.definition.contains(tool_guide(id, false, false).trim()));
             assert_eq!(
                 l.profile.limits.max_executors,

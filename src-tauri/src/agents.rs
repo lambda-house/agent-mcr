@@ -1969,6 +1969,8 @@ impl Claude {
             w.push("--disallowedTools".into());
             w.extend(p.tools.deny.iter().cloned());
             w.extend(guard.iter().filter(|r| !p.tools.deny.contains(r)).cloned());
+            // The other spellings of a push and a merge, for a profile denied both (MCR-799)
+            w.extend(crate::profiles::more_delivery_denies(p));
             if delivers {
                 // Protect the pre-approved commands even with an older pinned profile.
                 for rule in [
@@ -2523,6 +2525,8 @@ impl Qwen {
             return Err(fault);
         }
         w.extend(guard.map(|r| format!("--exclude-tools={r}")));
+        // Qwen Code 0.30.6 reads a `*` inside a rule as Claude Code does (its matcher, run over these rules, MCR-799)
+        w.extend(crate::profiles::more_delivery_denies(&p).into_iter().map(|r| format!("--exclude-tools={r}")));
         Ok(w)
     }
 
@@ -4871,7 +4875,11 @@ mod tests {
                             // MCR-400: then the rules that keep it out of the config folder
                             let guard = config_guard(Path::new("/cfg")).unwrap();
                             assert_eq!(&words[end..end + guard.len()], &guard[..], "{}", p.id);
-                            assert!(words[end + guard.len()].starts_with("--"));
+                            // ... and the other spellings of a push and a merge, for a profile denied both (MCR-799)
+                            let more = crate::profiles::more_delivery_denies(p);
+                            let end = end + guard.len();
+                            assert_eq!(&words[end..end + more.len()], &more[..], "{}", p.id);
+                            assert!(words[end + more.len()].starts_with("--"));
                         }
                     }
                     if p.adapter == "codex" {

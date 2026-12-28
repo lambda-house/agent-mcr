@@ -19149,6 +19149,15 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// The words an agent's line gets for the other spellings of a push and a merge (MCR-799)
+    fn more_denies(agent: &str) -> Vec<String> {
+        let mut p = crate::profiles::bare(agent).unwrap().profile;
+        crate::profiles::with_delivery_denies(&mut p);
+        let more = crate::profiles::more_delivery_denies(&p);
+        assert!(!more.is_empty());
+        more.into_iter().map(|r| if agent == "qwen" { format!("'--exclude-tools={r}'") } else { format!("'{r}'") }).collect()
+    }
+
     /// MCR-126 P2 through the service, with a runner that records what it is
     /// asked to start: a session from an agent profile, the refusals before
     /// anything starts, an executor lowered to its creator's profile, and a
@@ -19199,7 +19208,9 @@ mod tests {
         let id = started["id"].as_str().unwrap().to_string();
         let first = line(0);
         let guard = crate::agents::config_guard(&dir).unwrap().iter().map(|r| format!("'{r}'")).collect::<Vec<_>>().join(" ");
-        assert!(first.contains(&format!("exec claude '--permission-mode' 'acceptEdits' '--model' 'opus' '--fallback-model' 'sonnet' '--effort' 'high' '--disallowedTools' 'Bash(git push:*)' 'Bash(gh pr merge:*)' {guard} '--allowedTools' 'mcp__mcr' --mcp-config")), "{first}");
+        // The other spellings of a push and a merge follow the guard, and only for a profile that holds both denies (MCR-799)
+        let more = more_denies("claude").join(" ");
+        assert!(first.contains(&format!("exec claude '--permission-mode' 'acceptEdits' '--model' 'opus' '--fallback-model' 'sonnet' '--effort' 'high' '--disallowedTools' 'Bash(git push:*)' 'Bash(gh pr merge:*)' {guard} {more} '--allowedTools' 'mcp__mcr' --mcp-config")), "{first}");
         assert!(guard.contains("Edit(//") && guard.contains("/**)"), "{guard}");
         assert!(first.contains("claude-plugin-implementer"), "{first}");
         assert!(dir.join("claude-plugin-implementer/skills/role/SKILL.md").is_file());
@@ -19234,7 +19245,7 @@ mod tests {
         let out = h.agent_tool("lead", "executor_create", &json!({"profile": "implementer@claude-opus", "name": "worker"})).unwrap();
         assert!(out["lowered"].as_array().unwrap().iter().any(|n| n.as_str().unwrap().contains("lowered to manual")), "{out}");
         let lowered = line(2);
-        assert!(lowered.contains("'--permission-mode' 'manual'") && lowered.contains(&format!("'--disallowedTools' 'Bash(git push:*)' 'Bash(gh pr merge:*)' 'Edit' 'Write' {guard} '--allowedTools' 'mcp__mcr' --mcp-config")), "{lowered}");
+        assert!(lowered.contains("'--permission-mode' 'manual'") && lowered.contains(&format!("'--disallowedTools' 'Bash(git push:*)' 'Bash(gh pr merge:*)' 'Edit' 'Write' {guard} {more} '--allowedTools' 'mcp__mcr' --mcp-config")), "{lowered}");
         let record = lock(&h.store).sessions[out["id"].as_str().unwrap()].agent_profile.clone().unwrap();
         assert!(record.lowered && record.id == "implementer@implementer");
         assert!(crate::profiles::pinned(&dir, &record).unwrap().profile.tools.deny.contains(&"Edit".to_string()));
@@ -21013,10 +21024,12 @@ mod tests {
         };
         let denies = |line: &str, agent: &str| {
             let rules = crate::profiles::NO_DELIVERY_DENIES.map(|r| if agent == "qwen" { format!("'--exclude-tools={r}'") } else { format!("'{r}'") });
-            match rules.iter().filter(|r| line.contains(r.as_str())).count() {
-                2 => true,
-                0 => false,
-                _ => panic!("one of the two: {line}"),
+            // The other spellings come with the two, and never without them (MCR-799)
+            let more = more_denies(agent);
+            match (rules.iter().filter(|r| line.contains(r.as_str())).count(), more.iter().filter(|r| line.contains(r.as_str())).count()) {
+                (2, n) if n == more.len() => true,
+                (0, 0) => false,
+                counts => panic!("{counts:?} of the rules: {line}"),
             }
         };
         for (profile, agent) in [("claude", "claude"), ("custom@watch-claude", "claude"), ("qwen", "qwen"), ("custom@watch-qwen", "qwen")] {
