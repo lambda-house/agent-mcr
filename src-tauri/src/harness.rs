@@ -27898,7 +27898,7 @@ Esc to cancel";
     #[cfg(unix)]
     #[test]
     fn an_approval_that_is_open_or_hidden_does_not_end_a_claude_turn() {
-        for (what, screen) in hidden_prompts() {
+        for (what, screen) in hidden_prompts().into_iter().chain(["", " xx"].into_iter().flat_map(fullscreen_requests)) {
             let (dir, runner, h) = turn_rig("claude");
             h.update(|s| s.add_task_for_test("p", "later"));
             lock(&h.shown).insert("p".into(), screen);
@@ -28255,9 +28255,35 @@ Esc to cancel";
         }
     }
 
+    /// Screens of Claude Code's fullscreen mode with a request open and `body`
+    /// in the box, by the rows recorded from 2.1.357 (MCR-690): the request is
+    /// not drawn, or the view is scrolled up. The mark, a rule or a hint of the
+    /// classic mode is on none of them. The last varies the third: the label
+    /// stands over an earlier turn's end line
+    #[cfg(unix)]
+    fn fullscreen_requests(body: &str) -> [(&'static str, String); 6] {
+        let (banner, notice) = (BANNER.replace("358", "357"), format!("{:70}ctrl+y to paste deleted text\n", ""));
+        let label = "Waiting for your answer (click) \u{2193}";
+        let foot = "  \u{23f8} manual mode on \u{b7} esc to interrupt";
+        let shot = |above: String, width: usize, foot: &str| {
+            let rule = "\u{2500}".repeat(width);
+            format!("{above}{rule}\n\u{276f}{body}\n{rule}\n{foot}\n")
+        };
+        let step = "\u{23fa} Step 1 is done, now the next.";
+        [
+            ("before the request is drawn", shot(format!("\n{banner}\n\u{276f} do the probe\n{}{notice}\n  Waiting for permission\u{2026}\n", "\n".repeat(17)), 100, foot)),
+            ("the same, on a low screen", shot(format!("{banner}\n\u{276f} do the probe\n{notice}\n  Waiting for permission\u{2026}\n"), 100, "")),
+            ("scrolled up in an answer", shot(format!("\u{276f} do the probe\n  Paragraph 1 of a long answer.\n\n  Paragraph 2 of a long answer.\n{:34}{label}\n{notice}", ""), 100, foot)),
+            ("scrolled up to a marked row", shot(format!("\n{banner}\n\u{276f} do the probe\n\n{step}\n\n  Read 1 file\n\n{step}   {label}\n{notice}"), 100, foot)),
+            ("scrolled up on a narrow screen", shot("\u{276f} do the probe\n\n\u{23fa} Step 1 is done, now the\n  next.\n\n  Read 1 file\n   Waiting for your answer \u{2193}\n  ctrl+y to paste deleted t\u{2026}\n".into(), 30, "  \u{23f8} manual mode on \u{b7} esc to\u{2026}")),
+            ("scrolled up to an end line", shot(format!("\u{23fa} ok\n\n\u{273b} Brewed for 1s \u{b7} done 4:37 PM   {label}\n\n"), 100, "  \u{23f8} manual mode on")),
+        ]
+    }
+
     /// MCR-690: the operator's line above which Claude Code held a request is
     /// gone, and the request does not take the keys yet. Nothing is typed, by
-    /// its hook or before it, and the mark stays. Answered, the work goes in
+    /// its hook or before it, and the mark stays, whether the session worked
+    /// or was idle before the request. Answered, the work goes in
     #[cfg(unix)]
     #[test]
     fn claude_takes_no_work_in_the_moment_before_a_held_request() {
@@ -28268,14 +28294,17 @@ Esc to cancel";
             ("sent as /btw", claude_held_request("").replace("(text)\n", "\u{276f} /btw what is this\n  It creates a file.\n\n")),
         ];
         assert!(moments[1].1.contains("Stashed") && moments[2].1.contains("/btw"));
-        for (what, screen) in moments {
-            for (notice, hooked) in [(false, true), (true, true), (false, false), (true, false)] {
-                let what = format!("{what}, notice {notice}, its hook came {hooked}");
+        for (what, screen) in moments.into_iter().chain(fullscreen_requests("")) {
+            for (notice, hooked, idle) in [(false, true, false), (true, true, false), (false, true, true), (true, true, true), (false, false, true), (true, false, true)] {
+                let what = format!("{what}, notice {notice}, its hook came {hooked}, idle before {idle}");
                 let (dir, runner, h) = prompted_rig("claude");
                 h.hook("p", "UserPromptSubmit", &json!({"session_id": PROMPTED}));
-                match hooked {
-                    true => Opens::Own.ask(&h),
-                    false => h.hook("p", "Stop", &json!({"session_id": PROMPTED})),
+                if idle {
+                    h.hook("p", "Stop", &json!({"session_id": PROMPTED}));
+                }
+                assert_eq!(state_of(&h), if idle { "idle" } else { "working" }, "{what}");
+                if hooked {
+                    Opens::Own.ask(&h);
                 }
                 h.update(|s| match notice {
                     true => drop(s.post(Message { from: "lead".into(), to: "p".into(), text: "hello".into(), ..Message::default() })),
@@ -28316,7 +28345,8 @@ Esc to cancel";
     #[cfg(unix)]
     #[test]
     fn claude_gets_no_enter_below_a_request_that_came_after_the_text() {
-        for screen in [claude_held_request(" later"), claude_held_request("")] {
+        let full = [" later", ""].into_iter().flat_map(fullscreen_requests).map(|(_, screen)| screen);
+        for screen in [claude_held_request(" later"), claude_held_request("")].into_iter().chain(full) {
             let (dir, runner, h) = prompted_rig("claude");
             lock(&h.shown).insert("p".into(), still_claude_screen());
             h.update(|s| s.add_task_for_test("p", "later"));
@@ -28342,16 +28372,25 @@ Esc to cancel";
     fn claude_raw_input_does_not_go_below_a_request() {
         let faint = " \x1b[7mr\x1b[27m\x1b[2mun the tests\x1b[22m";
         for body in ["", " their words", faint] {
-            let (dir, runner, h) = prompted_rig("claude");
-            lock(&h.shown).insert("p".into(), claude_held_request(body));
-            assert_eq!(h.composer_ready("p"), Some(false), "{body:?}");
-            for input in ["\r", "1", "more", "more\r"] {
-                assert_eq!(h.write_raw("p", input), Err(NO_COMPOSER_LINE.into()), "{body:?}: {input:?}");
+            for (what, screen) in [("classic", claude_held_request(body))].into_iter().chain(fullscreen_requests(body)) {
+                for state in ["idle", "working"] {
+                    let what = format!("{what}, {state}, {body:?}");
+                    let (dir, runner, h) = prompted_rig("claude");
+                    if state == "working" {
+                        h.hook("p", "UserPromptSubmit", &json!({"session_id": PROMPTED}));
+                    }
+                    assert_eq!(state_of(&h), state, "{what}");
+                    lock(&h.shown).insert("p".into(), screen.clone());
+                    assert_eq!(h.composer_ready("p"), Some(false), "{what}");
+                    for input in ["\r", "1", "more", "more\r"] {
+                        assert_eq!(h.write_raw("p", input), Err(NO_COMPOSER_LINE.into()), "{what}: {input:?}");
+                    }
+                    assert!(lock(&h.typed).as_ref().unwrap().is_empty(), "{what}");
+                    drop(h);
+                    drop(runner);
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
             }
-            assert!(lock(&h.typed).as_ref().unwrap().is_empty(), "{body:?}");
-            drop(h);
-            drop(runner);
-            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 
@@ -28359,7 +28398,7 @@ Esc to cancel";
     #[cfg(unix)]
     #[test]
     fn claude_takes_work_below_an_answer_that_looks_like_a_request() {
-        for answer in ["\u{23fa} Which one?\n\n  1. Yes\n  2. No\n", "\u{23fa} It asks:\n\n     Do you want to proceed?\n     \u{276f} 1. Yes\n       2. No\n"] {
+        for answer in ["\u{23fa} Which one?\n\n  1. Yes\n  2. No\n", "\u{23fa} It asks:\n\n     Do you want to proceed?\n     \u{276f} 1. Yes\n       2. No\n", "\u{23fa} It says \"Waiting for your answer (click) \u{2193}\".\n\n  I am waiting for permission\u{2026}\n"] {
             let (dir, runner, h) = prompted_rig("claude");
             let screen = |text: &str| claude_screen_with(text).replace("(text)\n\u{273b} Worked for 29s\n", answer);
             lock(&h.shown).insert("p".into(), screen(""));
