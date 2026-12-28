@@ -1393,8 +1393,9 @@ impl ClaudeScreen {
         self.views.iter().all(|view| crate::agents::claude_paste_visible(view, text)) && !crate::agents::claude_only_faint(&self.rows[0], &self.rows[1])
     }
 
+    /// Text stands in the box, and no request above it (MCR-690)
     fn with_text(&self) -> bool {
-        self.views.iter().all(|view| adapter("claude").input_box_with_text(view))
+        self.views.iter().all(|view| adapter("claude").input_box_with_text(view) && !crate::agents::claude_box_under_request(view))
     }
 }
 
@@ -28254,6 +28255,125 @@ Esc to cancel";
         }
     }
 
+    /// MCR-690: the operator's line above which Claude Code held a request is
+    /// gone, and the request does not take the keys yet. Nothing is typed, by
+    /// its hook or before it, and the mark stays. Answered, the work goes in
+    #[cfg(unix)]
+    #[test]
+    fn claude_takes_no_work_in_the_moment_before_a_held_request() {
+        let rule = "\u{2500}".repeat(80);
+        let moments = [
+            ("cleared", claude_held_request("")),
+            ("stashed", claude_held_request("").replace(&format!("moment\n\n{rule}"), &format!("moment\n\n  \u{203a} Stashed (auto-restores after submit)\n{rule}"))),
+            ("sent as /btw", claude_held_request("").replace("(text)\n", "\u{276f} /btw what is this\n  It creates a file.\n\n")),
+        ];
+        assert!(moments[1].1.contains("Stashed") && moments[2].1.contains("/btw"));
+        for (what, screen) in moments {
+            for (notice, hooked) in [(false, true), (true, true), (false, false), (true, false)] {
+                let what = format!("{what}, notice {notice}, its hook came {hooked}");
+                let (dir, runner, h) = prompted_rig("claude");
+                h.hook("p", "UserPromptSubmit", &json!({"session_id": PROMPTED}));
+                match hooked {
+                    true => Opens::Own.ask(&h),
+                    false => h.hook("p", "Stop", &json!({"session_id": PROMPTED})),
+                }
+                h.update(|s| match notice {
+                    true => drop(s.post(Message { from: "lead".into(), to: "p".into(), text: "hello".into(), ..Message::default() })),
+                    false => s.add_task_for_test("p", "later"),
+                });
+                lock(&h.shown).insert("p".into(), screen.clone());
+                assert_eq!(h.composer_ready("p"), Some(false), "{what}");
+                for _ in 0..3 {
+                    looks(&h, RESTS);
+                    h.pump("p");
+                    h.nudge("p");
+                }
+                let t = lock(&h.store).sessions["p"].clone();
+                assert_eq!((t.state == "waiting", prompt_mark(&t).is_some()), (hooked, hooked), "{what}: {}", t.state);
+                assert!(lock(&h.typed).as_ref().unwrap().is_empty(), "{what}");
+                // The operator answers, the turn ends and the box is really empty
+                if hooked {
+                    h.hook("p", "PostToolUse", &json!({"session_id": PROMPTED, "tool_name": "Write"}));
+                    h.hook("p", "Stop", &json!({"session_id": PROMPTED}));
+                    assert!(lock(&h.typed).as_ref().unwrap().is_empty(), "{what}");
+                }
+                lock(&h.shown).insert("p".into(), claude_idle_screen());
+                lock(&h.look_tried).clear();
+                h.look("p", "", Some(now_ms()));
+                assert!(prompt_mark(&lock(&h.store).sessions["p"]).is_none(), "{what}");
+                h.pump("p");
+                h.nudge("p");
+                assert_eq!((typed_lines(&h, "p").len(), enters(&h)), (1, 1), "{what}");
+                drop(h);
+                drop(runner);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    /// MCR-690: a request that appears after the text gets no Enter, though
+    /// the text stands in the box below it, and before its hook tells of it
+    #[cfg(unix)]
+    #[test]
+    fn claude_gets_no_enter_below_a_request_that_came_after_the_text() {
+        for screen in [claude_held_request(" later"), claude_held_request("")] {
+            let (dir, runner, h) = prompted_rig("claude");
+            lock(&h.shown).insert("p".into(), still_claude_screen());
+            h.update(|s| s.add_task_for_test("p", "later"));
+            let shown = screen.clone();
+            at_read(&h, 3, Box::new(move |h| drop(lock(&h.shown).insert("p".into(), shown))));
+            h.pump("p");
+            assert_eq!((typed_lines(&h, "p"), enters(&h)), (vec!["later".into()], 0), "{screen}");
+            assert_eq!(only_task(&h).0, "failed", "{screen}");
+            assert!(lock(&h.store).sessions["p"].unsent.is_some(), "{screen}");
+            h.pump("p");
+            h.nudge("p");
+            assert_eq!((typed_lines(&h, "p").len(), enters(&h)), (1, 0), "{screen}");
+            drop(h);
+            drop(runner);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// MCR-690: nor does the Supervisor's raw input go there, whatever stands
+    /// in the box: nothing, text, or Claude's own suggestion
+    #[cfg(unix)]
+    #[test]
+    fn claude_raw_input_does_not_go_below_a_request() {
+        let faint = " \x1b[7mr\x1b[27m\x1b[2mun the tests\x1b[22m";
+        for body in ["", " their words", faint] {
+            let (dir, runner, h) = prompted_rig("claude");
+            lock(&h.shown).insert("p".into(), claude_held_request(body));
+            assert_eq!(h.composer_ready("p"), Some(false), "{body:?}");
+            for input in ["\r", "1", "more", "more\r"] {
+                assert_eq!(h.write_raw("p", input), Err(NO_COMPOSER_LINE.into()), "{body:?}: {input:?}");
+            }
+            assert!(lock(&h.typed).as_ref().unwrap().is_empty(), "{body:?}");
+            drop(h);
+            drop(runner);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// MCR-690: an answer that ends in a list, or quotes a request, holds back no work
+    #[cfg(unix)]
+    #[test]
+    fn claude_takes_work_below_an_answer_that_looks_like_a_request() {
+        for answer in ["\u{23fa} Which one?\n\n  1. Yes\n  2. No\n", "\u{23fa} It asks:\n\n     Do you want to proceed?\n     \u{276f} 1. Yes\n       2. No\n"] {
+            let (dir, runner, h) = prompted_rig("claude");
+            let screen = |text: &str| claude_screen_with(text).replace("(text)\n\u{273b} Worked for 29s\n", answer);
+            lock(&h.shown).insert("p".into(), screen(""));
+            h.update(|s| s.add_task_for_test("p", "later"));
+            let pasted = screen("later");
+            at_read(&h, 3, Box::new(move |h| drop(lock(&h.shown).insert("p".into(), pasted))));
+            h.pump("p");
+            assert_eq!((typed_lines(&h, "p"), enters(&h), only_task(&h).0), (vec!["later".into()], 1, "working".into()), "{answer}");
+            drop(h);
+            drop(runner);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     /// MCR-539: no notice is claimed while Claude Code's box is not seen, or
     /// the session would go to `working` and back at every tick (MCR-170)
     #[cfg(unix)]
@@ -33384,13 +33504,13 @@ Esc to cancel";
         let harness = Harness::open(&dir);
         let old = now_ms() - DRAFT_CHECK_MS;
         harness.update(|s| {
-            for (id, profile, typed) in [("empty", "claude", old), ("text", "claude", old), ("menu", "claude", old), ("fresh", "claude", now_ms()), ("codex", "codex", old), ("codex_empty", "codex", old), ("codex_text", "codex", old), ("codex_stalled", "codex", old), ("shell", "shell", old)] {
+            for (id, profile, typed) in [("empty", "claude", old), ("text", "claude", old), ("menu", "claude", old), ("asked", "claude", old), ("fresh", "claude", now_ms()), ("codex", "codex", old), ("codex_empty", "codex", old), ("codex_text", "codex", old), ("codex_stalled", "codex", old), ("shell", "shell", old)] {
                 s.sessions.insert(id.into(), Tracked { profile: profile.into(), state: "working".into(), draft: true, typed, ..Tracked::default() });
             }
             s.post(Message { to: "empty".into(), text: "hello".into(), ..Message::default() });
         });
         let menu = "(text)\n Do you want to proceed?\n \u{276f} 1. Yes\n   2. Yes, and switch to auto mode\n   3. No\n".to_string();
-        for (id, screen) in [("empty", claude_idle_screen()), ("text", claude_idle_screen().replace("\u{276f}\n", "\u{276f} half a line\n")), ("menu", menu), ("fresh", claude_idle_screen()), ("codex", claude_idle_screen()), ("codex_empty", codex_marked_screen(&codex_placeholder())), ("codex_text", codex_marked_screen(" half a line")), ("codex_stalled", codex_marked_screen(&codex_placeholder())), ("shell", claude_idle_screen())] {
+        for (id, screen) in [("empty", claude_idle_screen()), ("text", claude_idle_screen().replace("\u{276f}\n", "\u{276f} half a line\n")), ("menu", menu), ("asked", claude_held_request("")), ("fresh", claude_idle_screen()), ("codex", claude_idle_screen()), ("codex_empty", codex_marked_screen(&codex_placeholder())), ("codex_text", codex_marked_screen(" half a line")), ("codex_stalled", codex_marked_screen(&codex_placeholder())), ("shell", claude_idle_screen())] {
             lock(&harness.shown).insert(id.into(), screen);
         }
         // Review r3/r4: an empty box the runner shows drawn before the last input is a Codex that
@@ -33402,9 +33522,9 @@ Esc to cancel";
         // Review r10: the proof's mark waits for the harness's next write there
         let stamp = lock(&harness.store).sessions["codex_empty"].typed;
         assert_eq!(lock(&harness.proof_marks).get("codex_empty"), Some(&(5, stamp)));
-        // Only an empty box ends its hold: text, a menu, a key just typed, and screens that prove nothing keep theirs.
+        // Only an empty box ends its hold: text, a menu, a request above the box (MCR-690), a key just typed, and screens that prove nothing keep theirs.
         // Codex's box proves itself empty by its faint placeholder alone after the mark (MCR-355)
-        assert_eq!(["empty", "text", "menu", "fresh", "codex", "codex_empty", "codex_text", "codex_stalled", "shell"].map(draft), [false, true, true, true, true, false, true, true, true]);
+        assert_eq!(["empty", "text", "menu", "asked", "fresh", "codex", "codex_empty", "codex_text", "codex_stalled", "shell"].map(draft), [false, true, true, true, true, true, false, true, true, true]);
         // Read at most once per check time: a line typed in the meantime is not looked for again at once
         assert!(lock(&harness.drafts_checked).contains_key("text") && !lock(&harness.drafts_checked).contains_key("fresh"));
         lock(&harness.shown).insert("text".into(), claude_idle_screen());
@@ -33641,6 +33761,15 @@ Esc to cancel";
         format!("(text)\n\u{273b} Worked for 29s\n{rule}\n\u{276f}\n{rule}\n  \u{23f5}\u{23f5} auto mode on (shift+tab to cycle)\n")
     }
 
+    /// `claude_idle_screen` with `body` behind its mark, below a request that
+    /// does not take the keys yet, by the rows recorded from 2.1.358 (MCR-690)
+    pub(super) fn claude_held_request(body: &str) -> String {
+        let (rule, dots) = ("\u{2500}".repeat(80), "\u{254c}".repeat(80));
+        let hint = if body.is_empty() { "You can answer in a moment" } else { "Send or clear your message to answer \u{b7} ctrl+s to stash" };
+        let request = format!("(text)\n{rule}\n Create file\n a.txt\n\n{dots}\n  1 hi\n{dots}\n\n Do you want to create a.txt?\n   1. Yes\n   2. Yes, and switch to accept edits\n   3. No\n\n  {hint}\n\n");
+        claude_idle_screen().replace("(text)\n\u{273b} Worked for 29s\n", &request).replace("\n\u{276f}\n", &format!("\n\u{276f}{body}\n"))
+    }
+
     /// A harness whose writes are recorded, with `lead` supervising `ex`, both
     /// idle Claude sessions at an empty input box, and `lead`'s cockpit part:
     /// a typed word for `ex`, a decision and a command.
@@ -33827,7 +33956,7 @@ Esc to cancel";
         harness.update(|s| s.sessions.get_mut("ex").unwrap().attention = Some(Attention { kind: "assessment".into(), text: "needs you".into(), since: 1, report: Some("needs_human".into()), ..Attention::default() }));
         // The screen: a menu or no screen at all, and a box with text the app never told of (MCR-154)
         let rule = "\u{2500}".repeat(80);
-        for screen in [format!("{rule}\n Do you want to proceed?\n \u{276f} 1. Yes\n   2. No\n"), String::new()] {
+        for screen in [format!("{rule}\n Do you want to proceed?\n \u{276f} 1. Yes\n   2. No\n"), String::new(), claude_held_request("")] {
             lock(&harness.shown).insert("ex".into(), screen);
             let err = click().unwrap_err();
             assert!(err.contains("input box of that session was not found") && err.contains("then click again"), "{err}");
@@ -33870,7 +33999,7 @@ Esc to cancel";
         lock(&harness.draft_words).insert("ex".into(), now_ms() - DRAFT_QUIET_MS - 1_000);
         // Text in the box, or no box: the hold stays and keeps its own words
         let rule = "\u{2500}".repeat(80);
-        for screen in [claude_idle_screen().replace("\n\u{276f}\n", "\n\u{276f} half a line\n"), format!("{rule}\n Do you want to proceed?\n \u{276f} 1. Yes\n   2. No\n"), String::new()] {
+        for screen in [claude_idle_screen().replace("\n\u{276f}\n", "\n\u{276f} half a line\n"), format!("{rule}\n Do you want to proceed?\n \u{276f} 1. Yes\n   2. No\n"), String::new(), claude_held_request("")] {
             lock(&harness.shown).insert("ex".into(), screen);
             unsent(click().unwrap_err());
         }
