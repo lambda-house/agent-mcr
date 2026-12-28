@@ -858,6 +858,17 @@ it('keeps a session’s name inside its quotes in the row, the form and step 2',
   expect(fact('Prepared by')!.textContent).toBe(quoted);
 });
 
+it('shows the whole path of the checkout a draft filled in, and of the one chosen instead', async () => {
+  const value = () => document.querySelector('.units-launch-value code')!;
+  remotes = { '/work/other/repo': 'main', '/work/mine/repo': 'main' };
+  draft = () => drafted({ checkout: '/work/other/repo' });
+  await openDraft();
+  expect([value().textContent, value().className]).toEqual(['/work/other/repo', 'units-whole']);
+  vi.mocked(pickDirectory).mockResolvedValueOnce('/work/mine/repo');
+  await click('Change…');
+  expect(value().textContent).toBe('/work/mine/repo');
+});
+
 it('opens a draft in the same form, filled in and named after its session, and starts nothing by itself', async () => {
   await openDraft();
   expect(vi.mocked(invoke).mock.calls.filter(([command]) => command === 'unit_draft')).toEqual([['unit_draft', { draft: DRAFT }]]);

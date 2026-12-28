@@ -65,7 +65,7 @@
 .units-recovery-commit { display: grid; gap: var(--sp-1); flex-basis: 100%; font-size: var(--fs-12); color: var(--text-muted); }
 .units-wrap { overflow-wrap: anywhere; }
 /* A value the operator approves, with every character it has */
-.units-whole { white-space: pre-wrap; overflow-wrap: anywhere; }
+.units-whole, .units-launch-value .units-whole { white-space: pre-wrap; overflow-wrap: anywhere; }
 
 /* The form that starts a Work unit, in its dialog (MCR-795) */
 .units-start { display: grid; gap: var(--sp-3); min-width: 0; color: var(--text); font-size: var(--fs-13); overflow-wrap: anywhere; }
