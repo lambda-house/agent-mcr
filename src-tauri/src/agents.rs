@@ -728,12 +728,20 @@ pub const CODEX_CACHES_CLOSED: &[&str] = &["~", "~/.cargo", "~/.cargo/bin", "~/.
 /// The one path the socket profile denies to read (MCR-707). Codex runs a
 /// command that matches a saved `allow` rule without the sandbox and without
 /// asking, unless the profile denies some read: then the rule only spares
-/// the question, and even an approved escalation stays in the sandbox
-/// (codex-cli 0.180, `sandbox_override_for_first_attempt`). Any path does
-/// that. This one is on every Mac and only root can read it, so no build, Git
-/// or `gh` loses anything; and since anyone may otherwise `stat` it, the
-/// launch check can see that the entry is enforced (`codex_sockets`, code
-/// `read-open`)
+/// the question. Any path does that. This one is on every Mac and only root
+/// can read it, so nothing needs the read itself; and since anyone may
+/// otherwise `stat` it, the launch check can see that the entry is enforced
+/// (`codex_sockets`, code `read-open`).
+///
+/// The price is that an approved escalation stays in a sandbox too, a wider
+/// one, with or without a saved rule (codex-cli 0.180,
+/// `sandbox_override_for_first_attempt`). `git commit` works there, and Git
+/// over the network and `gh` after an approval for each host. `ps`, plain
+/// `ssh`, a nested sandbox, another program's Unix socket and a server on the
+/// local network fail even so, and listening on TCP without `+ ports`. The
+/// owner accepted that on 28 Dec 2026: such work goes to a Claude session, or
+/// the operator switches the Codex session to full access. Tried with `codex
+/// sandbox`, not in a live session
 pub const CODEX_DENIED_READ: &str = "/private/etc/master.passwd";
 
 /// What `effectiveMode` says of a Codex session without `CODEX_DENIED_READ`:
@@ -744,8 +752,10 @@ pub const CODEX_RULES_LEAVE: &str = "saved Codex rules can run commands outside 
 
 /// What it says of one with `CODEX_DENIED_READ`: there a command that
 /// matches a saved rule can fail without a question, so the operator has to
-/// know the way out. "Don't ask again" at a Codex prompt saves such a rule
-pub const CODEX_RULES_STAY: &str = "a saved Codex rule no longer takes a command out of the sandbox: remove the rule and Codex asks again";
+/// know the way out. "Don't ask again" at a Codex prompt saves such a rule.
+/// Removing it brings the question back, not a run without a sandbox: an
+/// approved command stays in one too
+pub const CODEX_RULES_STAY: &str = "neither a saved Codex rule nor an approval takes a command out of the sandbox: remove the rule and Codex asks again";
 
 impl Launch<'_> {
     fn claude_mode(&self) -> &str {
@@ -2476,8 +2486,8 @@ fn one_sandbox(words: &[String]) -> Result<(), String> {
 ///
 /// Besides workspace-write's filesystem, the build caches of `CODEX_CACHES`
 /// are writable (MCR-205): Codex takes `~/` keys and expands them itself.
-/// One denied read keeps commands that match a saved rule in the sandbox
-/// (`CODEX_DENIED_READ`, MCR-707).
+/// One denied read keeps commands that match a saved rule in the sandbox,
+/// and approved ones in a wider one (`CODEX_DENIED_READ`, MCR-707).
 pub fn codex_socket_words(ports: bool) -> Vec<String> {
     let p = CODEX_SOCKET_PROFILE;
     let caches: String = CODEX_CACHES.iter().map(|c| format!(", \"{c}\"=\"write\"")).collect();
@@ -5227,7 +5237,7 @@ mod tests {
                         // The denied read is in the socket profile only, and no
                         // session without it is described as protected (MCR-707)
                         let leave = "saved Codex rules can run commands outside the sandbox";
-                        let stay = "a saved Codex rule no longer takes a command out of the sandbox: remove the rule and Codex asks again";
+                        let stay = "neither a saved Codex rule nor an approval takes a command out of the sandbox: remove the rule and Codex asks again";
                         for (os, words) in [("macos", &mac), ("linux", &linux), ("windows", &windows)] {
                             let denied = words.iter().any(|w| w.contains(&format!("\"{CODEX_DENIED_READ}\"=\"deny\"")));
                             assert_eq!(denied, widened && os == "macos", "{os}");

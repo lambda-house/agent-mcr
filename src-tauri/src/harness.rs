@@ -19947,9 +19947,9 @@ mod tests {
         }));
         let checks = || lock(&events).iter().filter(|e| *e == "check").count();
         let macos = h.launch_os() == crate::agents::CODEX_SOCKETS_OS;
-        let automatic = if macos { "workspace-write + unix sockets + ports · automatic approval review (root ~/work, macOS firewall on at launch, a saved Codex rule no longer takes a command out of the sandbox: remove the rule and Codex asks again)" } else { "workspace-write · automatic approval review (root ~/work, saved Codex rules can run commands outside the sandbox)" };
+        let automatic = if macos { "workspace-write + unix sockets + ports · automatic approval review (root ~/work, macOS firewall on at launch, neither a saved Codex rule nor an approval takes a command out of the sandbox: remove the rule and Codex asks again)" } else { "workspace-write · automatic approval review (root ~/work, saved Codex rules can run commands outside the sandbox)" };
         // This lead holds delivery. Its executor keeps operator review.
-        let under = if macos { "workspace-write + unix sockets + ports (root ~/work, macOS firewall on at launch, a saved Codex rule no longer takes a command out of the sandbox: remove the rule and Codex asks again)" } else { "workspace-write (profile, saved Codex rules can run commands outside the sandbox)" };
+        let under = if macos { "workspace-write + unix sockets + ports (root ~/work, macOS firewall on at launch, neither a saved Codex rule nor an approval takes a command out of the sandbox: remove the rule and Codex asks again)" } else { "workspace-write (profile, saved Codex rules can run commands outside the sandbox)" };
 
         let lead = h.tool("session_create", &json!({"profile": "lead@codex", "cwd": "~/work"})).unwrap();
         let lead_id = lead["id"].as_str().unwrap().to_string();
@@ -19985,7 +19985,7 @@ mod tests {
         // The firewall is off: Unix sockets without ports, said with the reason
         *lock(&verdict) = Ok((false, Some("the macOS firewall is off")));
         let no_ports = h.tool("session_create", &json!({"profile": "codex", "cwd": work.join("repo")})).unwrap();
-        let sockets_only = if macos { "workspace-write + unix sockets · automatic approval review (root ~/work, no ports: the macOS firewall is off, a saved Codex rule no longer takes a command out of the sandbox: remove the rule and Codex asks again)" } else { automatic };
+        let sockets_only = if macos { "workspace-write + unix sockets · automatic approval review (root ~/work, no ports: the macOS firewall is off, neither a saved Codex rule nor an approval takes a command out of the sandbox: remove the rule and Codex asks again)" } else { automatic };
         assert_eq!(no_ports["effectiveMode"], sockets_only);
 
         // The check refuses and then shows the plain line has no network
