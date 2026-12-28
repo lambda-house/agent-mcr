@@ -144,7 +144,7 @@ pub const FEATURES: &[Feature] = &[
         id: REFERENCE_LINKS,
         channel: Channel::Beta,
         label: "Links for tickets and pull requests",
-        summary: "A ticket key, a pull or merge request number and a commit hash in a terminal open in your browser, once Settings → Links names your Jira site and each folder's repository.",
+        summary: "A ticket key, a pull or merge request number and a commit hash in a terminal open in your browser, once Settings → Links names your Jira site and each folder's projects.",
     },
     Feature {
         id: ASK_IN_SESSION,
