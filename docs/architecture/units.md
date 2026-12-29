@@ -15,7 +15,7 @@ A `unit_draft` of the Supervisor, its lead or an operator's own session fills th
 
 ## Runs
 
-The lead records criteria unless the start did, starts engineers and, after tests, a fresh validator; an unjudged one blocks the next; four verdicts or four lost end review. An open P1, P2 or unmet criterion bars approval; a correction needs a new one, an open P3 an issue in Work. Never type findings into prompts.
+The lead records criteria unless the start did, starts engineers and, after tests, a fresh validator; an unjudged one blocks the next; four verdicts or four lost end review. An open P1, P2 or unmet criterion bars approval; a correction needs a new one, an open P3 an issue in Work. An engineer without an assignment waits for task_assign. Even after a change of lead, ready refuses a pending delivery and review refuses an open lead task unless the lead sets allowOpenTask. Never type findings into prompts.
 
 Members attest Git and CI. Work's `check` compares approved and recorded heads only: protect the branch.
 

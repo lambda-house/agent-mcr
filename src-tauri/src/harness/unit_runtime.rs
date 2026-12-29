@@ -1423,6 +1423,12 @@ impl Book {
             .map(|e| e.session.as_str())
     }
 
+    fn lead_task(&self, run: &str, engineer: &str, task: &super::Task) -> bool {
+        task.session == engineer && task.open() && self.records.iter().any(|e| {
+            e.run_id == run && e.member == "supervisor" && e.confirmed && e.session == task.by
+        })
+    }
+
     fn merged(&self, run: &str) -> bool {
         self.facts(run).any(|f| matches!(f.what, What::Merged { .. }))
     }
@@ -2089,7 +2095,7 @@ impl Book {
         // Then the text names the item to look up, and `check_unit_spawn` asks for the same sign-in once more
         let reads_item = !r.local && !another && refs::work_item(reference).is_some();
         let guide = if member == "engineer" && !matches!(by, By::Lead(Some(_))) {
-            " You have no assignment yet. Read the item and the numbered criteria with unit status, then end this turn. Do not build, change files or call ready until the lead's assignment arrives."
+            " You have no assignment yet. Read the item and the numbered criteria with unit status, then end this turn without reporting done. Do not build, change files or call ready until the lead's assignment arrives."
         } else {
             tool_guide(member, r.local, r.shared())
         };
@@ -2100,6 +2106,9 @@ impl Book {
             super::plain_prompt(assignment)?;
             task.push_str(" Your assignment from the lead: ");
             task.push_str(assignment);
+            if !assignment.ends_with(['.', '?', '!']) {
+                task.push('.');
+            }
         }
         let beside = jira_key.as_ref().filter(|_| refs::work_item(reference).is_some());
         if let Some(key) = beside {
@@ -2864,7 +2873,7 @@ impl Harness {
             let (remote, sign_in, sign_in_id) = (r.remote.take(), std::mem::take(&mut r.sign_in), r.sign_in_id.take());
             *r = Request { remote, sign_in, sign_in_id, ..Request::parse(value.clone())? };
             let assignment = match args.get("assignment") {
-                Some(value) if action == Action::Engineer => {
+                Some(value) if action == Action::Engineer && !value.is_null() => {
                     let text = value.as_str().map(str::trim).filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
                         .ok_or("assignment: give the engineer one plain line")?;
                     if super::wait_secret(text) {
@@ -2879,7 +2888,7 @@ impl Harness {
         if member == "engineer" && act == "ready" {
             let store = runner::lock(&self.store);
             let typing = store.sessions.get(me).is_some_and(|s| s.attempt.as_ref().is_some_and(|a| a.what == "task") || s.behind_turn.is_some());
-            if let Some(task) = store.tasks.values().find(|t| t.session == me && Some(&t.by) == lead.as_ref() && t.open() && (t.state == "queued" || typing)) {
+            if let Some(task) = store.tasks.values().find(|t| book.lead_task(&run, me, t) && (t.state == "queued" || typing)) {
                 return Err(format!("Your lead's task {} is waiting for delivery. End this turn and complete that assignment before ready.", task.id));
             }
         }
@@ -2932,10 +2941,11 @@ impl Harness {
             }
             ("supervisor", "engineer") => {
                 let (session, will_ask) = launch(&mut r, &mut book, Action::Engineer)?;
+                let waiting = args["assignment"].is_null();
                 if shared {
-                    json!({"started":session,"willAsk":will_ask,"folder":r.repository})
+                    json!({"started":session,"waiting":waiting,"willAsk":will_ask,"folder":r.repository})
                 } else {
-                    json!({"started":session,"willAsk":will_ask,"branch":format!("unit-{session}")})
+                    json!({"started":session,"waiting":waiting,"willAsk":will_ask,"branch":format!("unit-{session}")})
                 }
             }
             ("engineer", "ready") if shared => {
@@ -2994,7 +3004,7 @@ impl Harness {
                     if args["allowOpenTask"] != true {
                         let store = runner::lock(&self.store);
                         for fact in book.facts(&run).filter(|f| matches!(&f.what, What::Ready { head: h } if h == &head)) {
-                            if let Some(task) = store.tasks.values().find(|t| t.session == fact.session && t.by == me && t.open()) {
+                            if let Some(task) = store.tasks.values().find(|t| book.lead_task(&run, &fact.session, t)) {
                                 return Err(format!("Engineer {} recorded this head but your task {} is still {}. Wait for it to finish or call review with allowOpenTask set to true.", fact.session, task.id, task.state));
                             }
                         }
@@ -5174,6 +5184,17 @@ mod tests {
         *book
     }
 
+    #[test]
+    fn a_replaced_leads_open_task_still_counts_for_ready_and_review() {
+        let old = launched("run", "pin", "supervisor");
+        let task = super::super::Task { session: "engineer".into(), by: old.session.clone(), state: "queued".into(), ..Default::default() };
+        let current = Record { session: "new".into(), closed: false, ..launched("run", "pin", "supervisor") };
+        let book = Book { records: vec![old, current], ..Default::default() };
+        assert_eq!(book.lead("run"), Some("new"));
+        assert!(book.lead_task("run", "engineer", &task));
+        assert!(!book.lead_task("other", "engineer", &task));
+    }
+
     fn launched(run: &str, charter: &str, member: &str) -> Record {
         Record {
             run_id: run.into(), digest: charter.into(), issue: "jira:MCR-1234".into(), jira_key: Some("MCR-1234".into()), member: member.into(), session: "a".repeat(12),
@@ -5701,8 +5722,10 @@ mod tests {
         let unit = |who: &str, args: Value| h.agent_tool(who, "unit", &args);
         assert_eq!(unit(lead, json!({"action":"status"})).unwrap()["issue"], req["task"]);
         plan_for(&h, lead);
-        let made = unit(lead, json!({"action":"engineer"})).unwrap();
+        let made = unit(lead, json!({"action":"engineer","assignment":null})).unwrap();
+        assert_eq!(made["waiting"], true);
         let engineer = made["started"].as_str().unwrap();
+        assert!(lock(&h.store).sessions[engineer].unit_waiting);
         let review = json!({"action":"review","head":commit});
         assert!(unit(lead, review.clone()).is_err());
         let prompt = lock(&spawned)[1]["argv"].to_string();
@@ -5928,7 +5951,8 @@ mod tests {
             assert!(unit(&lead, json!({"action":"engineer","assignment":bad})).is_err());
         }
         let made = unit(&lead, json!({"action":"engineer","assignment":"Sort the notes"})).unwrap();
-        assert!(typed(1).contains("Your assignment from the lead: Sort the notes"));
+        assert_eq!(made["waiting"], false);
+        assert!(typed(1).contains("Your assignment from the lead: Sort the notes."));
         let engineer = made["started"].as_str().unwrap().to_owned();
         assert_eq!((&made["folder"], made.get("branch")), (&json!(folder), None));
         assert!(here(&engineer));

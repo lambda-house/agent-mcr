@@ -24,9 +24,13 @@ export interface Delivery { ready?: { branch?: string; head: string }[]; runId: 
   plan?: RunPlan | null; item?: RunItem | null; /** What came after the latest verdict, where that approves */ afterApproval?: { item: boolean; criteria: boolean } }
 /** The session a start confirmed, in the launch's own words: the page selects this one and guesses none. */
 export interface Started { runId: string; member: string; session: string; willAsk?: string[] }
-export const trustNotice = (start: Started) => start.willAsk?.includes('trust')
-  ? 'Folder trust was not recorded. Claude Code may ask you to trust the folder.'
-  : '';
+const promptNotice: Record<string, string> = {
+  trust: 'Folder trust was not recorded. Claude Code may ask you to trust the folder.',
+  no_root: 'No auto-mode root covered this launch.',
+  operator_reviews: 'Codex sends approvals to you.',
+  sandbox_plain: 'Codex uses the plain sandbox without Unix sockets or build caches.',
+};
+export const trustNotice = (start: Started) => (start.willAsk ?? []).map(key => promptNotice[key]).filter(Boolean).join(' ');
 /** A run with a live session, as the app's question names it */
 export interface OpenRun { runId: string; issue: string }
 /** Such runs in one line */
