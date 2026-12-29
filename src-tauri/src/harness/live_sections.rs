@@ -1,7 +1,7 @@
 //! Folder metadata for Live. Only workers touch the filesystem. The list
 //! reads the last answer and schedules stale folders on its existing cadence.
 use super::{folder_there, lock, Harness, Resumable, FOLDER_CHECK_MS};
-use crate::worktrees::{self, LiveTree};
+use crate::worktrees::{self, LiveFolder, LiveTree};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
@@ -15,9 +15,20 @@ const MAX_ENTRIES: usize = 1024;
 const WORKERS: usize = 8;
 
 #[derive(Clone, PartialEq)]
-struct Answer {
-    gone: bool,
-    tree: Option<LiveTree>,
+enum Answer {
+    Unknown,
+    Gone(Option<LiveTree>),
+    NoGit(Option<LiveTree>),
+    Checkout(Option<LiveTree>),
+}
+
+impl Answer {
+    fn tree(&self) -> Option<&LiveTree> {
+        match self {
+            Self::Unknown => None,
+            Self::Gone(tree) | Self::NoGit(tree) | Self::Checkout(tree) => tree.as_ref(),
+        }
+    }
 }
 
 struct Entry {
@@ -26,6 +37,7 @@ struct Entry {
     // None while queued or being read. Even a failed look gets a cooldown.
     checked: Option<Instant>,
     earlier: bool,
+    failed: bool,
 }
 
 #[derive(Default)]
@@ -33,22 +45,17 @@ struct State {
     entries: BTreeMap<String, Entry>,
     queue: VecDeque<String>,
     workers: usize,
-    on_share: BTreeMap<String, usize>,
+    on_shares: usize,
     revision: u64,
     #[cfg(test)]
     probe: Option<super::FolderProbe>,
 }
 
-// Scheduling only. Reserve half the pool for paths off a stalled mount.
+// Reserve half the pool for local paths even when several shares stall.
 // Never ask the filesystem where a mount starts.
-fn share(cwd: &str) -> Option<String> {
+fn on_share(cwd: &str) -> bool {
     let path = cwd.replace('\\', "/");
-    for prefix in ["/Volumes/", "/mnt/", "/media/", "/net/", "//"] {
-        if let Some(rest) = path.strip_prefix(prefix) {
-            return Some(format!("{prefix}{}", rest.split('/').next()?));
-        }
-    }
-    None
+    ["/Volumes/", "/mnt/", "/media/", "/net/", "//"].iter().any(|prefix| path.starts_with(prefix))
 }
 
 #[derive(Default)]
@@ -60,18 +67,21 @@ impl Folders {
         let now = Instant::now();
         let answer = if let Some(entry) = state.entries.get_mut(cwd) {
             entry.asked = now;
+            // Earlier can keep the last answer. A failed look must never
+            // write that cached value over a running session's own record.
+            let live = if entry.failed { None } else { entry.answer.clone() };
             if entry.checked.is_none_or(|at| at.elapsed() < REFRESH) {
-                return entry.answer.clone();
+                return live;
             }
             entry.checked = None;
-            entry.answer.clone()
+            live
         } else {
             if state.entries.len() >= MAX_ENTRIES {
                 let oldest = state.entries.iter().filter(|(_, e)| e.checked.is_some())
                     .min_by_key(|(_, e)| e.asked).map(|(path, _)| path.clone())?;
                 state.entries.remove(&oldest);
             }
-            state.entries.insert(cwd.into(), Entry { answer: None, asked: now, checked: None, earlier: false });
+            state.entries.insert(cwd.into(), Entry { answer: None, asked: now, checked: None, earlier: false, failed: false });
             None
         };
         state.queue.push_back(cwd.to_owned());
@@ -90,21 +100,19 @@ impl Folders {
 
     fn run(&self) {
         loop {
-            let (cwd, mount) = {
+            let (cwd, shared) = {
                 let mut state = lock(&self.0);
                 let next = state.queue.iter().position(|path| {
-                    share(path).is_none_or(|key| state.on_share.get(&key).copied().unwrap_or(0) < WORKERS / 2)
+                    state.on_shares < WORKERS / 2 || !on_share(path)
                 });
                 let Some(index) = next else {
                     state.workers -= 1;
                     return;
                 };
                 let cwd = state.queue.remove(index).unwrap();
-                let mount = share(&cwd);
-                if let Some(key) = &mount {
-                    *state.on_share.entry(key.clone()).or_default() += 1;
-                }
-                (cwd, mount)
+                let shared = on_share(&cwd);
+                if shared { state.on_shares += 1; }
+                (cwd, shared)
             };
             #[cfg(test)]
             let probe = lock(&self.0).probe.clone();
@@ -112,22 +120,22 @@ impl Folders {
             let there = probe.map_or_else(|| folder_there(&cwd), |check| check(&cwd));
             #[cfg(not(test))]
             let there = folder_there(&cwd);
-            let result = if there { worktrees::live_tree(Path::new(&cwd)) } else { Ok(None) };
+            let result = there.then(|| worktrees::live_tree(Path::new(&cwd)));
             let mut state = lock(&self.0);
-            if let Some(key) = mount {
-                let count = state.on_share.get_mut(&key).unwrap();
-                *count -= 1;
-                if *count == 0 { state.on_share.remove(&key); }
-            }
+            if shared { state.on_shares -= 1; }
             let entry = state.entries.get_mut(&cwd).unwrap();
             entry.checked = Some(Instant::now());
-            if let Ok(tree) = result {
-                let tree = if there { tree } else { entry.answer.as_ref().and_then(|a| a.tree.clone()) };
-                let next = Answer { gone: !there, tree };
-                let changed = entry.earlier && entry.answer.as_ref() != Some(&next);
-                entry.answer = Some(next);
-                if changed { state.revision += 1; }
-            }
+            entry.failed = matches!(result, Some(Err(_)));
+            let previous = || entry.answer.as_ref().and_then(Answer::tree).cloned();
+            let next = match result {
+                None => Answer::Gone(previous()),
+                Some(Ok(LiveFolder::NoGit)) => Answer::NoGit(previous()),
+                Some(Ok(LiveFolder::Checkout(tree))) => Answer::Checkout(tree),
+                Some(Err(_)) => entry.answer.clone().unwrap_or(Answer::Unknown),
+            };
+            let changed = entry.earlier && entry.answer.as_ref() != Some(&next);
+            entry.answer = Some(next);
+            if changed { state.revision += 1; }
             self.1.notify_all();
         }
     }
@@ -140,11 +148,17 @@ impl Folders {
         let (mut state, _) = self.1.wait_timeout_while(lock(&self.0), FIRST_READ.saturating_sub(start.elapsed()), |state| {
             list.iter().any(|r| state.entries.get(&r.cwd).is_some_and(|e| e.answer.is_none() && e.checked.is_none()))
         }).unwrap_or_else(|e| e.into_inner());
-        list.iter().filter_map(|r| {
+        let mut first_failure = false;
+        let answers = list.iter().filter_map(|r| {
             let entry = state.entries.get_mut(&r.cwd)?;
+            first_failure |= !entry.earlier && matches!(entry.answer, Some(Answer::Unknown));
             entry.earlier = true;
             Some((r.cwd.clone(), entry.answer.clone()?))
-        }).collect()
+        }).collect();
+        // A failure inside the first-read budget preceded the worker's
+        // subscription check. Announce it just once like a late failure.
+        if first_failure { state.revision += 1; }
+        answers
     }
 
     pub(super) fn revision(&self) -> u64 {
@@ -187,11 +201,16 @@ impl Harness {
             };
             let saved = ids.get(&r.id).or_else(|| folders.get(&r.cwd)).map(|(_, tree)| tree);
             let tree = match answers.get(&r.cwd) {
-                Some(answer) if answer.gone => {
+                Some(Answer::Gone(tree)) => {
                     out["gone"] = json!(true);
-                    saved.or(answer.tree.as_ref())
+                    saved.or(tree.as_ref())
                 }
-                Some(answer) => answer.tree.as_ref(),
+                Some(Answer::NoGit(tree)) => saved.or(tree.as_ref()),
+                Some(Answer::Checkout(tree)) => tree.as_ref(),
+                Some(Answer::Unknown) => {
+                    out["folderUnknown"] = json!(true);
+                    saved
+                }
                 None => {
                     out["folderPending"] = json!(true);
                     saved
@@ -209,9 +228,10 @@ impl Harness {
             if managed && row["exit"].is_null() { continue; }
             let Some(cwd) = row["cwd"].as_str() else { continue };
             let Some(answer) = self.live_trees.get(cwd) else { continue };
-            if answer.gone && !row["exit"].is_null() { row["cwdGone"] = json!(true); }
-            if managed || answer.gone { continue; }
-            let value = json!(answer.tree);
+            if matches!(answer, Answer::Gone(_)) && !row["exit"].is_null() { row["cwdGone"] = json!(true); }
+            if managed { continue; }
+            let Answer::Checkout(tree) = answer else { continue };
+            let value = json!(tree);
             if row["harness"]["liveTree"] == value { continue; }
             if value.is_null() {
                 row["harness"].as_object_mut().unwrap().remove("liveTree");
@@ -219,7 +239,7 @@ impl Harness {
                 row["harness"]["liveTree"] = value;
             }
             if let Some(id) = row["id"].as_str() {
-                found.push((id.to_owned(), answer.tree));
+                found.push((id.to_owned(), tree));
             }
         }
         if !found.is_empty() {
@@ -240,7 +260,7 @@ impl Folders {
         let start = Instant::now();
         loop {
             if let Some(entry) = lock(&self.0).entries.get(cwd).filter(|e| e.checked.is_some()) {
-                return entry.answer.as_ref().and_then(|a| a.tree.clone());
+                return entry.answer.as_ref().and_then(Answer::tree).cloned();
             }
             assert!(start.elapsed() < Duration::from_secs(10), "no answer for {cwd}");
             std::thread::sleep(Duration::from_millis(5));
@@ -267,7 +287,7 @@ mod tests {
     }
 
     #[test]
-    fn earlier_has_one_deadline_for_a_cold_list_and_keeps_answers_after_a_long_absence() {
+    fn earlier_has_one_deadline_and_keeps_local_workers_free_with_two_dead_shares() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = dunce::canonicalize(tmp.path()).unwrap();
         let repo = dir.join("repo");
@@ -275,13 +295,13 @@ mod tests {
         let side = dir.join("side");
         git(&repo, &["worktree", "add", "-q", "--detach", "--no-checkout", side.to_str().unwrap()]);
         let h = Harness::open(&dir);
-        let mut list: Vec<_> = (0..12).map(|i| past(&format!("slow{i}"), Path::new(&format!("/Volumes/offline/{i}")))).collect();
+        let mut list: Vec<_> = (0..12).map(|i| past(&format!("slow{i}"), Path::new(&format!("/Volumes/offline-{}/{i}", i % 2)))).collect();
         list.push(past("deleted", &dir.join("gone")));
         list.push(past("linked", &side));
         let barrier = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
         let held = barrier.clone();
         lock(&h.live_trees.0).probe = Some(Arc::new(move |cwd| {
-            if cwd.starts_with("/Volumes/offline/") {
+            if cwd.starts_with("/Volumes/offline-") {
                 let _wait = held.1.wait_timeout_while(lock(&held.0), Duration::from_secs(8), |open| !*open).unwrap();
                 false
             } else {
@@ -295,7 +315,7 @@ mod tests {
         assert!(first[..12].iter().all(|r| r["folderPending"] == true));
         assert_eq!(first[12]["gone"], true);
         assert_eq!(first[13]["liveTree"]["repo"], json!(repo));
-        assert_eq!(lock(&h.live_trees.0).on_share["/Volumes/offline"], WORKERS / 2);
+        assert_eq!(lock(&h.live_trees.0).on_shares, WORKERS / 2);
         // No worker can answer a second time during the return. The cached
         // results, including the negative one, must survive the absence.
         {
@@ -331,7 +351,8 @@ mod tests {
                     asked: now - Duration::from_secs(i as u64),
                     checked: Some(now - REFRESH),
                     earlier: true,
-                    answer: Some(Answer { gone: true, tree: None }),
+                    failed: false,
+                    answer: Some(Answer::Gone(None)),
                 });
             }
             state.probe = Some(Arc::new(|_| false));
@@ -348,6 +369,90 @@ mod tests {
         assert_eq!(state.entries.len(), MAX_ENTRIES);
         assert!(state.entries.contains_key(&oldest));
         assert!(!state.entries.contains_key(&(MAX_ENTRIES - 2).to_string()));
+    }
+
+    #[test]
+    fn broken_git_file_finishes_the_read_once_and_a_later_success_finds_the_tree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = dunce::canonicalize(tmp.path()).unwrap();
+        let repo = dir.join("repo");
+        init(&repo);
+        let side = dir.join("side");
+        let cwd = side.to_str().unwrap();
+        git(&repo, &["worktree", "add", "-q", "--detach", "--no-checkout", cwd]);
+        let file = side.join(".git");
+        let original = std::fs::read(&file).unwrap();
+        std::fs::write(&file, "gitdir: missing").unwrap();
+        let h = Harness::open(&dir);
+        let history = [past("old", &side)];
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        lock(&h.live_trees.0).probe = Some(Arc::new(move |_| {
+            let _ = lock(&held).recv_timeout(Duration::from_secs(5));
+            true
+        }));
+        let pending = h.earlier_rows(&history, true);
+        assert_eq!(pending[0]["folderPending"], true);
+        let before = h.live_trees.revision();
+        lock(&h.live_trees.0).probe = None;
+        release.send(()).unwrap();
+        h.live_trees.wait(cwd);
+        assert_eq!(h.live_trees.revision(), before + 1);
+        let failed = h.earlier_rows(&history, true);
+        assert!(failed[0].get("folderPending").is_none());
+        assert_eq!(failed[0]["folderUnknown"], true);
+        assert_eq!(failed[0]["cwd"], cwd);
+        assert!(failed[0]["liveTree"].is_null());
+
+        let saved = json!({"path":side,"repo":repo,"branch":"saved"});
+        h.update(|s| {
+            s.sessions.insert("one".into(), super::super::Tracked {
+                cwd: cwd.into(), live_tree: Some(serde_json::from_value(saved.clone()).unwrap()), ..Default::default()
+            });
+        });
+        let mut live = [json!({"id":"one","cwd":cwd,"harness":{"liveTree":saved}})];
+        h.live_trees.expire(cwd);
+        h.live_sections(&mut live);
+        h.live_trees.wait(cwd);
+        h.live_sections(&mut live);
+        assert_eq!(live[0]["harness"]["liveTree"], saved);
+        assert_eq!(json!(lock(&h.store).sessions["one"].live_tree), saved);
+        assert_eq!(h.earlier_rows(&history, true)[0]["liveTree"], saved);
+        assert_eq!(h.live_trees.revision(), before + 1);
+
+        std::fs::write(file, original).unwrap();
+        h.live_trees.expire(cwd);
+        h.earlier_rows(&history, true);
+        h.live_trees.wait(cwd);
+        let fixed = h.earlier_rows(&history, true);
+        assert_eq!(fixed[0]["liveTree"], json!({"repo":repo,"path":side,"branch":null}));
+        assert!(fixed[0].get("folderUnknown").is_none());
+        assert_eq!(h.live_trees.revision(), before + 2);
+    }
+
+    #[test]
+    fn directories_left_after_removal_keep_saved_history_but_plain_folders_have_no_tree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = dunce::canonicalize(tmp.path()).unwrap();
+        let side = dir.join("side");
+        let plain = dir.join("plain");
+        std::fs::create_dir(&side).unwrap();
+        std::fs::create_dir(&plain).unwrap();
+        let saved = json!({"path":side, "repo":dir.join("repo"), "branch":"topic"});
+        let h = Harness::open(&dir);
+        h.update(|s| {
+            s.ended.insert("old".into(), super::super::Ended {
+                cwd: side.display().to_string(), at: super::super::now_ms(),
+                conversations: vec!["old".into()], live_tree: Some(serde_json::from_value(saved.clone()).unwrap()),
+                ..Default::default()
+            });
+        });
+        let history = [past("old", &side), past("another", &side), past("plain", &plain)];
+        let rows = h.earlier_rows(&history, true);
+        assert_eq!(rows[0]["liveTree"], saved);
+        assert_eq!(rows[1]["liveTree"], saved);
+        assert!(rows[2].get("liveTree").is_none());
+        assert!(rows.iter().all(|r| r.get("folderPending").is_none() && r.get("gone").is_none()));
     }
 
     #[test]
@@ -422,7 +527,7 @@ mod tests {
         lock(&folders.0).entries.get_mut(cwd).unwrap().earlier = true;
         let revision = folders.revision();
         git(&repo, &["worktree", "add", "-q", "--detach", "--no-checkout", cwd]);
-        assert!(folders.get(cwd).unwrap().gone);
+        assert!(matches!(folders.get(cwd), Some(Answer::Gone(_))));
         assert!(folders.wait(cwd).is_none());
         folders.expire(cwd);
         folders.get(cwd);

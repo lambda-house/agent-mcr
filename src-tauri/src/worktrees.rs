@@ -364,16 +364,25 @@ impl Managed {
     }
 }
 
-/// A successful read with no linked checkout clears an old association.
-/// A failed read says nothing about the previous answer.
-pub fn live_tree(dir: &Path) -> Result<Option<LiveTree>, String> {
+/// Missing metadata can be all that remains of a removed worktree. Only
+/// positive evidence of a different checkout supersedes the saved location.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LiveFolder {
+    NoGit,
+    Checkout(Option<LiveTree>),
+}
+
+pub fn live_tree(dir: &Path) -> Result<LiveFolder, String> {
     if !dir.is_absolute() {
-        return Ok(None);
+        return Ok(LiveFolder::NoGit);
     }
     let mut linked = false;
     for folder in dir.ancestors() {
         match fs::metadata(folder.join(".git")) {
             Ok(meta) => {
+                if folder == dir && meta.is_dir() {
+                    return Ok(LiveFolder::Checkout(None));
+                }
                 linked = meta.is_file();
                 break;
             }
@@ -382,13 +391,13 @@ pub fn live_tree(dir: &Path) -> Result<Option<LiveTree>, String> {
         }
     }
     if !linked {
-        return Ok(None);
+        return Ok(LiveFolder::NoGit);
     }
-    let MainCheckout::At(repo) = main_checkout(dir)? else { return Ok(None) };
+    let MainCheckout::At(repo) = main_checkout(dir)? else { return Ok(LiveFolder::Checkout(None)) };
     let deadline = Instant::now() + Duration::from_secs(8);
     let path = git_path(dir, "--show-toplevel", deadline)?;
     if path == repo {
-        return Ok(None);
+        return Ok(LiveFolder::Checkout(None));
     }
     let head = run(dir, &["symbolic-ref", "-q", "HEAD"], deadline)?;
     let branch = match head.status.code() {
@@ -396,7 +405,7 @@ pub fn live_tree(dir: &Path) -> Result<Option<LiveTree>, String> {
         Some(1) => None,
         _ => return Err("Cannot read the worktree branch".into()),
     };
-    Ok(Some(LiveTree { path, repo, branch }))
+    Ok(LiveFolder::Checkout(Some(LiveTree { path, repo, branch })))
 }
 
 /// Recheck the runner's folder on a start. Display metadata alone grants nothing.
@@ -1190,8 +1199,8 @@ pub mod tests {
         for dir in [&repo, &repo.join("inside"), &tree] {
             assert_eq!(main_checkout(dir).unwrap(), MainCheckout::At(repo.clone()), "{}", dir.display());
         }
-        assert!(live_tree(&repo.join("inside")).unwrap().is_none());
-        assert_eq!(json!(live_tree(&tree).unwrap()), json!({"path": tree, "repo": repo, "branch": null}));
+        assert_eq!(live_tree(&repo.join("inside")).unwrap(), LiveFolder::NoGit);
+        assert_eq!(live_tree(&tree).unwrap(), LiveFolder::Checkout(Some(LiveTree { path: tree, repo: repo.clone(), branch: None })));
         // Bare, also under the name of a checkout's own metadata
         for name in ["bare.git", "bare/.git"] {
             let bare = top.join(name);

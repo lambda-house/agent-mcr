@@ -26274,7 +26274,7 @@ mod tests {
         let earlier = reopened.earlier_rows(&[history], true);
         assert_eq!(earlier[0]["gone"], true);
         assert_eq!(earlier[0]["liveTree"], expected);
-        assert!(crate::worktrees::live_tree(&repo).unwrap().is_none());
+        assert_eq!(crate::worktrees::live_tree(&repo).unwrap(), crate::worktrees::LiveFolder::Checkout(None));
     }
 
     #[test]
