@@ -2606,7 +2606,7 @@ impl Harness {
         book: &mut Book,
         journal: &Journal,
         under: &refs::Entered,
-    ) -> Result<String, String> {
+    ) -> Result<(String, Value), String> {
         let repo = Path::new(&r.repository);
         if self.resolve(repo).as_deref().ok() != Some(repo) || !agent_found("claude", repo) {
             return Err("Check the repository folder and Claude installation".into());
@@ -2705,7 +2705,7 @@ impl Harness {
         self.pause("launch confirmed");
         // The history on disk is the one from before the spawn: it has the launch, unconfirmed
         journal.save(book).map_err(|why| unconfirmed(&format!("The session started, but that could not be saved ({why})"), &record.session))?;
-        Ok(record.session.clone())
+        Ok((record.session.clone(), result["willAsk"].clone()))
     }
 
     fn unit_journal(&self, history: &str) -> Result<Journal<'_>, String> {
@@ -2858,7 +2858,7 @@ impl Harness {
             }
         };
         // The same request the operator's button sends, for the run of the caller
-        let launch = |r: &mut Request, book: &mut Book, action: Action| -> Result<String, String> {
+        let launch = |r: &mut Request, book: &mut Book, action: Action| -> Result<(String, Value), String> {
             r.action = action;
             let value = serde_json::to_value(&*r).map_err(|e| e.to_string())?;
             let (remote, sign_in, sign_in_id) = (r.remote.take(), std::mem::take(&mut r.sign_in), r.sign_in_id.take());
@@ -2931,11 +2931,11 @@ impl Harness {
                 json!({"recorded":true})
             }
             ("supervisor", "engineer") => {
-                let session = launch(&mut r, &mut book, Action::Engineer)?;
+                let (session, will_ask) = launch(&mut r, &mut book, Action::Engineer)?;
                 if shared {
-                    json!({"started":session,"folder":r.repository})
+                    json!({"started":session,"willAsk":will_ask,"folder":r.repository})
                 } else {
-                    json!({"started":session,"branch":format!("unit-{session}")})
+                    json!({"started":session,"willAsk":will_ask,"branch":format!("unit-{session}")})
                 }
             }
             ("engineer", "ready") if shared => {
@@ -3004,8 +3004,8 @@ impl Harness {
                     let action = if lost.is_some() { Action::ReplaceValidator } else { Action::Validate };
                     // In a shared folder the launch names the review itself, the same way
                     (r.head, r.target) = ((!shared).then_some(head), lost);
-                    let session = launch(&mut r, &mut book, action)?;
-                    json!({"validator":session})
+                    let (session, will_ask) = launch(&mut r, &mut book, action)?;
+                    json!({"validator":session,"willAsk":will_ask})
                 }
             }
             ("validator", "verdict") => {
@@ -3352,13 +3352,13 @@ impl Harness {
                         return Err(CONSENT.into());
                     }
                 }
-                let session = self.unit_launch(By::Operator, &r, value, &p, &mut book, &journal, under)?;
+                let (session, will_ask) = self.unit_launch(By::Operator, &r, value, &p, &mut book, &journal, under)?;
                 // The launch's own word for what it started: the page selects this session and guesses none
                 started = book
                     .records
                     .iter()
                     .rfind(|e| e.session == session && e.confirmed)
-                    .map(|e| json!({"runId":e.run_id,"member":e.member,"session":e.session}));
+                    .map(|e| json!({"runId":e.run_id,"member":e.member,"session":e.session,"willAsk":will_ask}));
                 if let Some(run) = started.as_ref().and_then(|started| started["runId"].as_str()) {
                     self.draft_used(&r, run);
                 }
@@ -6096,11 +6096,12 @@ mod tests {
             req["action"] = json!("status");
             call(&req).unwrap()
         };
-        let start = |req: &Value| {
+        let launch = |req: &Value| {
             let (mut req, state) = (req.clone(), status(req));
             (req["digest"], req["covered"], req["action"]) = (state["digest"].clone(), state["covered"].clone(), json!("start"));
-            call(&req).map(|out| out["started"]["session"].as_str().unwrap().to_owned())
+            call(&req).map(|out| out["started"].clone())
         };
+        let start = |req: &Value| launch(req).map(|out| out["session"].as_str().unwrap().to_owned());
         let unit = |who: &str, args: Value| h.agent_tool(who, "unit", &args);
         let line = |id: &str| lock(&spawned).iter().find(|row| row["id"] == id).unwrap()["argv"].to_string();
         // What Claude's own file held when the runner was asked for the session, not after it
@@ -6113,15 +6114,21 @@ mod tests {
         let mode = |id: &str| lock(&h.store).sessions[id].effective_mode.clone().unwrap();
         let trusted = |id: &str| recorded(id, row(id)["cwd"].as_str().unwrap());
         // One round: the lead, its engineer and the validator
-        let run = |req: &Value| {
-            let lead = start(req).unwrap();
+        let run = |req: &Value, expected: Value| {
+            let started = launch(req).unwrap();
+            assert_eq!(started["willAsk"], expected);
+            let lead = started["session"].as_str().unwrap().to_owned();
             unit(&lead, json!({"action":"task","task":format!("Task of {lead}")})).unwrap();
             plan_for(&h, &lead);
-            let engineer = unit(&lead, json!({"action":"engineer"})).unwrap()["started"].as_str().unwrap().to_owned();
+            let made = unit(&lead, json!({"action":"engineer"})).unwrap();
+            assert_eq!(made["willAsk"], expected);
+            let engineer = made["started"].as_str().unwrap().to_owned();
             let shared = req["base"] == "";
             let head = |action: &str| if shared { json!({"action":action}) } else { json!({"action":action,"head":crate::worktrees::tests::git(Path::new(req["repository"].as_str().unwrap()), &["rev-parse", "HEAD"])}) };
             unit(&engineer, head("ready")).unwrap();
-            let validator = unit(&lead, head("review")).unwrap()["validator"].as_str().unwrap().to_owned();
+            let review = unit(&lead, head("review")).unwrap();
+            assert_eq!(review["willAsk"], expected);
+            let validator = review["validator"].as_str().unwrap().to_owned();
             [lead, engineer, validator]
         };
         let replaced = |req: &Value, lead: &str| {
@@ -6183,7 +6190,7 @@ mod tests {
         assert_eq!(status(&req)["digest"], before);
         // The rung the role names is not what a root makes of it
         assert!(status(&req)["roles"].to_string().contains("role's mode acceptEdits"));
-        let mut members = run(&req).to_vec();
+        let mut members = run(&req, json!([])).to_vec();
         members.push(replaced(&req, &members[0]));
         // Claude Code's own servers are turned off for the validator in the operator's folder alone
         let own_off = |id: &str| {
@@ -6217,7 +6224,7 @@ mod tests {
         assert!(told.contains(&covered(&notes)) && told.contains("atlassian (not for validator). Every member except validator also loads"), "{told}");
         // Outside Git the folder stands for itself
         assert!(told.contains("tries to record this folder as trusted") && brings.iter().all(|part| told.contains(part)), "{told}");
-        let [lead, engineer, validator] = run(&shared);
+        let [lead, engineer, validator] = run(&shared, json!([]));
         assert!(own_off(&validator) && !own_off(&lead) && !own_off(&engineer));
         let argv = line(&validator);
         assert!(argv.contains("'--permission-mode' 'auto'") && argv.contains("'--tools' 'Read' 'Grep' 'Glob' '--"), "{argv}");
@@ -6240,7 +6247,7 @@ mod tests {
         // first, which makes that folder, no more than a later one, which finds the root over all of it
         roots(r#"{"roots":["~/track/wt/.."],"allowedMcpServers":["atlassian"]}"#);
         assert!(said(&req).contains(&format!("No auto-mode root is used for {}", wt.display())) && !wt.exists(), "{}", said(&req));
-        let members = run(&req);
+        let members = run(&req, json!(["no_root"]));
         for id in members.iter().chain([&replaced(&req, &members[0])]) {
             assert!(wt.is_dir() && !line(id).contains("'--permission-mode' 'auto'") && !line(id).contains("atlassian"), "{}", line(id));
             assert!(!trusted(id) && !recorded(id, first.to_str().unwrap()), "{}", row(id));
@@ -6267,7 +6274,7 @@ mod tests {
         assert!(told.contains(&format!("Your auto-mode root ~/second/wt covers {},", wt.display())) && told.contains("own MCP servers and atlassian") && !wt.exists(), "{told}");
         // The main checkout is outside that root: nothing is written for it, and the check says that Claude Code may ask
         assert!(told.contains("Each launch tries to record only the member's own folder, and Claude Code may ask") && told.contains(brings[1]), "{told}");
-        let id = start(&req).unwrap();
+        let [id, _, _] = run(&req, json!(["trust"]));
         assert!(line(&id).contains("'--permission-mode' 'auto'") && line(&id).contains("mcp__atlassian") && trusted(&id), "{}", line(&id));
         assert!(!recorded(&id, first.to_str().unwrap()));
         assert!(mode(&id).contains("Claude Code may ask"), "{}", mode(&id));
@@ -6286,6 +6293,15 @@ mod tests {
             plan_for(&h, &lead);
             lead
         };
+        let (_, busy) = under("busy");
+        roots(r#"{"roots":["~/busy"]}"#);
+        let busy_lock = home.join(".claude.json.lock");
+        std::fs::create_dir(&busy_lock).unwrap();
+        for id in run(&busy, json!(["trust"])) {
+            assert!(mode(&id).contains("Claude config lock was busy") && !trusted(&id));
+        }
+        std::fs::remove_dir(busy_lock).unwrap();
+
         let (first, req) = under("third");
         let main = first.to_str().unwrap();
         roots(r#"{"roots":["~/third"],"allowedMcpServers":["atlassian","linear"]}"#);
@@ -6525,7 +6541,7 @@ mod tests {
         let answer = call(&req).unwrap();
         let started = answer["started"].clone();
         let lead = started["session"].as_str().unwrap();
-        assert_eq!(started, json!({"runId":answer["runs"][0]["runId"],"member":"supervisor","session":answer["runs"][0]["session"]}));
+        assert_eq!(started, json!({"runId":answer["runs"][0]["runId"],"member":"supervisor","session":answer["runs"][0]["session"],"willAsk":["no_root"]}));
         assert_eq!(lock(&spawned)[0]["id"], lead);
         assert_eq!(lock(&spawned).len(), 1);
         req["action"] = json!("status");

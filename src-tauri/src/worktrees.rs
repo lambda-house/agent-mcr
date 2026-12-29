@@ -1132,7 +1132,11 @@ pub mod tests {
         git(&top, &["init", "-q", "--separate-git-dir", repo.join(".git/modules/module").to_str().unwrap(), module.to_str().unwrap()]);
         assert_eq!(main_checkout(&module).unwrap(), MainCheckout::Without);
         // Only a folder that no repository holds is outside Git: one Git cannot read is not
-        assert_eq!(main_checkout(&top).unwrap(), MainCheckout::NoRepository);
+        {
+            let _locale = git::tests::test_env(vec![("LC_ALL", "fr_FR.UTF-8".into())]);
+            assert_eq!(main_checkout(&top).unwrap(), MainCheckout::NoRepository);
+            assert!(git::tests::C_LOCALE.with(|seen| seen.get()));
+        }
         assert!(main_checkout(&top.join("gone")).is_err());
         for (name, file) in [("lost", Some("gitdir: /nowhere/at/all")), ("damaged", None)] {
             let dir = top.join(name);

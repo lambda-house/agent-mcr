@@ -3,7 +3,7 @@ import { Button } from '@lambda-house/ui';
 import { incident, useIncidentState } from '../../utils/incidents';
 import { pickDirectory } from '../../utils/tauri';
 import { tildePath } from '../../utils/paths';
-import { FULL_COMMIT, WORK_FIELDS, bound, cancelled, loadSavedUnit, openRuns, shared, unitRuntime, type Action, type Binding, type Delivery, type Recovery, type Run, type SavedUnit, type Status, type Unavailable } from './runtime';
+import { FULL_COMMIT, WORK_FIELDS, bound, cancelled, loadSavedUnit, openRuns, shared, trustNotice, unitRuntime, type Action, type Binding, type Delivery, type Recovery, type Run, type SavedUnit, type Status, type Unavailable } from './runtime';
 import { AfterApproval, Criteria, ItemState, Judged } from './RunPlan';
 import { BaseCommit, Charter, useRemoteBase } from './WorkBase';
 import './units.css';
@@ -117,7 +117,7 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
       else {
         // A step after a check keeps the commit the check named. Another check says its own or none
         setStatus(action === 'status' ? { ...next, asked: fetch } : { ...next, base: next.base ?? status?.base, asked: status?.asked });
-        if (next.started) setNotice(`Started the ${seat(next.started.member)} as ${next.started.session}.`);
+        if (next.started) setNotice([`Started the ${seat(next.started.member)} as ${next.started.session}.`, trustNotice(next.started)].filter(Boolean).join(' '));
       }
     } catch (reason) {
       if (!here()) {

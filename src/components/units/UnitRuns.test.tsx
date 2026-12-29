@@ -125,13 +125,13 @@ it('keeps manual validation under Recovery, for a full commit the person chooses
   await type(commit, 'abc123');
   expect(button('Start validator…')!.disabled).toBe(true);
   await type(commit, 'c'.repeat(40));
-  result = { ...status, optedIn: true, approved: true, runs: [{ ...lead, digest: status.charter }], started: { runId: 'old', member: 'validator', session: 'review-2' } };
+  result = { ...status, optedIn: true, approved: true, runs: [{ ...lead, digest: status.charter }], started: { runId: 'old', member: 'validator', session: 'review-2', willAsk: ['trust'] } };
   await click('Start validator…');
   expect(last()).toEqual(expect.objectContaining({ action: 'validate', runId: 'old', head: 'c'.repeat(40), digest: 'abc' }));
   // The list is read again; the dialog stays and no focus moves
   expect(onLaunched).toHaveBeenCalledTimes(1);
   expect(onOpenSession).not.toHaveBeenCalled();
-  expect(host.textContent).toContain('Started the validator as review-2.');
+  expect(host.textContent).toContain('Started the validator as review-2. Folder trust was not recorded.');
   await click('Start engineer…');
   expect(last()).toEqual(expect.objectContaining({ action: 'engineer', runId: 'old' }));
   // A member the list holds can be shown

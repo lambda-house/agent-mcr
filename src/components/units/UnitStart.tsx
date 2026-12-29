@@ -8,7 +8,7 @@ import { FEATURE, useFeature } from '../../utils/features';
 import { formatAge } from '../../utils/agent';
 import { JIRA_KEY, jiraKey } from '../../utils/work';
 import { useSessionsView } from '../../sessionsView';
-import { bound, cancelled, cutInQuestion, loadSavedUnit, openRuns, quotedText, readDraft, roleGaps, unitRuntime, type Binding, type Manifest, type PlanLines, type Recovery, type RunSource, type SavedUnit, type Started, type Status, type UnitDraft } from './runtime';
+import { bound, cancelled, cutInQuestion, loadSavedUnit, openRuns, quotedText, readDraft, roleGaps, trustNotice, unitRuntime, type Binding, type Manifest, type PlanLines, type Recovery, type RunSource, type SavedUnit, type Started, type Status, type UnitDraft } from './runtime';
 import UnitRuns from './UnitRuns';
 import { BaseCommit, Charter, useRemoteBase } from './WorkBase';
 import './units.css';
@@ -60,7 +60,7 @@ const openLead = (session: string) => useSessionsView.getState().openLive(sessio
 export function LastStartSaid({ item }: { item?: WorkSource }) {
   const last = useLastStart(item);
   const isLive = useListed(last?.state === 'started' ? last : undefined);
-  if (last?.state === 'started') return <p role="status">Run {last.run.runId.slice(0, 8)} works on {last.issue}. Its lead is session {last.run.session}.
+  if (last?.state === 'started') return <p role="status">Run {last.run.runId.slice(0, 8)} works on {last.issue}. Its lead is session {last.run.session}. {trustNotice(last.run)}
     {isLive(last.run.session) && <> <Button size="xs" onClick={() => openLead(last.run.session)}>Show its lead</Button></>}</p>;
   if (last?.state === 'failed') return <p role="alert" className="units-error">{last.said}</p>;
   if (last?.state === 'starting') return <p role="status">A start for {last.issue} is on its way: answer the app’s question, or wait for the service.</p>;
@@ -374,7 +374,7 @@ function StartForm({ item, draft, away, onStarted }: { item?: WorkSource; draft?
   </>}>
     <div className="units-start" role="status">
       <h2 ref={works} tabIndex={-1} className="units-start-done">The unit works on {issue}</h2>
-      <p>Nothing more is asked. Live shows its lead, session {done.session}, in run {done.runId.slice(0, 8)}.</p>
+      <p>{trustNotice(done) || 'Nothing more is asked.'} Live shows its lead, session {done.session}, in run {done.runId.slice(0, 8)}.</p>
     </div>
   </Dialog>;
   if (runs) return <Dialog open size="lg" title="Unit runs" onClose={close} footer={
