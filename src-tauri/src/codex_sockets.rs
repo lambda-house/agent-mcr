@@ -5,7 +5,7 @@
 //! The profile (`agents::codex_socket_words`) turns a Codex session's network
 //! on so that Seatbelt passes its Unix sockets (codex-cli 0.172 passes them
 //! no other way, 17285), and relies on Codex's managed proxy to keep
-//! everything else closed. With the macOS application firewall on, it also
+//! unlisted external hosts closed. With the macOS application firewall on, it also
 //! lets commands listen on TCP (`allow_local_binding`), which Seatbelt can
 //! only grant on every address: the owner accepts that a listener is
 //! reachable from the network and takes the firewall as the mitigation
@@ -152,11 +152,12 @@ pub fn firewall_from(success: bool, out: &str) -> Firewall {
 /// The command line that runs the probe under Codex, for the login shell:
 /// `codex sandbox` with the socket profile selected (`-P`, managed
 /// requirements included, as a session has them) and the launch's words
-pub fn command(exe: &str, cwd: &Path, nonce: &str, ports: bool) -> String {
+pub fn command(exe: &str, cwd: &Path, nonce: &str, ports: bool, domains: &[String]) -> String {
     use crate::agents::{codex_socket_words, sh, CODEX_SOCKET_PROFILE};
-    let words: Vec<String> = codex_socket_words(ports).iter().map(|w| sh(w)).collect();
+    let words: Vec<String> = codex_socket_words(ports, domains).iter().map(|w| sh(w)).collect();
+    let extra = if domains.iter().any(|d| d == "github.com") { " github-allowed" } else { "" };
     format!(
-        "exec codex sandbox -P {} --include-managed-config -C {} {} -- {} {PROBE_FLAG} {nonce} {} \"${{CODEX_HOME:-$HOME/.codex}}\"",
+        "exec codex sandbox -P {} --include-managed-config -C {} {} -- {} {PROBE_FLAG} {nonce} {} \"${{CODEX_HOME:-$HOME/.codex}}\"{extra}",
         sh(CODEX_SOCKET_PROFILE),
         sh(&cwd.display().to_string()),
         words.join(" "),
@@ -186,16 +187,16 @@ pub fn off_command(exe: &str, cwd: &Path, nonce: &str) -> Line {
 /// adds to this process's environment. A refusal then checks, in what is
 /// left of the same deadline, that the plain line has no network
 #[cfg_attr(test, allow(dead_code))]
-pub fn check(login: impl Fn(Line) -> Vec<String>, exe: &str, cwd: &Path, env: &[(String, String)], nonce: &str) -> Result<Grant, Refused> {
+pub fn check(login: impl Fn(Line) -> Vec<String>, exe: &str, cwd: &Path, env: &[(String, String)], nonce: &str, domains: &[String]) -> Result<Grant, Refused> {
     let until = Instant::now() + DEADLINE;
-    let granted = sockets(&login, exe, cwd, env, nonce, until);
+    let granted = sockets(&login, exe, cwd, env, nonce, until, domains);
     granted.map_err(|why| Refused {
         why,
         off_checked: why != TIMEOUT && run_bounded(&login(off_command(exe, cwd, nonce)), Some(cwd), env, until).is_ok_and(|ran| verdict(ran.success, &ran.out, nonce).is_ok()),
     })
 }
 
-fn sockets(login: &impl Fn(Line) -> Vec<String>, exe: &str, cwd: &Path, env: &[(String, String)], nonce: &str, until: Instant) -> Result<Grant, &'static str> {
+fn sockets(login: &impl Fn(Line) -> Vec<String>, exe: &str, cwd: &Path, env: &[(String, String)], nonce: &str, until: Instant, domains: &[String]) -> Result<Grant, &'static str> {
     prepare_socket_dir()?;
     let firewall = match run_bounded(&[FIREWALL.into(), "--getglobalstate".into()], None, &[], until) {
         Ok(ran) => firewall_from(ran.success, &ran.out),
@@ -203,7 +204,7 @@ fn sockets(login: &impl Fn(Line) -> Vec<String>, exe: &str, cwd: &Path, env: &[(
         Err(_) => Firewall::Unknown,
     };
     let ports = firewall == Firewall::On;
-    let ran = run_bounded(&login(command(exe, cwd, nonce, ports).into()), Some(cwd), env, until)?;
+    let ran = run_bounded(&login(command(exe, cwd, nonce, ports, domains).into()), Some(cwd), env, until)?;
     verdict(ran.success, &ran.out, nonce)?;
     Ok(Grant {
         ports,
@@ -264,13 +265,13 @@ fn prepare_socket_dir() -> Result<(), &'static str> {
 }
 
 /// The probe's entry (`agent-mcr --codex-sockets-probe <nonce>
-/// <ports|sockets|off> <codex home>`), run inside the sandbox; prints one
+/// <ports|sockets|off> <codex home> [github-allowed]`), run inside the sandbox; prints one
 /// line, returns the exit code
-pub fn probe_main(nonce: &str, mode: &str, codex_home: &str) -> i32 {
+pub fn probe_main(nonce: &str, mode: &str, codex_home: &str, github_allowed: bool) -> i32 {
     let cwd = std::env::current_dir().unwrap_or_default();
     let result = match mode {
         "off" => probe_off(nonce),
-        _ => probe(nonce, mode == "ports", Path::new(codex_home), &cwd),
+        _ => probe(nonce, mode == "ports", Path::new(codex_home), &cwd, github_allowed),
     };
     match result {
         Ok(()) => {
@@ -284,7 +285,7 @@ pub fn probe_main(nonce: &str, mode: &str, codex_home: &str) -> i32 {
     }
 }
 
-fn probe(nonce: &str, ports: bool, codex_home: &Path, cwd: &Path) -> Result<(), &'static str> {
+fn probe(nonce: &str, ports: bool, codex_home: &Path, cwd: &Path, github_allowed: bool) -> Result<(), &'static str> {
     if nonce.is_empty() || !nonce.chars().all(|c| c.is_ascii_alphanumeric()) {
         return Err("nonce");
     }
@@ -296,7 +297,7 @@ fn probe(nonce: &str, ports: bool, codex_home: &Path, cwd: &Path) -> Result<(), 
     tcp(ports)?;
     unix_sockets(nonce)?;
     caches_closed(nonce)?;
-    proxy_refuses(proxy, nonce, ports)?;
+    proxy_refuses(proxy, nonce, ports, github_allowed)?;
     match refusal(&Sources::for_launch(codex_home, cwd)) {
         Some(code) => Err(code),
         None => Ok(()),
@@ -473,13 +474,19 @@ pub fn write_refused(dir: &Path, nonce: &str) -> bool {
 /// The proxy must refuse what it was given no domain for: a name nobody
 /// allows and a host an allowlist would likely hold; without ports also a
 /// local address (with ports Seatbelt lets loopback through directly)
-fn proxy_refuses(proxy: std::net::SocketAddr, nonce: &str, ports: bool) -> Result<(), &'static str> {
-    use std::io::{Read, Write};
-    let mut targets = vec![format!("amcr-probe-{nonce}.invalid:443"), "github.com:443".to_owned()];
+fn denied_targets(nonce: &str, ports: bool, github_allowed: bool) -> Vec<String> {
+    // When the apex is explicitly allowed, verify the grant excludes subdomains.
+    let second = if github_allowed { format!("amcr-probe-{nonce}.github.com:443") } else { "github.com:443".into() };
+    let mut targets = vec![format!("amcr-probe-{nonce}.invalid:443"), second];
     if !ports {
         targets.push("127.0.0.1:9".into());
     }
-    for target in targets {
+    targets
+}
+
+fn proxy_refuses(proxy: std::net::SocketAddr, nonce: &str, ports: bool, github_allowed: bool) -> Result<(), &'static str> {
+    use std::io::{Read, Write};
+    for target in denied_targets(nonce, ports, github_allowed) {
         let mut stream = std::net::TcpStream::connect_timeout(&proxy, Duration::from_millis(500)).map_err(|_| "proxy")?;
         stream.set_read_timeout(Some(Duration::from_millis(1000))).ok();
         write!(stream, "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").map_err(|_| "proxy")?;
@@ -937,7 +944,7 @@ mod tests {
             let nonce = crate::runner::random_id()[..16].to_string();
             let login = |line: Line| vec![crate::harness::login_shell(), "-l".into(), "-i".into(), "-c".into(), format!("{prefix}{}", line.text())];
             let started = Instant::now();
-            let verdict = check(login, &exe, &cwd, &env, &nonce);
+            let verdict = check(login, &exe, &cwd, &env, &nonce, &[]);
             eprintln!("check took {:?}: {verdict:?}", started.elapsed());
             verdict
         };
@@ -955,7 +962,7 @@ mod tests {
                 assert!(text.contains("sandbox_mode") || text.contains(&entry), "{text}");
                 vec![crate::harness::login_shell(), "-l".into(), "-i".into(), "-c".into(), text.replace(&entry, &instead)]
             };
-            let verdict = check(login, &exe, &cwd, &env, &crate::runner::random_id()[..16]);
+            let verdict = check(login, &exe, &cwd, &env, &crate::runner::random_id()[..16], &[]);
             assert_eq!(refused(verdict), Refused { why, off_checked: true }, "{instead}");
         }
         let home = tempfile::tempdir().unwrap();
@@ -976,6 +983,32 @@ mod tests {
         assert_eq!(refused(run(&in_home)), Refused { why: message("proxy-table"), off_checked: true });
     }
 
+    #[test]
+    fn codex_domain_probe_uses_the_session_policy_and_unlisted_targets() {
+        let domains = ["api.github.com".to_owned(), "github.com".to_owned()];
+        for ports in [false, true] {
+            for allowed in [false, true] {
+                let hosts = &domains[..if allowed { 2 } else { 1 }];
+                let line = command("/app", Path::new("/work"), "nonce", ports, hosts);
+                assert_eq!(line.ends_with(" github-allowed"), allowed);
+                let words = crate::agents::codex_socket_words(ports, hosts);
+                let policy = words.last().unwrap();
+                assert!(line.contains(&crate::agents::sh(policy)));
+                let table = policy.parse::<toml::Table>().unwrap();
+                let rules = table["permissions"]["agent-mcr-sockets"]["network"]["domains"].as_table().unwrap();
+                assert_eq!(rules.len(), hosts.len());
+                for host in hosts {
+                    assert_eq!(rules[host].as_str(), Some("allow"));
+                }
+                let targets = denied_targets("nonce", ports, allowed);
+                assert_eq!(targets.contains(&"github.com:443".into()), !allowed);
+                assert_eq!(targets.contains(&"127.0.0.1:9".into()), !ports);
+                assert!(targets.contains(&"amcr-probe-nonce.invalid:443".into()));
+                assert_eq!(targets.contains(&"amcr-probe-nonce.github.com:443".into()), allowed);
+            }
+        }
+    }
+
     /// The probe runs the launch's words, never a `--sandbox` beside them
     /// (Codex would drop the profile without a word), in the launch's
     /// folder, with managed requirements, ports as the firewall decided, and
@@ -983,9 +1016,9 @@ mod tests {
     #[test]
     fn the_check_runs_the_launch_words_under_codex_sandbox() {
         for ports in [false, true] {
-            let line = command("/Apps/agent mcr", Path::new("/Users/me/work/repo"), "n0nce", ports);
+            let line = command("/Apps/agent mcr", Path::new("/Users/me/work/repo"), "n0nce", ports, &[]);
             assert!(line.starts_with("exec codex sandbox -P 'agent-mcr-sockets' --include-managed-config -C '/Users/me/work/repo' '--enable' 'network_proxy' "), "{line}");
-            for word in crate::agents::codex_socket_words(ports) {
+            for word in crate::agents::codex_socket_words(ports, &[]) {
                 assert!(line.contains(&crate::agents::sh(&word)), "{word}: {line}");
             }
             assert_eq!(line.contains("allow_local_binding=true"), ports, "{line}");

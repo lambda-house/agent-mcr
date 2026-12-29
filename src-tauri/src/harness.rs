@@ -9368,7 +9368,7 @@ impl Harness {
     /// `endpoint_home`: an endpoint session's home (MCR-408), whose Codex
     /// config is the one its session reads, so it is the one checked
     /// (review of f45eabb): its `CODEX_HOME` is set right before `TMPDIR`
-    fn codex_sockets_check(&self, exe: &str, dir: &Path, env: &[(String, String)], tmpdir: Option<&str>, endpoint_home: Option<&Path>) -> SocketsVerdict {
+    fn codex_sockets_check(&self, exe: &str, dir: &Path, env: &[(String, String)], tmpdir: Option<&str>, endpoint_home: Option<&Path>, domains: &[String]) -> SocketsVerdict {
         let codex_home = endpoint_home.map(|h| h.join(crate::agents::CODEX_DIR).display().to_string());
         #[cfg(unix)]
         let login = |line: Line| session_argv(match &codex_home {
@@ -9383,7 +9383,7 @@ impl Harness {
         };
         #[cfg(test)]
         {
-            let _ = (exe, dir);
+            let _ = (exe, dir, domains);
             match &*lock(&self.sockets_check) {
                 Some(check) => check(env, &login),
                 None => Err(("not checked in tests", false)),
@@ -9394,11 +9394,11 @@ impl Harness {
             let nonce = runner::random_id()[..16].to_string();
             let mut all: Vec<(String, String)> = runner::pty_env().into_iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect();
             all.extend(env.iter().cloned());
-            crate::codex_sockets::check(login, exe, dir, &all, &nonce).map(|grant| (grant.ports, grant.no_ports)).map_err(|r| (r.why, r.off_checked))
+            crate::codex_sockets::check(login, exe, dir, &all, &nonce, domains).map(|grant| (grant.ports, grant.no_ports)).map_err(|r| (r.why, r.off_checked))
         }
         #[cfg(all(not(target_os = "macos"), not(test)))]
         {
-            let _ = (exe, dir, env, login);
+            let _ = (exe, dir, env, login, domains);
             Err(("not on this system", false))
         }
     }
@@ -10010,6 +10010,10 @@ impl Harness {
             crate::agents::envelope::UnderRoot::Sockets => match auto_mode::matching_root(&self.dir, &home, &dir, &profile, supervisor) {
                 Ok(mut m) => {
                     m.allowed_servers.clear();
+                    // Unit approvals do not currently include network grants.
+                    if matches!(origin, Origin::Unit(_)) {
+                        m.codex_domains.clear();
+                    }
                     let notes = std::mem::take(&mut m.rejected);
                     (m, notes)
                 }
@@ -10029,7 +10033,7 @@ impl Harness {
                 (m, notes)
             }
         };
-        let auto_mode::RootMatch { root, folder: root_folder, allowed_servers, .. } = matched;
+        let auto_mode::RootMatch { root, folder: root_folder, allowed_servers, codex_domains, .. } = matched;
         // A Unit approval never delegates an endpoint. A member's root is the operator's own, matched
         // above as any session's (owner, 27 Dec 2026, MCR-669): the unit's request names none
         if matches!(origin, Origin::Unit(_)) && inference.is_some() {
@@ -10073,7 +10077,7 @@ impl Harness {
             }
         }
         let (sockets_refused, codex_ports, ports_refused, network_off_checked) = match &root {
-            Some(_) if codex_could => match self.codex_sockets_check(&exe, &dir, &own_env, tmpdir.as_deref(), endpoint_home.as_deref()) {
+            Some(_) if codex_could => match self.codex_sockets_check(&exe, &dir, &own_env, tmpdir.as_deref(), endpoint_home.as_deref(), &codex_domains) {
                 Ok((ports, why)) => (None, ports, why, false),
                 Err((why, off)) => (Some(why), false, None, off),
             },
@@ -10125,6 +10129,7 @@ impl Harness {
             codex_socket_granted: root.is_some() && codex_could && sockets_refused.is_none(),
             sockets_refused,
             codex_ports,
+            codex_domains: &codex_domains,
             ports_refused,
             network_off_checked,
             memory,
@@ -20260,6 +20265,34 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn codex_domains_follow_the_matched_and_checked_socket_profile() {
+        let fixture = tempfile::Builder::new().prefix("domains-").tempdir_in(crate::ipc::test_socket_base()).unwrap();
+        let dir = dunce::canonicalize(fixture.path()).unwrap();
+        let (_home_dir, home) = home_apart();
+        std::fs::create_dir(home.join("work")).unwrap();
+        let file = dir.join("auto-mode.json");
+        std::fs::write(&file, br#"{"roots":["~/work"],"codexAllowedDomains":["GitHub.com","api.github.com"]}"#).unwrap();
+        let (spawned, server) = codex_root_runner(&dir, Arc::default());
+        let mut h = Harness::open(&dir);
+        h.launch_home = Some(home);
+        for (os, cwd, ok, allowed) in [
+            ("macos", "~/work", true, true),
+            ("macos", "~/work", false, false),
+            ("macos", "~", true, false),
+            ("linux", "~/work", true, false),
+        ] {
+            h.launch_os = Some(os);
+            *lock(&h.sockets_check) = Some(Box::new(move |_, _| if ok { Ok((false, None)) } else { Err(("refused", true)) }));
+            let session = h.tool("session_create", &json!({"profile": "codex", "cwd": cwd})).unwrap();
+            let line = session_line(lock(&spawned).last().unwrap());
+            assert_eq!(line.contains("network.domains="), allowed, "{line}");
+            assert_eq!(session["effectiveMode"].as_str().unwrap().contains("proxy allows api.github.com, github.com"), allowed);
+        }
+        stop_test_runner(&dir, server);
+    }
+
+    #[cfg(unix)]
     fn codex_under_a_root_on(os: Option<&'static str>) {
         let fixture = tempfile::Builder::new().prefix("mcr162-").tempdir_in(crate::ipc::test_socket_base()).unwrap();
         let dir = dunce::canonicalize(fixture.path()).unwrap();
@@ -20578,7 +20611,7 @@ mod tests {
         let (seen, at, checked) = (probed.clone(), dir.clone(), work.clone());
         *lock(&h.sockets_check) = Some(Box::new(move |env: &[(String, String)], login: &dyn Fn(Line) -> Vec<String>| {
             let (startup, locked) = (StartupFixture { home: at.join("startup"), other: String::new(), got: at.join("startup-got") }, StartupFixture { home: at.join("locked"), other: String::new(), got: at.join("locked-got") });
-            for line in [crate::codex_sockets::command("/x/agent-mcr", &checked, "n", false).into(), crate::codex_sockets::off_command("/x/agent-mcr", &checked, "n")] {
+            for line in [crate::codex_sockets::command("/x/agent-mcr", &checked, "n", false, &[]).into(), crate::codex_sockets::off_command("/x/agent-mcr", &checked, "n")] {
                 let got = [startup.run(&login(line.clone()), env), locked.run(&login(line.clone()), env), startup.run(&login_argv(line.text()), env)];
                 lock(&seen).extend(got);
             }
@@ -20687,7 +20720,7 @@ mod tests {
             Ok((false, None))
         }));
         let (home, tmp) = (dir.join("endpoint"), format!("{}/", dir.join("own").display()));
-        h.codex_sockets_check("/x/agent-mcr", &work, &[], Some(&tmp), Some(&home)).unwrap();
+        h.codex_sockets_check("/x/agent-mcr", &work, &[], Some(&tmp), Some(&home), &[]).unwrap();
         let argv = lock(&seen).clone();
         let own = home.join(crate::agents::CODEX_DIR).display().to_string();
         assert_eq!(startup.run(&argv, &[]), vec![format!("{own} {own}"); 3], "{argv:?}");

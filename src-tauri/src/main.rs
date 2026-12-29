@@ -1361,7 +1361,7 @@ fn main() {
         #[cfg(target_os = "macos")]
         Some(codex_sockets::PROBE_FLAG) => {
             let arg = |n| std::env::args().nth(n).unwrap_or_default();
-            std::process::exit(codex_sockets::probe_main(&arg(2), &arg(3), &arg(4)));
+            std::process::exit(codex_sockets::probe_main(&arg(2), &arg(3), &arg(4), arg(5) == "github-allowed"));
         }
         _ => {}
     }

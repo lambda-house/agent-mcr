@@ -121,10 +121,10 @@ Since MCR-707 the socket profile (macOS, under a root) denies one read, and Code
 
 The denied read has a second effect, whoever reviews and with or without a saved rule: Codex runs an approved escalation in a wider sandbox, not without one (read in the source of 0.180.0). Results with `codex sandbox`, not in a live session:
 
-- Works: `git commit`, and after a second approval for each host Git over the network and `gh`.
+- `git commit` worked. In a live 0.180.0 session, approval alone left GitHub blocked. The operator can [allow exact hosts](#codex-network-access) for HTTPS Git and `gh` in the socket profile.
 - Fails even when approved: `ps`, plain `ssh`, a nested `sandbox-exec`, another program's Unix socket such as ssh-agent's (Docker's by the same rule, not tried), a server on the local network, and listening on TCP unless the session has `+ ports`.
 
-The owner accepted this loss on 28 Dec 2026. Such work goes to a Claude session, or the operator switches that Codex session to full access.
+The owner accepted this loss on 28 Dec 2026. A switch to Full Access in the running session kept the proxy in the live test.
 
 Automatic review for these validators comes back only if the [ledger](#7-a-prompt-ledger) shows that too many prompts are left. It is then a redesign with its own Codex home and its own security review.
 
@@ -264,3 +264,22 @@ A comparable round under a root passes when:
 - The native picker and question of Settings → Auto mode in the running app. What the keys press was measured on an alert built the same way, with key events and without showing it.
 - That the open `needs_human` report is what kept the two leads silent that day. Tests in #209 cover the case in the code; it was not tried in a running app.
 - Who switched the 18 sessions. Transcripts show the change of mode, not the hand; the operator at the terminal is assumed.
+
+## Codex network access
+
+This applies to the [Codex socket profile on macOS](architecture/auto-mode.md).
+
+Only the operator edits `auto-mode.json`. To allow the GitHub API and Git over HTTPS, add `codexAllowedDomains` and keep the existing roots and other settings. For example, a file with one root could read
+
+```json
+{
+  "roots": ["~/work"],
+  "codexAllowedDomains": ["api.github.com", "github.com"]
+}
+```
+
+Settings → Auto mode shows the list. It applies across **every** root to eligible new and restarted sessions, including executors. Unit approvals do not grant domains. The launched session's `effectiveMode` lists the hosts only when the socket check passes. To revoke access, remove names and restart the affected sessions. Older versions reject the unknown field, so remove it before downgrading.
+
+Use at most 32 exact ASCII DNS names. Case and duplicates are ignored. Wildcards, URLs, ports, IP literals, single labels and the suffixes `.local`, `.localhost` and `.invalid` are refused. One invalid entry rejects the whole settings file under the existing root error rules. An empty list or missing key grants nothing.
+
+Any sandboxed command can send data to a listed host. A domain grant covers all repositories and paths on that host and can allow writes with available credentials. It supplies no credentials and leaves SSH restrictions in place. The check tests denial for an unrelated host and for `github.com` (a random subdomain when the apex is allowed). It never needs a successful external request and cannot establish reachability of allowed hosts.

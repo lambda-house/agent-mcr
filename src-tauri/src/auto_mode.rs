@@ -22,6 +22,8 @@ pub(crate) struct Settings {
     /// configured the server, so each name is the operator's to write
     #[serde(rename = "allowedMcpServers")]
     pub allowed_servers: Vec<String>,
+    #[serde(rename = "codexAllowedDomains")]
+    pub codex_domains: Vec<String>,
 }
 
 const MAX_SERVERS: usize = 32;
@@ -68,11 +70,36 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Settings, String> {
     if bytes.trim_ascii_start().first() != Some(&b'{') {
         return Err(told(INVALID, &"not an object"));
     }
-    let settings: Settings = serde_json::from_slice(bytes).map_err(|e| told(INVALID, &e))?;
+    let mut settings: Settings = serde_json::from_slice(bytes).map_err(|e| told(INVALID, &e))?;
     if let Some(why) = refused_servers(&settings.allowed_servers) {
         return Err(told(INVALID_SERVER, &why));
     }
+    if settings.codex_domains.len() > 32 {
+        return Err(INVALID_DOMAINS.into());
+    }
+    for domain in &mut settings.codex_domains {
+        domain.make_ascii_lowercase();
+        if !exact_domain(domain) {
+            return Err(INVALID_DOMAINS.into());
+        }
+    }
+    settings.codex_domains.sort();
+    settings.codex_domains.dedup();
     Ok(settings)
+}
+
+// Exact DNS names only. Numeric and hexadecimal address forms, local
+// names and the reserved suffix used by the launch probe are out of scope.
+fn exact_domain(domain: &str) -> bool {
+    let Some((_, suffix)) = domain.rsplit_once('.') else { return false };
+    domain.len() <= 253
+        && !matches!(suffix, "localhost" | "local" | "invalid")
+        && suffix.starts_with(|c: char| c.is_ascii_alphabetic())
+        && domain.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-') && !label.ends_with('-')
+                && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
 }
 
 /// What one entry of `roots` is worth to a launch now
@@ -146,6 +173,7 @@ pub struct RootMatch {
     pub rejected: Vec<String>,
     /// The operator's `allowedMcpServers`, only with a matched root
     pub allowed_servers: Vec<String>,
+    pub codex_domains: Vec<String>,
 }
 
 impl RootMatch {
@@ -157,6 +185,7 @@ impl RootMatch {
             self.rejected.push(note);
             (self.folder, self.allowed_servers) = (None, Vec::new());
         }
+        self.codex_domains.retain(|name| self.root.is_some() && shown.codex_domains.contains(name));
         self.allowed_servers.retain(|name| shown.allowed_servers.contains(name));
         self
     }
@@ -225,12 +254,16 @@ fn matching(config_dir: &Path, home: &Path, cwd: &Path, adapter: &str, superviso
     }
     if matched.root.is_some() {
         matched.allowed_servers = settings.allowed_servers;
+        if surface.under_root == crate::agents::envelope::UnderRoot::Sockets {
+            matched.codex_domains = settings.codex_domains;
+        }
     }
     Ok(matched)
 }
 
 pub const CANNOT_READ: &str = "Cannot read auto-mode.json";
-pub const INVALID: &str = "Invalid auto-mode.json: it must be {\"roots\": [paths], \"allowedMcpServers\": [names]}, each part optional";
+pub const INVALID: &str = "Invalid auto-mode.json: it must be {\"roots\": [paths], \"allowedMcpServers\": [names], \"codexAllowedDomains\": [hosts]}, each part optional";
+pub const INVALID_DOMAINS: &str = "Invalid codexAllowedDomains in auto-mode.json. Use up to 32 exact ASCII hostnames such as api.github.com, without wildcards, URLs, IP addresses or ports.";
 pub const INVALID_SERVER: &str = "Invalid allowedMcpServers in auto-mode.json: at most 32 names, each of at most 64 letters, digits, - and _, without __ or an _ at an end, none of them a server of Agent MCR's own or a name with \"supervisor\" in it";
 pub const RELATIVE_ROOT: &str = "Invalid root in auto-mode.json: use an absolute path or ~/";
 pub const UNRESOLVED_ROOT: &str = "Cannot resolve a root in auto-mode.json";
@@ -448,6 +481,17 @@ fn fields(parent: &Fields, name: &str) -> serde_json::Result<Fields> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_domains_are_exact_bounded_and_opt_in() {
+        assert!(parse(b"{}").unwrap().codex_domains.is_empty());
+        let parse_domains = |names: Vec<&str>| parse(&serde_json::to_vec(&serde_json::json!({"codexAllowedDomains":names})).unwrap());
+        assert_eq!(parse_domains(vec!["GitHub.com", "api.github.com", "github.com"]).unwrap().codex_domains, ["api.github.com", "github.com"]);
+        assert!(parse_domains(vec!["one.example"; 33]).is_err());
+        for bad in ["", "*", "**.github.com", ".example.org", "a..org", "a.org.", "a-.org", "-a.org", "host:80", "https://github.com", "github.com/path", "a.org\n", "a.b'c", "a.b\"c", "a.local", "a.invalid", "127.0.0.1", "127.0x1", "::1", "localhost", "é.org", &format!("{}.org", "x".repeat(64))] {
+            assert_eq!(parse_domains(vec!["github.com", bad]).err().as_deref(), Some(INVALID_DOMAINS), "{bad:?}");
+        }
+    }
 
     #[test]
     fn roots_are_off_by_default_and_canonicalized_on_both_sides() {

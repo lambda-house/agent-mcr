@@ -342,12 +342,15 @@ fn counted(path: PathBuf, until: Instant) -> Option<usize> {
 }
 
 /// Everything a yes gives. The path comes first and whole
-fn question(path: &str, repositories: Option<usize>, servers: &[String]) -> String {
+fn question(path: &str, repositories: Option<usize>, servers: &[String], domains: &[String]) -> String {
     let wide = match repositories {
         Some(0) => "No Git repository is in it now.".to_string(),
         Some(1) => "1 Git repository is in it now.".to_string(),
         Some(n) => format!("{n} Git repositories are in it now."),
         None => "The Git repositories in it were not counted.".to_string(),
+    };
+    let network = if domains.is_empty() { String::new() } else {
+        format!("Codex commands using the socket profile may send data to {} without a network prompt.\n\n", domains.join(", "))
     };
     let servers = if servers.is_empty() { "None is named in allowedMcpServers.".to_string() } else { format!("From allowedMcpServers: {}.", servers.join(", ")) };
     format!(
@@ -356,7 +359,7 @@ fn question(path: &str, repositories: Option<usize>, servers: &[String]) -> Stri
         Claude Code trusts each folder it starts in: a repository\u{2019}s own settings, hooks and MCP servers load without asking. That trust stays after you remove the folder here.\n\n\
         MCP servers used without asking: Agent MCR\u{2019}s own. {servers}\n\n\
         Codex\u{2019}s own reviewer answers for Codex sessions that qualify. They may use Unix sockets in {sockets}, and network ports if the firewall is on when they start. A port can listen on every address, and stays open if the firewall goes off.\n\n\
-        They may also write to the shared build caches of cargo, sbt, Ivy and Coursier. Later builds outside a sandbox run what is in them.",
+        {network}They may also write to the shared build caches of cargo, sbt, Ivy and Coursier. Later builds outside a sandbox run what is in them.",
         sockets = crate::agents::CODEX_SOCKETS,
     )
 }
@@ -384,7 +387,7 @@ pub fn add(around: &Around, picked: &Path, ask: impl FnOnce(&str) -> bool) -> Re
             }
         }
     }
-    let text = question(&folder.path, repositories(Path::new(&folder.path), COUNT_FOR), &held.settings.allowed_servers);
+    let text = question(&folder.path, repositories(Path::new(&folder.path), COUNT_FOR), &held.settings.allowed_servers, &held.settings.codex_domains);
     if !ask(&text) {
         return Ok(Outcome::Cancelled);
     }
@@ -656,16 +659,16 @@ mod tests {
     /// Each grant is named (condition 9 of the review)
     #[test]
     fn the_question_names_every_grant() {
-        let text = question("/w", None, &["atlassian".into(), "grafana".into()]);
+        let text = question("/w", None, &["atlassian".into(), "grafana".into()], &["api.github.com".into()]);
         for part in [
-            "/w\n\n", "not counted", "every project, clone and worktree", "now and later", "with or without a profile", "agents start", "restart, resume and fork", "set to manual",
+            "/w\n\n", "api.github.com without a network prompt", "not counted", "every project, clone and worktree", "now and later", "with or without a profile", "agents start", "restart, resume and fork", "set to manual",
             "classifier", "kubectl", "settings, hooks and MCP servers", "trust stays after you remove", "atlassian, grafana", "Codex\u{2019}s own reviewer",
             "Unix sockets in /private/tmp/agent-mcr-sockets", "listen on every address", "stays open if the firewall goes off", "shared build caches", "Later builds outside a sandbox",
         ] {
             assert!(text.contains(part), "{part}");
         }
-        assert!(question("/w", Some(0), &[]).contains("No Git repository") && question("/w", Some(1), &[]).contains("1 Git repository is"));
-        assert!(question("/w", Some(7), &[]).contains("7 Git repositories"));
+        assert!(question("/w", Some(0), &[], &[]).contains("No Git repository") && question("/w", Some(1), &[], &[]).contains("1 Git repository is"));
+        assert!(question("/w", Some(7), &[], &[]).contains("7 Git repositories"));
     }
 
     #[test]

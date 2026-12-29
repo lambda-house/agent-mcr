@@ -101,7 +101,7 @@ fn replace(config_dir: &Path, home: &Path, held: &Held, roots: &[String], _lock:
     tmp.write_all(&bytes).map_err(refuse)?;
     tmp.as_file().sync_all().map_err(refuse)?;
     let after = settings_of(Some(&std::fs::read(tmp.path()).map_err(refuse)?), home)?;
-    if after.roots != roots || after.allowed_servers != held.settings.allowed_servers {
+    if after.roots != roots || after.allowed_servers != held.settings.allowed_servers || after.codex_domains != held.settings.codex_domains {
         return Err(format!("Cannot write {CONFIG}: a launch would not read back what was asked"));
     }
     let deadline = Instant::now() + SHARING_PATIENCE;
@@ -154,7 +154,7 @@ fn shown(entry: &str) -> String {
 /// Every root the file holds, also those a launch does not use, with why. A
 /// file that a launch refuses is told as `error`, and holds nothing to remove
 pub fn list(config_dir: &Path, home: &Path) -> Value {
-    let base = json!({"canAdd": CAN_ADD, "file": config_dir.join(CONFIG).display().to_string(), "roots": [], "allowedMcpServers": []});
+    let base = json!({"canAdd": CAN_ADD, "file": config_dir.join(CONFIG).display().to_string(), "roots": [], "allowedMcpServers": [], "codexAllowedDomains": []});
     let with = |more: Value| {
         let mut all = base.clone();
         all.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
@@ -182,7 +182,7 @@ pub fn list(config_dir: &Path, home: &Path) -> Value {
             json!({"entry": root, "shown": shown(root), "state": state, "why": why})
         })
         .collect();
-    with(json!({"roots": roots, "allowedMcpServers": settings.allowed_servers}))
+    with(json!({"roots": roots, "allowedMcpServers": settings.allowed_servers, "codexAllowedDomains": settings.codex_domains}))
 }
 
 #[cfg(test)]
@@ -256,11 +256,11 @@ mod tests {
         let (_dir, home, config) = fixture();
         let file = config.join(CONFIG);
         let work = home.join("work").display().to_string();
-        fs::write(&file, json!({"roots": ["~/work", work, "~/gone", "~/work"], "allowedMcpServers": ["atlassian"]}).to_string()).unwrap();
+        fs::write(&file, json!({"roots": ["~/work", work, "~/gone", "~/work"], "allowedMcpServers": ["atlassian"], "codexAllowedDomains": ["GitHub.com"]}).to_string()).unwrap();
         assert!(remove(&config, &home, "~/work/").is_err());
         remove(&config, &home, "~/work").unwrap();
         let now: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
-        assert_eq!(now, json!({"roots": [work, "~/gone"], "allowedMcpServers": ["atlassian"]}));
+        assert_eq!(now, json!({"roots": [work, "~/gone"], "allowedMcpServers": ["atlassian"], "codexAllowedDomains": ["GitHub.com"]}));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

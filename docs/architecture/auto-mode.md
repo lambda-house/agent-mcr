@@ -47,8 +47,8 @@ On macOS a workspace-write session under a root runs in the permission profile `
 - Sockets only below `CODEX_SOCKETS` (`/private/tmp/agent-mcr-sockets`). Others in `/tmp` and `$TMPDIR` (a browser's, a JVM's) are ways out of the sandbox.
 - Set `allow_local_binding` and both `dangerously_*` switches on the command line, also when false, so no lower config layer sets them.
 - One read is denied, `CODEX_DENIED_READ` (MCR-707). Without one, Codex runs a command that matches a saved `allow` rule outside the sandbox and asks nobody. With it the command stays inside and, if the operator reviews, fails unasked until the rule is removed. `--sandbox` can't carry the entry: other Codex sessions say in `effectiveMode` that saved rules can leave the sandbox, whatever the rules are.
-- An approved escalation then stays in a wider sandbox, saved rule or not. `ps`, plain `ssh`, other programs' Unix sockets and more fail even approved ([list](../PERMISSION_PROMPTS_DESIGN.md)). The owner accepts that (28 Dec 2026): use a Claude session, or the operator gives full access.
-- The proxy gets no allowed domain. Anything outside, `git push` and `gh` included, is refused there and goes on to whoever reviews.
+- An approved escalation then stays in a wider sandbox, saved rule or not. `ps`, plain `ssh`, other programs' Unix sockets and more fail even approved ([list](../PERMISSION_PROMPTS_DESIGN.md)). A live Codex 0.180.0 session kept its proxy even after a switch to Full Access.
+- The proxy allows only [codexAllowedDomains](../PERMISSION_PROMPTS_DESIGN.md#codex-network-access) (empty by default).
 - Writable besides that: the build caches of `CODEX_CACHES` (MCR-205). The owner accepts that each holds code later builds run outside any sandbox (17632). What would change every build stays closed (`CODEX_CACHES_CLOSED`), and the check proves it. `~/.cache` and `~/.npm` aren't granted: nothing needed them.
 
 **TCP ports go with the firewall** (owner, 25 Nov 2026, 17284)
