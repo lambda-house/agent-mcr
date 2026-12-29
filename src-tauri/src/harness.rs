@@ -7199,6 +7199,18 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
     if tracked.closing_lost_stop && event == "Stop" {
         return false;
     }
+    // Claude reminds an idle user about a minute after a turn. Only that
+    // reminder in the bound foreground conversation says nothing about work.
+    // Leave the review, resting title and watchdog on the same hook generation.
+    if event == "Notification"
+        && payload["notification_type"] == "idle_prompt"
+        && payload.get("hook_event_name").is_none_or(|name| name == event)
+        && payload["agent_id"].is_null()
+        && adapter(&tracked.profile).id() == "claude"
+        && reported_conversation(event, payload).is_some_and(|id| tracked.agent_session.as_deref() == Some(id))
+    {
+        return false;
+    }
     tracked.possible_stop = None;
     tracked.heard += 1;
     tracked.heard_at = now_ms();
@@ -15006,11 +15018,9 @@ impl Harness {
         self.contexts.ask(wants, |id| known.contains(id), budget)
     }
 
-    /// The periodic pass also looks for missed Claude turn ends after a quiet interval.
-    /// Takes over the policy that Codex sessions name in their transcripts
-    /// (MCR-702), after at most `budget`: of `only`, else of each whose
-    /// transcript is due (`Tracked::policy_due`). Returns whether all were
-    /// read to the end after this asked.
+    /// Read the Codex policy for `only` (MCR-702). Without a target, check
+    /// due policies and look for missed Claude turn ends after a quiet interval.
+    /// Wait at most `budget` and return whether every requested read was fresh and complete.
     fn hear_policies(&self, only: Option<&str>, budget: Duration) -> bool {
         use crate::transcript_stats::Answer;
         let now = now_ms();
@@ -28057,6 +28067,39 @@ Esc to cancel";
     }
 
     #[cfg(unix)]
+    fn idle_reminder() -> Value {
+        json!({"hook_event_name":"Notification", "notification_type":"idle_prompt", "session_id":PROMPTED})
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lost_stop_only_ignores_the_foreground_idle_reminder() {
+        let mut s = store_with("p", "working");
+        let t = s.sessions.get_mut("p").unwrap();
+        t.profile = "claude".into();
+        t.agent_session = Some(PROMPTED.into());
+        for (event, payload) in [
+            ("UserPromptSubmit", json!({"session_id":PROMPTED})),
+            ("PostToolUse", json!({"session_id":PROMPTED, "tool_name":"Read"})),
+            ("Notification", json!({"session_id":PROMPTED, "notification_type":"permission_prompt"})),
+            ("Notification", json!({"session_id":PROMPTED, "notification_type":"idle_prompt", "agent_id":"child"})),
+            ("Notification", json!({"session_id":PROMPTED, "notification_type":"unknown"})),
+            ("Notification", json!({"notification_type":"idle_prompt"})),
+            ("Notification", json!({"session_id":"other", "notification_type":"idle_prompt"})),
+        ] {
+            let t = s.sessions.get_mut("p").unwrap();
+            let heard = t.heard;
+            t.possible_stop = Some(42);
+            assert!(!apply_hook(&mut s, "p", "Notification", &idle_reminder()));
+            assert_eq!(s.sessions["p"].possible_stop, Some(42));
+            assert_eq!(s.sessions["p"].heard, heard);
+            apply_hook(&mut s, "p", event, &payload);
+            assert_eq!(s.sessions["p"].possible_stop, None, "{event} {payload}");
+            assert_eq!(s.sessions["p"].heard, heard + 1);
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
     fn lost_stop_evidence_expires_on_a_new_hook() {
         let (dir, runner, h) = led_rig("claude", false);
@@ -28070,6 +28113,8 @@ Esc to cancel";
         let mut review = h.supervision_status("up", &json!({"session":"p"})).unwrap();
         assert!(review["possibleLostStopAt"].is_number());
         review["check_lost_stop"] = json!(true);
+        h.hook("p", "Notification", &idle_reminder());
+        assert!(lock(&h.store).check_supervision("up", "p", &review).is_ok());
         start();
         assert!(lock(&h.store).sessions["p"].lost_stop(now_ms()).is_none());
         assert!(h.executor_end("up", &review).is_err());
@@ -28104,7 +28149,7 @@ Esc to cancel";
         std::fs::create_dir_all(&project).unwrap();
         h.launch_home = Some(home);
         let file = project.join(format!("{PROMPTED}.jsonl"));
-        let at = now_ms() - 20_000;
+        let at = now_ms() - 31 * 60_000;
         let stamp = chrono::DateTime::from_timestamp_millis(at as i64).unwrap().to_rfc3339();
         let row = json!({"type":"system","subtype":"turn_duration","timestamp":stamp,"sessionId":PROMPTED});
         let prompt = json!({"type":"user","timestamp":chrono::DateTime::from_timestamp_millis(at as i64 - 1000).unwrap().to_rfc3339(),"message":{"content":"Build it"}});
@@ -28122,10 +28167,17 @@ Esc to cancel";
         assert!(h.hear_policies(None, Duration::from_secs(2)));
         assert!(lock(&h.store).sessions["p"].lost_stop(now_ms()).is_none(), "equal timestamp");
         h.update(|s| s.sessions.get_mut("p").unwrap().heard_at -= 1);
-        h.raise_flags(now_ms());
+        h.raise_flags(at + 60_000);
         assert!(lock(&h.store).sessions["p"].flags.iter().any(|f| f.rule == crate::tracker::watchdog::Rule::LostStop && !f.owed));
         assert_eq!(state_of(&h), "working");
         assert!(lock(&h.store).messages.is_empty());
+        lock(&h.rested).insert("p".into(), (at, heard));
+        h.hook("p", "Notification", &idle_reminder());
+        // Thirty minutes after the idle reminder, the lead hears of the silence.
+        h.raise_flags(now_ms());
+        assert!(lock(&h.store).messages.values().any(|m| m.to == "up" && m.text.contains("check_lost_stop")));
+        assert_eq!(state_of(&h), "working");
+        assert!(h.hear_policies(None, Duration::from_secs(2)));
         let mut review = h.agent_tool("up", "supervision_status", &json!({"session":"p"})).unwrap();
         assert_eq!(review["possibleLostStopAt"], at);
         assert!(review["keptOpenBy"].is_null(), "only a unit member has unit blockers");
@@ -28141,7 +28193,9 @@ Esc to cancel";
         }
         assert!(end(&review).unwrap_err().contains("title"));
         lock(&runner.spawned)[0]["title"] = json!(RESTS);
-        lock(&h.rested).insert("p".into(), (at, heard));
+        h.hook("p", "Notification", &idle_reminder());
+        h.look("p", RESTS, None);
+        assert!(h.still_rests("p", heard));
         lock(&h.shown).insert("p".into(), claude_held_request(""));
         assert!(end(&review).unwrap_err().contains("input box"));
         lock(&h.shown).insert("p".into(), claude_idle_screen());

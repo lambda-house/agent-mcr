@@ -263,7 +263,7 @@ impl Stats {
                     self.possible_stop = None;
                     let content = &r["message"]["content"];
                     let result = content.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(|v| v["type"] == "tool_result"));
-                    if !result {
+                    if !result && r["isMeta"] != true && r["isCompactSummary"] != true {
                         self.prompt = content.as_str().map(|text| (at, key_of(text)));
                     }
                 }
@@ -1083,6 +1083,35 @@ mod tests {
         assert!(!f.ended_task(millis(at), "Another task", millis(end)));
         stats.row(&json!({"type":"user","timestamp":end,"message":{"content":"Continue"}}));
         assert!(!stats.figures().ended_task(millis(at), "Build it", millis(end)));
+    }
+
+    fn check_intervening_row(row: Value) {
+        let mut stats = Stats::new(Records::Claude);
+        let at = "2026-01-01T10:00:00Z";
+        let end = "2026-01-01T10:02:00Z";
+        stats.row(&json!({"type":"user","timestamp":at,"message":{"role":"user","content":"Build it"}}));
+        stats.row(&json!({"type":"system","subtype":"stop_hook_summary","timestamp":"2026-01-01T10:00:30Z"}));
+        assert!(stats.figures().possible_stop.is_some());
+        stats.row(&row);
+        assert_eq!(stats.figures().possible_stop, None);
+        stats.row(&json!({"type":"system","subtype":"turn_duration","timestamp":end}));
+        assert!(stats.figures().ended_task(millis(at), "Build it", millis(end)));
+    }
+
+    #[test]
+    fn lost_stop_preserves_the_task_prompt_across_a_skill_load() {
+        check_intervening_row(json!({
+            "type":"user", "timestamp":"2026-01-01T10:01:00Z", "isMeta":true,
+            "message":{"role":"user","content":[{"type":"text","text":"Example skill: sort the samples by date."}]}
+        }));
+    }
+
+    #[test]
+    fn lost_stop_preserves_the_task_prompt_across_compaction() {
+        check_intervening_row(json!({
+            "type":"user", "timestamp":"2026-01-01T10:01:00Z", "isCompactSummary":true,
+            "message":{"role":"user","content":"The sample list was sorted. The build remains."}
+        }));
     }
 
     #[test]
