@@ -20,7 +20,7 @@ Related: [tools.md](tools.md) (callers, messages), [profiles.md](profiles.md) (w
 - `Task.by` comes from the caller's process, never from a tool argument: it decides whose inbox gets the outcome.
 - `executor_end` reaches descendants, children first, and tells the direct supervisor unless quiet. Review, handover and end require a fresh runner list and live supervision chain (`Store::supervises`).
 - Recheck the `supervision_status` review under writer lock. It expires in 5 min or on task, result or wait changes. Drafts or a key in the last 3 s block ending.
-- `session_handover` transfers unfinished work and preserves the checkout until a later task finishes with nothing open, except on `session_end` or Close session.
+- `session_handover` transfers unfinished work and keeps the checkout until a later task completes with nothing open, except on `session_end` or Close session.
 - Outside units, `executor_end` with `check_lost_stop` needs a fresh transcript end, Claude's title at rest for 15 s, an empty box and a readable process tree with no shells except active Git watcher wrappers. A working task needs handover and a matching last prompt before that end, then fails.
 - Unit cleanup decides a lead's request to end a reviewed engineer. After a charter change it must save open work to the new lead's inbox before hangup.
 - `canBeEnded` is advisory (MCR-702).
@@ -28,7 +28,7 @@ Related: [tools.md](tools.md) (callers, messages), [profiles.md](profiles.md) (w
 
 **To know**
 - Open tasks block `may_end` after interruption. Turn end closes them. Live close fails them.
-- Exit clears the `done` mark and keeps the report.
+- Exit keeps report marks. `executor_end` clears `done`.
 
 ### Making a worktree
 

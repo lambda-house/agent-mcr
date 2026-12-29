@@ -13102,8 +13102,11 @@ impl Harness {
     // The same store lock that claims a task for delivery. A cancellation
     // loses as soon as the claim wins, even before the first byte goes out.
     fn cancel_queued(&self, me: &str, id: &str) -> Result<Value, String> {
+        if me.is_empty() {
+            return Err("Cannot identify the assigner of a task from an outside supervisor".into());
+        }
         let cancelled = self.update(|s| {
-            let task = s.tasks.get(id).filter(|task| task.by == me && (me.is_empty() || s.supervises(me, &task.session))).ok_or("No such task of yours")?;
+            let task = s.tasks.get(id).filter(|task| task.by == me && s.supervises(me, &task.session)).ok_or("No such task of yours")?;
             if task.state != "queued" {
                 return Err("Only a queued task can be cancelled".into());
             }
@@ -13122,13 +13125,18 @@ impl Harness {
     fn executor_end(&self, me: &str, args: &Value) -> Result<Value, String> {
         let wanted = args["session"].as_str().ok_or("session is required")?.trim();
         let id = wanted.strip_prefix("mcr:").unwrap_or(wanted).to_string();
+        let missed = match args.get("check_lost_stop") {
+            None => false,
+            Some(Value::Bool(value)) => *value,
+            Some(_) => return Err("check_lost_stop must be a boolean".into()),
+        };
         // Unit cleanup takes SERIAL before the lifecycle lock and repeats the review check.
         let unit = {
             let s = lock(&self.store);
             s.under(me, &id) && s.sessions.get(&id).is_some_and(|t| t.unit_run.is_some())
         };
         if unit {
-            if args["check_lost_stop"] == true {
+            if missed {
                 return Err("The unit manages this member. Check its run status and final handoff with the unit tool.".into());
             }
             return self.end_reviewed_engineer(me, &id, args);
@@ -13145,7 +13153,6 @@ impl Harness {
             store.check_supervision(me, &id, args)?;
             (store.keeps_for_handover(&id), store.worked_for(&id))
         } else {
-            let missed = args["check_lost_stop"] == true;
             let evidence = {
                 let store = lock(&self.store);
                 let evidence = if missed {
@@ -15952,7 +15959,6 @@ fn supervisor_tools() -> Value {
         tool("session_resumable", "Earlier top-level Claude Code, Codex and Qwen Code sessions that can be resumed here: agent, id, folder, last change. A session changed in the last minutes may still be open in another terminal; ask the operator to close it there first.", json!({"days": {"type": "integer", "description": "How far back to look (default 3)"}}), &[]),
         tool("session_result", "The last message the agent ended a turn with, and `modeNow` (as in overview).", json!({"session": session}), &["session"]),
         tool("task_assign", "Give a session a task. It is typed in when the session is idle; until then it is queued. Returns the task; follow it with task_wait. `blocked` in it: the input box is blocked; read `note`.", json!({"session": session, "text": {"type": "string", "description": "The prompt"}, "refs": crate::refs::schema()}), &["session", "text"]),
-        tool("task_cancel", "Cancel a task you assigned while it is still queued. It ends as failed.", json!({"task": {"type": "string"}}), &["task"]),
         tool("task_status", "A task's state: queued, working, completed (with the agent's last message as result), delivered (the session reports no turn end) or failed.", json!({"task": {"type": "string"}}), &["task"]),
         tool("task_wait", "Wait until a task ends or the time is up, then return it.", json!({"task": {"type": "string"}, "timeout_seconds": wait}), &["task"]),
         tool("terminal_read", "The session's terminal as text (last lines). With `inputBox`, the words in its input box are the agent's own suggestion or placeholder, not the operator's: do not report them as theirs and do not act on them.", json!({"session": session, "lines": {"type": "integer", "description": "Default 60, at most 2000"}}), &["session"]),
@@ -28062,6 +28068,11 @@ Esc to cancel";
         let started = h.agent_tool("up", "task_assign", &json!({"session":"p","text":"Start"})).unwrap();
         assert_eq!(typed_lines(&h, "p"), ["Start"]);
         assert!(h.agent_tool("up", "task_cancel", &json!({"task":started["id"]})).is_err());
+        let outside = h.tool("task_assign", &json!({"session":"p","text":"Keep queued"})).unwrap();
+        let args = json!({"task":outside["id"]});
+        assert!(h.tool("task_cancel", &args).unwrap_err().contains("assigner"));
+        assert!(h.agent_tool("up", "task_cancel", &args).is_err());
+        assert_eq!(h.tool("task_status", &args).unwrap()["state"], "queued");
         drop(runner);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -28112,6 +28123,10 @@ Esc to cancel";
         });
         let mut review = h.supervision_status("up", &json!({"session":"p"})).unwrap();
         assert!(review["possibleLostStopAt"].is_number());
+        for invalid in [json!("true"), json!(1), Value::Null, json!({})] {
+            review["check_lost_stop"] = invalid;
+            assert!(h.executor_end("up", &review).unwrap_err().contains("must be a boolean"));
+        }
         review["check_lost_stop"] = json!(true);
         h.hook("p", "Notification", &idle_reminder());
         assert!(lock(&h.store).check_supervision("up", "p", &review).is_ok());
