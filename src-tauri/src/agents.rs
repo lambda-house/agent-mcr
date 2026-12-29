@@ -390,6 +390,8 @@ pub struct Launch<'a> {
     /// With the socket profile: commands may also listen on TCP, because
     /// the macOS firewall was on at the check (owner's decision 17284)
     pub codex_ports: bool,
+    /// Exact hostnames from the operator's matched auto-mode root.
+    pub codex_domains: &'a [String],
     /// With the socket profile and no ports: the fixed reason why not
     pub ports_refused: Option<&'a str>,
     /// With a refusal: the plain line it falls back to was run under Codex
@@ -694,7 +696,7 @@ pub const CODEX_SOCKETS: &str = "/private/tmp/agent-mcr-sockets";
 /// 17519), as the profile's filesystem keys: what cargo and sbt write with a
 /// warm cache, measured with `codex sandbox --log-denials` on 28 Nov
 /// (codex-cli 0.172). The network stays behind the proxy, so a download
-/// still goes to the operator; these only spare the prompts of a warm cache.
+/// needs a listed host; these only spare the prompts of a warm cache.
 /// Each is code a later build runs outside any sandbox, which the owner
 /// weighs in 17519; configuration and executables stay read-only
 /// (`CODEX_CACHES_CLOSED`)
@@ -735,13 +737,12 @@ pub const CODEX_CACHES_CLOSED: &[&str] = &["~", "~/.cargo", "~/.cargo/bin", "~/.
 ///
 /// The price is that an approved escalation stays in a sandbox too, a wider
 /// one, with or without a saved rule (codex-cli 0.180,
-/// `sandbox_override_for_first_attempt`). `git commit` works there, and Git
-/// over the network and `gh` after an approval for each host. `ps`, plain
+/// `sandbox_override_for_first_attempt`). `git commit` works there. HTTPS
+/// still requires an allowed host even after approval. `ps`, plain
 /// `ssh`, a nested sandbox, another program's Unix socket and a server on the
 /// local network fail even so, and listening on TCP without `+ ports`. The
-/// owner accepted that on 28 Dec 2026: such work goes to a Claude session, or
-/// the operator switches the Codex session to full access. Tried with `codex
-/// sandbox`, not in a live session
+/// owner accepted that on 28 Dec 2026. A live switch to Full Access
+/// kept the proxy in Codex 0.180.0.
 pub const CODEX_DENIED_READ: &str = "/private/etc/master.passwd";
 
 /// What `effectiveMode` says of a Codex session without `CODEX_DENIED_READ`:
@@ -931,6 +932,9 @@ impl Launch<'_> {
         // The mode it starts in, not the one it is in later: the operator chooses that at the plan
         if adapter(self.profile).expresses().plan_first && self.plan_first {
             reason = format!("at start, {reason}");
+        }
+        if self.codex_sockets_on(os) && !self.codex_domains.is_empty() {
+            reason.push_str(&format!(", proxy allows {}", self.codex_domains.join(", ")));
         }
         if let Some(rules) = self.codex_rules_on(os) {
             reason.push_str(", ");
@@ -2514,7 +2518,7 @@ impl Codex {
         let at = words.windows(2).position(|w| w[0] == "--sandbox" && w[1] == "workspace-write");
         if l.codex_sockets_on(os) {
             let at = at.ok_or("The Codex line has no workspace-write sandbox to give Unix sockets")?;
-            words.splice(at..at + 2, codex_socket_words(l.codex_ports));
+            words.splice(at..at + 2, codex_socket_words(l.codex_ports, l.codex_domains));
         } else if let (Some(at), Some(_), Some(_)) = (at, l.auto_root, l.sockets_refused) {
             // The check refused: workspace-write with its network off, whatever
             // `[sandbox_workspace_write].network_access` a config layer says
@@ -2550,8 +2554,8 @@ fn one_sandbox(words: &[String]) -> Result<(), String> {
 /// Seatbelt passes a profile's Unix sockets only with its network on and
 /// Codex's managed proxy running (the `network_proxy` feature, still
 /// experimental in 0.172; `--enable` fails at start on a name Codex does not
-/// know). The proxy has no allowed domain, so anything outside goes to the
-/// operator as before. Without the proxy, `network.enabled` would be the
+/// know). Only the operator's configured domains are allowed by default.
+/// An approved escalation still uses the proxy. Without the proxy, `network.enabled` would be the
 /// whole network and every Unix socket, which is why the harness runs
 /// `codex_sockets::check` before every such launch and falls back to plain
 /// workspace-write when it fails.
@@ -2568,10 +2572,10 @@ fn one_sandbox(words: &[String]) -> Result<(), String> {
 /// are writable (MCR-205): Codex takes `~/` keys and expands them itself.
 /// One denied read keeps commands that match a saved rule in the sandbox,
 /// and approved ones in a wider one (`CODEX_DENIED_READ`, MCR-707).
-pub fn codex_socket_words(ports: bool) -> Vec<String> {
+pub fn codex_socket_words(ports: bool, domains: &[String]) -> Vec<String> {
     let p = CODEX_SOCKET_PROFILE;
     let caches: String = CODEX_CACHES.iter().map(|c| format!(", \"{c}\"=\"write\"")).collect();
-    [
+    let mut words = vec![
         "--enable".to_owned(),
         "network_proxy".to_owned(),
         "-c".to_owned(),
@@ -2590,8 +2594,12 @@ pub fn codex_socket_words(ports: bool) -> Vec<String> {
         format!("permissions.{p}.network.dangerously_allow_non_loopback_proxy=false"),
         "-c".to_owned(),
         format!("permissions.{p}.network.unix_sockets={{\"{CODEX_SOCKETS}\"=\"allow\"}}"),
-    ]
-    .to_vec()
+    ];
+    if !domains.is_empty() {
+        let entries = domains.iter().map(|host| format!(r#""{host}"="allow""#)).collect::<Vec<_>>().join(", ");
+        words.extend(["-c".into(), format!("permissions.{p}.network.domains={{{entries}}}")]);
+    }
+    words
 }
 
 /// The mode a bare Qwen Code session starts in: file edits pass, a shell
@@ -5310,7 +5318,7 @@ mod tests {
         read_only.permissions.mode = Some("read-only".into());
         let resume = "019a3c48-7d0e-7d61-b1f5-6a1f0c6d2b3e";
         for ports in [false, true] {
-            let sockets = codex_socket_words(ports);
+            let sockets = codex_socket_words(ports, &[]);
             assert_eq!(sockets[..4], ["--enable", "network_proxy", "-c", "default_permissions=\"agent-mcr-sockets\""]);
             let filesystem = &sockets[5];
             for rule in [r#"":root"="read""#, r#""."="write""#, r#"".git"="read""#, r#"".codex"="read""#, r#"".agents"="read""#, r#"":slash_tmp"="write""#, r#"":tmpdir"="write""#] {
@@ -5383,7 +5391,7 @@ mod tests {
                         assert_eq!(linux, off);
                         assert_eq!(windows, off);
                         if widened {
-                            let mut expected = codex_socket_words(ports);
+                            let mut expected = codex_socket_words(ports, &[]);
                             expected.extend(plain[2..].iter().cloned());
                             assert_eq!(mac, expected);
                             assert!(!mac.contains(&"--sandbox".to_owned()));

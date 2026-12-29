@@ -739,7 +739,7 @@ export interface AutoRoot {
   state: 'used' | 'missing' | 'notAFolder' | 'ignored' | 'unresolved'; why: string | null;
 }
 export interface AutoRoots {
-  canAdd: boolean; file: string; roots: AutoRoot[]; allowedMcpServers: string[];
+  canAdd: boolean; file: string; roots: AutoRoot[]; allowedMcpServers: string[]; codexAllowedDomains?: string[];
   /** The file is refused as it is: nothing is listed, and a launch refuses it too */
   error?: string;
   outside: { changed?: boolean; first?: boolean; unknown?: string };
