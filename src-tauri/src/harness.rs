@@ -20284,7 +20284,8 @@ mod tests {
         ] {
             h.launch_os = Some(os);
             *lock(&h.sockets_check) = Some(Box::new(move |_, _| if ok { Ok((false, None)) } else { Err(("refused", true)) }));
-            let session = h.tool("session_create", &json!({"profile": "codex", "cwd": cwd})).unwrap();
+            // The line is rendered for `host_os`, the grant decided for `launch_os`
+            let session = crate::agents::with_host_os(os, || h.tool("session_create", &json!({"profile": "codex", "cwd": cwd}))).unwrap();
             let line = session_line(lock(&spawned).last().unwrap());
             assert_eq!(line.contains("network.domains="), allowed, "{line}");
             assert_eq!(session["effectiveMode"].as_str().unwrap().contains("proxy allows api.github.com, github.com"), allowed);
