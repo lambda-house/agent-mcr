@@ -1442,8 +1442,8 @@ export const canRestart = (h: Hosted, legacyService = false) => {
   if (h.exit) return false;
   const agent = agentInfo(h.harness?.profile || h.meta.profile || '');
   // A Supervisor: this build restarts it as its role; an older service restarts it bare on its own agent,
-  // so there only on one this build seats, never a new bare Codex or Pi Supervisor (review r6, 2)
-  if (h.meta.role === 'supervisor') return !legacyService || !!agent?.canSupervise;
+  // so keep the old C3 requirement for bare restarts (review r6, 2)
+  if (h.meta.role === 'supervisor') return !legacyService || (agent?.level === 'C3' && agent.canSupervise);
   return !!agent?.isAgent;
 };
 

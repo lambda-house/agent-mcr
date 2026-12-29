@@ -67,7 +67,7 @@ pub static ENVELOPE: Envelope = Envelope {
         mode_optional: true,
         promotes_under_root: &[],
         under_root: UnderRoot::Nothing,
-        supervision: false,
+        supervision: super::super::envelope::Supervision::None,
     },
     inference: &[],
     history: History {

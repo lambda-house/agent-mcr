@@ -27,7 +27,7 @@ Two things stand beside that, and neither is a wall:
 - It is an allow-list. Every table refuses unknown fields, and no field passes words to a command line: no extra arguments, raw `-c`, settings, added folders or `--allowedTools`.
 - A field the agent can't be told is refused, never ignored.
 - Words that skip the operator's prompts (`envelope::NEVER`) are never allowed. The Auto rung is refused for every role until D18a and a security review; for the Supervisor and a validator it is refused for good.
-- The Supervisor's agent must report from its first moment (C3) and ask the operator before `terminal_write`. The other roles need an agent that takes tasks (C2), else the role is `custom`. A terminal takes no role.
+- Claude Code and Codex can supervise. Only Claude Code can request `terminal_write` with operator approval. The other roles need an agent that takes tasks (C2), else the role is `custom`. A terminal takes no role.
 - Tool lists are best-effort: an agent can step around a prefix rule. What holds a promise is branch protection, read-only credentials and the operator's prompts. `CEILING_NOTE` says so wherever the ceiling is shown.
 
 **Owner words.** `OWNER_WORDS` is the one list for the cockpit and the profiles. A profile adds words and never removes one; only a delivering lead holds merge and push itself.

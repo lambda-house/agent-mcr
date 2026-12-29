@@ -204,7 +204,7 @@ history: records=Some(Claude) transcripts=Some((".claude/projects", 1)) interrup
     env: []
     mode: macos=Some("auto (root ~/work)") linux=Some("auto (root ~/work)")
 == codex
-profile: id=codex label="Codex" command="codex --sandbox workspace-write --ask-for-approval on-request" can_supervise=false task_tracking=true plan_first=false
+profile: id=codex label="Codex" command="codex --sandbox workspace-write --ask-for-approval on-request" can_supervise=true task_tracking=true plan_first=false
 signals: is_agent=true plain_terminal=false names_conversation=false reports_from_start=false silent_until_first_turn=true detects_prompt=true sees_prompt=true shows_empty_input_box=true faint_placeholder=true child_dialogs_outlive_turn=false hook_adds_context=false
 intake: takes_mcp=true takes_note=true nested_marker=None conversation_hook=None title_prefix=None file_names=("", "")/("", "")
 permissions: asks_before_terminal_write=false private_tmpdir=true expresses: model=true fallback=false efforts=["low", "medium", "high", "xhigh"] plan_first=false
@@ -235,9 +235,9 @@ history: records=Some(Codex) transcripts=Some((".codex/sessions", 3)) interrupt=
     env: []
     mode: macos=Some("workspace-write (adapter default, saved Codex rules can run commands outside the sandbox)") linux=Some("workspace-write (adapter default, saved Codex rules can run commands outside the sandbox)")
   [supervisor]
-    unix: Err("This harness cannot supervise agents")
-    windows: Err("This harness cannot supervise agents")
-    cmd: Err("This harness cannot supervise agents")
+    unix: Ok("exec codex --sandbox workspace-write --ask-for-approval on-request -c 'notify=[\"/x/mcr\",\"--harness-hook\",\"codex-notify\"]' -c tui.notifications=true -c 'mcp_servers.mcr.command=\"/x/mcr\"' -c 'mcp_servers.mcr.args=[\"--harness-mcp\"]' -c 'mcp_servers.mcr-memory.command=\"/x/mcr\"' -c 'mcp_servers.mcr-memory.args=[\"--memory-mcp\"]' -c memories.use_memories=false -c memories.generate_memories=false -c 'approvals_reviewer='\\''user'\\''' -c 'mcp_servers.supervisor.command=\"/x/mcr\"' -c 'mcp_servers.supervisor.args=[\"--supervise\"]' -c 'developer_instructions=\"<PEER_NOTE> <MEMORY_NOTE> <MEMORY_GUIDE>\"' -- 'fix '\\''quoted'\\'' input'")
+    windows: Ok(["codex", "--sandbox", "workspace-write", "--ask-for-approval", "on-request", "-c", "notify=['/x/mcr','--harness-hook','codex-notify']", "-c", "tui.notifications=true", "-c", "mcp_servers.mcr.command='/x/mcr'", "-c", "mcp_servers.mcr.args=['--harness-mcp']", "-c", "mcp_servers.mcr-memory.command='/x/mcr'", "-c", "mcp_servers.mcr-memory.args=['--memory-mcp']", "-c", "memories.use_memories=false", "-c", "memories.generate_memories=false", "-c", "approvals_reviewer='user'", "-c", "mcp_servers.supervisor.command='/x/mcr'", "-c", "mcp_servers.supervisor.args=['--supervise']", "-c", "developer_instructions='<PEER_NOTE> <MEMORY_NOTE> <MEMORY_GUIDE>'"])
+    cmd: Ok((["cmd.exe", "/d", "/v:off", "/c", "%AMCR_LAUNCH%"], ["AMCR_LAUNCH=\"codex\" \"--sandbox\" \"workspace-write\" \"--ask-for-approval\" \"on-request\" \"-c\" \"notify=['/x/mcr','--harness-hook','codex-notify']\" \"-c\" \"tui.notifications=true\" \"-c\" \"mcp_servers.mcr.command='/x/mcr'\" \"-c\" \"mcp_servers.mcr.args=['--harness-mcp']\" \"-c\" \"mcp_servers.mcr-memory.command='/x/mcr'\" \"-c\" \"mcp_servers.mcr-memory.args=['--memory-mcp']\" \"-c\" \"memories.use_memories=false\" \"-c\" \"memories.generate_memories=false\" \"-c\" \"approvals_reviewer='user'\" \"-c\" \"mcp_servers.supervisor.command='/x/mcr'\" \"-c\" \"mcp_servers.supervisor.args=['--supervise']\" \"-c\" \"developer_instructions='<PEER_NOTE> <MEMORY_NOTE> <MEMORY_GUIDE>'\""]))
     env: []
     mode: macos=Some("workspace-write (adapter default, saved Codex rules can run commands outside the sandbox)") linux=Some("workspace-write (adapter default, saved Codex rules can run commands outside the sandbox)")
   [own hooks]

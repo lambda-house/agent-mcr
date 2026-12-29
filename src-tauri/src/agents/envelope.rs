@@ -254,6 +254,14 @@ pub enum Guard {
     None,
 }
 
+/// Only an agent that prompts on every call may write to another terminal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum Supervision {
+    None,
+    WithoutTerminalWrite,
+    AskBeforeTerminalWrite,
+}
+
 /// What the harness can set of what the agent may do.
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -287,9 +295,7 @@ pub struct Surface {
     /// MCR-160): only where the operator configured a root
     pub promotes_under_root: &'static [Rung],
     pub under_root: UnderRoot,
-    /// Launched as Supervisor so that `terminal_write` is the one tool left
-    /// to its own permission prompt (MCR-76)
-    pub supervision: bool,
+    pub supervision: Supervision,
 }
 
 impl Surface {
@@ -348,7 +354,7 @@ pub const NO_SURFACE: Surface = Surface {
     mode_optional: false,
     promotes_under_root: &[],
     under_root: UnderRoot::Nothing,
-    supervision: false,
+    supervision: Supervision::None,
 };
 
 /// Where its conversations are kept, for History, Usage and resume.
@@ -424,9 +430,7 @@ pub trait Facts {
     fn is_plain_terminal(&self) -> bool;
     /// The login shell itself: a terminal with no program of its own
     fn is_shell(&self) -> bool;
-    /// May hold the Supervisor seat: an agent with hooks from its first
-    /// moment (C3) that asks before `terminal_write` (MCR-76, MCR-406). The
-    /// rule `profiles::check` applies to the supervisor role
+    /// May run the Supervisor role. Terminal input has its own check.
     fn can_supervise(&self) -> bool;
     fn names_conversation(&self) -> bool;
     fn reports_from_start(&self) -> bool;
@@ -478,7 +482,7 @@ impl<T: Adapter + ?Sized> Facts for T {
         e.kind == Kind::Terminal && e.command.is_empty()
     }
     fn can_supervise(&self) -> bool {
-        self.is_agent() && self.reports_from_start() && self.envelope().surface.supervision
+        self.is_agent() && self.takes_mcp() && self.envelope().surface.supervision != Supervision::None
     }
     fn names_conversation(&self) -> bool {
         self.envelope().signals.conversation == Conversation::AtLaunch
@@ -508,7 +512,7 @@ impl<T: Adapter + ?Sized> Facts for T {
         self.envelope().signals.hook_adds_context
     }
     fn asks_before_terminal_write(&self) -> bool {
-        self.envelope().surface.supervision
+        self.envelope().surface.supervision == Supervision::AskBeforeTerminalWrite
     }
     fn takes_mcp(&self) -> bool {
         self.envelope().intake.mcp != Mcp::None
@@ -725,11 +729,11 @@ mod tests {
         assert_eq!(crate::agents::adapter("pi").envelope().kind, Kind::Terminal);
     }
 
-    /// The seat is derived, never declared: today Claude alone holds it
+    /// Both agents launch the Supervisor MCP server
     #[test]
-    fn the_seat_is_c3_and_supervision() {
+    fn agents_that_can_run_the_supervisor() {
         let seats: Vec<_> = adapters().filter(|a| a.can_supervise()).map(|a| a.id()).collect();
-        assert_eq!(seats, ["claude"]);
+        assert_eq!(seats, ["claude", "codex"]);
     }
 
     /// A program the person installs has an install guide; the shell has none

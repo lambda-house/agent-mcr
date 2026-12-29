@@ -110,7 +110,7 @@ Continue on an Earlier row still starts the first two, through the folder's own 
 ## The Supervisor's seat
 
 **Rules**
-- The seat is derived (`can_supervise`: turn signals, reports from its start, and `surface.supervision`), never a list. Today only Claude Code has it.
+- `can_supervise` requires an agent with MCP and supervision. Claude Code asks before each `terminal_write`. Codex supervises without terminal input.
 - No Supervisor starts bare. It launches from the supervisor role, or from the built-in one when the file has no usable role. One that an earlier build started bare restarts as the role.
 - Only such a bare root starts a new conversation when its agent changes (`keeps_conversation`). For a role moved to another agent the launch refuses the change before the old process stops.
 - A save that changes which agent the next Supervisor starts on is confirmed in a native dialog (`seat_change`), not in the page. A repair that leaves it the same asks nothing.

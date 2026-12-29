@@ -95,7 +95,7 @@ export function onAgent(name: string, def: RoleDef, a: RoleAgent, endpoints: Inf
     const e = endpoints.find(x => x.id === next.endpoint);
     if (!speaks.length || (e && !speaks.includes(e.api))) { delete next.endpoint; delete next.model; cleared.push('endpoint and its model'); }
   }
-  if (next.model && !a.model && !next.endpoint) { delete next.model; cleared.push('model'); }
+  if (next.model && !next.endpoint && (!a.model || (name === SUPERVISOR && def.agent !== a.id))) { delete next.model; cleared.push('model'); }
   if (next.fallback_model && !a.fallbackModel) { delete next.fallback_model; cleared.push('fallback model'); }
   if (next.effort && !a.efforts.includes(next.effort)) { delete next.effort; cleared.push('effort'); }
   const modes = roleModes(name, a);
