@@ -41,6 +41,12 @@ it('lists every root, the missing and the ignored too, each with a button that n
   expect(host.querySelector('[role="status"]')!.textContent).toBe('Removed ~/a\\u{202e}b.');
 });
 
+it('shows the operator the network grant across roots', async () => {
+  await show(read({ codexAllowedDomains: ['api.github.com', 'github.com'] }));
+  expect(host.querySelector('strong')?.textContent).toBe('api.github.com, github.com');
+  expect(host.textContent).toContain('codexAllowedDomains');
+});
+
 it('says what a removal does not end', async () => {
   await show(read({ allowedMcpServers: ['jira', 'docs'] }));
   const text = host.querySelector('.auto-roots-after')!.textContent!;

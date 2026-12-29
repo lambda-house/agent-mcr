@@ -71,6 +71,10 @@ export default function AutoModeSettings() {
           <Button size="sm" disabled={busy} aria-label={`Remove ${r.shown}`} onClick={() => void remove(r)}>Remove</Button>
         </li>)}</ul>
       : <p className="roles-hint">No roots: every session asks you as its own mode says.</p>)}
+    {read && !read.error && <p className="roles-hint">
+      On macOS, Codex commands using the socket profile under any root can send data to these hosts without a network prompt: <strong>{read.codexAllowedDomains?.join(', ') || 'none configured'}</strong>.
+      {' '}Edit <code>codexAllowedDomains</code> in <code>{read.file}</code> to change the list for new and restarted sessions. Use exact hostnames such as <code>api.github.com</code>.
+    </p>}
     {read && <FeatureGate id={FEATURE.autoModeRoots}>
       {read.canAdd
         ? <p className="auto-roots-add"><Button size="sm" disabled={busy || !!read.error} onClick={() => void add()}>Add a folder…</Button> <small>You choose the folder and confirm it in your Mac's own dialogs, which say what a root gives.</small></p>

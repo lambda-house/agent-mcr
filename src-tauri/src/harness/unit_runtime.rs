@@ -2379,6 +2379,7 @@ impl Covered {
             root: g.root.clone(),
             folder: g.folder.clone(),
             allowed_servers: g.servers.clone(),
+            codex_domains: Vec::new(),
             rejected: Vec::new(),
         });
         self.matched = self.matched.within(&shown.unwrap_or_default());
@@ -6973,7 +6974,7 @@ mod tests {
         let bad = |name: &str| format!("/work/{name}\n\nAuto mode: no.\u{202e}\u{1b}[31m");
         let found = |root: Option<String>, trust: Trust| Ok(Covered {
             folder: bad("wt").into(),
-            matched: crate::auto_mode::RootMatch { root, folder: None, allowed_servers: vec![bad("server")], rejected: vec![bad("note")] },
+            matched: crate::auto_mode::RootMatch { root, folder: None, allowed_servers: vec![bad("server")], codex_domains: vec![], rejected: vec![bad("note")] },
             trust,
         });
         for found in [found(None, Trust::Uncovered), found(Some(bad("root")), Trust::Folder), found(Some(bad("root")), Trust::Repository(bad("main").into()))] {
