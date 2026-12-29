@@ -185,6 +185,7 @@ export interface ReportedMode { mode: string; unrestricted: boolean | null; repo
 /** What the harness service knows about a session (`harness::Tracked`). */
 export interface Tracked {
   unitTitle?: string;
+  unitWaiting?: boolean;
   name: string; profile: string; state: 'starting' | 'working' | 'idle' | 'waiting' | 'unknown' | 'exited';
   since: number; precise: boolean; agentSession: string | null;
   /** Another conversation is open in this terminal (MCR-179), even under a permission notice. */

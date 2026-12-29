@@ -1009,4 +1009,5 @@ textarea.roles-input { resize: vertical; line-height: 1.4; }
 .hs-list li.hs-unit-history { padding-left: 23px; line-height: 22px; color: var(--text-muted); }
 .hs-unit-member .hs-dot { margin: 0; }
 .hs-unit-text { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.hs-unit-note { flex: none; color: var(--text-muted); }
 .hs-unit-context { margin-left: auto; font-variant-numeric: tabular-nums; color: var(--text-muted); }

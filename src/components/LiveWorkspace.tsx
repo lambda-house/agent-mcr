@@ -27,7 +27,7 @@ import { cacheClass, indexedSession, useSessionMetrics } from './SessionMetrics'
 import { EarlierRow, HostedRow, hostedDetail, needsYou, ProgramLine } from './SessionRow';
 import { RowReferences } from './RowReferences';
 import UpdateBar from './UpdateBar';
-import { LiveUnitTile, MemberLine, unitFolders, unitGroups, unitSeat } from './units/LiveUnit';
+import { LiveUnitTile, MemberLine, memberNotes, unitFolders, unitGroups, unitSeat } from './units/LiveUnit';
 import UnitRuns from './units/UnitRuns';
 import { useDrafts } from './units/UnitDrafts';
 import { UnitDraftHost } from './units/UnitStart';
@@ -239,10 +239,11 @@ const LiveSessionRow = memo(function LiveSessionRow({
     e.dataTransfer.effectAllowed = 'copy';
   };
   if (memberLine && !choices && !colouring) {
+    const notes = memberNotes(h);
     return <li className={`hs-unit-member${selected ? ' selected' : ''}${colour ? ' tagged' : ''}`} style={tileStyle(colour)}>
-      <button type="button" className="hs-item" onClick={() => handlers.select(h.id)} title={`${label} · ${memberLine}`}
+      <button type="button" className="hs-item" onClick={() => handlers.select(h.id)} title={[`${label} · ${memberLine}`, notes].filter(Boolean).join('\n')}
         draggable={!h.exit} onDragStart={drag}>
-        <MemberLine h={h} session={session} line={memberLine}/>
+        <MemberLine h={h} session={session} line={memberLine} notes={notes}/>
       </button>
       <RowMenu label={`Actions for ${label}`} actions={() => handlers.actions(h)}/>
     </li>;

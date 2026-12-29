@@ -190,8 +190,8 @@ impl Harness {
     }
 
     /// Reads the runs the tracker was shown nothing of: after a start of the
-    /// service, which can have stopped between a record and its fact. From the
-    /// units' timer. A launch under way leaves it for the next call.
+    /// service, which can have stopped between a record and its fact. Called at
+    /// tracker startup and on the units' timer. A launch leaves it for the next call.
     pub(in crate::harness) fn read_runs(&self, failed: &mut Option<Instant>) {
         if self.frozen || self.tracker.get().is_none() || failed.is_some_and(|at| at.elapsed() < AGAIN) {
             return;
@@ -421,7 +421,10 @@ pub(super) mod tests {
         assert_eq!(rig.unit(lead, json!({"action":"check","head":head,"pr":7,"ci":"passed","baseCommit":base})).unwrap()["mergeCheck"], "CI and check command");
         let next = rig.commit();
         super::super::tests::fetched(&rig.repo, &next);
+        let phase = || lock(&rig.h.store).runs[&rig.run].tile["phase"].clone();
+        assert_eq!(phase(), "checks passed");
         let stale = check(&next);
+        assert_eq!(phase(), "new review needed");
         assert_eq!(stale["allowed"], false);
         assert_eq!(stale["baseMoved"], true);
         assert!(stale["blockers"].to_string().contains("Call review again"));
@@ -429,6 +432,7 @@ pub(super) mod tests {
         let second = rig.review(&head);
         assert_ne!(first, second);
         rig.unit(&second, pass(&head, &next, true)).unwrap();
+        assert_eq!(phase(), "waiting for checks");
         assert_eq!(check(&next)["allowed"], true);
         for round in 2..=4 {
             let moved = rig.commit();
@@ -436,6 +440,7 @@ pub(super) mod tests {
             let blocked = check(&moved);
             assert_eq!(blocked["allowed"], false);
             if round == 4 {
+                assert_eq!(phase(), "round limit reached");
                 let why = blocked["blockers"].to_string();
                 assert!(why.contains("end this run's sessions") && why.contains("start a further attempt"), "{why}");
                 let refused = rig.unit(lead, json!({"action":"review","head":head,"pr":7})).unwrap_err();
@@ -568,7 +573,12 @@ pub(super) mod tests {
         rig.h.update(|s| s.runs.clear());
         rig.h.track(Tracker::open(&rig.dir));
         assert_eq!(rig.steps(), [""; 0]);
+        let mut rows = [json!({"id":rig.lead,"meta":{"unitRun":rig.run}}), json!({"id":engineer,"meta":{"unitRun":rig.run}})];
+        lock(&rig.h.store).mark_unit_runs(&mut rows);
+        assert!(rows.iter().all(|row| row["unit"]["phase"] == "Run details unavailable"));
         rig.look();
+        lock(&rig.h.store).mark_unit_runs(&mut rows);
+        assert!(rows.iter().all(|row| row["unit"]["phase"] == "building"));
         let told = ["started", "manifestApproved", "launched", "criteriaRecorded", "launched", "ready"];
         assert_eq!(rig.steps(), told);
         // As a new start of the service reads it again

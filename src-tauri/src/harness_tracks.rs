@@ -398,14 +398,17 @@ impl Store {
 impl Harness {
     /// Starts the tracker, and waits for it at most `wait`: a slow journal
     /// must not look like a service that did not start.
-    pub(super) fn start_tracking(self: &Arc<Self>, open: impl FnOnce() -> Tracker + Send + 'static, wait: Duration) {
-        let (started, ready) = std::sync::mpsc::channel::<()>();
+    /// Recover live units within the same budget and pass any retry delay to the units timer.
+    pub(super) fn start_tracking(self: &Arc<Self>, open: impl FnOnce() -> Tracker + Send + 'static, wait: Duration) -> Option<Instant> {
+        let (started, ready) = std::sync::mpsc::channel();
         let harness = self.clone();
         std::thread::spawn(move || {
             harness.track(open());
-            drop(started);
+            let mut failed = None;
+            harness.read_runs(&mut failed);
+            let _ = started.send(failed);
         });
-        let _ = ready.recv_timeout(wait);
+        ready.recv_timeout(wait).ok().flatten()
     }
 
     /// Starts to track. The store may change meanwhile: the pass of the last

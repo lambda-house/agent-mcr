@@ -35,6 +35,8 @@ impl Book {
         }
         if self.merged(&record.run) {
             phase = "merged";
+        } else if self.base_moved(&record.run).is_some() {
+            phase = if record.max == Some(rounds.len() as u64) { "round limit reached" } else { "new review needed" };
         } else if self.checked(&record.run).is_some() {
             phase = "checks passed";
         }
@@ -54,6 +56,12 @@ impl Store {
             if session.unit_run.as_deref() != Some(run) { continue; }
             if let Some(shown) = self.runs.get(run).filter(|s| !s.tile.is_null()) {
                 row["unit"] = shown.tile.clone();
+            } else if session.unit_project.is_some() {
+                // The launch is known even if startup recovery is slow or the
+                // book is unavailable. Reserve the same tile without guessing a phase.
+                let repo = row["harness"]["worktree"]["repo"].as_str().or_else(|| row["cwd"].as_str()).filter(|p| p.len() <= 4096);
+                row["unit"] = json!({"repository":repo,"issue":format!("Unit run {}", run.chars().take(8).collect::<String>()),
+                    "local":session.unit_project.as_deref().is_some_and(|p| p.starts_with(super::LOCAL)),"pr":null,"phase":"Run details unavailable","reviewing":null,"max":null,"rounds":[]});
             }
         }
     }

@@ -4094,6 +4094,40 @@ describe('a unit from + (MCR-670, MCR-676)', () => {
     expect(host.querySelectorAll('.hs-unit-member, .hs-row')).toHaveLength(3);
   });
 
+  it('keeps the tile and its member buttons in place when run details arrive after startup', async () => {
+    const pending = { ...unit, issue: 'Unit run run-abcd', phase: 'Run details unavailable', reviewing: null, rounds: [], pr: null };
+    vi.mocked(harnessApi.list).mockResolvedValue([running, ...team.map(h => ({ ...h, unit: pending }))]);
+    await show();
+    const tile = rows()[0];
+    const member = tile.querySelectorAll('.hs-unit-member > button')[2];
+    expect(lines()[1]).toBe('Run details unavailable');
+    vi.mocked(harnessApi.list).mockResolvedValue([...team, running]);
+    await act(async () => { window.dispatchEvent(new Event('focus')); }); await flush();
+    expect(rows()[0]).toBe(tile);
+    expect(tile.querySelectorAll('.hs-unit-member > button')[2]).toBe(member);
+    expect(lines()).toEqual(review);
+  });
+
+  it('keeps watchdog flags, queued work and overdue waits on folded lines without asking the operator', async () => {
+    const engineer = { ...team[1], harness: { ...team[1].harness!, unitWaiting: true } };
+    const done = team[2];
+    const validator: Hosted = { ...done, flags: ['May be stuck', 'Turn end missing'],
+      harness: { ...done.harness!, attention: { ...done.harness!.attention!, waitingWork: 'A message waits' } },
+      waits: [{ id: 'w', kind: 'pipeline', on: 'Build', ref: 'CI 5', since: 1, expectBy: 2, overdue: true, escalated: 'supervisor' }] };
+    vi.mocked(harnessApi.list).mockResolvedValue([team[0], engineer, validator, team[3]]);
+    await show();
+    expect(lines()).toEqual(review.map(line => line === 'engineer · working' ? 'engineer · waiting for first task' : line));
+    expect(rows()[0].classList.contains('needs-you')).toBe(false);
+    const button = rows()[0].querySelectorAll<HTMLButtonElement>('.hs-unit-member > button')[2];
+    const mark = button.querySelector('[role="img"]')!;
+    for (const text of ['May be stuck', 'Turn end missing', 'A message waits', 'Overdue wait for Build', 'pipeline · CI 5', 'its supervisor was told']) {
+      expect(button.title).toContain(text);
+      expect(mark.getAttribute('aria-label')).toContain(text);
+    }
+    expect(mark.getAttribute('aria-hidden')).not.toBe('true');
+    expect(button.title).not.toContain('long report');
+  });
+
   it('shows both a permission and a question on folded validators without moving the tile', async () => {
     vi.mocked(harnessApi.list).mockResolvedValue([...team, running]);
     await show();

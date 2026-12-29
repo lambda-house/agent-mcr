@@ -16225,7 +16225,7 @@ pub fn serve(dir: &Path) -> Result<(), String> {
     let Started { _owner, listener, harness } = start(dir)?;
     // Before any thread or client can change the store, unless the journal is slow
     let journal = dir.to_path_buf();
-    harness.start_tracking(move || crate::tracker::Tracker::open(&journal), tracks::START);
+    let mut unread = harness.start_tracking(move || crate::tracker::Tracker::open(&journal), tracks::START);
 
     let watching = harness.clone();
     std::thread::spawn(move || watching.watch_runner());
@@ -16234,7 +16234,6 @@ pub fn serve(dir: &Path) -> Result<(), String> {
 
     // Checkout inspection can take seconds. Keep it off the notice and task timer.
     let units = harness.clone();
-    let mut unread = None;
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(5));
         units.close_finished_units();

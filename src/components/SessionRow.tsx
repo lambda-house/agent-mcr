@@ -1,3 +1,4 @@
+import { attentionLevel } from '../utils/needs';
 import { explicitWork } from '../utils/work';
 import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { BellRing, Check, Hourglass, SquareKanban } from 'lucide-react';
@@ -6,7 +7,7 @@ import AgentMark from './AgentMark';
 import { SessionFigures } from './SessionMetrics';
 import { formatAge } from '../utils/agent';
 import { agentInfo } from '../utils/agents';
-import { formatUntil, harnessApi, heldNote, hostedState, hungUp, liveSessionLabel, programHint, sessionSummary, STATE_LABEL, stateMark, type Hosted, type ReportedMode } from '../utils/harness';
+import { formatUntil, harnessApi, heldNote, hostedState, hungUp, liveSessionLabel, programHint, sessionSummary, STATE_LABEL, stateMark, type Hosted, type ReportedMode, type SessionWait } from '../utils/harness';
 import { sessionKey, sessionTooltip, type Session } from '../utils/sessions';
 import type { BoardCount } from '../utils/cockpit';
 import type { SessionRowProps } from '@lambda-house/journal';
@@ -19,7 +20,9 @@ import { keepSame } from '@lambda-house/ui';
  */
 
 /** Attention on a running session, or an unread report left by an ended one. */
-export const needsYou = (h: Hosted) => !!h.harness?.attention && (!h.exit || !!h.harness.attention.report);
+export const needsYou = (h: Hosted) => attentionLevel(h) !== null;
+
+export const waitTooltip = (w: SessionWait) => `Registered by the session ${formatAge(w.since)}: ${w.kind}${w.ref ? ` · ${w.ref}` : ''}\n${w.overdue ? `Expected to be over ${formatAge(w.expectBy)}${w.escalated ? `; ${w.escalated === 'operator' ? 'you were' : 'its supervisor was'} told` : ''}` : `Expected to be over ${formatUntil(w.expectBy)}`}`;
 
 /** Rows that are dimmed: idle or ended, unless something asks for the person. */
 export const rowIdle = (h: Hosted) => !needsYou(h) && (hostedState(h) === 'idle' || !!h.exit) && !(!h.exit && h.shells?.length);
@@ -92,7 +95,7 @@ export function HostedRow({ hosted: h, label, tooltip = label, session, detail =
       {h.harness?.attention?.waitingWork && <small className="hs-needs">{h.harness.attention.waitingWork}</small>}
       {!h.exit && (h.flags ?? []).map(f => <small key={f} className="hs-needs">{f}</small>)}
       {!h.exit && (h.waits ?? []).map(w => <small key={w.id} className={`hs-wait${w.overdue ? ' overdue' : ''}`}
-        title={`Registered by the session ${formatAge(w.since)}: ${w.kind}${w.ref ? ` · ${w.ref}` : ''}\n${w.overdue ? `Expected to be over ${formatAge(w.expectBy)}${w.escalated ? `; ${w.escalated === 'operator' ? 'you were' : 'its supervisor was'} told` : ''}` : `Expected to be over ${formatUntil(w.expectBy)}`}`}>
+        title={waitTooltip(w)}>
         <Hourglass size={10}/> waits for {w.on}{w.overdue ? ' · late' : ''}</small>)}
       {!h.exit && h.harness?.modeNow?.unrestricted && <small className="hs-unrestricted" title={unrestrictedTitle(h.harness.modeNow)}>
         {h.harness.modeNow.stale ? 'Unrestricted when last reported' : 'Unrestricted'}</small>}

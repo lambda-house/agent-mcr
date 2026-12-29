@@ -1,5 +1,7 @@
 import type { ReactNode } from 'react';
-import { ChevronDown, ChevronRight } from 'lucide-react';
+import { attentionLevel } from '../../utils/needs';
+import { waitTooltip } from '../SessionRow';
+import { ChevronDown, ChevronRight, CircleAlert } from 'lucide-react';
 import { compact, type Session } from '../../utils/sessions';
 import { hostedState, sessionTree, STATE_LABEL, type Hosted, type LiveRound, type RelationRow } from '../../utils/harness';
 
@@ -36,9 +38,17 @@ export function unitGroups(rows: RelationRow[]) {
 
 const cut = (text: string) => Array.from(text.slice(0, 320)).slice(0, 160).join('').replace(/\s+/g, ' ').trim();
 
-function asks(h: Hosted) {
-  const mark = h.harness?.attention;
-  return mark?.report === 'needs_human' || (!h.exit && (mark?.kind === 'permission' || hostedState(h) === 'waiting' || (mark?.kind === 'assessment' && !mark.report)));
+// A plain notice or a done report is still readable on the full row.
+const asks = (h: Hosted) => attentionLevel(h) === 'act';
+
+export function memberNotes(h: Hosted) {
+  const waiting = h.harness?.attention?.waitingWork;
+  const late = h.exit ? [] : (h.waits ?? []).filter(w => w.overdue);
+  return [
+    ...(!h.exit ? h.flags ?? [] : []),
+    ...(waiting ? [waiting] : []),
+    ...late.map(w => `Overdue wait for ${w.on}\n${waitTooltip(w)}`),
+  ].join('\n');
 }
 
 function summary(r: LiveRound) {
@@ -47,11 +57,12 @@ function summary(r: LiveRound) {
   return [`Round ${r.round}: ${verdict}${r.head ? ' ' + r.head.slice(0, 7) : ''}`, ...counts].join(', ');
 }
 
-export function MemberLine({ h, session, line }: { h: Hosted; session?: Session; line: string }) {
+export function MemberLine({ h, session, line, notes }: { notes: string; h: Hosted; session?: Session; line: string }) {
   const n = session?.context?.now;
   return <>
     <span className={`hs-dot ${asks(h) ? 'waiting' : hostedState(h)}`}/>
     <span className="hs-unit-text">{line}</span>
+    {notes && <CircleAlert className="hs-unit-note" size={13} role="img" aria-label={notes}/>}
     {!!n && <span className="hs-unit-context" title="Context in tokens">{compact(n)}</span>}
   </>;
 }
@@ -92,6 +103,7 @@ export function LiveUnitTile({ members, expanded, toggle, select, menu, row }: {
     if (round || h.id === unit.reviewing) history(round?.round ?? Infinity);
     const mark = h.harness?.attention;
     const state = asks(h) ? mark?.kind === 'permission' ? 'permission' : 'needs you'
+      : !h.exit && h.harness?.unitWaiting ? 'waiting for first task'
       : mark?.report === 'done' ? 'done' : STATE_LABEL[hostedState(h)];
     const line = round && !asks(h) ? summary(round) : `${seat(h)} · ${state}`;
     lines.push(row(r, line));
