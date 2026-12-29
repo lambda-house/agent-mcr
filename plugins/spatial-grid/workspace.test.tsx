@@ -1226,6 +1226,16 @@ describe('Spatial Grid Mode plugin', () => {
     expect(flat.map((s) => s.branchTag)).toEqual(['feat-oauth', undefined, 'ui-polish']);
   });
 
+  it('marks a worktree outside the project with its Live branch tag, also when pinned', () => {
+    const path = '/x/mytree', repo = '/work/repo';
+    const h = makeSession({ id: 'outside', cwd: path, name: 'Outside', state: 'working' });
+    h.harness!.liveTree = { path, repo, branch: 'fix/new' };
+    expect(flattenActiveSessions([h], [])[0]).toMatchObject({ projectRoot: repo, branchTag: 'fix/new' });
+    expect(flattenActiveSessions([h], [path])[0]).toMatchObject({ projectRoot: path, branchTag: 'fix/new' });
+    h.harness!.liveTree.branch = null;
+    expect(flattenActiveSessions([h], [])[0].branchTag).toBe('scratch');
+  });
+
   it('resolves wt/<branch> worktrees, percent-encoded branches, and harness.worktree.path fallback', () => {
     const wtSlash = makeSession({
       id: 's-wt-slash',

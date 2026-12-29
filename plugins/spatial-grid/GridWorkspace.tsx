@@ -1391,7 +1391,7 @@ export default function GridWorkspace({ titleBar }: GridWorkspaceProps) {
               </span>
             )}
             {flat?.branchTag && (
-              <span className="hs-rel subdir sg-window-tag" title={`Worktree / branch: ${flat.branchTag}`}>
+              <span className="hs-rel subdir sg-window-tag" title={h.harness?.liveTree?.path ?? h.cwd}>
                 <GitBranch size={9} aria-hidden="true" />
                 {flat.branchTag}
               </span>

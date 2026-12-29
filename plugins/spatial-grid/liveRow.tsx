@@ -517,7 +517,7 @@ export function CardMetrics({ m }: { m: SessionMetrics }) {
 }
 
 /** A short card's figures: a small context bar with its percent, cost and time. */
-export function ShortFigures({ m, branch }: { m: SessionMetrics; branch?: string }) {
+export function ShortFigures({ m, branch, branchPath }: { m: SessionMetrics; branch?: string; branchPath?: string }) {
   const high = m.pct !== null && m.pct >= 80;
   return (
     <span className="sg-short-figures" title={m.tooltip || undefined}>
@@ -532,7 +532,7 @@ export function ShortFigures({ m, branch }: { m: SessionMetrics; branch?: string
       {m.cost !== null && <Figure icon={<Coins size={10} />} value={`$${m.cost.toFixed(2)}`} title="Estimated cost" />}
       <Figure icon={<Timer size={10} />} value={m.time} title="Running for" />
       {branch && (
-        <span className="sg-short-branch" title={`Worktree / branch: ${branch}`}>
+        <span className="sg-short-branch" title={branchPath}>
           <GitBranch size={10} aria-hidden="true" />
           {branch}
         </span>

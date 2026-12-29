@@ -1,4 +1,4 @@
-import { hostedState, pathBelow, sectionFolders, subfolderTag, type Hosted, type Resumable } from '@agent-mcr/host';
+import { hostedState, pathBelow, sectionFolders, sessionTree, subfolderTag, type Hosted, type Resumable } from '@agent-mcr/host';
 import { asksOperator } from './liveRow';
 
 /** A past session to pick up (`Resumable` of the harness), newest first in every list here. */
@@ -85,12 +85,12 @@ export function flattenActiveSessions(hosted: Hosted[], pinned: string[], keep?:
   // whatever its code: a shell passes on its last command's, so `exit` after a failed grep is no failure
   const failed = (h: Hosted) => hostedState(h) === 'failed' && (h.harness?.profile || h.meta.profile || 'shell') !== 'shell';
   const visible = hosted.filter((h) => !h.meta.install && (!h.exit || !!keep?.has(h.id) || failed(h)));
-  const supervisorFolders = sectionFolders(visible);
+  const supervisorFolders = sectionFolders(visible, pinned);
 
   const rootSet = new Set<string>(pinned);
   for (const h of visible) {
     const base = supervisorFolders.get(h.id) ?? h.cwd;
-    const wt = WORKTREE_RE.exec(base);
+    const wt = sessionTree(h) || pinned.includes(base) ? null : WORKTREE_RE.exec(base);
     rootSet.add(wt ? wt[1] : base);
   }
   const knownRoots = [...rootSet];
@@ -98,6 +98,10 @@ export function flattenActiveSessions(hosted: Hosted[], pinned: string[], keep?:
   return visible
     .map((h) => {
       const base = supervisorFolders.get(h.id) ?? h.cwd;
+      const tree = sessionTree(h);
+      if (tree || pinned.includes(base)) {
+        return { session: h, projectRoot: base, branchTag: subfolderTag(base, h.cwd, tree)?.tag };
+      }
       const { root, branchTag } = resolveProjectRoot(base, knownRoots);
       let finalTag = branchTag ?? (h.cwd !== root ? resolveProjectRoot(h.cwd, [root]).branchTag : undefined);
       if (!finalTag && h.harness?.worktree?.path) {
