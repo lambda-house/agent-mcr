@@ -82,36 +82,49 @@ fn address(repository: &str, push: bool) -> Result<(String, Reach), String> {
     Ok((address.to_owned(), reach))
 }
 
+/// Split only the authority, never the path. Git may take a host from
+/// brackets even before an `@`, so check both sides before dropping the user.
+pub(crate) fn remote_authority(authority: &str, web: bool, scp: bool) -> Option<(Option<&str>, &str)> {
+    let word = |text: &str, more: &[u8]| !text.is_empty() && !text.starts_with('-') && text.bytes().all(|b| b.is_ascii_alphanumeric() || more.contains(&b));
+    let host = |text: &str| word(text, b".-");
+    let (who, place) = match authority.split_once('@') {
+        Some((who, place)) => {
+            let valid = if web {
+                who.bytes().all(|b| b.is_ascii_alphanumeric() || b"._~%!$&'()*+,;=:-".contains(&b))
+            } else {
+                word(who, b"._-")
+            };
+            if !valid {
+                return None;
+            }
+            ((!web).then_some(who), place)
+        }
+        None => (None, authority),
+    };
+    let valid = match place.split_once(':') {
+        Some((name, port)) => !scp && host(name) && (1..=5).contains(&port.len()) && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok(),
+        None => host(place),
+    };
+    valid.then_some((who, place))
+}
+
 /// What Git connects to for this address: https or SSH, and only forms with one reading. The page is
 /// made from the parts checked here, so the question shows the whole of what Git gets. Git takes a
 /// host from brackets, also before the `@`, and decodes `%2F` in an SSH address, and a host can
 /// resolve `..` in a path: what is not known to be plain is refused.
 fn reaches(address: &str) -> Option<Reach> {
-    let word = |text: &str, more: &[u8]| !text.is_empty() && !text.starts_with('-') && text.bytes().all(|b| b.is_ascii_alphanumeric() || more.contains(&b));
-    let host = |text: &str| word(text, b".-");
-    let host_and_port = |text: &str| match text.split_once(':') {
-        Some((name, port)) => host(name) && (1..=5).contains(&port.len()) && port.bytes().all(|b| b.is_ascii_digit()),
-        None => host(text),
-    };
-    // A second `@` is then in a part that takes none
-    let signed = |text: &str, sign_in: &dyn Fn(&str) -> bool, rest: &dyn Fn(&str) -> bool| match text.split_once('@') {
-        Some((who, place)) => sign_in(who) && rest(place),
-        None => rest(text),
-    };
-    let user = |text: &str| word(text, b"._-");
-    let sign_in = |text: &str| text.bytes().all(|b| b.is_ascii_alphanumeric() || b"._~%!$&'()*+,;=:-".contains(&b));
-    let (web, place, path, plain) = match address.split_once("://") {
-        Some(("https", rest)) => rest.split_once('/').map(|(place, path)| (true, place, path, signed(place, &sign_in, &host_and_port)))?,
-        Some(("ssh", rest)) => rest.split_once('/').map(|(place, path)| (false, place, path, signed(place, &user, &host_and_port)))?,
+    let (web, scp, rest) = match address.split_once("://") {
+        Some(("https", rest)) => (true, false, rest),
+        Some(("ssh", rest)) => (false, false, rest),
         Some(_) => return None,
-        // `git@host:owner/repo.git`; `::` is the name of a helper program
-        None => address.split_once(':').map(|(place, path)| (false, place, path, signed(place, &user, &host)))?,
+        None => (false, true, address),
     };
+    let (authority, path) = rest.split_once(if scp { ':' } else { '/' })?;
+    let (who, place) = remote_authority(authority, web, scp)?;
     let part = |text: &str| !matches!(text, "" | "." | "..") && text.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-~".contains(&b));
-    if !plain || !path.split('/').all(part) {
+    if !path.split('/').all(part) {
         return None;
     }
-    let (who, place) = place.split_once('@').map_or((None, place), |(who, place)| (Some(who), place));
     if web {
         // Who signs in is a secret here, and never said
         let (_, page) = crate::reference_links::project_page("https", place, path)?;

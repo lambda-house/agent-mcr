@@ -60,6 +60,7 @@ mod remote;
 pub use fetch::testing;
 pub use fetch::{fetch_branch, stop_fetches, tracking, Base};
 pub use remote::{origin, project};
+pub(crate) use remote::remote_authority;
 
 #[derive(Debug)]
 pub enum Error {

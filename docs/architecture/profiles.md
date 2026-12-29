@@ -67,13 +67,14 @@ Two things stand beside that, and neither is a wall:
 
 **Decision: few safe deny rules, not exhaustive ones.** A rule matches text, not words. A false deny of an ordinary push is worse than a missed exotic form: the boundary that holds is the protection of main. `FORCE_PUSH_DENIES` lists what it misses.
 
-**Who doesn't deliver** (MCR-799): profiles hold the two `NO_DELIVERY_DENIES`. Claude Code and Qwen Code launches add `more_delivery_denies`, also for old pins. Its comment lists what passes.
+Claude Code and Qwen Code add `more_delivery_denies` to profiles with both `NO_DELIVERY_DENIES`, even old pins. Only the seed adds `push-and-merge` to `validator-claude` and `backlog`.
 
-**Version tags are the owner's** (MCR-254). `git push origin *` also matched `git push origin v0.2.4`, and a pushed `v*` tag starts the release workflow. `tag_push_denies` therefore denies tags, with one rule per digit: `v*` can't tell `v0.2.4` from the branch `validator-fix`.
-- The price is two names. A branch that starts with `v` and a digit, or with `tags/v`, is pushed as `HEAD:refs/heads/<branch>`.
+**Known limit.** Resume from Past and fork start without a profile. Only sessions below a delivering lead inherit push and merge denies. Neither action is available to unit members.
+
+**Version tags are the owner's** (MCR-254). A pushed `v*` tag starts the release workflow. One rule per digit spares `validator-fix`. Push branches starting with `v` and a digit or `tags/v` as `HEAD:refs/heads/<branch>`.
 
 **Known limits of the tag rules**
-- They see the command text only. Git also picks refs from its config; `git -C`, aliases and scripts fall outside a lead's rules.
+- Force-push and tag rules cover `git -C <dir> push` too. They miss aliases, scripts and refs picked by Git config.
 - GitHub can't tell an agent from the owner, because they share credentials. The `release` environment stops publishing only after a run has started. A ruleset on `v*` tags is the owner's step ([MCR-195](https://teob.atlassian.net/browse/MCR-195)).
 - On Windows the rules with `"` are left out, because `cmd_line` refuses that character. Whether a plain rule catches a quoted name there isn't verified.
 
