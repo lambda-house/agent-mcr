@@ -357,9 +357,12 @@ pub fn proxy_from_env(var: impl Fn(&str) -> Option<String>) -> Result<std::net::
 }
 
 fn loopback_url(url: &str) -> Option<std::net::SocketAddr> {
-    let rest = url.split_once("://")?.1.trim_end_matches('/');
-    let rest = rest.rsplit_once('@').map_or(rest, |(_, host)| host);
-    let addr: std::net::SocketAddr = rest.replace("localhost", "127.0.0.1").parse().ok()?;
+    let authority = url.split_once("://")?.1.trim_end_matches('/');
+    if authority.contains(['/', '?', '#', '\\']) || authority.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let host = authority.split_once('@').map_or(authority, |(_, host)| host);
+    let addr: std::net::SocketAddr = host.replace("localhost", "127.0.0.1").parse().ok()?;
     addr.ip().is_loopback().then_some(addr)
 }
 
@@ -726,6 +729,10 @@ mod tests {
         assert_eq!(proxy_from_env(env(&[("CODEX_NETWORK_PROXY_ACTIVE", "1")])), Err("proxy"));
         let addr = proxy_from_env(env(&[("CODEX_NETWORK_PROXY_ACTIVE", "1"), ("HTTP_PROXY", "http://127.0.0.1:62842"), ("HTTPS_PROXY", "http://127.0.0.1:62842"), ("ALL_PROXY", "socks5h://127.0.0.1:62843")])).unwrap();
         assert_eq!(addr, "127.0.0.1:62842".parse().unwrap());
+        assert!(loopback_url("http://proxy.example/x@127.0.0.1:5").is_none());
+        assert!(loopback_url("http://proxy.example?x@localhost:5").is_none());
+        assert!(loopback_url("http://a@b@localhost:5").is_none());
+        assert!(loopback_url("http://user@localhost:5/").is_some());
         assert!(loopback_url("http://[::1]:8080/").is_some() && loopback_url("http://localhost:1").is_some());
     }
 

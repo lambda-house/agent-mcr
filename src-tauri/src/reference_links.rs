@@ -444,10 +444,12 @@ pub fn remotes(listing: &str) -> Vec<Value> {
             None => ("https", remote, false),
         };
         let scp = !remote.contains("://");
-        // Whoever signs in is no part of the page's address
-        let rest = rest.rsplit_once('@').map_or(rest, |(_, after)| after);
         let Some((authority, path)) = rest.split_once(if scp { ':' } else { '/' }) else { continue };
-        let host = if web { authority } else { authority.split(':').next().unwrap_or(authority) };
+        let Some((who, place)) = crate::git::remote_authority(authority, web, scp) else { continue };
+        if who.is_some() && remote.starts_with("git://") {
+            continue;
+        }
+        let host = if web { place } else { place.split(':').next().unwrap_or(place) };
         let Some((kind, url)) = project_page(scheme, host, path.trim_matches('/')) else { continue };
         if name.len() <= 64 && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-')) && !found.iter().any(|f| f["url"] == url.as_str()) {
             found.push(json!({ "name": name, "kind": kind, "url": url }));
@@ -674,6 +676,24 @@ cut\tgit@github.com:a/cut (fetch) other (fetch)\n";
         );
         assert!(!serde_json::to_string(&found).unwrap().contains("s3cret"));
         assert!(remotes("").is_empty());
+    }
+
+    #[test]
+    fn only_a_sign_in_in_the_authority_can_precede_the_host() {
+        for remote in [
+            "https://example.com/x@github.com/acme/app",
+            "ssh://git@example.com/x@github.com/acme/app",
+            "git@example.com:x@github.com:acme/app",
+            "/local/x@github.com:acme/app",
+            "https://example.com?x@github.com/acme/app",
+            "ssh://[example.com]@github.com/acme/app",
+            "ssh://git@github.com:bad/acme/app",
+            "https://a@b@github.com/acme/app",
+            "git://example.com/x@github.com/acme/app",
+            "git://user@github.com/acme/app",
+        ] {
+            assert!(remotes(&format!("origin\t{remote} (fetch)")).is_empty(), "{remote}");
+        }
     }
 
     #[test]

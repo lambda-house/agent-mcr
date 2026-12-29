@@ -81,6 +81,7 @@ const FLAGS: Record<string, string> = {
   uncertain: 'it is not known whether a notice or a task was typed',
   held: 'a message or a task waits and cannot be delivered',
   silent: 'working for a long time with no sign of it',
+  'lost-stop': 'the transcript suggests the turn ended without a Stop signal',
   'idle-owing': 'idle with a task that is not finished',
   'wait-late': 'a wait is late',
   'lost-member': 'a member ended before its result',

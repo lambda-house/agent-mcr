@@ -75,6 +75,7 @@ roles:
     permissions:
       mode: acceptEdits
       worktree: scratch
+      deny_sets: [push-and-merge]
       deny: [Edit, Write]
     contract:
       done: [refs, verdict, unverified]
@@ -122,6 +123,7 @@ roles:
     effort: high
     permissions:
       mode: manual
+      deny_sets: [push-and-merge]
       deny: [Edit, Write]
     contract:
       done: [refs]

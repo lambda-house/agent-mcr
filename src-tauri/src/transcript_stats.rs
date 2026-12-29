@@ -44,6 +44,42 @@ fn key_of(id: &str) -> Key {
     key
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum PromptKey {
+    Plain(Key),
+    Pasted(Key),
+}
+
+impl PromptKey {
+    // Claude wraps one queued paste directly and adds outer newlines for
+    // a live paste. Never extract a task from part of a larger prompt.
+    fn read(text: &str) -> Option<Self> {
+        let tagged = |s: &str| s.contains("<pasted_content") || s.contains("</pasted_content");
+        if !tagged(text) {
+            return Some(Self::Plain(key_of(text)));
+        }
+        let block = match text.strip_prefix("\n\n") {
+            Some(rest) => rest.strip_suffix('\n')?,
+            None => text,
+        };
+        let (id, rest) = block.strip_prefix("<pasted_content id=\"")?.split_once("\">\n")?;
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
+            return None;
+        }
+        let (body, close) = rest.rsplit_once("\n</pasted_content id=\"")?;
+        (close.strip_suffix("\">")? == id && !tagged(body)).then(|| Self::Pasted(key_of(body)))
+    }
+
+    fn matches(self, task: &str) -> bool {
+        match self {
+            Self::Plain(key) => key == key_of(task),
+            // Assignment already trimmed the stored task. submit_writes strips
+            // ESC, preserves line breaks and sends Enter as a separate write.
+            Self::Pasted(key) => key == key_of(&task.replace('\x1b', "")),
+        }
+    }
+}
+
 /// An RFC3339 timestamp in milliseconds; 0 when it is missing or malformed.
 fn millis(at: &str) -> u64 {
     chrono::DateTime::parse_from_rfc3339(at).map(|d| d.timestamp_millis().max(0) as u64).unwrap_or(0)
@@ -75,6 +111,9 @@ pub struct Stats {
     pub cache_ttl: u64,
     /// When the latest main-conversation response was recorded (ms), at its first row
     pub last_turn_at: u64,
+    pub possible_stop: Option<u64>,
+    // Time and hash only. A supervisor must identify the task's own turn.
+    prompt: Option<(u64, PromptKey)>,
     input_equivalent: f64,
     /// When each response was recorded (ms), subagents in the file included: the latest `MAX_TURNS`
     turns: VecDeque<u64>,
@@ -253,6 +292,21 @@ impl Stats {
     }
     fn claude_row(&mut self, r: &Value, kind: &str, at: u64) {
         let side = r["isSidechain"] == true;
+        if !side && r["agentId"].is_null() {
+            match kind {
+                "system" if matches!(r["subtype"].as_str(), Some("turn_duration" | "stop_hook_summary")) => self.possible_stop = Some(at),
+                "user" => {
+                    self.possible_stop = None;
+                    let content = &r["message"]["content"];
+                    let result = content.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(|v| v["type"] == "tool_result"));
+                    if !result && r["isMeta"] != true && r["isCompactSummary"] != true {
+                        self.prompt = content.as_str().and_then(PromptKey::read).map(|key| (at, key));
+                    }
+                }
+                "assistant" => self.possible_stop = None,
+                _ => {}
+            }
+        }
         let m = &r["message"];
         if kind == "assistant" && m["usage"].is_object() && m["model"] != "<synthetic>" {
             self.model(m["model"].as_str().unwrap_or(""));
@@ -490,6 +544,9 @@ pub struct Figures {
     pub compactions: u64,
     pub cache_ttl: u64,
     pub last_turn_at: u64,
+    pub possible_stop: Option<u64>,
+    // Time and hash only. A supervisor must identify the task's own turn.
+    pub(crate) prompt: Option<(u64, PromptKey)>,
     /// Input-token equivalents; None for Qwen Code: no list-price study of
     /// its models (the ratios of MCR-149 are Claude's and Codex's)
     pub input_equivalent: Option<u64>,
@@ -500,6 +557,12 @@ pub struct Figures {
     /// Where that read began (`next_place`): it saw every row written before.
     /// Set by the worker
     pub place: u64,
+}
+
+impl Figures {
+    pub fn ended_task(&self, started: u64, text: &str, end: u64) -> bool {
+        self.possible_stop == Some(end) && self.prompt.is_some_and(|(at, key)| started > 0 && started <= at && at < end && key.matches(text))
+    }
 }
 
 impl Stats {
@@ -517,6 +580,8 @@ impl Stats {
             turns: self.turns.iter().copied().collect(),
             turns_dropped: self.turns_dropped,
             policy: self.policy,
+            possible_stop: self.possible_stop,
+            prompt: self.prompt,
             place: 0,
         }
     }
@@ -806,7 +871,13 @@ impl Contexts {
                 }
             }
             match f.read(SLICE) {
-                Ok(true) => settled = Some(Some(Arc::new(Figures { place, ..f.stats.figures() }))),
+                Ok(true) => {
+                    let mut figures = Figures { place, ..f.stats.figures() };
+                    if f.observed != f.offset {
+                        figures.possible_stop = None;
+                    }
+                    settled = Some(Some(Arc::new(figures)));
+                }
                 Ok(false) => {}
                 // Gone, replaced or refused: dropped, and looked for again after a while
                 Err(e) => {
@@ -1031,6 +1102,99 @@ mod tests {
         let mut claude = Stats::new(crate::agents::Records::Claude);
         claude.row(&turn("2026-12-25T10:01:00Z", "danger-full-access", "never"));
         assert_eq!(claude.figures().policy, None);
+    }
+
+    #[test]
+    fn lost_stop_requires_the_tasks_own_prompt() {
+        let mut stats = Stats::new(crate::agents::Records::Claude);
+        let at = "2026-01-01T10:00:00Z";
+        let end = "2026-01-01T10:00:01Z";
+        let stop = json!({"type":"system","subtype":"stop_hook_summary","timestamp":end});
+        stats.row(&json!({"type":"user","timestamp":at,"message":{"content":"Build it"}}));
+        stats.row(&json!({"type":"user","message":{"content":[{"type":"tool_result"}]}}));
+        stats.row(&stop);
+        let f = stats.figures();
+        assert!(f.ended_task(millis(at), "Build it", millis(end)));
+        assert!(!f.ended_task(millis(at) + 1, "Build it", millis(end)));
+        assert!(!f.ended_task(millis(at), "Another task", millis(end)));
+        stats.row(&json!({"type":"user","timestamp":end,"message":{"content":"Continue"}}));
+        assert!(!stats.figures().ended_task(millis(at), "Build it", millis(end)));
+    }
+
+    #[test]
+    fn lost_stop_matches_only_one_complete_claude_paste() {
+        let task = format!("Sort the samples.\r\n{}Report the totals.", "Check the date and source of each sample.\n".repeat(32));
+        let block = |body: &str| format!("<pasted_content id=\"X7\">\n{body}\n</pasted_content id=\"X7\">");
+        let queued = block(&task);
+        let live = format!("\n\n{queued}\n");
+        let confirms = |row: &str, expected: &str| {
+            let at = "2026-01-01T10:00:00Z";
+            let end = "2026-01-01T10:01:00Z";
+            let mut stats = Stats::new(Records::Claude);
+            stats.row(&json!({"type":"user","timestamp":at,"message":{"role":"user","content":row}}));
+            stats.row(&json!({"type":"system","subtype":"turn_duration","timestamp":end}));
+            stats.figures().ended_task(millis(at), expected, millis(end))
+        };
+        assert!(confirms(&queued, &task));
+        assert!(confirms(&live, &task));
+        assert!(confirms(&task, &task));
+        assert!(confirms(&queued, &format!("\x1b{task}")));
+        assert!(!confirms(&queued, &task.replace("\r\n", "\n")));
+        for bad in [
+            format!("{queued}\n{queued}"), format!("before{queued}"), format!("{queued}after"),
+            queued.replacen("X7", "Y8", 1), queued.replace("X7", "x/y"), queued.replace("X7", ""),
+            format!("\n{queued}\n"), format!("\n\n{queued}"), format!("{queued}\n"), format!("{live}\n"),
+            block(&queued), block(&format!("{task}\n")),
+        ] {
+            assert!(!confirms(&bad, &task));
+            assert!(!confirms(&bad, &bad));
+        }
+        assert!(!confirms(&block(&queued), &queued));
+    }
+
+    fn check_intervening_row(row: Value) {
+        let mut stats = Stats::new(Records::Claude);
+        let at = "2026-01-01T10:00:00Z";
+        let end = "2026-01-01T10:02:00Z";
+        stats.row(&json!({"type":"user","timestamp":at,"message":{"role":"user","content":"Build it"}}));
+        stats.row(&json!({"type":"system","subtype":"stop_hook_summary","timestamp":"2026-01-01T10:00:30Z"}));
+        assert!(stats.figures().possible_stop.is_some());
+        stats.row(&row);
+        assert_eq!(stats.figures().possible_stop, None);
+        stats.row(&json!({"type":"system","subtype":"turn_duration","timestamp":end}));
+        assert!(stats.figures().ended_task(millis(at), "Build it", millis(end)));
+    }
+
+    #[test]
+    fn lost_stop_preserves_the_task_prompt_across_a_skill_load() {
+        check_intervening_row(json!({
+            "type":"user", "timestamp":"2026-01-01T10:01:00Z", "isMeta":true,
+            "message":{"role":"user","content":[{"type":"text","text":"Example skill: sort the samples by date."}]}
+        }));
+    }
+
+    #[test]
+    fn lost_stop_preserves_the_task_prompt_across_compaction() {
+        check_intervening_row(json!({
+            "type":"user", "timestamp":"2026-01-01T10:01:00Z", "isCompactSummary":true,
+            "message":{"role":"user","content":"The sample list was sorted. The build remains."}
+        }));
+    }
+
+    #[test]
+    fn lost_stop_only_counts_main_turn_ends_until_the_next_turn() {
+        let mut stats = Stats::new(crate::agents::Records::Claude);
+        let at = "2026-01-01T10:00:00Z";
+        for subtype in ["stop_hook_summary", "turn_duration"] {
+            let mut row = json!({"type":"system","subtype":subtype,"timestamp":at,"isSidechain":true});
+            stats.row(&row);
+            assert_eq!(stats.figures().possible_stop, None);
+            row["isSidechain"] = json!(false);
+            stats.row(&row);
+            assert_eq!(stats.figures().possible_stop, Some(millis(at)));
+            stats.row(&json!({"type":"user","timestamp":at}));
+            assert_eq!(stats.figures().possible_stop, None);
+        }
     }
 
     /// Codex: a repeated `token_count` is one response at its first time; a

@@ -32,7 +32,7 @@ import UnitRuns from './units/UnitRuns';
 import { useDrafts } from './units/UnitDrafts';
 import { UnitDraftHost } from './units/UnitStart';
 import { refreshWork } from './WorkPane';
-import { loadSavedUnit, localBinding, repositoryContexts, roleGaps, sessionContext, unitRuntime, whoRuns, type Binding, type SavedUnit } from './units/runtime';
+import { loadSavedUnit, localBinding, repositoryContexts, roleGaps, sessionContext, trustNotice, unitRuntime, whoRuns, type Binding, type SavedUnit } from './units/runtime';
 import { UpdateRun } from './UpdateRun';
 import { isUpdateInstall, sessionResolver, branchRequest, keptWorktreeNote, heldCheckoutNote, agentProfileLabel, agentProfileTitle, startAsksText, type StartAsks, canRestart, clearableHold, directorySections, ENDED_ROW_GRACE_MS, endedExecutor, FILE_WATCHERS_TITLE, fileWatchersText, folderVisibility, HIDDEN_REASON, type HiddenReason, executorsBelow, HARNESS_PREFERENCES_CHANGED, AGENTS_CHECKED, harnessApi, LEGACY_SERVICE_HINT, SESSIONS_MOVED, hostedState, isSupervisor, liveSessionLabel, type NeedLinks, maybeOpenElsewhere, notAllowed, relationRows, runningFor, sectionFolders, sessionTree, SESSION_DRAG_TYPE, sessionReference, sessionSummary, shellHealth, shortPath, showHostedRow, STATE_LABEL, storeNoticeLines, subagentActive, subfolderTag, supervisorChoices, tildePath, type AgentCheck, type HarnessStatus, type OnBranch, type RelationRow, type Hosted, type Resumable } from '../utils/harness';
 import { useStore } from '../store';
@@ -896,8 +896,9 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
       // A start that failed may have left a launch to check: nothing here sends it again
       catch (reason) { unitUnconfirmed(incident('units.project.failed', `Starting the unit in ${where} failed. ${err(reason)} Nothing is started twice: open Unit runs from this folder's + to check for a launch.`)); return; }
       // Said of a unit that started only: a refused start leaves nobody working under a root (MCR-669)
-      if (unitsLive.current) setUnitAuto(checked.autoMode ? `Unit in ${where}: ${checked.autoMode}` : '');
       const lead = 'started' in started ? started.started : undefined;
+      const notice = [lead && trustNotice(lead), checked.autoMode].filter(Boolean).join(' ');
+      if (unitsLive.current) setUnitAuto(notice ? `Unit in ${where}: ${notice}` : '');
       if (lead) unitStarted(lead.session, unitsLive.current, pane);
       else unitUnconfirmed(`The unit started in ${where}, and this service did not name the lead's session: open Unit runs from this folder's + to find it.`);
     } catch (reason) { stopped(err(reason)); }

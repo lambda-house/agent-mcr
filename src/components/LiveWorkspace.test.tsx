@@ -3560,6 +3560,15 @@ describe('a unit from + (MCR-670, MCR-676)', () => {
     expect(requests().map(r => [r.action, r.base])).toEqual([['status', 'feature/x'], ['start', 'feature/x']]);
   });
 
+  it('shows a missing folder trust from the launch even without a preview note', async () => {
+    vi.mocked(harnessApi.list).mockResolvedValue([ended, running, lead]);
+    answer = request => request.action === 'start' ? { ...started, started: { ...started.started, willAsk: ['trust'] } } : ready;
+    await show();
+    await startUnit();
+    expect(shown()).toEqual(['lead-1']);
+    expect(host.textContent).toContain('Claude Code may ask you to trust the folder.');
+  });
+
   it('says in the list whether an auto-mode root covers the unit it starts, and asks and holds back nothing for it (MCR-669)', async () => {
     vi.mocked(harnessApi.list).mockResolvedValue([ended, running, lead]);
     answer = request => ({ status: { ...ready, autoMode: 'Your auto-mode root /work covers /work/wt' }, start: started } as Record<string, unknown>)[request.action as string];

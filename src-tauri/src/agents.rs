@@ -2128,7 +2128,7 @@ impl Claude {
                 .map(String::from)
                 .into_iter()
                 // A version tag is the owner's, like a release (MCR-254)
-                .chain(crate::profiles::tag_push_denies(cmd_exe))
+                .chain(crate::profiles::lead_push_denies(cmd_exe))
                 {
                     if !p.tools.deny.contains(&rule) {
                         w.push(rule);
@@ -4354,12 +4354,13 @@ mod tests {
         let mut qwen = crate::profiles::bare("qwen").unwrap().profile;
         crate::profiles::with_delivery_denies(&mut qwen);
         qwen.inference.model = Some("qwen3-coder-plus".into());
-        for p in [claude, qwen] {
+        let lead = crate::profiles::choose(Path::new("/nonexistent-config-dir"), "lead@claude-opus").unwrap().profile;
+        for p in [claude, qwen, lead] {
             let (settings, mcp) = adapter(&p.adapter).file_names(false, true);
             let (settings, mcp, plugin) = (format!("{DIR}\\{settings}"), format!("{DIR}\\{mcp}"), format!("{DIR}\\claude-plugin-implementer"));
             let l = Launch { profile: &p.adapter, agent: Some(&p), exe: "C:\\Program Files\\Agent MCR\\agent-mcr.exe", settings: &settings, mcp: &mcp, plugin: &plugin, note: true, memory: true, agent_session: Some(QWEN_ID), ..Default::default() };
             let args = with_host_os("windows", || windows_args(&l)).unwrap();
-            let more = crate::profiles::more_delivery_denies(&p);
+            let more = if p.delivers() { crate::profiles::lead_push_denies(true) } else { crate::profiles::more_delivery_denies(&p) };
             assert!(!more.is_empty() && more.iter().all(|r| args.iter().any(|a| a.ends_with(r.as_str()))), "{args:?}");
             let length = cmd_line(&args).unwrap().len();
             assert!(length < 8191, "{}: {length}", p.adapter);

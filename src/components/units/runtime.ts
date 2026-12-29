@@ -23,7 +23,10 @@ export interface RunItem { read: boolean; changes: number; unread: { digest: str
 export interface Delivery { ready?: { branch?: string; head: string }[]; runId: string; pullRequest: number | null; head: string | null; rounds: Round[]; open: Record<string, string>; followUps: Record<string, string>; checked: string | null; merged: string | null;
   plan?: RunPlan | null; item?: RunItem | null; /** What came after the latest verdict, where that approves */ afterApproval?: { item: boolean; criteria: boolean } }
 /** The session a start confirmed, in the launch's own words: the page selects this one and guesses none. */
-export interface Started { runId: string; member: string; session: string }
+export interface Started { runId: string; member: string; session: string; willAsk?: string[] }
+export const trustNotice = (start: Started) => start.willAsk?.includes('trust')
+  ? 'Folder trust was not recorded. Claude Code may ask you to trust the folder.'
+  : '';
 /** A run with a live session, as the app's question names it */
 export interface OpenRun { runId: string; issue: string }
 /** Such runs in one line */

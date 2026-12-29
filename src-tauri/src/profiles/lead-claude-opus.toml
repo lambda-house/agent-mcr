@@ -9,7 +9,7 @@
 # Force pushes, a mirror push and deleting main are denied, best-effort
 # (M2; FORCE_PUSH_DENIES in profiles.rs, which check() requires). A rule
 # matches text, not words, so each one starts its flag at a word, and none
-# matches an ordinary branch push. Not caught: `git -C <dir> push`,
+# matches an ordinary branch push. Not caught:
 # `git -c ... push`, git aliases, scripts, bundled short flags (`-uf`),
 # `--prune`, deleting main with --delete/-d before the remote or after
 # another ref, `:main` without a remote, `:refs/heads/main`, and ref updates
