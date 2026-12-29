@@ -2160,6 +2160,8 @@ pub struct Tracked {
     /// given later takes it away (`finish`)
     #[serde(skip_serializing_if = "Option::is_none")]
     handed_over: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "crate::worktrees::saved_tree")]
+    live_tree: Option<crate::worktrees::LiveTree>,
     /// Only a worktree this harness created and marked as its own.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "crate::worktrees::lenient")]
     pub worktree: Option<crate::worktrees::Managed>,
@@ -3133,6 +3135,8 @@ fn saved_work<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<SavedWork
 struct Ended {
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "saved_work")]
     work: Option<SavedWork>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "crate::worktrees::saved_tree")]
+    live_tree: Option<crate::worktrees::LiveTree>,
     /// Canonical launch folder for a later resume through a transcript alias.
     #[serde(skip_serializing_if = "String::is_empty")]
     cwd: String,
@@ -3172,6 +3176,10 @@ struct Ended {
 }
 
 impl Tracked {
+    fn section_tree(&self) -> Option<crate::worktrees::LiveTree> {
+        self.worktree.as_ref().map(|w| w.live_tree()).or_else(|| self.live_tree.clone())
+    }
+
     /// The conversations it is known to have run, each once: its own, and the
     /// one it was launched with
     fn conversations(&self) -> Vec<String> {
@@ -3942,7 +3950,7 @@ impl Store {
     /// the oldest past `MAX_ENDED` and `ENDED_DAYS`
     fn remember_ended(&mut self, id: &str, now: u64) {
         let Some(t) = self.sessions.get(id) else { return };
-        let mut ended = Ended { track: t.track.clone(), unit_run: t.unit_run.clone(), cwd: t.cwd.clone(), conversations: t.conversations(), former_ids: t.former_ids.clone(), at: now, review_bar: self.review_bar(t), ..Ended::default() };
+        let mut ended = Ended { live_tree: t.section_tree(), track: t.track.clone(), unit_run: t.unit_run.clone(), cwd: t.cwd.clone(), conversations: t.conversations(), former_ids: t.former_ids.clone(), at: now, review_bar: self.review_bar(t), ..Ended::default() };
         if t.unit_member.as_deref() == Some("validator") && !t.unit_end_seen {
             ended.unit_lost = t.unit_project.clone();
         }
@@ -7653,12 +7661,15 @@ type BindStep = Arc<dyn Fn(&Harness, &str) + Send + Sync>;
 #[cfg(test)]
 type BindConnect = Arc<dyn Fn(&Harness, &Path, Instant) -> Result<Stream, String> + Send + Sync>;
 
+type TreeLookup = Arc<std::sync::OnceLock<Option<crate::worktrees::LiveTree>>>;
+
 pub struct Harness {
     /// Serialize launches, restarts and managed cleanup so a hosted session
     /// cannot take over a checkout while it is being removed.
     worktree_lifecycle: Mutex<()>,
     /// Whether session folders are still there, and when that was asked (`Harness::folder_there`)
     folders: Mutex<BTreeMap<String, (Instant, bool)>>,
+    live_trees: Mutex<BTreeMap<String, TreeLookup>>,
     /// One writer at a time per session (MCR-97): held by `submit` from the
     /// text to its Enter, and by a line placed for the operator. Without it
     /// a placed line could land between a task's text and the harness's own
@@ -8175,7 +8186,7 @@ impl Harness {
         // The run's part of the sign-in (MCR-427): made here, so that no
         // bridge thread waits for it at its first work call
         crate::work::identity(0);
-        let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] pauses: Mutex::new(BTreeMap::new()), #[cfg(test)] during_write: Mutex::new(None), #[cfg(test)] on_screen: Mutex::new(None), #[cfg(test)] after_ancestry: Mutex::new(None), #[cfg(test)] after_spawn: Mutex::new(None), #[cfg(test)] bind_step: Mutex::new(None), #[cfg(test)] bind_connect: Mutex::new(None), #[cfg(test)] folder_probe: Mutex::new(None), #[cfg(test)] resolve_probe: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] record_wait: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] review_check: Ok(()), #[cfg(test)] launch_os: None, loop_told: Mutex::new(BTreeMap::new()), unrecorded_told: AtomicBool::new(false), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), plugin_links: crate::plugin_links::PluginLinkManager::open(dir), observed: Default::default(), roles_known: crate::roles::known_vault(), screens: Mutex::new(BTreeMap::new()), look_tried: Mutex::new(BTreeMap::new()), own_text: Mutex::new(BTreeMap::new()), box_missing: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeMap::new()), rested: Mutex::new(BTreeMap::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), proof_marks: Mutex::new(BTreeMap::new()), #[cfg(test)] shown_stale: Mutex::new(BTreeSet::new()), #[cfg(test)] shown_mark: Mutex::new(BTreeMap::new()), #[cfg(test)] lost_write: Mutex::new(None), #[cfg(test)] moved_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] timed_out_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), hints_looked: Mutex::new(0), contexts: crate::transcript_stats::Contexts::new(), tracker: std::sync::OnceLock::new(), perf: Perf::new() };
+        let harness = Self { worktree_lifecycle: Mutex::new(()), live_trees: Default::default(), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] pauses: Mutex::new(BTreeMap::new()), #[cfg(test)] during_write: Mutex::new(None), #[cfg(test)] on_screen: Mutex::new(None), #[cfg(test)] after_ancestry: Mutex::new(None), #[cfg(test)] after_spawn: Mutex::new(None), #[cfg(test)] bind_step: Mutex::new(None), #[cfg(test)] bind_connect: Mutex::new(None), #[cfg(test)] folder_probe: Mutex::new(None), #[cfg(test)] resolve_probe: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] record_wait: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] review_check: Ok(()), #[cfg(test)] launch_os: None, loop_told: Mutex::new(BTreeMap::new()), unrecorded_told: AtomicBool::new(false), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), plugin_links: crate::plugin_links::PluginLinkManager::open(dir), observed: Default::default(), roles_known: crate::roles::known_vault(), screens: Mutex::new(BTreeMap::new()), look_tried: Mutex::new(BTreeMap::new()), own_text: Mutex::new(BTreeMap::new()), box_missing: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeMap::new()), rested: Mutex::new(BTreeMap::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), proof_marks: Mutex::new(BTreeMap::new()), #[cfg(test)] shown_stale: Mutex::new(BTreeSet::new()), #[cfg(test)] shown_mark: Mutex::new(BTreeMap::new()), #[cfg(test)] lost_write: Mutex::new(None), #[cfg(test)] moved_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] timed_out_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), hints_looked: Mutex::new(0), contexts: crate::transcript_stats::Contexts::new(), tracker: std::sync::OnceLock::new(), perf: Perf::new() };
         // What the first update is compared with (MCR-330): the store as read
         // and set up above, serialised as it would be written, so an update
         // that changes nothing after a start is no change. Before anything
@@ -8458,6 +8469,7 @@ impl Harness {
             Ok(bytes) => {
                 self.update(|s| {
                     if let Some(t) = s.sessions.get_mut(id) {
+                        t.live_tree = Some(tree.live_tree());
                         t.worktree = None;
                     }
                 });
@@ -8473,6 +8485,7 @@ impl Harness {
                 // Removed through Git: there is nothing left to hold the record for
                 self.update(|s| {
                     if let Some(t) = s.sessions.get_mut(id) {
+                        t.live_tree = Some(tree.live_tree());
                         t.worktree = None;
                     }
                 });
@@ -8758,6 +8771,7 @@ impl Harness {
                 tracked.track = None;
                 (tracked.acts, tracked.end_asked) = (Vec::new(), None);
                 let flags: Vec<&str> = crate::tracker::watchdog::said(&std::mem::take(&mut tracked.flags)).into_iter().map(|(_, text)| text).collect();
+                tracked.live_tree = tracked.section_tree();
                 out["harness"] = json!(tracked);
                 if info["exit"].is_null() && !flags.is_empty() {
                     out["flags"] = json!(flags);
@@ -10622,6 +10636,67 @@ impl Harness {
             lock(&self.own_text).insert(session.to_string(), OwnText { text, keys, typed });
         }
         Ok(())
+    }
+
+    fn live_tree(&self, cwd: &str) -> Option<crate::worktrees::LiveTree> {
+        let slot = lock(&self.live_trees).entry(cwd.to_owned()).or_default().clone();
+        slot.get_or_init(|| crate::worktrees::live_tree(Path::new(cwd))).clone()
+    }
+
+    fn earlier_rows(&self, list: &[Resumable], live: bool) -> Vec<Value> {
+        // The last conversation is not always known. Earlier ones can share its checkout.
+        let mut ids = BTreeMap::new();
+        let mut folders = BTreeMap::new();
+        if live {
+            let store = lock(&self.store);
+            for e in store.ended.values() {
+                if let Some(tree) = &e.live_tree {
+                    for id in &e.conversations {
+                        ids.insert(id.clone(), tree.clone());
+                    }
+                    if !e.cwd.is_empty() && folders.get(&e.cwd).is_none_or(|(at, _)| *at < e.at) {
+                        folders.insert(e.cwd.clone(), (e.at, tree.clone()));
+                    }
+                }
+            }
+            for t in store.sessions.values() {
+                if let Some(tree) = t.section_tree() {
+                    folders.insert(t.cwd.clone(), (t.launched, tree));
+                }
+            }
+        }
+        list.iter().map(|r| {
+            let mut out = json!(r);
+            if !self.folder_there(&r.cwd) { out["gone"] = json!(true); }
+            if !live { return out; }
+            let tree = ids.get(&r.id).or_else(|| folders.get(&r.cwd).map(|(_, tree)| tree)).cloned().or_else(|| self.live_tree(&r.cwd));
+            if let Some(tree) = tree { out["liveTree"] = json!(tree); }
+            out
+        }).collect()
+    }
+
+    fn live_sections(&self, rows: &mut [Value]) {
+        let mut found = Vec::new();
+        for row in rows {
+            if !row["harness"]["liveTree"].is_null() { continue; }
+            let Some(cwd) = row["cwd"].as_str() else { continue };
+            if let Some(tree) = self.live_tree(cwd) {
+                row["harness"]["liveTree"] = json!(tree);
+                if let Some(id) = row["id"].as_str() {
+                    found.push((id.to_owned(), tree));
+                }
+            }
+        }
+        // Keep a positive answer when the checkout goes away, including across service restarts.
+        if !found.is_empty() {
+            self.update(|s| {
+                for (id, tree) in found {
+                    if let Some(t) = s.sessions.get_mut(&id) {
+                        t.live_tree = Some(tree);
+                    }
+                }
+            });
+        }
     }
 
     /// `folder_there`, remembered per folder for `FOLDER_CHECK_MS`: the list is
@@ -14293,6 +14368,7 @@ impl Harness {
             }
             "sessions" => {
                 let mut rows = self.sessions()?;
+                self.live_sections(&mut rows);
                 self.mark_review_steps(&mut rows);
                 Ok(json!({ "sessions": rows }))
             }
@@ -14665,20 +14741,7 @@ impl Harness {
                         r
                     })
                     .collect();
-                // Whether each folder is still there, asked once per folder: the
-                // app leaves out folders that are gone (MCR-107). Asked here, of
-                // folders the transcripts name, and not by the page of any path it likes
-                let mut there: BTreeMap<String, bool> = BTreeMap::new();
-                let sessions: Vec<Value> = list
-                    .iter()
-                    .map(|r| {
-                        let mut out = json!(r);
-                        if !*there.entry(r.cwd.clone()).or_insert_with(|| self.folder_there(&r.cwd)) {
-                            out["gone"] = json!(true);
-                        }
-                        out
-                    })
-                    .collect();
+                let sessions = self.earlier_rows(&list, req["live"] == true);
                 Ok(json!({ "sessions": sessions }))
             }
             // The memory server's connection, as the app sees and steers it. Only the app
@@ -25347,6 +25410,7 @@ mod tests {
         assert_eq!(removed["worktree"]["status"], "removed", "{removed}");
         assert!(removed["worktree"]["bytesFreed"].as_u64().unwrap() > 0);
         assert!(!track.join("wt/two").exists());
+        assert_eq!(json!(lock(&h.store).ended[second_id].live_tree), json!({"repo": checkout, "path": track.join("wt/two"), "branch": "two"}));
         assert_eq!(git(&checkout, &["rev-parse", "refs/heads/two"]), head);
         assert!(!lock(&h.store).sessions.contains_key(second_id));
         assert!(reported(second_id, "Removed worktree"));
@@ -26113,6 +26177,40 @@ mod tests {
         assert!(!agy.at_prompt(&format!("Press esc to cancel a turn\n> \n{status}")));
         // A screen that shows neither menu marker with the words printed above it is taken for the input box
         assert!(agy.at_prompt("The footer reads ? for shortcuts when idle\n  1. Allow once\n  2. Deny\n  ↑/↓ Navigate"));
+    }
+
+    #[test]
+    fn live_sections_remember_an_unmanaged_worktree_after_removal() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = dunce::canonicalize(temp.path()).unwrap();
+        let repo = dir.join("repo");
+        crate::worktrees::tests::init(&repo);
+        let path = dir.join("beside");
+        let git = crate::worktrees::tests::git;
+        git(&repo, &["update-ref", "refs/heads/feature/one", "HEAD"]);
+        git(&repo, &["worktree", "add", "-q", "--no-checkout", path.to_str().unwrap(), "feature/one"]);
+        let h = Harness::open(&dir);
+        let cwd = path.display().to_string();
+        h.update(|s| {
+            s.sessions.insert("one".into(), Tracked { cwd: cwd.clone(), agent_session: Some("past".into()), ..Tracked::default() });
+        });
+        let mut rows = [json!({"id":"one","cwd":cwd,"harness":{}})];
+        h.live_sections(&mut rows);
+        let expected = json!({"repo": repo, "path": path, "branch": "feature/one"});
+        assert_eq!(rows[0]["harness"]["liveTree"], expected);
+        assert!(lock(&h.store).sessions["one"].worktree.is_none());
+        git(&repo, &["worktree", "remove", "--force", path.to_str().unwrap()]);
+        assert_eq!(json!(h.live_tree(&cwd)), expected);
+        h.update(|s| {
+            s.remember_ended("one", now_ms());
+            s.sessions.remove("one");
+        });
+        let history = Resumable { agent: "claude", id: "past".into(), cwd, modified: 1, title: None, role: None, tags: vec![] };
+        let reopened = Harness::open(&dir);
+        let earlier = reopened.earlier_rows(&[history], true);
+        assert_eq!(earlier[0]["gone"], true);
+        assert_eq!(earlier[0]["liveTree"], expected);
+        assert!(reopened.live_tree(repo.to_str().unwrap()).is_none());
     }
 
     #[test]

@@ -337,6 +337,48 @@ pub fn checkouts(repo: &Path) -> Result<PathBuf, String> {
     Ok(beside(&repo, &common)?.join("wt"))
 }
 
+/// Display only. Unlike Managed this never gives the harness a checkout to remove.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct LiveTree {
+    path: PathBuf,
+    repo: PathBuf,
+    branch: Option<String>,
+}
+
+pub fn saved_tree<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<LiveTree>, D::Error> {
+    Ok(serde_json::from_value(serde_json::Value::deserialize(d)?).ok())
+}
+
+impl Managed {
+    pub fn live_tree(&self) -> LiveTree {
+        let branch = match &self.checkout {
+            Checkout::Branch { branch, .. } => Some(branch.clone()),
+            Checkout::Scratch { .. } => None,
+        };
+        LiveTree { path: self.path.clone(), repo: self.repo.clone(), branch }
+    }
+}
+
+pub fn live_tree(dir: &Path) -> Option<LiveTree> {
+    // Skip ordinary folders and main checkouts. A linked checkout has a Git file.
+    if !dir.is_absolute() || !dir.ancestors().map(|p| p.join(".git")).find(|p| p.exists())?.is_file() {
+        return None;
+    }
+    let MainCheckout::At(repo) = main_checkout(dir).ok()? else { return None };
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let path = git_path(dir, "--show-toplevel", deadline).ok()?;
+    if path == repo {
+        return None;
+    }
+    let head = run(dir, &["symbolic-ref", "-q", "HEAD"], deadline).ok()?;
+    let branch = match head.status.code()? {
+        0 => Some(line(&head.stdout).ok()?.strip_prefix("refs/heads/")?.to_owned()),
+        1 => None,
+        _ => return None,
+    };
+    Some(LiveTree { path, repo, branch })
+}
+
 /// What Git says of the main checkout around a folder
 #[derive(Debug, PartialEq, Eq)]
 pub enum MainCheckout {
@@ -1119,6 +1161,8 @@ pub mod tests {
         for dir in [&repo, &repo.join("inside"), &tree] {
             assert_eq!(main_checkout(dir).unwrap(), MainCheckout::At(repo.clone()), "{}", dir.display());
         }
+        assert!(live_tree(&repo.join("inside")).is_none());
+        assert_eq!(json!(live_tree(&tree)), json!({"path": tree, "repo": repo, "branch": null}));
         // Bare, also under the name of a checkout's own metadata
         for name in ["bare.git", "bare/.git"] {
             let bare = top.join(name);

@@ -433,6 +433,19 @@ describe('executors in a worktree below their lead (MCR-133)', () => {
   const wt = '/work/teob-ai/.claude/worktrees/agent-mcr-129';
   const worker: Hosted = { ...running, id: 'w1', cwd: wt, started: 2, harness: { profile: 'claude', state: 'working', name: 'Worker', supervisor: 'lead' } as Hosted['harness'] };
 
+  it('starts from the repository when the only row is a worktree beside it', async () => {
+    const path = '/work/beside';
+    vi.mocked(harnessApi.list).mockResolvedValue([{ ...worker, cwd: path, harness: { ...worker.harness!, supervisor: null,
+      worktree: { path, repo: '/work/repo', checkout: { Branch: { branch: 'feature/new' } } } } }]);
+    vi.mocked(harnessApi.spawn).mockResolvedValue(running);
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+    expect(rows()[0].querySelector('.hs-rel.subdir')?.textContent).toBe('feature/new');
+    await act(async () => button('Start a session in /work/repo').click()); await flush();
+    const start = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find(item => item.textContent?.startsWith('Claude'));
+    await act(async () => start!.click()); await flush();
+    expect(vi.mocked(harnessApi.spawn).mock.lastCall?.slice(0, 2)).toEqual(['claude', '/work/repo']);
+  });
+
   it('lists the executor in its lead\'s section with a tag, and its folder\'s earlier conversations there too', async () => {
     vi.mocked(harnessApi.list).mockResolvedValue([lead, worker]);
     vi.mocked(harnessApi.resumable).mockResolvedValue([{ agent: 'claude', id: 'old', cwd: '/work/teob-ai/.claude/worktrees/agent-mcr-120', modified: 1, title: 'Earlier worker' }]);
@@ -1690,8 +1703,23 @@ describe('Live workspace', () => {
       expect(harnessApi.signal).not.toHaveBeenCalled();
     });
 
+    it('keeps Earlier under the repository after the lead and checkout are gone (MCR-605)', async () => {
+      const liveTree = { repo: '/work/repo', path: '/other/lane', branch: 'feature/one' };
+      vi.mocked(harnessApi.resumable).mockResolvedValue([{ agent: 'claude', id: 'old', cwd: liveTree.path, modified: 1, title: 'Earlier worker', gone: true, liveTree }]);
+      await show([executor('a', 'Lane A', { cwd: liveTree.path }, { supervisor: null, worktree: liveTree, liveTree })]);
+      expect(folders().map(f => f.getAttribute('aria-label'))).toEqual(['Folder /work/repo']);
+      expect(button('Start a session in /work/repo')).not.toBeNull();
+      await act(async () => folders()[0].querySelector<HTMLButtonElement>('.hs-earlier-toggle')!.click());
+      const tag = folders()[0].querySelector('.hs-rel.subdir');
+      expect(tag?.textContent).toBe('feature/one');
+      expect(tag?.getAttribute('title')).toBe('In /other/lane');
+      await act(async () => toggle()!.click());
+      expect(entry()!.querySelector('section')?.getAttribute('aria-label')).toBe('Ended executors in /work/repo');
+      expect(entry()!.querySelector('.hs-rel.subdir')?.getAttribute('title')).toBe('Works in /other/lane');
+    });
+
     it('keeps no folder in the list for them, and shows no entry without one', async () => {
-      // The lead is gone, so each worktree is a folder of its own
+      // An older service gave no repository and the lead is gone.
       await show([{ ...running, cwd: '/work/other' }, executor('a', 'Lane A', {}, { supervisor: null }), executor('b', 'Lane B', {}, { supervisor: null })]);
       expect(folders().map(f => f.getAttribute('aria-label'))).toEqual(['Folder /work/other']);
       await act(async () => toggle()!.click());

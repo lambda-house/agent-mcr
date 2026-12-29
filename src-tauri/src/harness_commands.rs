@@ -1682,7 +1682,7 @@ pub async fn harness_resumable(access: State<'_, AccessState>) -> Result<Value, 
     if !access.access.lock().map(|a| a.session_workspace).unwrap_or(false) {
         return Err("Turn on the Sessions workspace to resume earlier sessions".into());
     }
-    blocking(|| service(json!({"op": "resumable", "days": 14}))).await
+    blocking(|| service(json!({"op": "resumable", "days": 14, "live": true}))).await
 }
 
 /// What sessions reported to the person, and the live notes of the bulletin board.

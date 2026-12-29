@@ -33,7 +33,7 @@ import { UnitDraftHost } from './units/UnitStart';
 import { refreshWork } from './WorkPane';
 import { loadSavedUnit, localBinding, repositoryContexts, roleGaps, sessionContext, unitRuntime, whoRuns, type Binding, type SavedUnit } from './units/runtime';
 import { UpdateRun } from './UpdateRun';
-import { isUpdateInstall, sessionResolver, branchRequest, keptWorktreeNote, heldCheckoutNote, agentProfileLabel, agentProfileTitle, startAsksText, type StartAsks, canRestart, clearableHold, directorySections, ENDED_ROW_GRACE_MS, endedExecutor, FILE_WATCHERS_TITLE, fileWatchersText, folderVisibility, HIDDEN_REASON, type HiddenReason, executorsBelow, HARNESS_PREFERENCES_CHANGED, AGENTS_CHECKED, harnessApi, LEGACY_SERVICE_HINT, SESSIONS_MOVED, hostedState, isSupervisor, liveSessionLabel, type NeedLinks, maybeOpenElsewhere, notAllowed, relationRows, runningFor, sectionFolders, SESSION_DRAG_TYPE, sessionReference, sessionSummary, shellHealth, shortPath, showHostedRow, STATE_LABEL, storeNoticeLines, subagentActive, subfolderTag, supervisorChoices, tildePath, type AgentCheck, type HarnessStatus, type OnBranch, type RelationRow, type Hosted, type Resumable } from '../utils/harness';
+import { isUpdateInstall, sessionResolver, branchRequest, keptWorktreeNote, heldCheckoutNote, agentProfileLabel, agentProfileTitle, startAsksText, type StartAsks, canRestart, clearableHold, directorySections, ENDED_ROW_GRACE_MS, endedExecutor, FILE_WATCHERS_TITLE, fileWatchersText, folderVisibility, HIDDEN_REASON, type HiddenReason, executorsBelow, HARNESS_PREFERENCES_CHANGED, AGENTS_CHECKED, harnessApi, LEGACY_SERVICE_HINT, SESSIONS_MOVED, hostedState, isSupervisor, liveSessionLabel, type NeedLinks, maybeOpenElsewhere, notAllowed, relationRows, runningFor, sectionFolders, sessionTree, SESSION_DRAG_TYPE, sessionReference, sessionSummary, shellHealth, shortPath, showHostedRow, STATE_LABEL, storeNoticeLines, subagentActive, subfolderTag, supervisorChoices, tildePath, type AgentCheck, type HarnessStatus, type OnBranch, type RelationRow, type Hosted, type Resumable } from '../utils/harness';
 import { useStore } from '../store';
 import { adoptColour, colourSession, ownColour, shownColour, TILE_COLOUR_LABEL, TILE_COLOURS, type TileColour } from '../utils/tileColours';
 import { EMPTY_HISTORY, renamed, step, visit } from '../utils/liveHistory';
@@ -234,7 +234,7 @@ const LiveSessionRow = memo(function LiveSessionRow({
 }: LiveSessionRowProps) {
   const now = Date.now();
   const choice = ([id, text]: [string, string]) => <option key={id} value={id}>{text}</option>;
-  const sub = subfolderTag(section, h.cwd);
+  const sub = subfolderTag(section, h.cwd, sessionTree(h));
   const state = hostedState(h);
   const role = executors ? 'is-supervisor' : '';
   const works = h.harness?.supervisor ? 'is-executor' : '';
@@ -254,9 +254,11 @@ const LiveSessionRow = memo(function LiveSessionRow({
           {/* What the launch wrote on the session: a mark to read, and no right to anything (MCR-670) */}
           {h.meta.unitRun && <span className="hs-rel unit" title={`Unit run ${h.meta.unitRun.slice(0, 8)} · ${unitSeat(h.meta.unitMember)}, as its launch recorded it`} aria-label={`Unit ${unitSeat(h.meta.unitMember)}`}><Users size={11}/>{unitSeat(h.meta.unitMember)}</span>}
         </>}
-        // Its folder below the section's on a line of its own: in the name it would be the first thing the ellipsis cuts (MCR-133)
-      under={elsewhereCwd !== undefined ? <small className="hs-under" title={elsewhereCwd}>under {elsewhereLabel} · {shortPath(tildePath(elsewhereCwd, home))}</small>
-          : sub && <small className="hs-under"><span className="hs-rel subdir" title={`Works in ${sub.path}`}>{sub.tag}</span></small>}/>
+        // A separate line keeps the name's ellipsis from cutting the tag (MCR-133).
+        under={<>
+          {elsewhereCwd !== undefined && <small className="hs-under" title={elsewhereCwd}>under {elsewhereLabel} · {shortPath(tildePath(elsewhereCwd, home))}</small>}
+          {sub && <small className="hs-under"><span className="hs-rel subdir" title={`Works in ${sub.path}`}>{sub.tag}</span></small>}
+        </>}/>
     </button>
     {/* Out of sight until the row is pointed at or the button has the keyboard: the meters stand where it stood */}
     <RowMenu label={`Actions for ${label}`} actions={() => handlers.actions(h)}/>
@@ -1090,7 +1092,7 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
   }, [listed]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { if (focus?.id) select(focus.id); }, [focus]); // eslint-disable-line react-hooks/exhaustive-deps
   const suggestions = useMemo(() => [...new Set([status?.home ?? '', ...recentDirectories].filter(Boolean))].slice(0, 40), [status, recentDirectories]);
-  const sectionBySession = useMemo(() => sectionFolders(hosted), [hosted]);
+  const sectionBySession = useMemo(() => sectionFolders(hosted, pinned), [hosted, pinned]);
   const ordered = useMemo(() => hosted.filter(h => h.exit || !isSupervisor(h))
     .sort((a, b) => a.started - b.started || a.id.localeCompare(b.id)), [hosted]);
   const shownHosted = useMemo(() => ordered.filter(h => showHostedRow(h, listNow)), [ordered, listNow]);
@@ -1818,7 +1820,7 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
                 {open ? <ChevronDown size={12}/> : <ChevronRight size={12}/>}<History size={11}/> Earlier · {d.earlier.length} · last {formatAge(d.earlier[0].modified)}
               </button>
               {open && <ul aria-label={`Earlier sessions in ${d.path}`}>
-                {d.earlier.slice(0, 12).map(r => { const sub = subfolderTag(d.path, r.cwd); return <li key={r.id} className={`hs-earlier-row${liveList.colours[r.id] ? ' tagged' : ''}`} style={tileStyle(liveList.colours[r.id])}>
+                {d.earlier.slice(0, 12).map(r => { const sub = subfolderTag(d.path, r.cwd, r.liveTree); return <li key={r.id} className={`hs-earlier-row${liveList.colours[r.id] ? ' tagged' : ''}`} style={tileStyle(liveList.colours[r.id])}>
                   <button type="button" className="hs-item hs-resume" disabled={!status || starting || lookingForAgents} title={`${lookingForAgents ? 'Looking for agents…\n' : ''}Continue this ${agentShort(r.agent)} session ${sub ? `in ${r.cwd}` : 'here'}${maybeOpenElsewhere(r, Date.now()) ? '. It changed minutes ago: close it in its other terminal first' : ''}\n${r.id}`} onClick={() => void start(undefined, r.cwd, r.id)}>
                     <EarlierRow agent={r.agent} title={titles[r.id] || r.title || `${agentShort(r.agent)} session`} modified={r.modified} note={maybeOpenElsewhere(r, Date.now()) ? ' · open elsewhere?' : ''}/>
                     {sub && <small className="hs-subdir-line"><span className="hs-rel subdir" title={`In ${sub.path}`}>{sub.tag}</span></small>}
