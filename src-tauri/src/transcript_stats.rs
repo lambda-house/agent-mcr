@@ -75,6 +75,9 @@ pub struct Stats {
     pub cache_ttl: u64,
     /// When the latest main-conversation response was recorded (ms), at its first row
     pub last_turn_at: u64,
+    pub possible_stop: Option<u64>,
+    // Time and hash only. A supervisor must identify the task's own turn.
+    prompt: Option<(u64, Key)>,
     input_equivalent: f64,
     /// When each response was recorded (ms), subagents in the file included: the latest `MAX_TURNS`
     turns: VecDeque<u64>,
@@ -253,6 +256,21 @@ impl Stats {
     }
     fn claude_row(&mut self, r: &Value, kind: &str, at: u64) {
         let side = r["isSidechain"] == true;
+        if !side && r["agentId"].is_null() {
+            match kind {
+                "system" if matches!(r["subtype"].as_str(), Some("turn_duration" | "stop_hook_summary")) => self.possible_stop = Some(at),
+                "user" => {
+                    self.possible_stop = None;
+                    let content = &r["message"]["content"];
+                    let result = content.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(|v| v["type"] == "tool_result"));
+                    if !result {
+                        self.prompt = content.as_str().map(|text| (at, key_of(text)));
+                    }
+                }
+                "assistant" => self.possible_stop = None,
+                _ => {}
+            }
+        }
         let m = &r["message"];
         if kind == "assistant" && m["usage"].is_object() && m["model"] != "<synthetic>" {
             self.model(m["model"].as_str().unwrap_or(""));
@@ -490,6 +508,9 @@ pub struct Figures {
     pub compactions: u64,
     pub cache_ttl: u64,
     pub last_turn_at: u64,
+    pub possible_stop: Option<u64>,
+    // Time and hash only. A supervisor must identify the task's own turn.
+    pub(crate) prompt: Option<(u64, Key)>,
     /// Input-token equivalents; None for Qwen Code: no list-price study of
     /// its models (the ratios of MCR-149 are Claude's and Codex's)
     pub input_equivalent: Option<u64>,
@@ -500,6 +521,12 @@ pub struct Figures {
     /// Where that read began (`next_place`): it saw every row written before.
     /// Set by the worker
     pub place: u64,
+}
+
+impl Figures {
+    pub fn ended_task(&self, started: u64, text: &str, end: u64) -> bool {
+        self.possible_stop == Some(end) && self.prompt.is_some_and(|(at, key)| started > 0 && started <= at && at < end && key == key_of(text))
+    }
 }
 
 impl Stats {
@@ -517,6 +544,8 @@ impl Stats {
             turns: self.turns.iter().copied().collect(),
             turns_dropped: self.turns_dropped,
             policy: self.policy,
+            possible_stop: self.possible_stop,
+            prompt: self.prompt,
             place: 0,
         }
     }
@@ -806,7 +835,13 @@ impl Contexts {
                 }
             }
             match f.read(SLICE) {
-                Ok(true) => settled = Some(Some(Arc::new(Figures { place, ..f.stats.figures() }))),
+                Ok(true) => {
+                    let mut figures = Figures { place, ..f.stats.figures() };
+                    if f.observed != f.offset {
+                        figures.possible_stop = None;
+                    }
+                    settled = Some(Some(Arc::new(figures)));
+                }
                 Ok(false) => {}
                 // Gone, replaced or refused: dropped, and looked for again after a while
                 Err(e) => {
@@ -1031,6 +1066,39 @@ mod tests {
         let mut claude = Stats::new(crate::agents::Records::Claude);
         claude.row(&turn("2026-12-25T10:01:00Z", "danger-full-access", "never"));
         assert_eq!(claude.figures().policy, None);
+    }
+
+    #[test]
+    fn lost_stop_requires_the_tasks_own_prompt() {
+        let mut stats = Stats::new(crate::agents::Records::Claude);
+        let at = "2026-01-01T10:00:00Z";
+        let end = "2026-01-01T10:00:01Z";
+        let stop = json!({"type":"system","subtype":"stop_hook_summary","timestamp":end});
+        stats.row(&json!({"type":"user","timestamp":at,"message":{"content":"Build it"}}));
+        stats.row(&json!({"type":"user","message":{"content":[{"type":"tool_result"}]}}));
+        stats.row(&stop);
+        let f = stats.figures();
+        assert!(f.ended_task(millis(at), "Build it", millis(end)));
+        assert!(!f.ended_task(millis(at) + 1, "Build it", millis(end)));
+        assert!(!f.ended_task(millis(at), "Another task", millis(end)));
+        stats.row(&json!({"type":"user","timestamp":end,"message":{"content":"Continue"}}));
+        assert!(!stats.figures().ended_task(millis(at), "Build it", millis(end)));
+    }
+
+    #[test]
+    fn lost_stop_only_counts_main_turn_ends_until_the_next_turn() {
+        let mut stats = Stats::new(crate::agents::Records::Claude);
+        let at = "2026-01-01T10:00:00Z";
+        for subtype in ["stop_hook_summary", "turn_duration"] {
+            let mut row = json!({"type":"system","subtype":subtype,"timestamp":at,"isSidechain":true});
+            stats.row(&row);
+            assert_eq!(stats.figures().possible_stop, None);
+            row["isSidechain"] = json!(false);
+            stats.row(&row);
+            assert_eq!(stats.figures().possible_stop, Some(millis(at)));
+            stats.row(&json!({"type":"user","timestamp":at}));
+            assert_eq!(stats.figures().possible_stop, None);
+        }
     }
 
     /// Codex: a repeated `token_count` is one response at its first time; a

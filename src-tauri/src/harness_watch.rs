@@ -55,6 +55,7 @@ impl Store {
         let below = if t.state == "working" { self.below(id) } else { BTreeSet::new() };
         let tells = |a: &Attention| !untaken_mark(a) && a.kind != "notification";
         Member {
+            possible_stop: t.lost_stop(now).map(|(_, at)| at),
             working: t.state == "working" && t.attempt.is_none() && prompt_mark(t).is_none(),
             idle: t.state == "idle",
             since: t.since,
@@ -85,7 +86,7 @@ impl Store {
             (Rule::Untaken, Some(_)) => (assigner(), format!("Task {task} was entered in the session mcr:{id}, which has not taken it. The operator was told. Nothing is typed there again: look at the session.")),
             (Rule::Untaken, None) => (listener(t), format!("A message notice was entered in the session mcr:{id}, which has not taken it: its messages wait in its inbox. The operator was told. Nothing is typed there again: look at the session.")),
             (Rule::Uncertain, None) => (listener(t), format!("It is not known whether a message notice was typed in the session mcr:{id}. Its messages wait unread in its inbox, and no notice of them is typed again: look at the session.")),
-            (Rule::Silent, _) => (listener(t), format!("The session mcr:{id} has worked for more than {} minutes with no sign of it. It may be stuck, or in one long tool call. Nothing was changed in it: look at the session.", self.silent_ms() / 60_000)),
+            (Rule::Silent, _) => (listener(t), format!("The session mcr:{id} has worked for more than {} minutes with no sign of it. It may be stuck, or in one long tool call. Check terminal_read and supervision_status. Use task_cancel for your queued tasks. For a possible lost Stop, review the result and use executor_end with check_lost_stop.", self.silent_ms() / 60_000)),
             (Rule::IdleOwing, _) => (listener(t), format!("The session mcr:{id} has been idle for more than {} minutes with task {task} not finished, and it registered no wait: look at the session.", OWING_MS / 60_000)),
             _ => return None,
         };
@@ -230,7 +231,7 @@ impl Harness {
     }
 
     /// Check the review and reserve the end in one write. Never wait for the runner under the store lock.
-    pub(super) fn hang_up_checked(&self, id: &str, check: impl FnOnce(&Store) -> Result<(), String>) -> Result<Value, String> {
+    pub(super) fn hang_up_checked(&self, id: &str, check: impl FnOnce(&mut Store) -> Result<(), String>) -> Result<Value, String> {
         self.update(|s| {
             check(s)?;
             if let Some(t) = s.sessions.get_mut(id) {
@@ -242,6 +243,7 @@ impl Harness {
             self.update(|s| {
                 if let Some(t) = s.sessions.get_mut(id) {
                     t.end_asked = None;
+                    t.closing_lost_stop = false;
                 }
             });
         })

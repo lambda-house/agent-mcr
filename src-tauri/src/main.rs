@@ -1276,6 +1276,13 @@ fn apply_linux_rendering_workarounds() {
 }
 
 fn main() {
+    // A hook reports no build stamp. Avoid looking up the executable on its deadline.
+    let mut args = std::env::args_os();
+    if args.nth(1).as_deref() == Some(std::ffi::OsStr::new("--harness-hook")) {
+        let event = args.next().unwrap_or_default();
+        harness::hook_bridge(event.to_str().unwrap_or_default(), args.next().and_then(|a| a.into_string().ok()));
+        return;
+    }
     // Which program file this process runs, taken before anything can replace it (MCR-251 S3)
     upgrade::build();
     // The runner owns agent terminals and outlives the app (started by launchd).
@@ -1355,10 +1362,6 @@ fn main() {
         Some(codex_sockets::PROBE_FLAG) => {
             let arg = |n| std::env::args().nth(n).unwrap_or_default();
             std::process::exit(codex_sockets::probe_main(&arg(2), &arg(3), &arg(4)));
-        }
-        Some("--harness-hook") => {
-            harness::hook_bridge(&std::env::args().nth(2).unwrap_or_default(), std::env::args().nth(3));
-            return;
         }
         _ => {}
     }

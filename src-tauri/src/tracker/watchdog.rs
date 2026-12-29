@@ -28,6 +28,7 @@ pub enum Rule {
     Uncertain,
     Held,
     Silent,
+    LostStop,
     IdleOwing,
     WaitLate,
     LostMember,
@@ -41,6 +42,7 @@ impl Rule {
             Rule::Untaken => "A notice or a task was entered and not taken",
             Rule::Uncertain => "It is not known whether a notice or a task was typed",
             Rule::Held => "A message or a task waits and cannot be delivered",
+            Rule::LostStop => "Possible lost Stop: the transcript suggests the turn ended. Check the terminal",
             Rule::Silent => "May be stuck: working for a long time with no sign of it",
             Rule::IdleOwing => "Idle with a task that is not finished",
             Rule::WaitLate => "A wait is late",
@@ -138,6 +140,7 @@ pub struct Entered {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Member {
     pub working: bool,
+    pub possible_stop: Option<u64>,
     pub idle: bool,
     /// Of that state
     pub since: u64,
@@ -179,6 +182,7 @@ fn stands(m: &Member, flag: &Flag, clock: &Clock, now: u64) -> bool {
         Rule::Uncertain if flag.task.is_some() => heard <= at && !(m.working && since > at),
         Rule::Uncertain => m.unread,
         Rule::Held => m.undelivered.is_some(),
+        Rule::LostStop => m.working && m.possible_stop == Some(flag.since),
         Rule::Silent => m.working && m.since == flag.since && heard <= at,
         Rule::IdleOwing => owes(m) == Some(flag.since),
         Rule::WaitLate | Rule::LostMember | Rule::Outdated => false,
@@ -214,6 +218,10 @@ pub fn judge(m: &Member, flags: &[Flag], spans: Spans, clock: &Clock, now: u64) 
     if let Some(since) = m.undelivered.filter(|since| over(*since, HELD_MS)) {
         // The supervisor is told where only the operator can end it (`tell_held`)
         raise(Rule::Held, since, None, false);
+    }
+    // A file can raise a flag only. No inbox message or typing.
+    if let Some(at) = m.possible_stop.filter(|_| m.working) {
+        raise(Rule::LostStop, at, None, false);
     }
     // Also after a report that asks: it went on working, and can hang
     if m.working && m.hooks && over(later(m.since, m.heard), spans.silent) {
