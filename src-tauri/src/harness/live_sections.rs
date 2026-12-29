@@ -278,6 +278,16 @@ impl Folders {
 }
 
 #[cfg(test)]
+impl Harness {
+    // The first batch may return before any of its workers have answered.
+    pub(super) fn settled_earlier(&self, list: &[Resumable]) -> Vec<Value> {
+        self.earlier_rows(list, true);
+        for r in list { self.live_trees.wait(&r.cwd); }
+        self.earlier_rows(list, true)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::worktrees::tests::{git, init};
@@ -299,9 +309,11 @@ mod tests {
         list.push(past("deleted", &dir.join("gone")));
         list.push(past("linked", &side));
         let barrier = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let (entered, started) = std::sync::mpsc::channel();
         let held = barrier.clone();
         lock(&h.live_trees.0).probe = Some(Arc::new(move |cwd| {
             if cwd.starts_with("/Volumes/offline-") {
+                entered.send(()).unwrap();
                 let _wait = held.1.wait_timeout_while(lock(&held.0), Duration::from_secs(8), |open| !*open).unwrap();
                 false
             } else {
@@ -313,8 +325,17 @@ mod tests {
         let elapsed = start.elapsed();
         assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
         assert!(first[..12].iter().all(|r| r["folderPending"] == true));
-        assert_eq!(first[12]["gone"], true);
-        assert_eq!(first[13]["liveTree"]["repo"], json!(repo));
+        // Each local answer delivered after the snapshot increments the revision once.
+        let late = first[12..].iter().filter(|r| r["folderPending"] == true).count() as u64;
+        for _ in 0..WORKERS / 2 { started.recv_timeout(Duration::from_secs(4)).unwrap(); }
+        for r in &list[12..] { h.live_trees.wait(&r.cwd); }
+        let local = h.earlier_rows(&list[12..], true);
+        assert_eq!(local[0]["gone"], true);
+        assert_eq!(local[1]["liveTree"]["repo"], json!(repo));
+        for (initial, settled) in first[12..].iter().zip(&local) {
+            if initial["folderPending"] != true { assert_eq!(initial, settled); }
+        }
+        assert_eq!(h.live_trees.revision(), late);
         assert_eq!(lock(&h.live_trees.0).on_shares, WORKERS / 2);
         // No worker can answer a second time during the return. The cached
         // results, including the negative one, must survive the absence.
@@ -331,11 +352,12 @@ mod tests {
             }));
         }
         let revision = h.live_trees.revision();
-        assert_eq!(revision, 0, "age alone never asks for another read");
+        assert_eq!(revision, late, "age alone never asks for another read");
         let returned = h.earlier_rows(&list, true);
         *lock(&barrier.0) = true;
         barrier.1.notify_all();
-        assert_eq!(returned, first);
+        assert_eq!(returned[..12], first[..12]);
+        assert_eq!(returned[12..], local);
         for r in &list { h.live_trees.wait(&r.cwd); }
         assert!(h.live_trees.revision() > revision);
     }
@@ -394,9 +416,9 @@ mod tests {
         let pending = h.earlier_rows(&history, true);
         assert_eq!(pending[0]["folderPending"], true);
         let before = h.live_trees.revision();
-        lock(&h.live_trees.0).probe = None;
         release.send(()).unwrap();
         h.live_trees.wait(cwd);
+        lock(&h.live_trees.0).probe = None;
         assert_eq!(h.live_trees.revision(), before + 1);
         let failed = h.earlier_rows(&history, true);
         assert!(failed[0].get("folderPending").is_none());
@@ -422,9 +444,7 @@ mod tests {
 
         std::fs::write(file, original).unwrap();
         h.live_trees.expire(cwd);
-        h.earlier_rows(&history, true);
-        h.live_trees.wait(cwd);
-        let fixed = h.earlier_rows(&history, true);
+        let fixed = h.settled_earlier(&history);
         assert_eq!(fixed[0]["liveTree"], json!({"repo":repo,"path":side,"branch":null}));
         assert!(fixed[0].get("folderUnknown").is_none());
         assert_eq!(h.live_trees.revision(), before + 2);
@@ -448,7 +468,7 @@ mod tests {
             });
         });
         let history = [past("old", &side), past("another", &side), past("plain", &plain)];
-        let rows = h.earlier_rows(&history, true);
+        let rows = h.settled_earlier(&history);
         assert_eq!(rows[0]["liveTree"], saved);
         assert_eq!(rows[1]["liveTree"], saved);
         assert!(rows[2].get("liveTree").is_none());
@@ -466,7 +486,7 @@ mod tests {
         git(&repo, &["worktree", "add", "-q", "--detach", "--no-checkout", cwd]);
         let h = Harness::open(&dir);
         let history = [past("old", &side)];
-        let tree = h.earlier_rows(&history, true)[0]["liveTree"].clone();
+        let tree = h.settled_earlier(&history)[0]["liveTree"].clone();
         assert_eq!(tree["repo"], json!(repo));
         let mut rows = [json!({"id":"one","cwd":cwd,"harness":{}})];
         h.update(|s| {
@@ -509,7 +529,7 @@ mod tests {
                 });
             }
         });
-        let rows = h.earlier_rows(&[past("past", &side)], true);
+        let rows = h.settled_earlier(&[past("past", &side)]);
         assert_eq!(rows[0]["liveTree"]["repo"], "new");
     }
 
