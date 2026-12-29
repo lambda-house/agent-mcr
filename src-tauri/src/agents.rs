@@ -696,7 +696,7 @@ pub const CODEX_SOCKETS: &str = "/private/tmp/agent-mcr-sockets";
 /// 17519), as the profile's filesystem keys: what cargo and sbt write with a
 /// warm cache, measured with `codex sandbox --log-denials` on 28 Nov
 /// (codex-cli 0.172). The network stays behind the proxy, so a download
-/// still goes to the operator; these only spare the prompts of a warm cache.
+/// needs a listed host; these only spare the prompts of a warm cache.
 /// Each is code a later build runs outside any sandbox, which the owner
 /// weighs in 17519; configuration and executables stay read-only
 /// (`CODEX_CACHES_CLOSED`)

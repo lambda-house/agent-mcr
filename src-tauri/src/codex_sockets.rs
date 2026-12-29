@@ -940,17 +940,19 @@ mod tests {
         let exe = std::env::var("AMCR_PROBE_EXE").expect("AMCR_PROBE_EXE: the built agent-mcr");
         let cwd = std::env::current_dir().unwrap();
         let env: Vec<(String, String)> = crate::runner::pty_env().into_iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect();
-        let run = |prefix: &str| {
+        let run = |prefix: &str, domains: &[String]| {
             let nonce = crate::runner::random_id()[..16].to_string();
             let login = |line: Line| vec![crate::harness::login_shell(), "-l".into(), "-i".into(), "-c".into(), format!("{prefix}{}", line.text())];
             let started = Instant::now();
-            let verdict = check(login, &exe, &cwd, &env, &nonce, &[]);
+            let verdict = check(login, &exe, &cwd, &env, &nonce, domains);
             eprintln!("check took {:?}: {verdict:?}", started.elapsed());
             verdict
         };
         let firewall = run_bounded(&[FIREWALL.into(), "--getglobalstate".into()], None, &[], Instant::now() + DEADLINE).map(|r| firewall_from(r.success, &r.out)).unwrap();
-        let grant = run("").unwrap();
+        let grant = run("", &[]).unwrap();
         assert_eq!(grant.ports, firewall == Firewall::On);
+        // With GitHub granted the probe asks for a subdomain instead
+        assert_eq!(run("", &["api.github.com".into(), "github.com".into()]).unwrap().ports, grant.ports);
         // A refusal checks the plain line, which on this Mac has no network
         let refused = |r: Result<Grant, Refused>| r.unwrap_err();
         // A Codex that takes the denied read without enforcing it, and one
@@ -968,19 +970,19 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let in_home = format!("export CODEX_HOME={}; ", crate::agents::sh(&home.path().display().to_string()));
         std::fs::write(home.path().join("config.toml"), "[features.network_proxy]\nenabled = true\n").unwrap();
-        assert_eq!(refused(run(&in_home)), Refused { why: message("proxy-table"), off_checked: true });
+        assert_eq!(refused(run(&in_home, &[])), Refused { why: message("proxy-table"), off_checked: true });
         std::fs::write(home.path().join("config.toml"), "").unwrap();
         std::fs::write(home.path().join("work.config.toml"), "[permissions.agent-mcr-sockets.network]\nenabled = true\n").unwrap();
-        assert_eq!(refused(run(&in_home)), Refused { why: message("profile"), off_checked: true });
+        assert_eq!(refused(run(&in_home, &[])), Refused { why: message("profile"), off_checked: true });
         std::fs::remove_file(home.path().join("work.config.toml")).unwrap();
         std::fs::create_dir_all(home.path().join("rules")).unwrap();
         std::fs::write(home.path().join("rules/default.rules"), "network_rule(host=\"github.com\", protocol=\"https\", decision=\"allow\")\n").unwrap();
-        assert_eq!(refused(run(&in_home)), Refused { why: message("rule"), off_checked: true });
+        assert_eq!(refused(run(&in_home, &[])), Refused { why: message("rule"), off_checked: true });
         // An ordinary config that opens workspace-write's network does not
         // open the plain line: the command-line override wins
         std::fs::remove_file(home.path().join("rules/default.rules")).unwrap();
         std::fs::write(home.path().join("config.toml"), "[features.network_proxy]\nenabled = true\n[sandbox_workspace_write]\nnetwork_access = true\n").unwrap();
-        assert_eq!(refused(run(&in_home)), Refused { why: message("proxy-table"), off_checked: true });
+        assert_eq!(refused(run(&in_home, &[])), Refused { why: message("proxy-table"), off_checked: true });
     }
 
     #[test]
