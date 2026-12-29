@@ -26271,12 +26271,10 @@ mod tests {
         });
         let history = Resumable { agent: "claude", id: "past".into(), cwd, modified: 1, title: None, role: None, tags: vec![] };
         let reopened = Harness::open(&dir);
-        reopened.earlier_rows(std::slice::from_ref(&history), true);
-        reopened.live_trees.wait(&history.cwd);
         let earlier = reopened.earlier_rows(&[history], true);
         assert_eq!(earlier[0]["gone"], true);
         assert_eq!(earlier[0]["liveTree"], expected);
-        assert!(crate::worktrees::live_tree(&repo).is_none());
+        assert!(crate::worktrees::live_tree(&repo).unwrap().is_none());
     }
 
     #[test]
