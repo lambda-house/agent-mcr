@@ -8457,6 +8457,93 @@ mod tests {
         super::super::tests::stop_test_runner(&dir, server);
     }
 
+    // MCR-838: a lead that ends its engineer is told what keeps it, the same in both tools, and a file watcher keeps nobody
+    #[cfg(unix)]
+    #[test]
+    fn a_lead_ends_its_engineer_past_a_file_watcher_and_is_told_any_other_cause() {
+        use super::super::{tests::file_watcher, Process};
+        use crate::runner::lock;
+        use std::sync::Arc;
+        let base = crate::ipc::test_socket_dir("unitwatch");
+        std::fs::create_dir_all(&base).unwrap();
+        let temp = tempfile::tempdir_in(base).unwrap();
+        let dir = dunce::canonicalize(temp.path()).unwrap();
+        let folder = dir.join("track/notes");
+        std::fs::create_dir_all(&folder).unwrap();
+        runner::set_consent(&dir, true).unwrap();
+        std::fs::write(dir.join("features.json"), r#"{"preset":"alpha"}"#).unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let (_spawned, server) = super::super::tests::recording_runner(&dir, events.clone(), std::time::Duration::ZERO, false);
+        let mut h = Harness::open(&dir);
+        h.launch_home = Some(dir.join("home"));
+        let mut req = request(&folder);
+        (req["local"], req["base"]) = (json!(true), json!(""));
+        let call = |req: &Value| h.control(&json!({"op":"unit_runtime","request":confirmed(&h, req)}));
+        checked(&call(&req).unwrap(), &mut req);
+        (req["action"], req["task"]) = (json!("start"), json!("Tidy the notes"));
+        let lead = call(&req).unwrap()["started"]["session"].as_str().unwrap().to_owned();
+        plan_for(&h, &lead);
+        let engineer = h.agent_tool(&lead, "unit", &json!({"action":"engineer"})).unwrap()["started"].as_str().unwrap().to_owned();
+        for (id, pid) in [(&lead, 101), (&engineer, 102)] {
+            h.runner(json!({"op":"test-set","id":id,"set":{"pid":pid,"viewInputs":0,"inputPending":0}})).unwrap();
+        }
+        let watched: Vec<Process> = [101, 102].into_iter().flat_map(|pid| {
+            let agent = Process { pid, parent: 1, command: "claude".into(), ..Default::default() };
+            std::iter::once(agent).chain(file_watcher(pid * 10, pid))
+        }).collect();
+        let sample = |table: &[Process]| *lock(&h.processes) = (Some(std::time::Instant::now() + std::time::Duration::from_secs(600)), Arc::new(table.to_vec()));
+        sample(&watched);
+        let review = || h.agent_tool(&lead, "supervision_status", &json!({"session":engineer})).unwrap();
+        let end = |table: &[Process]| loop {
+            let ended = h.end_engineer_with(&lead, &engineer, &review(), runner::now_ms(), || table.to_vec());
+            // A launch of another test only defers it
+            if !ended.as_ref().is_err_and(|e| e.contains("being started or closed")) {
+                break ended;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        let refused = |table: &[Process], cause: &str| {
+            let (said, shown) = (end(table).unwrap_err(), review()["keptOpenBy"].as_str().unwrap_or_default().to_owned());
+            assert!(said.starts_with("Refused to end the executor.") && said.contains(cause), "{said}");
+            assert!(said.contains(&shown) && shown.contains(cause), "{shown}");
+            assert!(!said.contains("cargo") && !said.contains("fsmonitor"), "{said}");
+        };
+        refused(&watched, "no final handoff");
+        for id in [&engineer, &lead] {
+            h.agent_tool(id, "set_status", &json!({"role":"member"})).unwrap();
+            h.agent_tool(id, "read_inbox", &json!({})).unwrap();
+            h.agent_tool(id, "report", &json!({"kind":"done","text":"Final handoff"})).unwrap();
+            h.hook(id, "Stop", &json!({"last_assistant_message":"handoff"}));
+        }
+        refused(&watched, "less than 5 seconds");
+        h.update(|s| {
+            s.reports.iter_mut().for_each(|r| r.created -= 10_000);
+            s.tasks.values_mut().for_each(|task| task.created -= 10_000);
+            for t in s.sessions.values_mut() {
+                (t.turn_ended, t.launched) = (t.turn_ended - 10_000, t.launched - 10_000);
+            }
+        });
+        let command = Process { pid: 500, parent: 102, command: "/bin/zsh -c cargo test".into(), ..Default::default() };
+        let busy = [&watched[..], &[command]].concat();
+        let mut suspended = watched.clone();
+        suspended.iter_mut().find(|p| p.pid == 1021).unwrap().state = "T".into();
+        for (table, cause) in [(busy, "A shell still runs"), (suspended, "A shell still runs"), (Vec::new(), "could not all be read")] {
+            sample(&table);
+            refused(&table, cause);
+        }
+        sample(&watched);
+        // The list everyone shares may be older than what runs now
+        assert!(end(&[]).unwrap_err().contains("could not all be read"));
+        assert!(review()["keptOpenBy"].is_null());
+        let signalled = || lock(&events).iter().filter_map(|e: &String| e.strip_prefix("signal ").map(str::to_owned)).collect::<Vec<_>>();
+        assert!(signalled().is_empty());
+        assert_eq!(end(&watched).unwrap()["ended"], engineer);
+        // The lead closes by itself, past its own watcher
+        until(|| { h.runner_sessions().unwrap(); h.close_units_with(runner::now_ms(), || watched.clone()) }, || signalled().len() >= 2);
+        assert_eq!(signalled(), [engineer.clone(), lead.clone()]);
+        super::super::tests::stop_test_runner(&dir, server);
+    }
+
     #[cfg(unix)]
     #[test]
     fn operator_control_uses_real_worktrees_and_a_recording_runner() {
@@ -8685,14 +8772,23 @@ mod tests {
         assert_eq!((&kept()["keptByShell"], &kept()["shells"]), (&json!(true), &json!([])));
         h.close_units_with(runner::now_ms(), || panic!("sampled again for a shell already seen"));
         assert!(still_live());
-        // Git's file watcher is no command in `shells`, but a shell keeps it, and so the member
-        let watch = "git -c gc.auto=0 fsmonitor--daemon run";
-        let table = vec![process(123456789, 1, "claude"), process(123456790, 123456789, &format!("/bin/sh -c \"$@\" sh {watch}")), process(123456791, 123456790, watch)];
-        lock(&h.processes).1 = Arc::new(table);
-        let row = kept();
-        assert_eq!((&row["keptByShell"], &row["fileWatchers"], &row["shells"]), (&json!(true), &json!(1), &json!([])));
-        h.close_units_with(runner::now_ms(), || panic!("sampled again for a watcher's shell already seen"));
-        assert!(still_live());
+        // Git's file watcher keeps no member (MCR-838). Suspended, or beside another shell, it counts as that does
+        let watched = [&[process(123456789, 1, "claude")][..], &super::super::tests::file_watcher(123456790, 123456789)].concat();
+        let marks = |table: &[super::super::Process]| {
+            lock(&h.processes).1 = Arc::new(table.to_vec());
+            let row = kept();
+            (row["keptByShell"] == true, row["fileWatchers"].as_u64(), row["shells"].as_array().unwrap().len())
+        };
+        assert_eq!(marks(&watched), (false, Some(1), 0));
+        let mut suspended = watched.clone();
+        suspended[2].state = "T".into();
+        let busy = [&watched[..], &[process(123456793, 123456789, "/bin/zsh -c cargo test")]].concat();
+        for (table, found) in [(suspended, (true, None, 1)), (busy, (true, Some(1), 1))] {
+            assert_eq!(marks(&table), found);
+            h.close_units_with(runner::now_ms(), || panic!("sampled again for a shell already seen"));
+            h.close_units_with(runner::now_ms() + 6000, || table.clone());
+            assert!(still_live());
+        }
         h.hook(validator, "UserPromptSubmit", &json!({}));
         assert!(kept()["keptByShell"].is_null());
         finish();
@@ -8706,7 +8802,7 @@ mod tests {
             assert!(still_live(), "{other}");
         }
         h.update(|s| s.sessions.get_mut(validator).unwrap().profile = "claude".into());
-        until(|| h.close_units_with(runner::now_ms() + 6000, quiet), || !still_live());
+        until(|| h.close_units_with(runner::now_ms() + 6000, || watched.clone()), || !still_live());
         let rows = h.runner_sessions().unwrap();
         assert!(rows.iter().any(|row| row["id"] == validator && !row["exit"].is_null()));
         assert!(rows.iter().any(|row| row["id"] == worker && row["exit"].is_null()));
