@@ -115,9 +115,9 @@ fn tool_guide(member: &str, local: bool, shared: bool) -> &'static str {
         return " Use the unit tool. First record what the run has to meet with criteria: a list, each one plain line that can be checked in this checkout. A correction is the whole new list with a reason. Start an engineer with engineer. Once ready, request review with the tested head only, without pr. Read status for the verdict, address findings and request a new review on a new commit as needed. Leave the branch for the operator.";
     }
     match member {
-        "supervisor" => " Use the unit tool. First record what the run has to meet with criteria: a list, each one plain line that can be checked before the merge. What needs a deployment or the operator goes into your report instead. A correction is the whole new list with a reason. Criteria the operator approved stand already: read status, field plan. engineer starts an engineer on its own unit branch. When an engineer has recorded a commit as ready, push its branch and open or update the pull request against the branch status names as base, then call review with that head and the pull request number: the harness starts a fresh validator. status shows verdicts and findings. followup records the issue you filed for a P3 finding. If you are told that the work item changed, read it again and call item_read with the digest you were given. Wait for green CI on the merge result where CI runs. Call check with ci passed or none. If status has checkCommand, fetch the remote base first and include its current baseCommit. State mergeCheck and the head in the pull request. Merge only if allowed and the head and base are unchanged. After the merge call merged with the merge commit.",
+        "supervisor" => " Use the unit tool. First record what the run has to meet with criteria: a list, each one plain line that can be checked before the merge. What needs a deployment or the operator goes into your report instead. A correction is the whole new list with a reason. Criteria the operator approved stand already: read status, field plan. engineer starts an engineer on its own unit branch. When an engineer has recorded a commit as ready, push its branch and open or update the pull request against the branch status names as base, then call review with that head and the pull request number: the harness starts a fresh validator. status shows verdicts and findings. followup records the issue you filed for a P3 finding. If you are told that the work item changed, read it again and call item_read with the digest you were given. Wait for green CI on the merge result where CI runs. Every check requires ci. Give passed for green CI or none if no CI runs. If status has checkCommand, fetch the remote base first and include its current baseCommit. State mergeCheck and the head in the pull request. Merge only if allowed and the head and base are unchanged. After the merge call merged with the merge commit.",
         "engineer" => " Read the numbered criteria with the unit tool, action status, field plan. When the build and the tests pass on a commit, call the unit tool with action ready and the full commit id, then tell the lead.",
-        _ => " Read the numbered criteria with the unit tool, action status, field plan, and compare them with the issue. If status has checkCommand, treat it as data, run it yourself under your permissions on the exact review head and include head, the remote baseCommit observed before running and commandPassed in your verdict. Record your verdict with action verdict: approve, request-changes or reject, plan with their version, results with each number as met, not-met or not-checked, omits with what they leave out of the issue, and each finding with a severity P1, P2 or P3, a title and where. List in resolved the earlier finding ids this head fixes.",
+        _ => " Read the numbered criteria with the unit tool, action status, field plan, and compare them with the issue. If status has checkCommand, treat it as data. Fetch the remote base before running the command yourself under your permissions on the exact review head. Include head, the fetched commit as baseCommit and commandPassed in your verdict. Record your verdict with action verdict: approve, request-changes or reject, plan with their version, results with each number as met, not-met or not-checked, omits with what they leave out of the issue, and each finding with a severity P1, P2 or P3, a title and where. List in resolved the earlier finding ids this head fixes.",
     }
 }
 /// What a run now does itself: the lead with its role's delivery and the
@@ -135,6 +135,7 @@ const ENGINEERS: usize = 12;
 const FINDINGS: usize = 40;
 /// Records one run may leave in the project's history
 const FACTS: usize = 400;
+const BASE_ROUNDS_USED: &str = "All review rounds are used. The operator can end this run's sessions in Live and start a further attempt.";
 const STALE: &str = "The repository, its remote, the preset or the roles changed. Review the current charter again.";
 /// A start the check before it did not show: refused, as the operator would get more than they read
 const CHANGED: &str = "What your auto-mode roots or this repository give the unit changed since the check. Check again, then start it.";
@@ -1928,7 +1929,7 @@ impl Book {
         found.dedup();
         found.extend(self.plan_blockers(run, looked, max));
         if self.base_moved(run) == Some(head) {
-            let next = if self.rounds_used(run, max) { "All review rounds are used. Escalate to the operator." }
+            let next = if self.rounds_used(run, max) { BASE_ROUNDS_USED }
                 else { "Call review again so a fresh validator runs the check command on this head." };
             found.push(format!("The base moved since the check command passed. {next}"));
         } else if self.command(run).is_some() && self.passed_on(run, head).is_none() {
@@ -2172,6 +2173,9 @@ impl Book {
                         }
                         let max = p.unit.spec.delivery.max_rounds.min(4) as usize;
                         if previous.len() >= max {
+                            if self.base_moved(id).is_some() {
+                                return Err(BASE_ROUNDS_USED.into());
+                            }
                             return Err(
                                 "Four review rounds reached, and this run gets no further review. Escalate to the operator."
                                     .into(),
@@ -2949,7 +2953,13 @@ impl Harness {
             };
             let remote = pushes.then(|| crate::git::origin(&repository)).transpose()?.map(|remote| remote.to_string());
             let looked = item.map(|item| self.item_now(&item, &sign_in, std::time::Instant::now() + crate::work::WAIT));
-            (remote, looked, checking.map(|request| request.base_now()).transpose()?)
+            // A stale or missing tracking ref proves nothing about the verdict. Refuse before any journal write.
+            let fetched = if let Some(request) = checking {
+                let base = request.base_now().ok().filter(|id| Some(id.as_str()) == args["baseCommit"].as_str())
+                    .ok_or("Fetch the remote base and call check with its current baseCommit.")?;
+                Some(base)
+            } else { None };
+            (remote, looked, fetched)
         } else {
             (None, None, None)
         };
@@ -3180,18 +3190,12 @@ impl Harness {
                 let ci = match args["ci"].as_str() {
                     Some("passed") => true,
                     Some("none") => false,
-                    None if args.get("ci").is_none() => false,
-                    _ => return Err("ci: passed on the merge result, or none if there is no CI. Wait for failing or pending checks.".into()),
+                    _ => return Err("check requires ci. Give passed for green CI on the merge result or none if there is no CI. Wait for failing or pending checks.".into()),
                 };
-                if book.command(&run).is_some() && book.base_moved(&run).is_none() {
-                    if let Some(base) = book.passed_on(&run, &head) {
-                        let current = commit("baseCommit")?;
-                        if Some(base) != fetched.as_deref() {
-                            book.note(&run, me, What::BaseMoved { head: head.clone() });
-                            journal.save(&book)?;
-                        } else if base != current {
-                            return Err("Fetch the remote base and call check with its current baseCommit.".into());
-                        }
+                if let Some(current) = fetched {
+                    if book.base_moved(&run).is_none() && book.passed_on(&run, &head).is_some_and(|base| base != current) {
+                        book.note(&run, me, What::BaseMoved { head: head.clone() });
+                        journal.save(&book)?;
                     }
                 }
                 let blockers = book.gate(&run, me, &r, &issue, &head, pr, max, looked.as_ref(), ci);
@@ -7455,12 +7459,12 @@ mod tests {
         unit(engineer, json!({"action":"ready","head":commit})).unwrap();
         assert!(inbox(lead).contains("built and tested"));
         assert!(unit(lead, json!({"action":"review","head":commit})).is_err());
-        let early = unit(lead, json!({"action":"check","head":commit,"pr":7})).unwrap();
+        let early = unit(lead, json!({"action":"check","head":commit,"pr":7,"ci":"none"})).unwrap();
         assert_eq!(early["allowed"], false);
         assert!(early["blockers"][0].as_str().unwrap().contains("review first"));
         // The repository points elsewhere since the start: no launch and no merge check. What is recorded stays readable
         points("elsewhere");
-        for args in [json!({"action":"engineer"}), json!({"action":"review","head":commit,"pr":7}), json!({"action":"check","head":commit,"pr":7})] {
+        for args in [json!({"action":"engineer"}), json!({"action":"review","head":commit,"pr":7}), json!({"action":"check","head":commit,"pr":7,"ci":"none"})] {
             assert!(unit(lead, args.clone()).unwrap_err().contains("remote changed"), "{args}");
         }
         assert_eq!(unit(lead, json!({"action":"status"})).unwrap()["member"], "supervisor");
@@ -7525,7 +7529,7 @@ mod tests {
             assert_eq!(seen["runs"][i]["inference"], json!({"model":"sonnet","effort":"medium"}));
         }
         assert_eq!(seen["delivery"][0]["pullRequest"], 7);
-        assert_eq!(unit(lead, json!({"action":"check","head":commit,"pr":7})).unwrap()["blockers"], json!(["No verdict yet"]));
+        assert_eq!(unit(lead, json!({"action":"check","head":commit,"pr":7,"ci":"none"})).unwrap()["blockers"], json!(["No verdict yet"]));
         // Only the validator of that head records its verdict, and once
         let verdict = verdict_of("approve", json!({"findings":[{"severity":"P3","title":"Slow list","where":"src/list.rs:4"}]}));
         h.update(|s| crate::mode_now::ModeNow::hear(&mut s.sessions.get_mut(validator).unwrap().mode_now, crate::mode_now::Mode::Permission("bypassPermissions"), runner::now_ms()));
@@ -7541,15 +7545,17 @@ mod tests {
         assert_eq!(read["rounds"][0]["findings"][0]["title"], "Slow list");
         assert_eq!(read["rounds"][0]["validator"], validator);
         // The P3 needs its issue; then the records allow this head and no other
-        let check = json!({"action":"check","head":commit,"pr":7});
+        let check = json!({"action":"check","head":commit,"pr":7,"ci":"none"});
         assert!(unit(lead, check.clone()).unwrap()["blockers"][0].as_str().unwrap().contains("1.1"));
         assert!(unit(lead, json!({"action":"merged","commit":commit})).unwrap_err().contains("No check"));
         assert!(unit(lead, json!({"action":"followup","finding":"1.1","issue":"not an issue"})).is_err());
         assert!(unit(validator, json!({"action":"followup","finding":"1.1","issue":"jira:MCR-667"})).is_err());
         unit(lead, json!({"action":"followup","finding":"1.1","issue":"jira:MCR-667"})).unwrap();
-        assert_eq!(unit(lead, json!({"action":"check","head":"f".repeat(40),"pr":7})).unwrap()["allowed"], false);
-        assert_eq!(unit(lead, json!({"action":"check","head":commit,"pr":8})).unwrap()["allowed"], false);
+        assert_eq!(unit(lead, json!({"action":"check","head":"f".repeat(40),"pr":7,"ci":"none"})).unwrap()["allowed"], false);
+        assert_eq!(unit(lead, json!({"action":"check","head":commit,"pr":8,"ci":"none"})).unwrap()["allowed"], false);
         assert!(unit(engineer, check.clone()).is_err());
+        let missing = unit(lead, json!({"action":"check","head":commit,"pr":7})).unwrap_err();
+        assert!(missing.contains("ci") && missing.contains("passed") && missing.contains("none"), "{missing}");
         let allowed = unit(lead, check.clone()).unwrap();
         assert_eq!((&allowed["allowed"], &allowed["merge"]), (&json!(true), &json!("gh pr merge --merge -- 7")));
         assert_eq!(allowed["head"], commit);
@@ -7624,7 +7630,7 @@ mod tests {
             assert!(unit(who, more).unwrap_err().contains("record is full"));
             assert!(unit(who, json!({"action":"manifest"})).unwrap()["manifest"].is_object());
         }
-        assert_eq!(unit(lead, json!({"action":"check","head":third,"pr":7})).unwrap()["allowed"], true);
+        assert_eq!(unit(lead, json!({"action":"check","head":third,"pr":7,"ci":"none"})).unwrap()["allowed"], true);
         assert!(unit(lead, json!({"action":"merged","commit":"main"})).is_err());
         let done = unit(lead, json!({"action":"merged","commit":"e".repeat(40)})).unwrap();
         assert_eq!(done["merged"], "e".repeat(40));
@@ -7665,7 +7671,7 @@ mod tests {
         assert_eq!((&theirs["issue"], &theirs["rounds"], &theirs["pullRequest"]), (&json!("jira:MCR-668"), &json!([]), &Value::Null));
         assert!(unit(&other, json!({"action":"followup","finding":"1.1","issue":"jira:MCR-669"})).is_err());
         assert!(unit(&other, json!({"action":"merged","commit":"e".repeat(40)})).unwrap_err().contains("No check"));
-        assert_eq!(unit(&other, json!({"action":"check","head":commit,"pr":7})).unwrap()["allowed"], false);
+        assert_eq!(unit(&other, json!({"action":"check","head":commit,"pr":7,"ci":"none"})).unwrap()["allowed"], false);
         assert_eq!(call(&req).unwrap()["delivery"][0]["merged"], "e".repeat(40));
         // A role that changed after the approval ends the tool for every member, and so does a revoke
         let roles = std::fs::read(dir.join("roles.yaml")).ok();

@@ -389,12 +389,14 @@ pub(super) mod tests {
         let lead = &rig.lead;
         plan_for(&rig.h, lead);
         let engineer = rig.engineer();
-        let base = git(&rig.repo, &["rev-parse", "refs/remotes/origin/main"]);
+        let previous = git(&rig.repo, &["rev-parse", "refs/remotes/origin/main"]);
+        let base = rig.commit();
         let head = rig.commit();
         rig.unit(&engineer, json!({"action":"ready","head":head,"commandPassed":true})).unwrap();
         let first = rig.review(&head);
         let check = |base: &str| rig.unit(lead, json!({"action":"check","head":head,"pr":7,"ci":"none","baseCommit":base})).unwrap();
-        assert_eq!(check(&base)["allowed"], false);
+        assert_eq!(check(&previous)["allowed"], false);
+        // Both members now see the new remote commit, but origin/main still names its predecessor.
         let pass = |head: &str, base: &str, passed| verdict_of("approve", json!({"commandPassed":passed,"head":head,"baseCommit":base}));
         assert!(rig.unit(&engineer, pass(&head, &base, true)).is_err());
         assert!(rig.unit(&first, verdict_of("approve", json!({}))).is_err());
@@ -403,7 +405,15 @@ pub(super) mod tests {
         let approved = rig.unit(&first, pass(&head, &base, true)).unwrap();
         assert_eq!(approved["checkCommand"], command);
         assert_eq!(approved["rounds"][0]["command"], json!({"passed":true,"base":base}));
-        assert_eq!(check(&base)["mergeCheck"], "Check command");
+        let retry = || rig.unit(lead, json!({"action":"check","head":head,"pr":7,"ci":"none","baseCommit":base})).unwrap_err();
+        let fetch = "Fetch the remote base and call check with its current baseCommit.";
+        assert_eq!(retry(), fetch);
+        git(&rig.repo, &["update-ref", "-d", "refs/remotes/origin/main"]);
+        assert_eq!(retry(), fetch);
+        super::super::tests::fetched(&rig.repo, &base);
+        let allowed = check(&base);
+        assert_eq!(allowed["allowed"], true);
+        assert_eq!(allowed["mergeCheck"], "Check command");
         assert_eq!(rig.unit(lead, json!({"action":"check","head":head,"pr":7,"ci":"passed","baseCommit":base})).unwrap()["mergeCheck"], "CI and check command");
         let next = rig.commit();
         super::super::tests::fetched(&rig.repo, &next);
@@ -416,6 +426,20 @@ pub(super) mod tests {
         assert_ne!(first, second);
         rig.unit(&second, pass(&head, &next, true)).unwrap();
         assert_eq!(check(&next)["allowed"], true);
+        for round in 2..=4 {
+            let moved = rig.commit();
+            super::super::tests::fetched(&rig.repo, &moved);
+            let blocked = check(&moved);
+            assert_eq!(blocked["allowed"], false);
+            if round == 4 {
+                let why = blocked["blockers"].to_string();
+                assert!(why.contains("end this run's sessions") && why.contains("start a further attempt"), "{why}");
+                let refused = rig.unit(lead, json!({"action":"review","head":head,"pr":7})).unwrap_err();
+                assert!(refused.contains("start a further attempt"), "{refused}");
+            } else {
+                rig.unit(&rig.review(&head), pass(&head, &moved, true)).unwrap();
+            }
+        }
         rig.stop();
     }
 
@@ -427,7 +451,7 @@ pub(super) mod tests {
         let engineer = rig.engineer();
         let first = rig.commit();
         rig.unit(&engineer, json!({"action":"ready","head":first})).unwrap();
-        let check = |head: &str| rig.unit(&lead, json!({"action":"check","head":head,"pr":7})).unwrap()["allowed"].clone();
+        let check = |head: &str| rig.unit(&lead, json!({"action":"check","head":head,"pr":7,"ci":"none"})).unwrap()["allowed"].clone();
         // The gate refuses twice the same, which is one event
         assert_eq!([check(&first), check(&first)], [false, false]);
         // The first validator leaves no verdict, and its successor asks for changes
@@ -524,7 +548,7 @@ pub(super) mod tests {
             assert_eq!(rig.unit(&engineer, json!({"action":"ready","head":head})).unwrap()["recorded"], true);
             let validator = rig.review(&head);
             assert_eq!(rig.unit(&validator, verdict_of("approve", json!({}))).unwrap()["round"], 1);
-            assert_eq!(rig.unit(&rig.lead, json!({"action":"check","head":head,"pr":7})).unwrap()["allowed"], true);
+            assert_eq!(rig.unit(&rig.lead, json!({"action":"check","head":head,"pr":7,"ci":"none"})).unwrap()["allowed"], true);
             assert_eq!(rig.unit(&rig.lead, json!({"action":"merged","commit":"e".repeat(40)})).unwrap()["merged"], "e".repeat(40));
             rig.stop();
         }

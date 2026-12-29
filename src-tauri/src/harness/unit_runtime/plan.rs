@@ -643,7 +643,7 @@ mod tests {
     /// The blockers of a check, or none
     #[cfg(unix)]
     fn check(rig: &Rig, head: &str) -> Vec<String> {
-        let out = step(rig, &rig.lead, json!({"action":"check","head":head,"pr":7}));
+        let out = step(rig, &rig.lead, json!({"action":"check","head":head,"pr":7,"ci":"none"}));
         assert_eq!(out["allowed"] == true, out["blockers"].is_null());
         serde_json::from_value(out["blockers"].clone()).unwrap_or_default()
     }
@@ -1037,7 +1037,7 @@ mod tests {
         let (mut rig, head) = approved("planfailed");
         rig.memory.answer("work_show", json!({"content":[],"isError":true}));
         let why = json!(NotRead::Failed.why());
-        let out = step(&rig, &rig.lead, json!({"action":"check","head":head,"pr":7}));
+        let out = step(&rig, &rig.lead, json!({"action":"check","head":head,"pr":7,"ci":"none"}));
         assert_eq!((&out["allowed"], &out["item"]["notLooked"], &out["item"]["unchecked"]), (&json!(true), &why, &why));
         assert_eq!(rig.operator("status")["delivery"][0]["item"]["notLooked"], why);
         rig.stop();

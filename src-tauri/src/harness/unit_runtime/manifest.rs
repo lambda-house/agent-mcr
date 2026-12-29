@@ -588,6 +588,7 @@ pub(super) fn asked(source: &RunSource, status: &Value, commit: &str, remote: &s
     );
     let trigger = match ci {
         PullRequestCi::Named { files, .. } if !files.is_empty() => "PR trigger found.",
+        PullRequestCi::None {} if kept.command().is_none() => "No PR trigger found. Without CI, merge relies only on the unit's own tests and validator approval.",
         PullRequestCi::None {} => "No PR trigger found.",
         _ => "PR triggers unknown.",
     };

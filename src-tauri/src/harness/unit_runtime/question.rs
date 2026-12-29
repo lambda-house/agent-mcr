@@ -388,6 +388,16 @@ mod tests {
         manifest::with_choices(&mut now["manifest"], &r.choices);
         let text = r.launch(&now, REMOTE, Some(&base())).unwrap().text;
         assert!(text.contains("fallbacks in step 2") && text.contains(&command), "{text}");
+        let mut no_ci = now.clone();
+        let command = r.check_command.take();
+        let checks = &mut no_ci["manifest"]["approved"]["checks"];
+        checks["checkCommand"] = Value::Null;
+        checks["pullRequestCi"] = json!({"found":"none"});
+        manifest::with_choices(&mut no_ci["manifest"], &r.choices);
+        let text = r.launch(&no_ci, REMOTE, Some(&base())).unwrap().text;
+        assert!(lines(&text) <= MOST && text.contains("No PR trigger found."), "{text}");
+        assert!(text.contains("only on the unit's own tests and validator approval"), "{text}");
+        r.check_command = command;
         r.base = "a".repeat(256);
         let why = r.launch(&now, REMOTE, Some(&base())).unwrap_err();
         for part in ["model IDs", "check command", "open runs"] {
