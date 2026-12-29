@@ -8,6 +8,8 @@
 //! verified. The merge gate compares those records and stops no command.
 use super::{agent_found, Facts, Harness, Origin, UnitLaunch, ENDED};
 mod cleanup;
+mod choices;
+use choices::{Choice, Choices};
 mod draft;
 mod manifest;
 mod plan;
@@ -202,6 +204,8 @@ pub(crate) struct Request {
     /// The scope and the acceptance criteria the operator approves with a Work start (MCR-822): version 1 of the run's plan
     #[serde(default, skip_serializing_if = "Option::is_none")]
     plan: Option<plan::Agreed>,
+    #[serde(default, skip_serializing_if = "Choices::is_empty")]
+    choices: Choices,
     /// The draft the form was filled from (MCR-822). It has to be there still: its values are not looked at, the ones above are
     #[serde(default, skip_serializing_if = "Option::is_none")]
     draft: Option<String>,
@@ -316,6 +320,7 @@ impl Request {
             digest: None,
             source: None,
             plan: None,
+            choices: Choices::new(),
             draft: None,
             prepared_by: None,
             task: None,
@@ -336,6 +341,10 @@ impl Request {
             return Err("Expected a Units request".into());
         }
         let mut r: Self = serde_json::from_value(value).map_err(|_| "Invalid Units request")?;
+        if !r.choices.is_empty() && !matches!(r.action, Action::Start | Action::Status) {
+            return Err("Model and effort are chosen at the start only".into());
+        }
+        choices::check(&r.choices)?;
         let label = |s: &str| {
             !s.is_empty()
                 && s.trim() == s
@@ -1193,6 +1202,10 @@ fn why(b: &delivery::Blocker) -> String {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Record {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inference: Option<Choice>,
+    #[serde(default, skip_serializing_if = "Choices::is_empty")]
+    local_choices: Choices,
     run_id: String,
     digest: String,
     /// The whole reference of a Work run's issue, `jira:MCR-1` or `demo/w-3`; a Local run's task in the operator's words
@@ -2184,6 +2197,8 @@ impl Book {
             self.pins.insert(p.charter.clone(), pin);
         }
         self.records.push(Record {
+            inference: None,
+            local_choices: if r.local && r.action == Action::Start { r.choices.clone() } else { Choices::new() },
             run_id,
             digest: p.charter.clone(),
             replaces: r
@@ -2660,7 +2675,14 @@ impl Harness {
             let approval = if gave { " The approval it gave stays." } else { "" };
             format!("{}. Unit launch unconfirmed. Check Live for {session} before proceeding.{approval}{trust}", error.trim_end_matches('.'))
         };
+        let choices = if r.action == Action::Start { &r.choices } else {
+            r.run_id.as_deref().and_then(|run| book.choices(run)).ok_or(STALE)?
+        };
+        let mut roles = p.for_run(choices)?;
         let mut req = book.reserve_for(by, r, p, &self.runner_sessions()?)?;
+        let record = book.records.last_mut().ok_or("Missing reservation")?;
+        let role = roles.remove(&record.member).ok_or(STALE)?;
+        record.inference = Some(Choice::of(&role));
         if let Some(grant) = grant.filter(|_| r.action == Action::Start) {
             let run = book.records.last().ok_or("Missing reservation")?.run_id.clone();
             book.grants.insert(run.clone(), grant);
@@ -2681,7 +2703,7 @@ impl Harness {
         let result = match self.create_as(
             &req,
             false,
-            Some(p.roles[&record.member].clone()),
+            Some(role),
             Origin::Unit(&unit),
             &declared,
         ) {
@@ -2906,7 +2928,7 @@ impl Harness {
         let mut out = match (member.as_str(), act) {
             (_, "status") => json!({"validators":book.validators(&run, &self.runner_sessions()?)}),
             // For every member, and also when the record is full (MCR-796)
-            (_, "manifest") if local => json!({"manifest":manifest::local(&r, &issue, &charter)}),
+            (_, "manifest") if local => json!({"manifest":manifest::local(&r, &issue, &charter, book.choices(&run))}),
             (_, "manifest") => json!({"manifest":manifest::Manifest::told(book.manifests.get(&run), &charter)}),
             // The task the operator gave a lead that started without one (MCR-676): recorded once, for every member of the run
             ("supervisor", "task") => {
@@ -3419,6 +3441,9 @@ impl Harness {
         if let Some(started) = started {
             out["started"] = started;
         }
+        if r.action == Action::Status && r.source.is_some() {
+            out["offers"] = p.offers(&self.dir);
+        }
         if let Some(held) = held {
             out["manifest"] = held.map_or_else(|why| json!({"refused":why}), |held| held.status());
         }
@@ -3818,6 +3843,7 @@ mod tests {
         let call = |req: &Value| h.control(&json!({"op":"unit_runtime","request":confirmed(&h, req)}));
         checked(&call(&req).unwrap(), &mut req);
         (req["action"], req["source"], req["readUnder"]) = (json!("start"), item("w-3", Some("MCR-1")), json!(h.sign_in()));
+        req["choices"] = json!({"supervisor":{"model":"sonnet","effort":"medium"},"engineer":{"model":"sonnet","effort":"low"}});
         show("closed");
         let refused = call(&req).unwrap_err();
         assert!(refused.contains("sample/w-3 is closed"), "{refused}");
@@ -3920,6 +3946,7 @@ mod tests {
         assert_eq!(held["held"], json!({"runId":run,"session":lead}));
         assert!(held["refused"].as_str().unwrap().contains("is open"), "{held}");
         let mut engineer = ask("engineer");
+        engineer.as_object_mut().unwrap().remove("choices");
         engineer.as_object_mut().unwrap().remove("source");
         engineer["runId"] = run.clone();
         // The base goes on between two members, or its ref goes back: the run keeps its commit
@@ -3932,6 +3959,9 @@ mod tests {
         show("closed");
         call(&engineer).unwrap();
         assert_eq!(lock(&spawned).len(), 3);
+        for (i, row) in lock(&spawned).iter().enumerate() {
+            assert_inference(row, "sonnet", if i == 0 { "medium" } else { "low" });
+        }
         // Every member's checkout has the remote's commit, and the checkout's own main stays where it was
         for row in lock(&spawned).iter() {
             let cwd = std::path::PathBuf::from(row["cwd"].as_str().unwrap());
@@ -3979,6 +4009,7 @@ mod tests {
         (heir["action"], heir["target"]) = (json!("replaceLead"), json!(lead));
         let replaced = call(&heir).unwrap()["started"]["session"].as_str().unwrap().to_owned();
         assert_eq!(lock(&h.store).sessions[&replaced].refs, ["sample/w-3", "jira:MCR-1"]);
+        assert_inference(lock(&spawned).last().unwrap(), "sonnet", "medium");
         // The manifest stays the start's, and names both charters
         let now = h.agent_tool(&replaced, "unit", &json!({"action":"manifest"})).unwrap()["manifest"].clone();
         assert_eq!((&now["digest"], &now["approved"], &now["charters"]["start"]), (&told["digest"], approved, &approved["charter"]));
@@ -4508,6 +4539,33 @@ mod tests {
         (r.action, r.head) = (Action::Validate, Some(first.clone()));
         assert_eq!(book.reserve(&r, &p, &live).unwrap()["worktree"], json!({"repo":repo,"commit":first}));
         assert_eq!(book.records.last().unwrap().base_commit, None);
+    }
+
+    #[test]
+    fn model_choices_do_not_change_roles_or_the_charter() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let mut req = request(dir);
+        let role_plan = prepare(dir, &Request::parse(req.clone()).unwrap());
+        for bad in [json!({"model":"--flag"}), json!({"effort":"unknown"}), json!({"model":"too long"})] {
+            req["choices"] = json!({"engineer":bad});
+            assert!(Request::parse(req.clone()).err().unwrap().contains("engineer"));
+        }
+        req["choices"] = json!({"engineer":{"effort":"low"}});
+        let mut r = Request::parse(req).unwrap();
+        let p = prepare(dir, &r);
+        assert_eq!((&p.digest, &p.charter), (&role_plan.digest, &role_plan.charter));
+        assert_eq!(p.for_run(&Choices::new()).unwrap(), role_plan.roles);
+        let offers = p.offers(dir);
+        assert!(offers["engineer"]["models"].as_array().unwrap().contains(&json!("sonnet")));
+        let changed = p.for_run(&r.choices).unwrap();
+        let effort = &changed["engineer"].profile.inference;
+        assert_eq!(effort.effort.as_deref(), Some("low"));
+        assert_eq!(effort.fallback_model.as_deref(), Some("sonnet"));
+        r.choices.get_mut("engineer").unwrap().model = effort.model.clone();
+        let explicit = p.for_run(&r.choices).unwrap();
+        assert_eq!(explicit["engineer"].profile.inference.fallback_model, None);
+        assert_eq!(p.roles, role_plan.roles);
     }
 
     #[test]
@@ -5043,6 +5101,7 @@ mod tests {
         book.approved = Some("first".into());
         book.binding = Some("bound".into());
         book.records.push(Record {
+            inference: None, local_choices: Choices::new(),
             run_id: "r".into(),
             digest: "d".into(),
             issue: "i".into(),
@@ -5195,8 +5254,18 @@ mod tests {
         assert!(!book.lead_task("other", "engineer", &task));
     }
 
+    #[cfg(unix)]
+    fn assert_inference(row: &Value, model: &str, effort: &str) {
+        let command = row["argv"].as_array().unwrap().last().unwrap().as_str().unwrap();
+        for (flag, value) in [("--model", model), ("--effort", effort)] {
+            assert!(command.contains(&format!("'{flag}' '{value}'")), "{flag} {value}");
+        }
+        assert!(!command.contains("'--fallback-model'"));
+    }
+
     fn launched(run: &str, charter: &str, member: &str) -> Record {
         Record {
+            inference: None, local_choices: Choices::new(),
             run_id: run.into(), digest: charter.into(), issue: "jira:MCR-1234".into(), jira_key: Some("MCR-1234".into()), member: member.into(), session: "a".repeat(12),
             head: (member == "validator").then(|| "a".repeat(40)), at: 1_794_787_200_000, confirmed: true, closed: true, replaces: None, base_commit: None, sign_in_id: None, sign_in: None,
         }
@@ -5926,7 +5995,9 @@ mod tests {
         let mut named = req.clone();
         named["head"] = json!("a".repeat(40));
         assert!(Request::parse(named).err().unwrap().contains("no commit to name"));
+        req["choices"] = json!({"engineer":{"model":"sonnet","effort":"medium"}});
         let started = call(&req).unwrap();
+        req.as_object_mut().unwrap().remove("choices");
         let lead = started["started"]["session"].as_str().unwrap().to_owned();
         // In the folder itself, with no checkout made, and told so
         let here = |id: &str| {
@@ -5951,6 +6022,8 @@ mod tests {
             assert!(unit(&lead, json!({"action":"engineer","assignment":bad})).is_err());
         }
         let made = unit(&lead, json!({"action":"engineer","assignment":"Sort the notes"})).unwrap();
+        assert_eq!(small["choices"]["engineer"]["model"], "sonnet");
+        assert_inference(&lock(&spawned)[1], "sonnet", "medium");
         assert_eq!(made["waiting"], false);
         assert!(typed(1).contains("Your assignment from the lead: Sort the notes."));
         let engineer = made["started"].as_str().unwrap().to_owned();
@@ -7222,7 +7295,9 @@ mod tests {
         let mut empty = req.clone();
         empty["action"] = json!("status");
         assert_eq!(call(&empty).unwrap()["runs"], json!([]));
+        req["choices"] = json!({"validator":{"model":"sonnet","effort":"medium"}});
         let started = call(&req).unwrap();
+        req.as_object_mut().unwrap().remove("choices");
         let run = started["runs"][0]["runId"].clone();
         let lead = started["runs"][0]["session"].as_str().unwrap();
         let unit = |who: &str, args: Value| h.agent_tool(who, "unit", &args);
@@ -7318,6 +7393,10 @@ mod tests {
         req["action"] = json!("status");
         let seen = call(&req).unwrap();
         assert_eq!(seen["runs"][3]["replaces"], json!(lost));
+        for i in [2, 3] {
+            assert_inference(&lock(&spawned)[i], "sonnet", "medium");
+            assert_eq!(seen["runs"][i]["inference"], json!({"model":"sonnet","effort":"medium"}));
+        }
         assert_eq!(seen["delivery"][0]["pullRequest"], 7);
         assert_eq!(unit(lead, json!({"action":"check","head":commit,"pr":7})).unwrap()["blockers"], json!(["No verdict yet"]));
         // Only the validator of that head records its verdict, and once

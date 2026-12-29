@@ -57,6 +57,13 @@ beforeEach(() => {
 });
 afterEach(async () => { await act(async () => root.unmount()); host.remove(); });
 
+it('shows each launch model and effort and reads older rows', async () => {
+  result = { ...status, runs: [lead, { ...lead, session: 'second', member: 'engineer', inference: { model: 'sonnet', effort: 'low' } }] };
+  await show();
+  expect(host.querySelector('.units-run-members')?.textContent).toContain('second · sonnet · low effort');
+  expect(host.textContent).toContain('previous');
+});
+
 it('reads a project without a task, and offers each recovery only where the records allow it', async () => {
   await show();
   // Opening is the request to see the runs: one check, which asks the person nothing
@@ -125,13 +132,14 @@ it('keeps manual validation under Recovery, for a full commit the person chooses
   await type(commit, 'abc123');
   expect(button('Start validator…')!.disabled).toBe(true);
   await type(commit, 'c'.repeat(40));
-  result = { ...status, optedIn: true, approved: true, runs: [{ ...lead, digest: status.charter }], started: { runId: 'old', member: 'validator', session: 'review-2', willAsk: ['trust'] } };
+  result = { ...status, optedIn: true, approved: true, runs: [{ ...lead, digest: status.charter }], started: { runId: 'old', member: 'validator', session: 'review-2', willAsk: ['trust', 'no_root', 'operator_reviews', 'sandbox_plain'] } };
   await click('Start validator…');
   expect(last()).toEqual(expect.objectContaining({ action: 'validate', runId: 'old', head: 'c'.repeat(40), digest: 'abc' }));
   // The list is read again; the dialog stays and no focus moves
   expect(onLaunched).toHaveBeenCalledTimes(1);
   expect(onOpenSession).not.toHaveBeenCalled();
   expect(host.textContent).toContain('Started the validator as review-2. Folder trust was not recorded.');
+  for (const phrase of ['No auto-mode root', 'Codex sends approvals to you', 'plain sandbox']) expect(host.textContent).toContain(phrase);
   await click('Start engineer…');
   expect(last()).toEqual(expect.objectContaining({ action: 'engineer', runId: 'old' }));
   // A member the list holds can be shown

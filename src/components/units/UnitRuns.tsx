@@ -334,6 +334,7 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
             {runs.map(run => <li key={run.session}>
               <Button size="xs" disabled={!run.confirmed || !isLive(run.session)} title={!run.confirmed ? 'This launch was not confirmed' : isLive(run.session) ? 'Show this session in Live' : 'This session has ended and left the list'}
                 onClick={() => onOpenSession(run.session)}>{seat(run.member)} · {run.session}</Button>
+              {run.inference && <span> · {run.inference.model ?? 'default model'} · {run.inference.effort ?? 'default'} effort</span>}
               {run.head && !inFolder && <code title={run.head}>{run.head.slice(0, 12)}</code>}
               {run.replaces && <span> · Replaces {run.replaces}</span>}
               {run.digest !== status.charter && <span> · Earlier charter</span>}

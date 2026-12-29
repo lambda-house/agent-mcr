@@ -8,7 +8,7 @@ import { FEATURE, useFeature } from '../../utils/features';
 import { formatAge } from '../../utils/agent';
 import { JIRA_KEY, jiraKey } from '../../utils/work';
 import { useSessionsView } from '../../sessionsView';
-import { bound, cancelled, cutInQuestion, loadSavedUnit, openRuns, quotedText, readDraft, roleGaps, trustNotice, unitRuntime, type Binding, type Manifest, type PlanLines, type Recovery, type RunSource, type SavedUnit, type Started, type Status, type UnitDraft } from './runtime';
+import { bound, cancelled, cutInQuestion, loadSavedUnit, openRuns, quotedText, readDraft, roleGaps, trustNotice, unitRuntime, type Binding, type Choices, type Manifest, type PlanLines, type Recovery, type RunSource, type SavedUnit, type Started, type Status, type UnitDraft } from './runtime';
 import UnitRuns from './UnitRuns';
 import { BaseCommit, Charter, useRemoteBase } from './WorkBase';
 import './units.css';
@@ -151,7 +151,7 @@ interface Told { want: string; values: string; fetched: boolean; status?: Status
 
 /**
  * A Work unit's start (MCR-795): what it works on, what it may do, and the start, one step open at a time. A check
- * runs by itself and asks no network: only the click on Continue, or on Check again, has the app fetch the base, and
+ * runs by itself and asks no network: only Continue, Check again and Check choices fetch the base, and
  * no later step opens on a commit nobody fetched. The one approval is the app's own question after the form: a click here proves nothing, as plugins
  * run in this page. The service and the app take each fact again, whatever is shown here.
  */
@@ -160,6 +160,8 @@ function StartForm({ item, draft, away, onStarted }: { item?: WorkSource; draft?
   const at = slot(item);
   const own = item && jiraKey(item.labels);
   const [binding, setBinding] = useState<Binding>(() => draft ? bindingOf(draft) : (item && typed.get(item.project)) ?? EMPTY);
+  const [choices, setChoices] = useState<Choices>(draft?.choices ?? {});
+  const [edits, setEdits] = useState<Choices>();
   const [planned, setPlanned] = useState<PlanText>(() => ({ scopeIn: draft?.scopeIn.join('\n') ?? '', scopeOut: draft?.scopeOut.join('\n') ?? '', criteria: draft?.criteria.join('\n') ?? '' }));
   const { offer, gap: baseGap } = useRemoteBase(binding, setBinding);
   /** The last answer for each set of values: values typed again fetch nothing again */
@@ -222,7 +224,8 @@ function StartForm({ item, draft, away, onStarted }: { item?: WorkSource; draft?
   const missing = missingOf(item, binding, key);
 
   const plan: PlanLines = { scopeIn: linesOf(planned.scopeIn), scopeOut: linesOf(planned.scopeOut), criteria: linesOf(planned.criteria) };
-  const values = JSON.stringify([binding, issueKey, plan]);
+  const valuesOf = (members: Choices) => JSON.stringify([binding, issueKey, plan, members]);
+  const values = valuesOf(choices);
   const want = saved && !away && !gaps.length && !missing.length && bound(binding) ? JSON.stringify([saved.revision, values, again]) : '';
   // An answer for other values says nothing of these. While the same ones are checked again it stays on show
   const answer = away ? undefined : told.find(one => one.values === values);
@@ -242,7 +245,7 @@ function StartForm({ item, draft, away, onStarted }: { item?: WorkSource; draft?
   // The same sentence is not said twice. The service joins several blockers into one reason
   const said = !!status && [start?.refused, status.blockers.join('. '), ...status.blockers].includes(refused);
   const ready = !!answer?.fetched && !!status?.base && !!manifest && !status.blockers.length && !start?.refused;
-  const rights = manifest && status ? JSON.stringify([status.digest, status.autoMode, manifest.approved.members, manifest.approved.autoMode.applies, manifest.approved.limits, manifest.approved.may, manifest.approved.operatorOnly, manifest.approved.checks.localBuild, manifest.approved.checks.environment, manifest.approved.plan, manifest.approved.preparedBy, draft ? differs : '']) : '';
+  const rights = manifest && status ? JSON.stringify([status.digest, status.autoMode, choices, manifest.approved.members, manifest.approved.autoMode.applies, manifest.approved.limits, manifest.approved.may, manifest.approved.operatorOnly, manifest.approved.checks.localBuild, manifest.approved.checks.environment, manifest.approved.plan, manifest.approved.preparedBy, draft ? differs : '']) : '';
   const now: StepNumber = !ready ? 1 : step === 3 && read !== rights ? 2 : step;
   const isLive = useListed(runs || start?.held || done);
 
@@ -253,7 +256,7 @@ function StartForm({ item, draft, away, onStarted }: { item?: WorkSource; draft?
       setBusy('check');
       const said = (patch: Partial<Told>) => { if (mounted.current) setTold(all => [{ want, values, fetched: asking, ...patch }, ...all.filter(one => one.values !== values)]); };
       try {
-        const next = await unitRuntime({ action: 'status', binding, revision: saved!.revision, source, readUnder: item?.signIn, plan, draft: draft?.id, fetch: asking });
+        const next = await unitRuntime({ action: 'status', binding, revision: saved!.revision, source, readUnder: item?.signIn, plan, choices, draft: draft?.id, fetch: asking });
         if ('recovery' in next) said({ recovery: next.recovery });
         else if ('digest' in next) said({ status: next });
         else said({ error: 'The service did not answer the check.' });
@@ -298,7 +301,7 @@ function StartForm({ item, draft, away, onStarted }: { item?: WorkSource; draft?
 
   // By itself, as after a start that was refused: it asks no network
   const recheck = () => { quick.current = true; setAgain(n => n + 1); };
-  /** Continue and Check again: the only checks that fetch */
+  /** Continue and Check again fetch the base in step 1 */
   const fetch = () => { setNotice(''); setClicked(values); if (answer?.fetched) recheck(); };
   const change = () => { setNotice(''); setError(''); setClicked(''); };
   const rebind = (patch: Partial<Binding>) => { change(); quick.current = false; setBinding(b => ({ ...b, ...patch })); };
@@ -325,14 +328,47 @@ function StartForm({ item, draft, away, onStarted }: { item?: WorkSource; draft?
     finally { sending.current = false; }
   };
 
+  const edit = (name: string, field: 'model' | 'effort', value: string) => {
+    change();
+    const next = { ...(edits ?? choices) };
+    const member = { ...next[name], [field]: value || undefined };
+    if (member.model || member.effort) next[name] = member;
+    else delete next[name];
+    setEdits(next);
+    setRead('');
+  };
+
+  // Keep the editable fields in place on refusal. Only a fresh manifest can advance to Start.
+  const checkMembers = async (next: Choices) => {
+    if (sending.current || busy || !saved) return;
+    sending.current = true;
+    change();
+    setBusy('check');
+    try {
+      const result = await unitRuntime({ action: 'status', binding, revision: saved.revision, source, readUnder: item?.signIn, plan, choices: next, draft: draft?.id, fetch: true });
+      if (!mounted.current) return;
+      if (!('digest' in result)) throw new Error('Check the project again in step 1.');
+      if (result.manifest && 'refused' in result.manifest) throw new Error(result.manifest.refused);
+      const key = valuesOf(next);
+      setTold([{ values: key, want: JSON.stringify([saved.revision, key, again]), status: result, fetched: true }]);
+      setChoices(next);
+      setEdits(undefined);
+    } catch (reason) {
+      if (mounted.current) setError(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      sending.current = false;
+      if (mounted.current) setBusy('');
+    }
+  };
+
   const launch = async () => {
-    if (sending.current || busy || !fresh || !ready || !saved || !status || useStarts.getState()[at]?.state === 'starting') return;
+    if (edits || sending.current || busy || !fresh || !ready || !saved || !status || useStarts.getState()[at]?.state === 'starting') return;
     sending.current = true;
     const note = (value?: LastStart) => useStarts.setState({ [at]: value });
     note({ issue, state: 'starting' });
     setBusy('start'); change();
     try {
-      const next = await unitRuntime({ action: 'start', binding, revision: saved.revision, digest: status.digest, covered: status.covered, source, readUnder: status.source?.signIn, earlier: start?.earlier, plan, draft: draft?.id });
+      const next = await unitRuntime({ action: 'start', binding, revision: saved.revision, digest: status.digest, covered: status.covered, source, readUnder: status.source?.signIn, earlier: start?.earlier, plan, choices, draft: draft?.id });
       if (!('started' in next) || !next.started) throw new Error('The service did not name the run it started.');
       // Said whatever became of the form meanwhile
       note({ issue, state: 'started', run: next.started });
@@ -361,6 +397,7 @@ function StartForm({ item, draft, away, onStarted }: { item?: WorkSource; draft?
   const canGo = !!want && !asking && busy !== 'start' && !halted && (!ready || fresh);
   const go = () => {
     if (now === 3) void launch();
+    else if (now === 2 && edits) void checkMembers(edits);
     else if (now === 2) { setRead(rights); setStep(3); setReached(3); }
     else if (!canGo) return;
     else if (ready) onward();
@@ -388,7 +425,7 @@ function StartForm({ item, draft, away, onStarted }: { item?: WorkSource; draft?
   const sha = approved?.base.commit.slice(0, 7);
   const folder = binding.repository.split(/[\\/]/).filter(Boolean).pop() ?? '';
   const ci = approved?.checks.pullRequestCi;
-  const pending = busy === 'start';
+  const pending = busy === 'start' || (!!edits && busy === 'check');
   const checking = !!want && !fresh;
   const summary: Record<StepNumber, string> = {
     1: ready ? `${issue}, ${folder}, ${binding.base} at ${sha}` : '',
@@ -455,6 +492,29 @@ function StartForm({ item, draft, away, onStarted }: { item?: WorkSource; draft?
   // The lead reads each as the operator's own word: whole here, as step 1 clips it and the app's question can cut it
   const label = (name: string, text: string) => <><dt>{name}</dt>
     <dd><span className="units-whole">{text}</span>{cutInQuestion(text) && <span className="units-gap">The app’s own question shows this shortened, with its middle left out. Read it here.</span>}</dd></>;
+  const fields = Object.entries(status?.offers ?? {}).map(([name, offer]) => {
+    const member = (edits ?? choices)[name];
+    const proposed = draft?.choices?.[name];
+    const changed = (proposed?.model && proposed.model !== offer.defaults.model) || (proposed?.effort && proposed.effort !== offer.defaults.effort);
+    const seat = name === 'supervisor' ? 'Lead' : name === 'engineer' ? 'Engineer' : 'Validator';
+    const prefix = `${id}-${name}`;
+    return <div key={name} className="units-member">
+      {offer.model && <div className="units-start-field">
+        <label htmlFor={prefix}>{seat} model</label>
+        <input id={prefix} list={prefix + '-models'} spellCheck={false} disabled={pending} placeholder={offer.defaults.model ?? 'Agent default'}
+          value={member?.model ?? ''} onChange={e => edit(name, 'model', e.target.value.trim())}/>
+        <datalist id={prefix + '-models'}>{offer.models.map(m => <option key={m} value={m}/>)}</datalist>
+      </div>}
+      {!!offer.efforts.length && <div className="units-start-field">
+        <label htmlFor={prefix + '-effort'}>{seat} effort</label>
+        <select id={prefix + '-effort'} disabled={pending} value={member?.effort ?? ''} onChange={e => edit(name, 'effort', e.target.value)}>
+          <option value="">Role ({offer.defaults.effort ?? 'agent default'})</option>
+          {offer.efforts.map(e => <option key={e}>{e}</option>)}
+        </select>
+      </div>}
+      {changed && <span className="units-gap units-wrap">Draft differs from the role. Proposed {proposed.model ?? offer.defaults.model ?? 'default model'}, {proposed.effort ?? offer.defaults.effort ?? 'default'} effort. Role defaults are {offer.defaults.model ?? 'agent default'}, {offer.defaults.effort ?? 'default'} effort.</span>}
+    </div>;
+  });
   const rows = approved && status && <>
     {/* Continue can go on before the first check says it in step 1 */}
     {draft && differs && <p className="units-gap units-wrap" role="status">{differs}</p>}
@@ -470,7 +530,9 @@ function StartForm({ item, draft, away, onStarted }: { item?: WorkSource; draft?
       {label('CI deploys to', approved.checks.environment)}
       <dt>Members</dt>
       <dd>1 lead, up to {count(approved.limits.engineersAtOnce, 'engineer')} at once, a new validator for each commit
-        <span className="units-hint">{Object.entries(approved.members).map(([name, m]) => `${name}: ${[`role ${m.role}`, m.agent, m.model ?? 'its default model', approved.autoMode.applies ? 'mode auto' : m.mode && `mode ${m.mode}`].filter(Boolean).join(', ')}`).join(' · ')}</span></dd>
+        <span className="units-hint">{Object.entries(approved.members).map(([name, m]) => `${name}: ${[`role ${m.role}`, m.agent, ...(edits ? [] : [m.model ?? 'its default model', m.effort && m.effort + ' effort']), approved.autoMode.applies ? 'mode auto' : m.mode && `mode ${m.mode}`].filter(Boolean).join(', ')}`).join(' · ')}</span>
+        {!!fields.length && <>{fields}<span className="units-hint">Leave fields empty for the role’s settings. A chosen model has no fallback. Only Claude Code can check your account’s access.</span></>}
+      </dd>
       <dt>On its own</dt>
       <dd><ul>{approved.may.map(line => <li key={line}>{line}</li>)}</ul></dd>
       <dt>Limits</dt>
@@ -480,13 +542,13 @@ function StartForm({ item, draft, away, onStarted }: { item?: WorkSource; draft?
       {status.rights && <><dt>By their roles</dt>
         <dd><ul>{status.rights.split('\n').map(line => <li key={line}>{line}</li>)}</ul></dd></>}
     </dl>
-    <p className="units-hint">The run is held to all of this, as manifest <code>{manifest!.digest.slice(0, 12)}</code>. If any of it changes before the start, nothing starts.{itemTitle && ' The item’s title above comes from memory: nobody checked it.'}</p>
+    {edits ? <p role="status">Check the new choices against the latest base before continuing.</p> : <p className="units-hint">The run is held to all of this, as manifest <code>{manifest!.digest.slice(0, 12)}</code>. If any of it changes before the start, nothing starts.{itemTitle && ' The item’s title above comes from memory: nobody checked it.'}</p>}
     {status.autoMode && <p className="units-hint">{status.autoMode}</p>}
     <p className="units-hint">Claude Code’s own prompts are apart from this: outside your auto-mode roots only the lead’s push and merge are allowed beforehand, so opening the pull request and other steps can still ask you in its session. Under a root its auto mode decides, and can still stop a command.</p>
     {status.limitations.filter(line => !status.roles?.includes(line)).map(line => <p key={line} className="units-hint">{line}</p>)}
     <div><Button size="sm" variant="ghost" aria-expanded={charter} onClick={() => setCharter(c => !c)}>{charter ? 'Hide the full charter' : 'Read the full charter'}</Button></div>
     {charter && <Charter status={status} unit={saved}/>}
-    <div className="units-start-go"><Button type="submit" variant="primary">Continue</Button></div>
+    <div className="units-start-go"><Button type="submit" variant="primary" disabled={pending}>{edits ? 'Check choices' : 'Continue'}</Button></div>
   </>;
 
   const last3 = approved && status && <>
@@ -504,7 +566,7 @@ function StartForm({ item, draft, away, onStarted }: { item?: WorkSource; draft?
     <div className="units-start-go"><Button type="submit" variant="primary" disabled={!fresh || !!busy}>{status.approved ? 'Start…' : 'Approve and start…'}</Button></div>
   </>;
 
-  const line = asking && !unread ? `Reading the newest commit of ${binding.base} from the remote…` : pending ? 'Waiting for your answer in the app’s own window, then for the service…'
+  const line = (asking || (edits && busy === 'check')) && !unread ? `Reading the newest commit of ${binding.base} from the remote…` : pending ? 'Waiting for your answer in the app’s own window, then for the service…'
     : missing.length ? `Still needed: ${missing.join(', ')}` : checking && !unread && !gaps.length ? 'Checking the project…' : '';
   return <Dialog open size="lg" title={title} onClose={close} footerLayout="spread" footer={<>
     <span role="status" className={missing.length && !pending ? 'units-gap' : 'units-hint'}>{line}</span>
@@ -521,7 +583,7 @@ function StartForm({ item, draft, away, onStarted }: { item?: WorkSource; draft?
       {last?.state === 'failed' && <p role="alert" className="units-error">{last.said}</p>}
       {error && <p role="alert" className="units-error">{error}</p>}
       {unread && <p role="alert" className="units-error">{unread} <Button size="xs" onClick={load}>Retry</Button></p>}
-      {now === 2 && reached === 3 && read !== rights && <p role="status" className="units-gap">What the unit may do changed since you read it. Read it again before the start.</p>}
+      {now === 2 && !edits && reached === 3 && read !== rights && <p role="status" className="units-gap">What the unit may do changed since you read it. Read it again before the start.</p>}
       {STEPS.map(([n, name]) => <section key={n} className="units-start-step">
         <h2><button ref={el => { heads.current[n] = el; }} type="button" aria-expanded={now === n} aria-controls={now === n ? `${id}-step-${n}` : undefined} disabled={locked(n) && now !== n} onClick={() => setStep(n)}>
           <span className="units-start-number">{n}</span><span className="units-start-name">{name}</span><span className="units-start-summary">{now === n ? '' : summary[n]}</span>

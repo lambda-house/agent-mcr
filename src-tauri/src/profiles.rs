@@ -737,7 +737,7 @@ fn ident(s: &str, max: usize, extra: &str) -> bool {
 
 /// A model id: letters, digits and `._:/@-`, plus the `[…]` of a context
 /// variant (`opus[1m]`). `/` and `@` for a gateway's names (MCR-408)
-fn model_id(s: &str) -> bool {
+pub(crate) fn model_id(s: &str) -> bool {
     ident(s, 64, "._:/@-[]")
 }
 

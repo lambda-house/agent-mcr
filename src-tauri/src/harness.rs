@@ -15929,6 +15929,8 @@ fn agent_tools() -> Value {
             "base": {"type": "string", "description": "prepare: the base branch as the remote names it, like main. Never a guess: leave out what you don't know, here and below, and the operator fills it in"},
             "local_build": {"type": "string", "description": "prepare: how the project is built and tested locally, in at most 50 characters"},
             "ci_environment": {"type": "string", "description": "prepare: the environment its CI deploys to, or none, in at most 50 characters"},
+            "choices": {"type":"object","description":"Optional model and effort for this run by member. An explicit model has no fallback.","additionalProperties":false,
+                "properties":(["supervisor","engineer","validator"].into_iter().map(|name| (name.to_owned(), json!({"type":"object","additionalProperties":false,"properties":{"model":{"type":"string"},"effort":{"type":"string","enum":adapter("claude").expresses().efforts}}}))).collect::<serde_json::Map<_,_>>())},
             "scope_in": {"type": "array", "items": {"type": "string"}, "description": "prepare: 1 to 10 plain lines on what the unit does. Each line of at most 300 characters, without secrets"},
             "scope_out": {"type": "array", "items": {"type": "string"}, "description": "prepare: up to 10 such lines on what it leaves alone"},
             "criteria": {"type": "array", "items": {"type": "string"}, "description": "prepare: 1 to 20 such lines, each an acceptance criterion that can be checked before the merge. They are numbered from 1 in this order"},

@@ -47,6 +47,8 @@ pub(crate) struct Draft {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ci_environment: Option<String>,
     plan: Agreed,
+    #[serde(default, skip_serializing_if = "super::Choices::is_empty")]
+    choices: super::Choices,
 }
 
 impl Draft {
@@ -67,7 +69,7 @@ impl Draft {
     fn shown(&self, id: &str) -> Value {
         json!({"id":id,"by":self.by,"at":self.at,"until":self.at + LIFE,"reference":self.source.reference(),"source":self.source,
             "checkout":self.checkout,"base":self.base,"localBuild":self.local_build,"ciEnvironment":self.ci_environment,
-            "scopeIn":self.plan.scope_in,"scopeOut":self.plan.scope_out,"criteria":self.plan.criteria})
+            "choices":self.choices,"scopeIn":self.plan.scope_in,"scopeOut":self.plan.scope_out,"criteria":self.plan.criteria})
     }
 
     /// The values of a call, each checked as one of the page: by the parse of the request the form would send
@@ -188,7 +190,7 @@ impl Store {
 impl Harness {
     /// The tool `unit_draft`. `me` is the caller as its process gave it
     pub(in crate::harness) fn unit_draft(&self, me: &str, args: &Value, under: &refs::Entered) -> Result<Value, String> {
-        const FIELDS: [&str; 10] = ["jira_key", "work_item", "checkout", "base", "local_build", "ci_environment", "scope_in", "scope_out", "criteria", "action"];
+        const FIELDS: [&str; 11] = ["choices", "jira_key", "work_item", "checkout", "base", "local_build", "ci_environment", "scope_in", "scope_out", "criteria", "action"];
         self.check_units_on()?;
         let root = Self::root_of(&self.runner_sessions()?);
         let allowed = |s: &Store| {
@@ -228,6 +230,9 @@ impl Harness {
             }
             _ => {
                 let (source, [checkout, base, local_build, ci_environment], plan) = Draft::asked(args)?;
+                let choices: super::Choices = serde_json::from_value(args.get("choices").cloned().unwrap_or_else(|| json!({})))
+                    .map_err(|_| "choices: model and effort by member")?;
+                super::choices::check(&choices)?;
                 // Before every lock: which memory the item is of
                 let sign_in_id = match &source {
                     RunSource::Jira { .. } => None,
@@ -239,7 +244,7 @@ impl Harness {
                 let (id, replaced) = self.update(|s| {
                     allowed(s)?;
                     let by = s.sessions.get(me).map(|t| named(t, me, &home)).unwrap_or_default();
-                    s.prepare(me, Draft { session: me.to_owned(), by, at: now_ms(), source, sign_in_id, checkout, base, local_build, ci_environment, plan })
+                    s.prepare(me, Draft { choices, session: me.to_owned(), by, at: now_ms(), source, sign_in_id, checkout, base, local_build, ci_environment, plan })
                 })?;
                 Ok(json!({"draft":lock(&self.store).draft(&id, now_ms()).map(|d| d.shown(&id)),"replaced":replaced,"says":SAYS}))
             }
@@ -314,7 +319,7 @@ mod tests {
 
     fn draft(me: &str, key: &str, at: u64) -> Draft {
         let (source, [checkout, base, local_build, ci_environment], plan) = Draft::asked(&with(json!({"jira_key":key}))).unwrap();
-        Draft { session: me.into(), by: "Backlog lead".into(), at, source, sign_in_id: None, checkout, base, local_build, ci_environment, plan }
+        Draft { choices: Default::default(), session: me.into(), by: "Backlog lead".into(), at, source, sign_in_id: None, checkout, base, local_build, ci_environment, plan }
     }
 
     fn row(role: Option<&str>) -> Tracked {
@@ -568,7 +573,12 @@ mod tests {
         fn the_service_takes_the_caller_from_its_record_and_not_from_the_call() {
             let desk = Desk::new("mcr822c");
             let own = desk.live("claude");
-            let draft = desk.prepared(&own, call());
+            let choices = json!({"engineer":{"model":"sonnet","effort":"medium"}});
+            let draft = desk.prepared(&own, with(json!({"choices":choices})));
+            assert_eq!(desk.form(&draft).unwrap()["choices"], choices);
+            for bad in [json!({"model":"--flag"}), json!({"effort":"unknown"}), json!({"role":"lead"})] {
+                assert!(desk.tool(&own, with(json!({"choices":{"engineer":bad}}))).is_err());
+            }
             let worker = desk.h.agent_tool(&own, "executor_create", &json!({"profile":"claude"})).unwrap()["id"].as_str().unwrap().to_owned();
             let started = desk.h.tool("session_create", &json!({"profile":"claude","cwd":desk.repo})).unwrap()["id"].as_str().unwrap().to_owned();
             let engineer = desk.live("implementer@claude-opus");

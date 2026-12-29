@@ -150,6 +150,53 @@ it('offers no form for an item that is done', async () => {
   expect(button('Start unit…')).toBeUndefined();
 });
 
+it('offers the three roles for a single run and omits unchanged choices', async () => {
+  const role = { defaults: { model: 'opus', effort: 'high' }, model: true, models: ['opus', 'sonnet'], efforts: ['medium', 'high'] };
+  result = { ...checked, offers: { supervisor: role, engineer: role, validator: { ...role, defaults: { effort: 'medium' } } } };
+  await filled();
+  await click('Continue');
+  for (const seat of ['Lead', 'Engineer', 'Validator']) {
+    expect(field(seat + ' model').value).toBe('');
+    expect(field(seat + ' effort').value).toBe('');
+    expect(field(seat + ' model').list?.options.length).toBe(2);
+  }
+  expect(field('Validator effort').textContent).toContain('Role (medium)');
+  await click('Continue');
+  await click('Approve and start…');
+  expect(asked().every(r => r.choices === undefined)).toBe(true);
+});
+
+it('distinguishes draft choices, rechecks edits and starts with only this run’s choices', async () => {
+  const choices = { supervisor: { model: 'sonnet', effort: 'medium' } };
+  const offers = { supervisor: { defaults: { model: 'opus', effort: 'high' }, model: true, models: ['opus', 'sonnet'], efforts: ['medium', 'high'] } };
+  draft = () => drafted({ choices });
+  result = { ...checked, offers, manifest: manifest({ members: { supervisor: { role: 'lead', agent: 'claude', ...choices.supervisor } } }) };
+  await openDraft();
+  await settle(TYPING);
+  await click('Continue');
+  expect(asked()[asked().length - 1]?.choices).toEqual(choices);
+  expect(text()).toContain('Draft differs from the role');
+  expect(field('Lead model').value).toBe('sonnet');
+  expect(field('Lead effort').value).toBe('medium');
+  await type('Lead model', 'bad id');
+  result = () => { throw new Error('supervisor: bad model'); };
+  await click('Check choices');
+  expect(text()).toContain('supervisor: bad model');
+  expect(head('Start').disabled).toBe(true);
+  await type('Lead model', 'opus[1m]');
+  await act(async () => {
+    const effort = field('Lead effort');
+    effort.value = '';
+    effort.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  result = { ...checked, offers, manifest: manifest({ members: { supervisor: { role: 'lead', agent: 'claude', model: 'opus[1m]', effort: 'high' } } }) };
+  await click('Check choices');
+  expect(asked()[asked().length - 1]?.choices).toEqual({ supervisor: { model: 'opus[1m]' } });
+  await click('Continue');
+  await click('Approve and start…');
+  expect(asked()[asked().length - 1]).toMatchObject({ action: 'start', choices: { supervisor: { model: 'opus[1m]' } } });
+});
+
 it('goes through three steps, one open at a time, with one request for the approval and the start', async () => {
   await filled();
   // The check that runs by itself asks no network, and names no commit

@@ -137,13 +137,13 @@ impl Request {
         // A name somebody else may have written: in quotes, it reads as no sentence of the app's
         let label = |text: &str| quoted_text(&one_line(text, LABEL));
         let mut place = format!("{}\nRemote origin {remote}\nBase {} \u{b7} Build {} \u{b7} Deploys to {}", one_line(&self.repository, 160), self.base, label(&self.local_build), label(&self.ci_environment));
-        let mut rights = "The lead pushes, opens a pull request and merges it without asking you.".to_owned();
+        let mut rights = "Lead pushes, opens and merges one PR without asking you.".to_owned();
         let (mut held, mut agreed, mut prepared) = (None, None, None);
         if start {
             let base = base.ok_or("The base branch was not fetched. Check the project again")?;
             place.push_str(&format!("\n{} \u{b7} {}\n{}", base.commit, one_line(base.date.split('T').next().unwrap_or_default(), 10), label(&base.subject)));
             let asked = manifest::asked(self.source.as_ref().ok_or(STALE)?, status, &base.commit, remote)?;
-            if asked.plan != self.plan || asked.prepared_by.is_some() != self.draft.is_some() {
+            if asked.choices != self.choices || asked.plan != self.plan || asked.prepared_by.is_some() != self.draft.is_some() {
                 return Err(STALE.into());
             }
             rights.push_str(&format!("\n{}", asked.may));
@@ -281,8 +281,17 @@ mod tests {
             (r.source, r.run_id) = (serde_json::from_value(source).unwrap(), Some("b".repeat(32)));
             (r.plan, r.draft) = (agreed(10, 20), Some("e".repeat(32)));
             let mut status = status(&r);
+            r.choices = serde_json::from_value(json!({
+                "supervisor":{"model":"opus","effort":"high"},
+                "engineer":{"model":"sonnet","effort":"medium"},
+                "validator":{"model":"opus","effort":"xhigh"}
+            })).unwrap();
+            manifest::with_choices(&mut status["manifest"], &r.choices);
             status["start"] = json!({"earlier":"b".repeat(32)});
             let text = r.launch(&status, REMOTE, Some(&base())).unwrap().text;
+            for member in ["lead opus / high", "engineer sonnet / medium", "validator opus / xhigh"] {
+                assert!(text.contains(member), "{text}");
+            }
             if let Some(folder) = std::env::var_os("MCR_QUESTIONS") {
                 std::fs::write(std::path::Path::new(&folder).join(format!("{}.txt", r.source.as_ref().unwrap().reference().replace(['/', ':'], "-"))), &text).unwrap();
             }
