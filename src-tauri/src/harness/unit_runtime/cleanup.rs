@@ -71,6 +71,7 @@ impl Store {
             (self.unread(id) != 0, "It has unread messages"),
             (self.messages.values().any(|m| (m.from == id || m.to == id) && self.open_question(m)), "A question from it or to it has no reply"),
             (self.tasks.values().any(|task| task.by == id && task.open()), "A task it gave is still open"),
+            (t.unit_waiting && self.sessions.iter().filter(|row| running(*row)).any(|(_, lead)| lead.unit_member.as_deref() == Some("supervisor") && lead.unit_handoff.is_none()), "It is waiting for its first assignment"),
             (member == "supervisor" && self.sessions.iter().any(running), "Other members of its run are still open, and the lead closes last"),
         ] {
             if holds {
@@ -602,6 +603,19 @@ mod tests {
         assert!(s.finished_unit("lead").is_ok());
         s.sessions.get_mut("lead").unwrap().unit_run = None;
         assert!(s.finished_unit("lead").is_err());
+    }
+
+    #[test]
+    fn a_premature_done_waits_for_the_assignment_or_the_leads_handoff() {
+        let mut s = Store::default();
+        handoff(&mut s, "worker", "engineer");
+        s.sessions.get_mut("worker").unwrap().unit_waiting = true;
+        handoff(&mut s, "lead", "supervisor");
+        assert!(s.finished_unit("worker").is_ok());
+        s.sessions.get_mut("lead").unwrap().unit_handoff = None;
+        assert!(s.finished_unit("worker").unwrap_err().contains("first assignment"));
+        s.end("lead");
+        assert!(s.finished_unit("worker").is_ok());
     }
 
     #[test]

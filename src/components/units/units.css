@@ -83,6 +83,9 @@
 .units-start-body { display: grid; gap: var(--sp-3); min-width: 0; padding: 0 0 var(--sp-4) 32px; }
 .units-start-grid { align-items: start; }
 .units-start-grid > span:first-child, .units-start-grid > label, .units-start-grid > span:not(.units-start-field) { padding-top: var(--sp-2); color: var(--text-muted); font-size: var(--fs-12); }
+.units-member { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--sp-2); margin: var(--sp-2) 0; }
+.units-member > span { grid-column: 1 / -1; }
+.units-member input, .units-member select { min-width: 0; padding: var(--sp-2); color: var(--text); background: var(--surface-1); border: 1px solid var(--line); border-radius: var(--r-md); }
 .units-start-field { display: grid; gap: var(--sp-1); min-width: 0; }
 .units-start-field .units-launch-value { min-height: 32px; }
 .units-start-go, .units-start-end { display: flex; flex-wrap: wrap; gap: var(--sp-2); }

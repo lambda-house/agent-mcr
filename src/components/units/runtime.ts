@@ -8,9 +8,11 @@ import { invoke } from '@tauri-apps/api/core';
 import type { UnitActivation, UnitRead } from './unit';
 
 /** `past`: saved with another base branch, remote, build or CI setting than asked for. It is listed to read: only a launch that never came up can be closed in it (MCR-794) */
-export interface Run { past?: boolean; confirmed: boolean; closed?: boolean; replaces?: string; runId: string; digest: string; /** `jira:MCR-1` or `demo/w-3`, or a Local run's task */ issue: string; jiraKey?: string | null; member: string; session: string; head: string | null }
+export interface MemberChoice { model?: string; effort?: string }
+export type Choices = Record<string, MemberChoice>;
+export interface Run { inference?: MemberChoice; past?: boolean; confirmed: boolean; closed?: boolean; replaces?: string; runId: string; digest: string; /** `jira:MCR-1` or `demo/w-3`, or a Local run's task */ issue: string; jiraKey?: string | null; member: string; session: string; head: string | null }
 export interface Finding { id: string; severity: string; title: string; where: string }
-export interface Round { round: number; validator: string; head: string; verdict: string; findings: Finding[]; resolved: string[];
+export interface Round { command?: { base: string; passed: boolean } | null; round: number; validator: string; head: string; verdict: string; findings: Finding[]; resolved: string[];
   /** The version of the criteria it judged; none where the run had none (MCR-796) */
   plan?: number | null; results?: { n: number; result: 'met' | 'not-met' | 'not-checked' }[]; /** What the criteria leave out */ omits?: string[] }
 /** A run's criteria. A version without `by` is the operator's own, approved with the start; a later one has a reason */
@@ -20,18 +22,23 @@ export interface RunPlan { version: number | null; criteria: { n: number; text: 
 /** The run's item. `read` is false for a Jira issue, which the app never reads. `unread` is a change the lead did not record as read, `elsewhere` one found under another sign-in than the run started under; `unchecked` says why the merge check did not look, `notLooked` why the look just now found nothing out */
 export interface RunItem { read: boolean; changes: number; unread: { digest: string; at: number; elsewhere?: boolean } | null; unchecked: string | null; notLooked?: string }
 /** What a run's members recorded with the `unit` tool: their word, not checked against git or GitHub. */
-export interface Delivery { ready?: { branch?: string; head: string }[]; runId: string; pullRequest: number | null; head: string | null; rounds: Round[]; open: Record<string, string>; followUps: Record<string, string>; checked: string | null; merged: string | null;
+export interface Delivery { checkCommand?: string; baseMoved?: boolean; mergeCheck?: string; ready?: { branch?: string; head: string }[]; runId: string; pullRequest: number | null; head: string | null; rounds: Round[]; open: Record<string, string>; followUps: Record<string, string>; checked: string | null; merged: string | null;
   plan?: RunPlan | null; item?: RunItem | null; /** What came after the latest verdict, where that approves */ afterApproval?: { item: boolean; criteria: boolean } }
 /** The session a start confirmed, in the launch's own words: the page selects this one and guesses none. */
 export interface Started { runId: string; member: string; session: string; willAsk?: string[] }
-export const trustNotice = (start: Started) => start.willAsk?.includes('trust')
-  ? 'Folder trust was not recorded. Claude Code may ask you to trust the folder.'
-  : '';
+const promptNotice: Record<string, string> = {
+  trust: 'Folder trust was not recorded. Claude Code may ask you to trust the folder.',
+  no_root: 'No auto-mode root covered this launch.',
+  operator_reviews: 'Codex sends approvals to you.',
+  sandbox_plain: 'Codex uses the plain sandbox without Unix sockets or build caches.',
+};
+export const trustNotice = (start: Started) => (start.willAsk ?? []).map(key => promptNotice[key]).filter(Boolean).join(' ');
 /** A run with a live session, as the app's question names it */
 export interface OpenRun { runId: string; issue: string }
 /** Such runs in one line */
 export const openRuns = (runs: OpenRun[]) => runs.map(run => `run ${run.runId.slice(0, 8)} for ${run.issue}`).join(', ');
 export interface Status {
+  offers?: Record<string, { defaults: MemberChoice; model: boolean; models: string[]; efforts: string[] }>;
   revision: string;
   digest: string;
   charter: string;
@@ -73,8 +80,8 @@ export interface Manifest {
   approved: {
     repository: { name: string; remote: string };
     base: { branch: string; commit: string; date: string };
-    checks: { localBuild: string; environment: string; pullRequestCi: { found: 'named'; files: string[]; /** Every workflow there was read */ complete: boolean } | { found: 'none' } | { found: 'unread' } };
-    members: Record<string, { role: string; agent: string; model?: string | null; mode?: string | null }>;
+    checks: { checkCommand?: string; localBuild: string; environment: string; pullRequestCi: { found: 'named'; files: string[]; /** Every workflow there was read */ complete: boolean } | { found: 'none' } | { found: 'unread' } };
+    members: Record<string, { role: string; agent: string; model?: string | null; fallbackModel?: string | null; effort?: string | null; mode?: string | null }>;
     limits: { engineersAtOnce: number; engineers: number; reviewRounds: number; validatorsWithoutVerdict: number };
     may: string[];
     operatorOnly: string[];
@@ -96,10 +103,11 @@ export const cutInQuestion = (text: string) => [...text.trim().replace(/\s+/g, '
 export interface PlanLines { scopeIn: string[]; scopeOut: string[]; criteria: string[] }
 /** A session's draft of a Work start, for the form. All of it is an agent's text and grants nothing (MCR-822) */
 export interface UnitDraft extends PlanLines {
+  choices?: Choices;
   id: string; by: string; at: number; until: number; reference: string; source: RunSource;
   /** Only a folder the person opened before; another one is `checkoutNamed`, a text to show */
   checkout: string | null; checkoutNamed?: string;
-  base: string | null; localBuild: string | null; ciEnvironment: string | null;
+  checkCommand?: string | null; base: string | null; localBuild: string | null; ciEnvironment: string | null;
   /** For a Work item: the memory sign-in to check it under, null where memory is another one now */
   signIn?: string | null;
 }
@@ -178,18 +186,21 @@ export interface Ask { action: Action; binding: Binding; revision: string; diges
   readUnder?: string;
   /** The ended run of this source, as the check named it, that a start is a further attempt after */
   earlier?: string;
+  choices?: Choices;
   /** For a Work unit's check or start: its scope and criteria, and the id of the draft its form was filled from */
   plan?: PlanLines;
+  checkCommand?: string;
   draft?: string;
-  /** The app fetches a Work unit's base for this check: only for a click, on Continue or Check again in the start form or on Check project in Unit runs. Without it a check asks no network (MCR-794) */
+  /** The app fetches a Work unit's base for this check: only for a click, on Continue, Check again or Check choices in the start form or on Check project in Unit runs. Without it a check asks no network (MCR-794) */
   fetch?: boolean }
 
 /** One request to the runtime. The app checks the folder and asks the person; the service checks the rest. */
-export function unitRuntime({ action, binding, revision, digest, run, source, head, earlier, covered, readUnder, fetch, plan, draft }: Ask): Promise<Answer> {
+export function unitRuntime({ action, binding, revision, digest, run, source, head, earlier, covered, readUnder, fetch, choices, plan, checkCommand, draft }: Ask): Promise<Answer> {
   const { local, ...work } = binding;
   const launch = !!source && (action === 'start' || action === 'status');
   const request = {
     ...work,
+    ...(launch && !local && checkCommand ? { checkCommand } : {}),
     ...(local ? { local: true, localBuild: 'local', ciEnvironment: 'none' } : {}),
     ...(fetch && !local && action === 'status' ? { fetch } : {}),
     revision, action, runId: action === 'start' ? earlier : run?.runId,
@@ -202,6 +213,7 @@ export function unitRuntime({ action, binding, revision, digest, run, source, he
     readUnder: source?.kind === 'workItem' && (action === 'start' || action === 'status') ? readUnder : undefined,
     // Left out where nothing is named: a service of an earlier build takes neither
     plan: launch && plan && (plan.scopeIn.length || plan.scopeOut.length || plan.criteria.length) ? plan : undefined,
+    choices: (launch || (local && action === 'start')) && choices && Object.keys(choices).length ? choices : undefined,
     draft: launch ? draft : undefined,
     // Where the members share the folder nobody names a commit: the service names the review
     head: shared(binding) ? undefined : action === 'validate' ? head : action === 'replaceValidator' ? run?.head ?? undefined : undefined,

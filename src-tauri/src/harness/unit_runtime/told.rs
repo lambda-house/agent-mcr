@@ -61,7 +61,7 @@ impl Book {
                 What::Checked { head, pr, .. } => Step::CheckAllowed { head: head.clone(), pr: *pr },
                 What::Merged { head, pr, commit } => Step::Merged { head: head.clone(), pr: *pr, commit: commit.clone() },
                 What::Criteria { version, lines, .. } => Step::CriteriaRecorded { version: u64::from(*version), count: lines.len() as u64 },
-                What::ItemChanged { .. } | What::ItemRead { .. } => return None,
+                What::BaseMoved { .. } | What::ItemChanged { .. } | What::ItemRead { .. } => return None,
             };
             Some(Noted { at: f.at, session: f.session.clone(), step })
         });
@@ -246,6 +246,10 @@ pub(super) mod tests {
 
         /// With the scope and the criteria the operator approves with the start
         pub(in crate::harness::unit_runtime) fn agreed(name: &str, source: Option<Value>, plan: Value, tracked: bool) -> Self {
+            Self::with_command(name, source, plan, tracked, None)
+        }
+
+        fn with_command(name: &str, source: Option<Value>, plan: Value, tracked: bool, command: Option<&str>) -> Self {
             let base = crate::ipc::test_socket_dir(name);
             std::fs::create_dir_all(&base).unwrap();
             let temp = tempfile::tempdir_in(base).unwrap();
@@ -276,6 +280,9 @@ pub(super) mod tests {
                         rig.says("The first text");
                         rig.request["readUnder"] = json!(rig.h.sign_in());
                     }
+                    if let Some(command) = command {
+                        rig.request["checkCommand"] = json!(command);
+                    }
                     (rig.request["source"], rig.request["plan"]) = (source, plan);
                 }
             }
@@ -303,7 +310,7 @@ pub(super) mod tests {
             let mut request = super::super::tests::confirmed(&self.h, &self.request);
             if action == "status" {
                 // Unit runs names no source: that is the start form's check
-                request.as_object_mut().unwrap().retain(|key, _| !["source", "readUnder", "plan"].contains(&key.as_str()));
+                request.as_object_mut().unwrap().retain(|key, _| !["source", "readUnder", "plan", "checkCommand"].contains(&key.as_str()));
             }
             self.h.control(&json!({"op":"unit_runtime","request":request})).unwrap()
         }
@@ -375,6 +382,67 @@ pub(super) mod tests {
         }
     }
 
+    #[test]
+    fn only_a_validator_pass_on_the_review_head_and_current_base_allows_the_merge() {
+        let command = "make  test && ./tests/run.sh";
+        let rig = Rig::with_command("command", Some(json!({"kind":"jira","key":"MCR-1"})), Value::Null, false, Some(command));
+        let lead = &rig.lead;
+        plan_for(&rig.h, lead);
+        let engineer = rig.engineer();
+        let previous = git(&rig.repo, &["rev-parse", "refs/remotes/origin/main"]);
+        let base = rig.commit();
+        let head = rig.commit();
+        rig.unit(&engineer, json!({"action":"ready","head":head,"commandPassed":true})).unwrap();
+        let first = rig.review(&head);
+        let check = |base: &str| rig.unit(lead, json!({"action":"check","head":head,"pr":7,"ci":"none","baseCommit":base})).unwrap();
+        assert_eq!(check(&previous)["allowed"], false);
+        // Both members now see the new remote commit, but origin/main still names its predecessor.
+        let pass = |head: &str, base: &str, passed| verdict_of("approve", json!({"commandPassed":passed,"head":head,"baseCommit":base}));
+        assert!(rig.unit(&engineer, pass(&head, &base, true)).is_err());
+        assert!(rig.unit(&first, verdict_of("approve", json!({}))).is_err());
+        assert!(rig.unit(&first, pass(&base, &base, true)).is_err());
+        assert!(rig.unit(&first, pass(&head, &base, false)).is_err());
+        let approved = rig.unit(&first, pass(&head, &base, true)).unwrap();
+        assert_eq!(approved["checkCommand"], command);
+        assert_eq!(approved["rounds"][0]["command"], json!({"passed":true,"base":base}));
+        let retry = || rig.unit(lead, json!({"action":"check","head":head,"pr":7,"ci":"none","baseCommit":base})).unwrap_err();
+        let fetch = "Fetch the remote base and call check with its current baseCommit.";
+        assert_eq!(retry(), fetch);
+        git(&rig.repo, &["update-ref", "-d", "refs/remotes/origin/main"]);
+        assert_eq!(retry(), fetch);
+        super::super::tests::fetched(&rig.repo, &base);
+        let allowed = check(&base);
+        assert_eq!(allowed["allowed"], true);
+        assert_eq!(allowed["mergeCheck"], "Check command");
+        assert_eq!(rig.unit(lead, json!({"action":"check","head":head,"pr":7,"ci":"passed","baseCommit":base})).unwrap()["mergeCheck"], "CI and check command");
+        let next = rig.commit();
+        super::super::tests::fetched(&rig.repo, &next);
+        let stale = check(&next);
+        assert_eq!(stale["allowed"], false);
+        assert_eq!(stale["baseMoved"], true);
+        assert!(stale["blockers"].to_string().contains("Call review again"));
+        assert!(stale["checked"].is_null());
+        let second = rig.review(&head);
+        assert_ne!(first, second);
+        rig.unit(&second, pass(&head, &next, true)).unwrap();
+        assert_eq!(check(&next)["allowed"], true);
+        for round in 2..=4 {
+            let moved = rig.commit();
+            super::super::tests::fetched(&rig.repo, &moved);
+            let blocked = check(&moved);
+            assert_eq!(blocked["allowed"], false);
+            if round == 4 {
+                let why = blocked["blockers"].to_string();
+                assert!(why.contains("end this run's sessions") && why.contains("start a further attempt"), "{why}");
+                let refused = rig.unit(lead, json!({"action":"review","head":head,"pr":7})).unwrap_err();
+                assert!(refused.contains("start a further attempt"), "{refused}");
+            } else {
+                rig.unit(&rig.review(&head), pass(&head, &moved, true)).unwrap();
+            }
+        }
+        rig.stop();
+    }
+
     /// MCR-727: how long, where it waited, how many rounds, and what it ended with
     #[test]
     fn a_runs_track_answers_from_its_start_to_its_recorded_merge() {
@@ -383,7 +451,7 @@ pub(super) mod tests {
         let engineer = rig.engineer();
         let first = rig.commit();
         rig.unit(&engineer, json!({"action":"ready","head":first})).unwrap();
-        let check = |head: &str| rig.unit(&lead, json!({"action":"check","head":head,"pr":7})).unwrap()["allowed"].clone();
+        let check = |head: &str| rig.unit(&lead, json!({"action":"check","head":head,"pr":7,"ci":"none"})).unwrap()["allowed"].clone();
         // The gate refuses twice the same, which is one event
         assert_eq!([check(&first), check(&first)], [false, false]);
         // The first validator leaves no verdict, and its successor asks for changes
@@ -480,7 +548,7 @@ pub(super) mod tests {
             assert_eq!(rig.unit(&engineer, json!({"action":"ready","head":head})).unwrap()["recorded"], true);
             let validator = rig.review(&head);
             assert_eq!(rig.unit(&validator, verdict_of("approve", json!({}))).unwrap()["round"], 1);
-            assert_eq!(rig.unit(&rig.lead, json!({"action":"check","head":head,"pr":7})).unwrap()["allowed"], true);
+            assert_eq!(rig.unit(&rig.lead, json!({"action":"check","head":head,"pr":7,"ci":"none"})).unwrap()["allowed"], true);
             assert_eq!(rig.unit(&rig.lead, json!({"action":"merged","commit":"e".repeat(40)})).unwrap()["merged"], "e".repeat(40));
             rig.stop();
         }
@@ -523,6 +591,32 @@ pub(super) mod tests {
         let state = rig.h.tracker.get().unwrap().state(&track);
         rig.h.check_items(&mut Looked { states: BTreeMap::from([(track, state)]), again: None });
         assert_eq!(rig.steps()[7..], ["merged", "ended"]);
+        rig.stop();
+    }
+
+    #[test]
+    fn a_replaced_leads_open_task_still_counts_for_ready_and_review() {
+        let mut rig = Rig::new("heirtask", false, false);
+        let engineer = rig.engineer();
+        let head = rig.commit();
+        let old = rig.lead.clone();
+        rig.hang_up(&old);
+        (rig.request["target"], rig.request["runId"]) = (json!(old), json!(rig.run));
+        rig.lead = rig.operator("replaceLead")["started"]["session"].as_str().unwrap().into();
+        assert_ne!(rig.lead, old);
+        rig.h.update(|s| {
+            s.tasks.insert("queued".into(), crate::harness::Task {
+                id: "queued".into(), session: engineer.clone(), by: old, state: "queued".into(), ..Default::default()
+            });
+        });
+        let ready = json!({"action":"ready","head":head,"allowOpenTask":true});
+        assert!(rig.unit(&engineer, ready.clone()).unwrap_err().contains("waiting for delivery"));
+        rig.h.update(|s| s.tasks.get_mut("queued").unwrap().state = "working".into());
+        assert_eq!(rig.unit(&engineer, ready).unwrap()["recorded"], true);
+        let mut review = json!({"action":"review","head":head,"pr":7});
+        assert!(rig.unit(&rig.lead, review.clone()).unwrap_err().contains("allowOpenTask"));
+        review["allowOpenTask"] = json!(true);
+        assert!(rig.unit(&rig.lead, review).unwrap()["validator"].is_string());
         rig.stop();
     }
 
