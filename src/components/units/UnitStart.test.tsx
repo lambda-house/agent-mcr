@@ -245,6 +245,14 @@ it('sends the sign-in the row was read under with a check, and the check’s own
   expect(asked().map(r => [r.action, r.readUnder])).toEqual([['status', 'run-a:1'], ['status', 'run-a:1'], ['start', 'run-b:1']]);
 });
 
+it('shows the effective fallback beside the member model and effort', async () => {
+  const members = { engineer: { role: 'dev', agent: 'claude', model: 'opus', effort: 'low', fallbackModel: 'sonnet' } };
+  result = { ...checked, manifest: manifest({ members }) };
+  await filled();
+  await click('Continue');
+  expect(text()).toContain('engineer: role dev, claude, opus, low effort, fallback sonnet');
+});
+
 it('shows auto as the members’ mode under an auto-mode root, and the role’s own without one', async () => {
   const members = { engineer: { role: 'dev', agent: 'claude', mode: 'acceptEdits' } };
   result = { ...checked, manifest: manifest({ members, autoMode: { applies: true } }) };

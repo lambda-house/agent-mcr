@@ -81,7 +81,7 @@ export interface Manifest {
     repository: { name: string; remote: string };
     base: { branch: string; commit: string; date: string };
     checks: { checkCommand?: string; localBuild: string; environment: string; pullRequestCi: { found: 'named'; files: string[]; /** Every workflow there was read */ complete: boolean } | { found: 'none' } | { found: 'unread' } };
-    members: Record<string, { role: string; agent: string; model?: string | null; effort?: string | null; mode?: string | null }>;
+    members: Record<string, { role: string; agent: string; model?: string | null; fallbackModel?: string | null; effort?: string | null; mode?: string | null }>;
     limits: { engineersAtOnce: number; engineers: number; reviewRounds: number; validatorsWithoutVerdict: number };
     may: string[];
     operatorOnly: string[];

@@ -538,7 +538,7 @@ function StartForm({ item, draft, away, onStarted }: { item?: WorkSource; draft?
       {label('CI deploys to', approved.checks.environment)}
       <dt>Members</dt>
       <dd>1 lead, up to {count(approved.limits.engineersAtOnce, 'engineer')} at once, a new validator for each commit
-        <span className="units-hint">{Object.entries(approved.members).map(([name, m]) => `${name}: ${[`role ${m.role}`, m.agent, ...(edits ? [] : [m.model ?? 'its default model', m.effort && m.effort + ' effort']), approved.autoMode.applies ? 'mode auto' : m.mode && `mode ${m.mode}`].filter(Boolean).join(', ')}`).join(' · ')}</span>
+        <span className="units-hint">{Object.entries(approved.members).map(([name, m]) => `${name}: ${[`role ${m.role}`, m.agent, ...(edits ? [] : [m.model ?? 'its default model', m.effort && m.effort + ' effort', m.fallbackModel && 'fallback ' + m.fallbackModel]), approved.autoMode.applies ? 'mode auto' : m.mode && `mode ${m.mode}`].filter(Boolean).join(', ')}`).join(' · ')}</span>
         {!!fields.length && <>{fields}<span className="units-hint">Leave fields empty for the role’s settings. A chosen model has no fallback. Only Claude Code can check your account’s access.</span></>}
       </dd>
       <dt>On its own</dt>

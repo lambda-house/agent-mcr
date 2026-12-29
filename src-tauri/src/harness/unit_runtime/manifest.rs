@@ -129,8 +129,10 @@ enum PullRequestCi {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Member {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fallback_model: Option<String>,
     role: String,
     agent: String,
     /// None: the agent's own default. The mode is the role's own: `AutoMode::applies` may put auto in its place
@@ -397,6 +399,39 @@ impl Approved {
     }
 }
 
+fn members(p: &Plan, choices: &super::Choices) -> Result<BTreeMap<String, Member>, String> {
+    p.for_run(choices)?.into_iter().map(|(name, launch)| {
+        let role = launch.profile;
+        let inference = role.inference;
+        if inference.model.iter().chain(&inference.fallback_model).any(|id| looks_secret(id)) {
+            return Err(format!("{name}: model ID looks like a secret"));
+        }
+        Ok((name, Member {
+            role: role.id, agent: role.adapter, model: inference.model, fallback_model: inference.fallback_model,
+            effort: inference.effort, mode: role.permissions.mode,
+        }))
+    }).collect()
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Layout { Full, Brief, PrimaryOnly }
+
+fn models(members: &BTreeMap<String, Member>, layout: Layout) -> String {
+    let rows = members.iter().map(|(name, m)| {
+        let seat = if name == "supervisor" { "lead" } else { name };
+        let model = m.model.as_deref().unwrap_or("default");
+        let effort = m.effort.as_deref().unwrap_or("default");
+        let fallback = m.fallback_model.as_ref().filter(|_| layout != Layout::PrimaryOnly).map(|id| format!(" (fallback {id})")).unwrap_or_default();
+        if layout != Layout::Full { format!("{seat}={model} ({effort} effort){fallback}") }
+        else { format!("{seat} {model} / {effort}{fallback}") }
+    }).collect::<Vec<_>>();
+    if layout != Layout::Full { rows.join("\n") } else { format!("Model / effort: {}", rows.join(", ")) }
+}
+
+pub(super) fn run_models(p: &Plan, choices: &super::Choices) -> Result<String, String> {
+    Ok(models(&members(p, choices)?, Layout::Full))
+}
+
 impl Manifest {
     /// The one way to a manifest, for the check and for the start: a start whose digest is another is refused, so both have
     /// to come from the same values. An error is the reason a start is refused for
@@ -426,10 +461,7 @@ impl Manifest {
             base: Base { branch: r.base.clone(), commit: ground.commit.clone(), date: ground.date.clone() },
             checks: Checks { check_command: r.check_command.clone(), local_build: r.local_build.clone(), environment: r.ci_environment.clone(), pull_request_ci: ground.ci.clone() },
             choices: r.choices.clone(),
-            members: p.for_run(&r.choices)?.iter().map(|(name, l)| {
-                let role = &l.profile;
-                (name.clone(), Member { role: role.id.clone(), agent: role.adapter.clone(), model: role.inference.model.clone(), effort: role.inference.effort.clone(), mode: role.permissions.mode.clone() })
-            }).collect(),
+            members: members(p, &r.choices)?,
             limits: Limits {
                 engineers_at_once: lead.profile.limits.max_executors.unwrap_or(0),
                 engineers: ENGINEERS as u32,
@@ -515,6 +547,8 @@ pub(crate) struct Asked {
     pub(crate) digest: String,
     /// What checks its pull request, and its limits
     pub(crate) may: String,
+    pub(super) brief: String,
+    pub(super) primary_only: Option<String>,
     pub(super) check_command: Option<super::CheckCommand>,
     pub(super) choices: super::Choices,
     /// The scope and the criteria the check answered with. The question counts them, and those of the request have to be
@@ -542,18 +576,26 @@ pub(super) fn asked(source: &RunSource, status: &Value, commit: &str, remote: &s
         return Err(STALE.into());
     }
     let Limits { engineers_at_once, engineers, review_rounds, validators_without_verdict } = kept.approved.limits;
-    let members = kept.approved.members.iter().map(|(name, m)| {
-        let seat = if name == "supervisor" { "lead" } else { name };
-        format!("{seat} {} / {}", m.model.as_deref().unwrap_or("default"), m.effort.as_deref().unwrap_or("default"))
-    }).collect::<Vec<_>>().join(", ");
+    let members = &kept.approved.members;
+    let ci = &kept.approved.checks.pull_request_ci;
+    let command = kept.command().map(|text| format!("\nValidator must pass on PR head: “{text}”")).unwrap_or_default();
+    let finding = if kept.command().is_some() && matches!(ci, PullRequestCi::None {}) {
+        "CI: no workflow names a pull request as trigger. Other CI unknown.".into()
+    } else { ci.line() };
     let may = format!(
-        "Model / effort: {members}\n{}\nAt most {engineers_at_once} engineers at once, {engineers} in all, {review_rounds} review rounds, {validators_without_verdict} validators without a verdict.",
-        match kept.command() {
-            Some(command) => format!("Validator must pass on the PR head: “{command}”"),
-            None => kept.approved.checks.pull_request_ci.line(),
-        }
+        "{}\n{finding}{command}\nAt most {engineers_at_once} engineers at once, {engineers} in all, {review_rounds} review rounds, {validators_without_verdict} validators without a verdict.",
+        models(members, Layout::Full)
     );
-    Ok(Asked { check_command: kept.approved.checks.check_command, digest: kept.digest, may, choices: kept.approved.choices, plan: kept.approved.plan, prepared_by: kept.approved.prepared_by })
+    let trigger = match ci {
+        PullRequestCi::Named { files, .. } if !files.is_empty() => "PR trigger found.",
+        PullRequestCi::None {} => "No PR trigger found.",
+        _ => "PR triggers unknown.",
+    };
+    let check = kept.command().map(|text| format!(" Validator must pass on PR head:\n“{text}”")).unwrap_or_default();
+    let compact = |layout| format!("{}\nCI: {trigger}{check}\nEngineers {engineers_at_once} at once, {engineers} total. Reviews {review_rounds}, losses {validators_without_verdict}.", models(members, layout));
+    let brief = compact(Layout::Brief);
+    let primary_only = members.values().any(|m| m.fallback_model.is_some()).then(|| compact(Layout::PrimaryOnly));
+    Ok(Asked { brief, primary_only, check_command: kept.approved.checks.check_command, digest: kept.digest, may, choices: kept.approved.choices, plan: kept.approved.plan, prepared_by: kept.approved.prepared_by })
 }
 
 #[cfg(test)]
@@ -562,7 +604,7 @@ pub(super) fn with_choices(sample: &mut Value, choices: &super::Choices) {
     m.approved.choices.clone_from(choices);
     for (name, c) in choices {
         m.approved.members.insert(name.clone(), Member {
-            role: name.clone(), agent: "claude".into(), model: c.model.clone(), effort: c.effort.clone(), mode: None,
+            fallback_model: None, role: name.clone(), agent: "claude".into(), model: c.model.clone(), effort: c.effort.clone(), mode: None,
         });
     }
     m.digest = m.approved.digest().unwrap();
@@ -581,7 +623,7 @@ pub(super) fn sample(source: &RunSource, plan: Option<Agreed>, prepared_by: Opti
         base: Base { branch: "main".into(), commit: commit.into(), date: "2026-12-27T10:00:00+01:00".into() },
         checks: Checks { check_command: None, local_build: "local".into(), environment: "test".into(), pull_request_ci: PullRequestCi::None {} },
         choices: super::Choices::new(),
-        members: BTreeMap::from([("supervisor".into(), Member { role: "lead".into(), agent: "claude".into(), model: None, effort: None, mode: Some("auto".into()) })]),
+        members: BTreeMap::from([("supervisor".into(), Member { fallback_model: None, role: "lead".into(), agent: "claude".into(), model: None, effort: None, mode: Some("auto".into()) })]),
         limits: Limits { engineers_at_once: 2, engineers: 12, review_rounds: 4, validators_without_verdict: 4 },
         may: MAY.map(str::to_owned).into(),
         operator_only: OPERATOR_ONLY.map(str::to_owned).into(),

@@ -74,12 +74,16 @@ fn runs(status: &Value) -> Result<String, String> {
     Ok(out.join("\n"))
 }
 
+fn affected(status: &Value) -> usize {
+    ["loses", "regains"].iter().filter_map(|part| status[part].as_array()).map(Vec::len).sum()
+}
+
 /// Why no launch can ask for this approval now: more runs hang on it than a native question can name
 pub(crate) fn too_many_runs(status: &Value) -> Option<String> {
     let named = runs(status).ok()?;
-    (lines(&named) > RUNS).then(|| format!(
+    (lines(&named) > RUNS && affected(status) > RUNS).then(|| format!(
         "An approval now changes who has the unit tool in {} open runs, more than the app's question can name. End the sessions of some of them in Live, then check again",
-        ["loses", "regains"].iter().filter_map(|part| status[part].as_array()).map(Vec::len).sum::<usize>()
+        affected(status)
     ))
 }
 
@@ -127,17 +131,18 @@ impl Request {
         let (mut step, follows) = self.step().ok_or(STALE)?;
         let known = status["approved"] == true;
         let replaces = matches!(self.action, Action::ReplaceLead | Action::ReplaceValidator);
-        let mut parts = vec![if known {
+        let title = if known {
             format!("{step}?\nThe opt-in and the charter are approved already.{follows}")
         } else {
             // The lasting part first
             step[..1].make_ascii_lowercase();
             format!("Approve this repository\u{2019}s opt-in and charter, and {step}?\nIt covers later starts, over restarts, until revoked.{follows}")
-        }];
+        };
         // A name somebody else may have written: in quotes, it reads as no sentence of the app's
         let label = |text: &str| quoted_text(&one_line(text, LABEL));
         let mut place = format!("{}\nRemote origin {remote}\nBase {} \u{b7} Build {} \u{b7} Deploys to {}", one_line(&self.repository, 160), self.base, label(&self.local_build), label(&self.ci_environment));
-        let mut rights = "Lead pushes, opens and merges one PR without asking you.".to_owned();
+        let rights = "Lead pushes, opens and merges one PR without asking you.";
+        let (mut detail, mut brief, mut primary_only) = (String::new(), String::new(), None);
         let (mut held, mut agreed, mut prepared) = (None, None, None);
         if start {
             let base = base.ok_or("The base branch was not fetched. Check the project again")?;
@@ -146,23 +151,24 @@ impl Request {
             if asked.check_command != self.check_command || asked.choices != self.choices || asked.plan != self.plan || asked.prepared_by.is_some() != self.draft.is_some() {
                 return Err(STALE.into());
             }
-            rights.push_str(&format!("\n{}", asked.may));
+            detail = format!("\n{}", asked.may);
+            brief = format!("\n{}", asked.brief);
+            primary_only = asked.primary_only;
             (held, agreed, prepared) = (Some(asked.digest), asked.plan, asked.prepared_by);
-        }
-        parts.push(place);
-        parts.push(format!("{rights}\n{auto}"));
-        if !open.is_empty() {
-            parts.push(open);
+        } else if self.action == Action::ReplaceLead {
+            let models = status["runModels"].as_str().filter(|s| !s.is_empty()).ok_or(STALE)?;
+            detail = format!("\nNew launches under this charter\n{models}");
+            brief.clone_from(&detail);
         }
         // In one paragraph with what follows them, for a line less
         let mut first = Vec::new();
         if start {
-            if let Some(run) = &self.run_id {
-                // As short as the form names it: the whole id would take a line more
-                first.push(format!("A further attempt: run {} has no merge recorded.", run.get(..8).unwrap_or(run)));
-            }
-            if matches!(self.source, Some(RunSource::Jira { .. })) {
-                first.push("Agent MCR did not check this issue: the lead does first.".into());
+            let retry = self.run_id.as_deref().map(|run| run.get(..8).unwrap_or(run));
+            match (retry, matches!(self.source, Some(RunSource::Jira { .. }))) {
+                (Some(run), true) => first.push(format!("Retry {run} (no merge logged). Lead checks Jira.")),
+                (Some(run), false) => first.push(format!("A further attempt: run {run} has no merge recorded.")),
+                (None, true) => first.push("Jira unchecked. The lead checks the issue first.".into()),
+                _ => {}
             }
             // Any session can take any name: in quotes, and cut to what fits on the line
             if let Some(by) = prepared {
@@ -173,14 +179,36 @@ impl Request {
                 first.push(format!("Scope lines: {} in, {} out \u{b7} Acceptance criteria: {}", plan.scope_in.len(), plan.scope_out.len(), plan.criteria.len()));
             }
         }
-        let place = if start { "step 2 of the form" } else { "Unit runs" };
-        // Under one heading: each beside its own name would take a line more
+        let where_read = if start { "step 2 of the form" } else { "Unit runs" };
         let digests = held.as_ref().map_or_else(|| format!("Charter {charter}"), |manifest| format!("Charter and manifest:\n{charter}\n{manifest}"));
-        first.push(format!("Roles, owner words and the whole charter are in {place}. If any of it changes first, nothing starts.\n{digests}"));
-        parts.push(first.join("\n"));
-        let text = parts.join("\n\n");
+        let summary = first.join("\n");
+        let body = format!("{rights}{detail}\n{auto}");
+        let footer = format!("Roles, owner words and the whole charter are in {where_read}. If any of it changes first, nothing starts.\n{digests}");
+        let layout = |body: &str, runs: &str, footer: &str, gap: &str| {
+            [title.as_str(), &place, body, runs, &summary, footer].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(gap)
+        };
+        let mut text = layout(&body, &open, &footer, "\n\n");
         if lines(&text) > MOST {
-            return Err("The app's question for this step would not fit on the screen, so nothing is asked. Shorten the name of the base branch or the address of the remote, or end the sessions of other open runs in Live. Then check again".into());
+            // The form names the runs. The standing digest still binds every id and both directions of the change.
+            let counts = if open.is_empty() { String::new() } else {
+                format!("Unit tool: {} open runs lose it, {} regain it.", status["loses"].as_array().ok_or(STALE)?.len(), status["regains"].as_array().ok_or(STALE)?.len())
+            };
+            let body = format!("{rights}{brief}\n{auto}");
+            let page = if start { "step 2" } else { "Unit runs" };
+            let footer = format!("Roles and owner words in {page}. Changes block launch.\n{digests}");
+            text = layout(&body, &counts, &footer, "\n");
+            if let Some(primary) = primary_only.filter(|_| lines(&text) > MOST) {
+                let body = format!("{rights}\n{primary}\n{auto}");
+                let footer = format!("Roles, owner words and fallbacks in step 2.\n{digests}");
+                text = layout(&body, &counts, &footer, "\n");
+            }
+        }
+        if lines(&text) > MOST {
+            let mut causes = vec!["repository path, remote or base"];
+            if !detail.is_empty() { causes.push("model IDs or fallback models"); }
+            if self.check_command.is_some() { causes.push("check command"); }
+            if !open.is_empty() { causes.push("open runs"); }
+            return Err(format!("The question would not fit on the screen ({} lines, limit {MOST}). Reduce the space taken by the {} and check again.", lines(&text), causes.join(", ")));
         }
         let (yes, no) = match (known, replaces) {
             (true, false) => ("Start", "Don\u{2019}t start"),
@@ -219,7 +247,7 @@ mod tests {
     }
 
     fn status(r: &Request) -> Value {
-        let mut status = json!({"digest":"a".repeat(64),"approved":false,"blockers":[],"covered":"f".repeat(64),"standing":"5".repeat(64),"loses":[],"regains":[],"remote":REMOTE,"start":{},
+        let mut status = json!({"runModels":"Model / effort: lead opus / high","digest":"a".repeat(64),"approved":false,"blockers":[],"covered":"f".repeat(64),"standing":"5".repeat(64),"loses":[],"regains":[],"remote":REMOTE,"start":{},
             "autoBrief":"Auto mode: yes, by your root /Users/someone/work/some-project/wt. Each launch tries to record this repository as trusted in Claude Code, which stays."});
         if let Some(source) = &r.source {
             status["manifest"] = manifest::sample(source, r.plan.clone(), r.draft.as_ref().map(|_| "Backlog \u{201c}lead\u{201d}\nStart".to_owned() + &" with a long name".repeat(4)), &"c".repeat(40), REMOTE);
@@ -239,6 +267,7 @@ mod tests {
         let old = shown["manifest"]["digest"].clone();
         assert!(shown["manifest"]["approved"]["checks"].get("checkCommand").is_none());
         let command = "npm  test && echo 'a  b' > test.log";
+        shown["manifest"]["approved"]["members"]["supervisor"]["fallbackModel"] = json!("sonnet");
         r.check_command = Some(command.to_owned().try_into().unwrap());
         assert_eq!(r.launch(&shown, REMOTE, Some(&base())).unwrap_err(), STALE);
         shown["manifest"]["approved"]["checks"]["checkCommand"] = json!(command);
@@ -246,9 +275,45 @@ mod tests {
         manifest::with_choices(&mut shown["manifest"], &r.choices);
         assert_ne!(old, shown["manifest"]["digest"]);
         let launch = r.launch(&shown, REMOTE, Some(&base())).unwrap();
-        assert!(launch.text.contains(command));
+        assert!(launch.text.contains(command) && launch.text.contains("no workflow names a pull request"));
+        assert!(launch.text.contains("fallback sonnet"));
+        shown["manifest"]["approved"]["checks"]["pullRequestCi"] = json!({"found":"named","files":["ci.yml"],"complete":true});
+        manifest::with_choices(&mut shown["manifest"], &r.choices);
+        let text = r.launch(&shown, REMOTE, Some(&base())).unwrap().text;
+        assert!(text.contains(command) && text.contains("ci.yml names a pull request as trigger"), "{text}");
         r.check_command = Some("npm test".to_owned().try_into().unwrap());
         assert_eq!(r.launch(&shown, REMOTE, Some(&base())).unwrap_err(), STALE);
+    }
+
+    #[test]
+    fn a_start_refuses_another_choice_even_with_a_valid_manifest_digest() {
+        let mut r = request("start");
+        let mut shown = status(&r);
+        r.choices = serde_json::from_value(json!({"engineer":{"model":"opus","effort":"low"}})).unwrap();
+        assert_eq!(r.launch(&shown, REMOTE, Some(&base())).unwrap_err(), STALE);
+        manifest::with_choices(&mut shown["manifest"], &r.choices);
+        assert!(r.launch(&shown, REMOTE, Some(&base())).is_ok());
+        r.choices.get_mut("engineer").unwrap().effort = Some("high".into());
+        assert_eq!(r.launch(&shown, REMOTE, Some(&base())).unwrap_err(), STALE);
+    }
+
+    #[test]
+    fn replacing_a_lead_shows_the_current_roles_with_the_runs_choices() {
+        let r = request("replaceLead");
+        let mut now = status(&r);
+        now["runModels"] = Value::Null;
+        assert_eq!(r.launch(&now, REMOTE, None).unwrap_err(), STALE);
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = super::super::tests::prepare(dir.path(), &r);
+        let choices = serde_json::from_value(json!({"engineer":{"effort":"low"},"validator":{"model":"explicit"}})).unwrap();
+        let lead = &mut p.roles.get_mut("supervisor").unwrap().profile.inference;
+        lead.model = Some("updated".into());
+        lead.effort = Some("medium".into());
+        now["runModels"] = json!(manifest::run_models(&p, &choices).unwrap());
+        let text = r.launch(&now, REMOTE, None).unwrap().text;
+        for part in ["lead updated / medium", " / low (fallback sonnet)", "validator explicit /"] {
+            assert!(text.contains(part), "{text}");
+        }
     }
 
     /// Their text has no room, so it is counted; a check of another plan is no check of this start
@@ -289,6 +354,45 @@ mod tests {
 
     fn open(n: usize, issue: &str) -> Value {
         json!((0..n).map(|n| json!({"runId":format!("{n:08x}{}", "0".repeat(24)),"issue":format!("{issue}{n}")})).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn a_jira_retry_fits_even_with_long_models_a_command_and_seven_open_runs() {
+        let mut r = request("start");
+        r.source = Some(RunSource::Jira { key: "MCR-1234".into() });
+        r.run_id = Some("b".repeat(32));
+        r.draft = Some("e".repeat(32));
+        r.plan = agreed(10, 20);
+        let command = "W".repeat(160);
+        r.check_command = Some(command.clone().try_into().unwrap());
+        let mut now = status(&r);
+        now["start"] = json!({"earlier":"b".repeat(32)});
+        now["loses"] = open(7, "jira:MCR-1");
+        let checks = &mut now["manifest"]["approved"]["checks"];
+        checks["checkCommand"] = json!(command);
+        checks["pullRequestCi"] = json!({"found":"named","files":[".github/workflows/check.yml"],"complete":true});
+        for (seat, ch) in [("supervisor","M"), ("engineer","W"), ("validator","W")] {
+            r.choices.insert(seat.into(), super::super::Choice { model: Some(ch.repeat(64)), effort: Some("medium".into()) });
+        }
+        manifest::with_choices(&mut now["manifest"], &r.choices);
+        let text = r.launch(&now, REMOTE, Some(&base())).unwrap().text;
+        assert!(lines(&text) <= MOST);
+        for part in [&command[..], &"W".repeat(64), &"M".repeat(64), "7 open runs lose", "PR trigger found", "Prepared by", "20", "bbbbbbbb"] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        // Role defaults can also be this long, with fallbacks that the form shows in full.
+        r.choices.clear();
+        for m in now["manifest"]["approved"]["members"].as_object_mut().unwrap().values_mut() {
+            m["fallbackModel"] = json!("M".repeat(64));
+        }
+        manifest::with_choices(&mut now["manifest"], &r.choices);
+        let text = r.launch(&now, REMOTE, Some(&base())).unwrap().text;
+        assert!(text.contains("fallbacks in step 2") && text.contains(&command), "{text}");
+        r.base = "a".repeat(256);
+        let why = r.launch(&now, REMOTE, Some(&base())).unwrap_err();
+        for part in ["model IDs", "check command", "open runs"] {
+            assert!(why.contains(part), "{why}");
+        }
     }
 
     /// Measured: 134 points and 16 for each line. A usual start stays below 700, and no question is above 800

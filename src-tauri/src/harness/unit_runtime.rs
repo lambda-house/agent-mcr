@@ -836,6 +836,9 @@ fn consent(r: &Request, what: &impl Serialize) -> Result<String, String> {
 /// What the operator's approval is before a launch, as its question shows it (MCR-795)
 #[derive(Serialize)]
 struct Standing {
+    /// Effective models for later launches under this charter, with the run's choices applied.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    run_models: Option<String>,
     binding: Option<String>,
     approved: Option<String>,
     /// The open runs with a member that can use the unit tool now, and not under the approval this launch would give.
@@ -2715,7 +2718,9 @@ impl Harness {
                 }
             }
         }
-        Ok(Standing { binding: book.binding.clone(), approved: book.approved.clone(), loses, regains })
+        let run_models = r.run_id.as_deref().filter(|_| r.source.is_none()).and_then(|id| book.choices(id))
+            .map(|choices| manifest::run_models(p, choices)).transpose()?;
+        Ok(Standing { run_models, binding: book.binding.clone(), approved: book.approved.clone(), loses, regains })
     }
 
     /// One reserved launch of a member, for the operator or for the run's lead.
@@ -3559,6 +3564,9 @@ impl Harness {
         }
         if let Some(standing) = standing {
             out["standing"] = json!(standing.digest()?);
+            if let Some(models) = standing.run_models {
+                out["runModels"] = json!(models);
+            }
             out["loses"] = json!(standing.loses);
             out["regains"] = json!(standing.regains);
         }
@@ -3780,7 +3788,7 @@ mod tests {
         journal.save(&book).unwrap();
     }
 
-    fn prepare(dir: &Path, r: &Request) -> Plan {
+    pub(super) fn prepare(dir: &Path, r: &Request) -> Plan {
         plan(dir, r, units::parse_pilot(&with_backlog()).unwrap()).unwrap()
     }
 
@@ -4132,7 +4140,10 @@ mod tests {
         let mut heir = engineer.clone();
         heir["revision"] = json!(units::save(&dir, with_backlog(), "shipped").unwrap());
         heir["action"] = json!("status");
-        checked(&call(&heir).unwrap(), &mut heir);
+        let preview = call(&heir).unwrap();
+        let models = preview["runModels"].as_str().unwrap();
+        assert!(models.contains("lead sonnet / medium") && models.contains("engineer sonnet / low"), "{models}");
+        checked(&preview, &mut heir);
         (heir["action"], heir["target"]) = (json!("replaceLead"), json!(lead));
         let replaced = call(&heir).unwrap()["started"]["session"].as_str().unwrap().to_owned();
         assert_eq!(lock(&h.store).sessions[&replaced].refs, ["sample/w-3", "jira:MCR-1"]);
@@ -5368,17 +5379,6 @@ mod tests {
     fn ready(journal: &Journal) -> Book {
         let Opened::Ready(book) = journal.open_for(Action::Status, None, "").unwrap() else { panic!("no history") };
         *book
-    }
-
-    #[test]
-    fn a_replaced_leads_open_task_still_counts_for_ready_and_review() {
-        let old = launched("run", "pin", "supervisor");
-        let task = super::super::Task { session: "engineer".into(), by: old.session.clone(), state: "queued".into(), ..Default::default() };
-        let current = Record { session: "new".into(), closed: false, ..launched("run", "pin", "supervisor") };
-        let book = Book { records: vec![old, current], ..Default::default() };
-        assert_eq!(book.lead("run"), Some("new"));
-        assert!(book.lead_task("run", "engineer", &task));
-        assert!(!book.lead_task("other", "engineer", &task));
     }
 
     #[cfg(unix)]

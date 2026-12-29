@@ -570,6 +570,32 @@ pub(super) mod tests {
         rig.stop();
     }
 
+    #[test]
+    fn a_replaced_leads_open_task_still_counts_for_ready_and_review() {
+        let mut rig = Rig::new("heirtask", false, false);
+        let engineer = rig.engineer();
+        let head = rig.commit();
+        let old = rig.lead.clone();
+        rig.hang_up(&old);
+        (rig.request["target"], rig.request["runId"]) = (json!(old), json!(rig.run));
+        rig.lead = rig.operator("replaceLead")["started"]["session"].as_str().unwrap().into();
+        assert_ne!(rig.lead, old);
+        rig.h.update(|s| {
+            s.tasks.insert("queued".into(), crate::harness::Task {
+                id: "queued".into(), session: engineer.clone(), by: old, state: "queued".into(), ..Default::default()
+            });
+        });
+        let ready = json!({"action":"ready","head":head,"allowOpenTask":true});
+        assert!(rig.unit(&engineer, ready.clone()).unwrap_err().contains("waiting for delivery"));
+        rig.h.update(|s| s.tasks.get_mut("queued").unwrap().state = "working".into());
+        assert_eq!(rig.unit(&engineer, ready).unwrap()["recorded"], true);
+        let mut review = json!({"action":"review","head":head,"pr":7});
+        assert!(rig.unit(&rig.lead, review.clone()).unwrap_err().contains("allowOpenTask"));
+        review["allowOpenTask"] = json!(true);
+        assert!(rig.unit(&rig.lead, review).unwrap()["validator"].is_string());
+        rig.stop();
+    }
+
     /// MCR-667: a new lead under a changed charter ends the members of the earlier one, and a validator is closed in
     /// Live before the timer looked: each is one step
     #[test]
