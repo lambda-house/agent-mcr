@@ -809,7 +809,7 @@ impl Launch<'_> {
     /// A Codex session under a root in workspace-write gets Unix sockets
     /// (MCR-162) unless the launch check refused them; read-only keeps its mode
     pub fn codex_sockets(&self) -> bool {
-        self.takes_sockets() && self.auto_root.is_some() && self.codex_socket_granted && self.sockets_refused.is_none() && self.codex_mode() == "workspace-write"
+        self.takes_sockets() && !self.supervisor && self.auto_root.is_some() && self.codex_socket_granted && self.sockets_refused.is_none() && self.codex_mode() == "workspace-write"
     }
 
     /// Before reading the roots or probing Codex, check what the launch can
@@ -1246,7 +1246,7 @@ pub static CLAUDE_ENVELOPE: Envelope = Envelope {
         mode_optional: false,
         promotes_under_root: &[Rung::Ask, Rung::Edit],
         under_root: UnderRoot::Nothing,
-        supervision: true,
+        supervision: envelope::Supervision::AskBeforeTerminalWrite,
     },
     inference: &[Api::AnthropicMessages],
     history: History { store: Store::Jsonl { root: ".claude/projects", depth: 1, records: Records::Claude }, resume: true, fork: true },
@@ -1285,7 +1285,7 @@ pub static CODEX_ENVELOPE: Envelope = Envelope {
         mode_optional: false,
         promotes_under_root: &[],
         under_root: UnderRoot::Sockets,
-        supervision: false,
+        supervision: envelope::Supervision::WithoutTerminalWrite,
     },
     inference: &[Api::OpenaiResponses],
     history: History { store: Store::Jsonl { root: ".codex/sessions", depth: 3, records: Records::Codex }, resume: true, fork: true },
@@ -1330,7 +1330,7 @@ pub static QWEN_ENVELOPE: Envelope = Envelope {
         mode_optional: false,
         promotes_under_root: &[],
         under_root: UnderRoot::Nothing,
-        supervision: false,
+        supervision: envelope::Supervision::None,
     },
     // No endpoint until Qwen Code can skip the person's home and upward
     // `.env` and settings files (owner, 10 Dec 2026; MCR-428)
@@ -4611,12 +4611,10 @@ mod tests {
     }
 
     #[test]
-    /// The seat is C3 and supervision (MCR-406): no reduced bare Supervisor
-    /// on an agent that cannot ask before `terminal_write`, and no seat for a
-    /// terminal. A worker never gets the supervisor tools
+    /// Only supervising agents get the Supervisor MCP server.
     fn only_a_supervising_agent_takes_the_seat() {
         let id = "11111111-2222-3333-4444-555555555555";
-        for profile in ["codex", "qwen", "pi", "opencode", "antigravity", "shell"] {
+        for profile in ["qwen", "pi", "opencode", "antigravity", "shell"] {
             let launch = Launch { profile, exe: "/Apps/Agent MCR's.app/mcr", note: true, supervisor: true, task: Some("fix 'quoted' input"), resume: Some(id), ..Default::default() };
             assert_eq!(command_line(&launch).unwrap_err(), "This harness cannot supervise agents", "{profile}");
             if profile != "shell" {
@@ -4624,6 +4622,10 @@ mod tests {
                 assert!(!worker.contains("--supervisor-tool") && !worker.contains("mcp_servers.supervisor"), "{worker}");
             }
         }
+        let codex = Launch { profile: "codex", exe: "/x/mcr", supervisor: true, ..Default::default() };
+        assert!(command_line(&codex).unwrap().contains("mcp_servers.supervisor.command"));
+        assert!(windows_args(&codex).unwrap().iter().any(|a| a.contains("mcp_servers.supervisor.command")));
+        assert!(!command_line(&Launch { supervisor: false, ..codex }).unwrap().contains("mcp_servers.supervisor"));
         assert!(command_line(&Launch { profile: "claude", exe: "/x/mcr", supervisor: true, ..Default::default() }).is_ok());
     }
 
@@ -4678,7 +4680,7 @@ mod tests {
         }).unwrap();
         assert!(claude_resume.contains(&"--resume".to_string()) && claude_resume.contains(&id.to_string()));
 
-        // No Codex Supervisor (MCR-406): a worker line, with the supervisor server never on it
+        // A Codex worker line, with the supervisor server never on it
         let codex = windows_args(&Launch {
             profile: "codex",
             exe: "C:\\Program Files\\Agent MCR\\agent-mcr.exe",
@@ -4691,7 +4693,6 @@ mod tests {
         assert_eq!(&codex[..2], &["codex", "resume"]);
         assert!(codex.contains(&"notify=['C:\\Program Files\\Agent MCR\\agent-mcr.exe','--harness-hook','codex-notify']".to_string()));
         assert!(!codex.iter().any(|a| a.contains("mcp_servers.supervisor")), "{codex:?}");
-        assert!(windows_args(&Launch { profile: "codex", supervisor: true, ..Default::default() }).is_err());
         // While memory is on the memory server comes with a Windows launch too, and not while it is off (MCR-246)
         assert!(codex.contains(&"mcp_servers.mcr-memory.command='C:\\Program Files\\Agent MCR\\agent-mcr.exe'".to_string()));
         assert!(codex.contains(&"mcp_servers.mcr-memory.args=['--memory-mcp']".to_string()));
@@ -5272,8 +5273,10 @@ mod tests {
         assert!(unusual_folder.codex_review_cwd_supported("linux"));
         let supervisor = Launch { supervisor: true, ..base };
         assert!(!supervisor.codex_uses_auto_review());
-        assert!(command_line(&supervisor).is_err());
-        assert!(windows_args(&supervisor).is_err());
+        for argv in [shell_words(&command_line(&supervisor).unwrap()), windows_args(&supervisor).unwrap()] {
+            assert!(argv.windows(2).any(|w| w == ["-c", "approvals_reviewer='user'"]), "{argv:?}");
+            assert!(argv.windows(2).any(|w| w == ["--sandbox", "workspace-write"]), "{argv:?}");
+        }
         let refused = Launch { codex_review: Some(Err("policy refused")), ..base };
         assert!(!refused.codex_uses_auto_review());
         assert!(refused.effective_mode(&[]).unwrap().contains("policy refused"));

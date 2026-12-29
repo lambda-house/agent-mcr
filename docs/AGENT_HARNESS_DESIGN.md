@@ -192,7 +192,7 @@ Nothing is written into the user's own agent config files. MCP servers and hooks
 
 **The envelope (MCR-404, MCR-405).** Since MCR-405 every adapter declares this contract as data: one static `Envelope` per agent (`src-tauri/src/agents/envelope.rs`), and the harness reads every fact it decides by from it through `Facts`, never from code an adapter could answer differently. `conform` lists what an agent lacks; the test holds today's list, and the slices of MCR-404 close it (permissions MCR-407, OpenCode MCR-410, Antigravity MCR-319).
 
-**Every agent is on (MCR-406, owner 10 Dec 2026).** No agent has an on/off: `harness-preferences.json` is no longer read, and an agent is offered where the install check finds it. The new-session menus list the installed agents and terminals, and the shell alone when none is; Welcome checks every agent; Settings → Agents shows each adapter's kind, level, modes, history, gaps and install guide, read-only. The Supervisor seat is derived, `Agent ∧ C3 ∧ supervision` (today Claude alone), and the Supervisor is started from the `roles.yaml` supervisor role through `profiles::check`, never bare; a Roles save that changes its agent asks first. Pi is a terminal: no tasks, roles or seat. Antigravity's bare line starts at the edit rung, `--mode accept-edits`.
+**Every agent is on (MCR-406, owner 10 Dec 2026).** No agent has an on/off: `harness-preferences.json` is no longer read, and an agent is offered where the install check finds it. The new-session menus list the installed agents and terminals, and the shell alone when none is; Welcome checks every agent; Settings → Agents shows each adapter's kind, level, modes, history, gaps and install guide, read-only. The Supervisor seat is derived, `Agent ∧ MCP ∧ supervision` (Claude Code and Codex), and the Supervisor is started from the `roles.yaml` supervisor role through `profiles::check`, never bare; a Roles save that changes its agent asks first. Pi is a terminal: no tasks, roles or seat. Antigravity's bare line starts at the edit rung, `--mode accept-edits`.
 
 | | Claude Code | Codex | Qwen Code | Antigravity | OpenCode | Pi | Terminal |
 |---|---|---|---|---|---|---|---|
@@ -203,7 +203,7 @@ Nothing is written into the user's own agent config files. MCP servers and hooks
 | MCP | file | `-c` words | file | none | environment | none | — |
 | Rungs a profile names (D7) | plan, manual, acceptEdits (auto refused) | read-only, workspace-write | plan, default, auto-edit (auto refused) | plan, accept-edits (auto refused) | read-only, ask, edit | none | — |
 | History | JSONL | JSONL | JSONL | none | its database | none | — |
-| Supervisor seat | yes | no | no | no | no | no | no |
+| Supervisor seat | yes | yes, without `terminal_write` | no | no | no | no | no |
 | Gaps | — | — | — | turns, conversation, MCP, history | turns, prompt, resume | — (a terminal owes none) | — |
 
 ### D7: the permission ladder (MCR-407)
@@ -670,7 +670,7 @@ skills:                     # skills written in the role dialog; a role names th
 | `definition` | The role in the person's words, at most 16 KB | After `ROLE_COMMON` and the rules' part, which win. Read through `guide` and, in Claude Code, the skill `agent-mcr:role`; never typed into a terminal |
 | `skills` | Names, at most 16 | Each one written in this file (the top-level `skills:`) or installed for the agent by its own means. See "Skills" |
 | top-level `skills:` | Per skill: `description` (one line: when to load it), `text` (Markdown, at most 64 KB) | Shared: a skill named by two roles is one entry |
-| `agent` | One agent | Any agent (MCR-406: none is turned off). The Supervisor's is one that can supervise (`can_supervise`: C3 and supervision); a save that changes it asks first |
+| `agent` | One agent | Any agent (MCR-406: none is turned off). The Supervisor's is one that can supervise (`can_supervise`: agent with MCP and supervision); a save that changes it asks first |
 | `model`, `effort` | What the session starts with | Only what the agent takes; see "Models and efforts from the agents" |
 | `permissions` | `mode`, `plan_first`, `push`, `deny_sets`, `deny`, `only`, `worktree` | `deny_sets` names sets of rules the harness holds (`push-and-merge` is `NO_DELIVERY_DENIES`, with more spellings added at launch, MCR-799; `force-push` is the fourteen `FORCE_PUSH_DENIES`), so a fix to a set reaches every role; `deny` is the role's own rules. The chosen agent's own modes. No bypass mode, no `auto`, no allow list, no extra arguments: `profiles::check` decides, as today |
 

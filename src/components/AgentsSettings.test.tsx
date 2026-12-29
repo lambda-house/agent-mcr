@@ -53,7 +53,8 @@ describe('Settings → Agents (MCR-406)', () => {
     expect(agentFacts(agy)).toContain(`level ${agy.level}`);
     for (const gap of agy.gaps) expect(agentFacts(agy)).toContain(GAP_TEXT[gap]);
     expect(agentFacts(agentInfo('claude')!)).toContain('can be the Supervisor');
-    expect(agentFacts(agentInfo('codex')!)).not.toContain('Supervisor');
+    expect(agentFacts(agentInfo('codex')!)).toContain('can be the Supervisor');
+    expect(agentFacts(agentInfo('qwen')!)).not.toContain('Supervisor');
     expect(agentFacts(agentInfo('pi')!)).toMatch(/^Terminal: .*no tasks, roles or supervisor seat/);
     // Every gap the backend can name has a sentence
     for (const a of agents()) for (const gap of a.gaps) expect(GAP_TEXT[gap]).toBeTruthy();

@@ -18964,7 +18964,7 @@ mod tests {
                 mcp: "C:\\cfg\\claude-mcp.json",
                 plugin: "C:\\cfg\\claude-plugin",
                 note: true,
-                // Only Claude takes the seat (MCR-406)
+                // Claude and Codex take the seat
                 supervisor: adapter(profile).can_supervise(),
                 agent_session: Some(id),
                 task: Some("ignored on windows"),

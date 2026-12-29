@@ -12,7 +12,7 @@ vi.mock('../utils/harness', async importOriginal => ({
 
 const agents: RoleAgent[] = [
   { id: 'claude', label: 'Claude Code', supervises: true, takesTasks: true, model: true, fallbackModel: true, efforts: ['low', 'medium', 'high', 'xhigh', 'max'], modes: ['plan', 'manual', 'acceptEdits', 'auto'], rungs: { plan: 'readOnly', manual: 'ask', acceptEdits: 'edit' }, tools: true, planFirst: true },
-  { id: 'codex', label: 'Codex', supervises: false, takesTasks: true, model: true, fallbackModel: false, efforts: ['low', 'medium', 'high', 'xhigh'], modes: ['read-only', 'workspace-write'], rungs: { 'read-only': 'readOnly', 'workspace-write': 'edit' }, tools: false, planFirst: false, inference: ['openai-responses'] },
+  { id: 'codex', label: 'Codex', supervises: true, takesTasks: true, model: true, fallbackModel: false, efforts: ['low', 'medium', 'high', 'xhigh'], modes: ['read-only', 'workspace-write'], rungs: { 'read-only': 'readOnly', 'workspace-write': 'edit' }, tools: false, planFirst: false, inference: ['openai-responses'] },
 ];
 const file: RolesFile = { roles: {
   supervisor: { label: 'Supervisor', agent: 'claude', model: 'opus', permissions: { mode: 'acceptEdits' } },
@@ -61,11 +61,23 @@ it('shows the lineup beside the selected role, without buttons on the rows', asy
   expect(host.textContent).toContain('cannot be deleted');
   expect(q<HTMLInputElement>('input[aria-label="Name"]').disabled).toBe(true);
   expect(q('select[aria-label="Harness rules"]')).toBeNull();
-  // An agent that cannot supervise is not offered to the Supervisor
-  expect([...q<HTMLSelectElement>('select[aria-label="Agent"]').options].find(o => o.value === 'codex')?.disabled).toBe(true);  // It never starts with a plan, so the form does not offer it (review r11)
+  expect([...q<HTMLSelectElement>('select[aria-label="Agent"]').options].find(o => o.value === 'codex')?.disabled).toBe(false);
+  // It never starts with a plan, so the form does not offer it (review r11)
   expect(host.textContent).not.toContain('Show me its plan first');
   // Nor plan mode (review r12) or auto (review r13), which the file check refuses
   expect([...q<HTMLSelectElement>('select[aria-label="Mode"]').options].map(o => o.value)).toEqual(['manual', 'acceptEdits']);
+});
+
+it('switches the Supervisor to Codex with its default model and equivalent sandbox', async () => {
+  await act(async () => root.render(<RolesSettings/>)); await flush();
+  await act(async () => (host.querySelector('[data-role-row="supervisor"]') as HTMLButtonElement).click()); await flush();
+  const agent = q<HTMLSelectElement>('select[aria-label="Agent"]');
+  await act(async () => {
+    agent.value = 'codex';
+    agent.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  await flush();
+  expect(harnessApi.renderRoles).toHaveBeenLastCalledWith({ roles: { ...file.roles, supervisor: { label: 'Supervisor', agent: 'codex', permissions: { mode: 'workspace-write' } } } });
 });
 
 it('says a hand-written plan_first on the Supervisor is not used, and takes it out on a click (review r11)', async () => {

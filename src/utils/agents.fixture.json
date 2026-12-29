@@ -48,7 +48,7 @@
   },
   {
     "bareMode": "workspace-write",
-    "canSupervise": false,
+    "canSupervise": true,
     "channel": "stable",
     "fork": true,
     "gaps": [],

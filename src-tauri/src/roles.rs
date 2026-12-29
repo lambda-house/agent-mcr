@@ -546,7 +546,8 @@ mod tests {
     #[test]
     fn a_supervisor_role_starts_its_agent_only_where_it_may_hold_the_seat() {
         assert_eq!(seat_agent("claude"), "claude");
-        for refused in ["codex", "qwen", "antigravity", "opencode", "pi", "shell", "unknown"] {
+        assert_eq!(seat_agent("codex"), "codex");
+        for refused in ["qwen", "antigravity", "opencode", "pi", "shell", "unknown"] {
             assert_eq!(seat_agent(refused), "claude", "{refused}");
         }
     }
@@ -557,9 +558,9 @@ mod tests {
     fn a_save_asks_only_when_the_agent_that_starts_changes() {
         assert_eq!(seat_change(None, "claude"), ("claude", false, false));
         assert_eq!(seat_change(Some("claude"), "claude"), ("claude", false, false));
-        assert_eq!(seat_change(None, "codex"), ("claude", true, false));
-        assert_eq!(seat_change(Some("codex"), "claude"), ("claude", false, false));
-        assert_eq!(seat_change(Some("claude"), "codex"), ("claude", true, false));
+        assert_eq!(seat_change(None, "qwen"), ("claude", true, false));
+        assert_eq!(seat_change(Some("codex"), "claude"), ("claude", false, true));
+        assert_eq!(seat_change(Some("claude"), "codex"), ("codex", false, true));
     }
 
     use super::*;
@@ -862,7 +863,7 @@ mod tests {
         let all = agents();
         let agent = |id: &str| all.iter().find(|a| a["id"] == id).unwrap().clone();
         assert_eq!(agent("claude")["supervises"].as_bool(), Some(true));
-        assert_eq!((agent("codex")["supervises"].as_bool(), agent("codex")["takesTasks"].as_bool()), (Some(false), Some(true)));
+        assert_eq!((agent("codex")["supervises"].as_bool(), agent("codex")["takesTasks"].as_bool()), (Some(true), Some(true)));
         assert!(all.iter().all(|a| a.get("enabled").is_none()), "every agent is on");
         assert!(all.iter().all(|a| a["id"] != "shell" && a["id"] != "pi"), "a terminal runs no role");
         assert_eq!((agent("antigravity")["takesTasks"].as_bool(), agent("antigravity")["supervises"].as_bool()), (Some(true), Some(false)), "antigravity");
