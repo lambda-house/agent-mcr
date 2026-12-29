@@ -88,7 +88,8 @@ pub struct Assignment {
     /// head was replaced. The count runs over the whole delivery: a new head,
     /// its new validator or a corrective pull request does not start it again.
     pub max_rounds: usize,
-    pub required_ci: BTreeSet<String>,
+    /// None when the lead reports no CI. A named set must be nonempty.
+    pub required_ci: Option<BTreeSet<String>>,
     /// The first environment CI deploys a merge to
     pub first_environment: String,
 }
@@ -110,7 +111,7 @@ impl Assignment {
             ("engineer", blank(&self.engineer.0)),
             ("supervisor", blank(&self.supervisor.0) || self.supervisor == self.engineer),
             ("max_rounds", self.max_rounds == 0),
-            ("required_ci", ci.is_empty() || ci.iter().any(|name| blank(name))),
+            ("required_ci", ci.as_ref().is_some_and(|names| names.is_empty() || names.iter().any(|name| blank(name)))),
             ("first_environment", blank(&self.first_environment)),
         ];
         let invalid = fields.into_iter().filter(|(_, invalid)| *invalid);
@@ -713,7 +714,7 @@ impl Delivery {
                 Some(outcome) => Some(Blocker::CiNotPassed(name.clone(), outcome)),
             }
         };
-        self.assignment.required_ci.iter().filter_map(state).collect()
+        self.assignment.required_ci.iter().flatten().filter_map(state).collect()
     }
 }
 
@@ -778,7 +779,7 @@ mod tests {
                 engineer: session("engineer"),
                 supervisor: session("supervisor"),
                 max_rounds: 4,
-                required_ci: ["check".to_owned()].into(),
+                required_ci: Some(["check".to_owned()].into()),
                 first_environment: "dev".into(),
             },
             delegation: Some(Delegation {
@@ -955,8 +956,8 @@ mod tests {
             ("supervisor", |a| a.supervisor = session(" ")),
             ("supervisor", |a| a.supervisor = a.engineer.clone()),
             ("max_rounds", |a| a.max_rounds = 0),
-            ("required_ci", |a| a.required_ci.clear()),
-            ("required_ci", |a| a.required_ci = ["check".into(), " ".into()].into()),
+            ("required_ci", |a| a.required_ci = Some(BTreeSet::new())),
+            ("required_ci", |a| a.required_ci = Some(["check".into(), " ".into()].into())),
             ("first_environment", |a| a.first_environment.clear()),
             ("first_environment", |a| a.first_environment = "\t".into()),
         ];
@@ -1168,6 +1169,16 @@ mod tests {
         assert_eq!(merge(&d), blocked(&[Blocker::FollowUpMissing("f2".into())]));
         d.follow_ups.insert("f2".into(), "MCR-601".into());
         assert_eq!(merge(&d), Gate::Allowed);
+    }
+
+    #[test]
+    fn no_ci_needs_no_synthetic_pass_and_still_requires_validation() {
+        let mut d = ready();
+        d.ci.clear();
+        d.assignment.required_ci = None;
+        assert_eq!(merge(&d), Gate::Allowed);
+        d.rounds.clear();
+        assert_eq!(merge(&d), blocked(&[Blocker::NotReviewed]));
     }
 
     #[test]

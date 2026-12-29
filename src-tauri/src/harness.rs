@@ -2045,6 +2045,8 @@ pub struct Tracked {
     /// Work item title at launch, for Live only. Jira supplies no title.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_foreign")]
     unit_title: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unit_waiting: bool,
     /// The history of its run: where the `unit` tool finds the run's records (MCR-666). An earlier build has a Work project here
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_foreign")]
     unit_project: Option<String>,
@@ -10386,6 +10388,7 @@ impl Harness {
                 _ => "unknown",
             };
             let mut row = Tracked {
+                unit_waiting: matches!(origin, Origin::Unit(unit) if !unit.assigned) && req["role"] == "engineer",
                 unit_member: if matches!(origin, Origin::Unit(_)) { req["role"].as_str().map(str::to_owned) } else { None },
                 unit_run: if matches!(origin, Origin::Unit(_)) { req["unitRun"].as_str().map(str::to_owned) } else { None },
                 unit_project: if matches!(origin, Origin::Unit(_)) { req["unitHistory"].as_str().map(str::to_owned) } else { None },
@@ -11583,7 +11586,9 @@ impl Harness {
             return;
         }
         self.notice(executor, format!("You are an executor of the session {theirs:?} (mcr:{supervisor}): it supervises your work, gives you tasks and reads your results. Your reports (the report tool) reach it as well as the operator. It or a supervisor above it can end your session. Permission prompts are still answered by the operator only."));
-        self.notice(supervisor, format!("The session {mine:?} (mcr:{executor}) is now your executor. Give it work with task_assign and follow it with task_wait, session_status, session_result and terminal_read; its reports arrive in your inbox. After a review with supervision_status, you or a supervisor above you can end it with executor_end. You cannot answer its permission prompts: only the operator does."));
+        let assigned = lock(&self.store).sessions.get(executor).is_some_and(|t| t.unit_member.as_deref() == Some("engineer") && !t.unit_waiting);
+        let work = if assigned { "It has its assignment. Follow it" } else { "Give it work with task_assign and follow it" };
+        self.notice(supervisor, format!("The session {mine:?} (mcr:{executor}) is now your executor. {work} with task_wait, session_status, session_result and terminal_read; its reports arrive in your inbox. After a review with supervision_status, you or a supervisor above you can end it with executor_end. You cannot answer its permission prompts: only the operator does."));
     }
 
     /// Put a live session under a supervisor, or make it independent (`None`).
@@ -13626,6 +13631,7 @@ impl Harness {
             }
             // A task that names what it is about is what the session works on now (MCR-427)
             declare_refs(tracked, &declared);
+            tracked.unit_waiting = false;
             s.tasks.insert(id.clone(), task);
             Ok(())
         })?;
@@ -16074,11 +16080,14 @@ fn agent_tools() -> Value {
             "ref": {"type": "string", "description": "A pull request, run id, ticket or session id, if there is one"},
             "expect_hours": {"type": "number", "description": "When you expect it to be over, in hours from now (0.25 is a quarter of an hour)"},
         }), &["kind", "on", "expect_hours"], false),
-        tool("unit", "For a member of a Feature Delivery run only: the run's records. On launch, willAsk containing trust means Claude Code may ask the operator for folder trust. Leave that prompt to the operator. Each member's record is its own word, kept with its session; the harness checks none of it against git or GitHub. status: the pull request, heads, validators (running, judged or lost), verdicts, findings and what is still open, plan (the numbered criteria in force, the scope and each earlier version) and item (whether the text of a workgraph item changed since the start; a Jira issue is never checked). manifest, for every member: what the run's start was held to (issue, repository, base commit, checks, members, limits, what stays with the operator), and what nobody checked. For a Work run that has one, the operator confirmed it by its digest. Their question listed the members, their modes and the limits too, unless an earlier build asked it. A Local run's has no confirmation behind it, and a run from before manifests were kept has none. It gives no rights. Lead: task (task: the operator's task in one line, once, for a local run that started without one), criteria (criteria: what the run has to meet, recorded before the first engineer; only what can be checked before the merge. Called again it is a correction: the whole new list with a reason, and a new validator has to judge it, which nobody can once every review round is used), item_read (digest: you read the changed work item again; the notice of the change gives the digest), engineer (start an engineer: on its own unit branch, or in the unit's folder where your task says the unit works in one folder with no branch), review (head only for a local run, head and pr for a published one, neither in a folder with no branch: start an independent validator), followup (finding, issue: the issue filed for a P3 finding), check (head, pr: whether the records allow the merge, once you saw the pull request's CI green on the merge result of that head), merged (commit: the merge commit, after the merge; head: only where the answer asks for the head you merged). Engineer: ready (head: the build and the tests passed on this commit; no head in a folder with no branch). Validator: verdict (verdict, plan, results, omits, findings, resolved), once. An approval has every criterion met.", json!({
+        tool("unit", "For a member of a Feature Delivery run only: the run's records. On launch, willAsk lists trust (Claude Code may ask for folder trust), no_root (no matching auto-mode root), operator_reviews (Codex approvals go to the operator) and sandbox_plain (Codex has no Unix sockets or build caches). Leave prompts to the operator. Each member's record is its own word, kept with its session; the harness compares a check command’s base with the fetched branch and never asks GitHub. status: the pull request, heads, validators (running, judged or lost), verdicts, findings and what is still open, plan (the numbered criteria in force, the scope and each earlier version) and item (whether the text of a workgraph item changed since the start; a Jira issue is never checked). manifest, for every member: what the run's start was held to (issue, repository, base commit, checks, members, limits, what stays with the operator), and what nobody checked. For a Work run that has one, the operator confirmed it by its digest. Their question listed the members, their models and effort, and the limits too, unless an earlier build asked it. A Local run's has no confirmation behind it, and a run from before manifests were kept has none. It gives no rights. Lead: task (task: the operator's task in one line, once, for a local run that started without one), criteria (criteria: what the run has to meet, recorded before the first engineer; only what can be checked before the merge. Called again it is a correction: the whole new list with a reason, and a new validator has to judge it, which nobody can once every review round is used), item_read (digest: you read the changed work item again; the notice of the change gives the digest), engineer (start an engineer: on its own unit branch, or in the unit's folder where your task says the unit works in one folder with no branch), review (head only for a local run, head and pr for a published one, neither in a folder with no branch: start an independent validator), followup (finding, issue: the issue filed for a P3 finding), check (head, pr and ci required: whether the records allow the merge, after CI passes on the merge result or if none runs. Fetch the base for a check command. State mergeCheck and the head in the PR), merged (commit: the merge commit, after the merge; head: only where the answer asks for the head you merged). Engineer: ready (head: the build and the tests passed on this commit; no head in a folder with no branch). Validator: verdict (verdict, plan, results, omits, findings, resolved), once. An approval has every criterion met.", json!({
             "action": {"type": "string", "enum": ["status", "manifest", "task", "criteria", "item_read", "engineer", "ready", "review", "verdict", "followup", "check", "merged"]},
             "assignment": {"type": "string", "description": "engineer: the first assignment in one plain line without secrets. Omit only to have it read the item and wait for task_assign"},
             "allowOpenTask": {"type": "boolean", "description": "review: explicitly proceed while the engineer who recorded this head still has an open task from you"},
             "head": {"type": "string", "description": "ready, review, check, and merged where it asks: the full lowercase commit id. Left out where the unit works in one folder with no branch"},
+            "ci": {"type":"string","enum":["passed","none"],"description":"Required for check. Give passed for green CI on the merge result or none only if no CI runs"},
+            "commandPassed": {"type":"boolean","description":"verdict: your result running status.checkCommand on the exact review head under your permissions. Include head and baseCommit."},
+            "baseCommit": {"type":"string","description":"With checkCommand: full base commit fetched before running (verdict) or freshly fetched (check)"},
             "pr": {"type": "integer", "description": "review, check: the pull request's number"},
             "verdict": {"type": "string", "enum": ["approve", "request-changes", "reject"]},
             "criteria": {"type": "array", "items": {"type": "string"}, "description": "criteria: 1 to 20 lines, each one plain line of at most 300 characters, without secrets. They are numbered from 1 in this order"},
@@ -16100,8 +16109,11 @@ fn agent_tools() -> Value {
             "work_item": {"type": "string", "description": "prepare: the item of the work graph in memory the unit is for, like demo/w-12. One of the two is needed"},
             "checkout": {"type": "string", "description": "prepare: the full path of the repository's checkout, without .. or a link in it. The form fills it in only if the operator granted that folder before. Left out: the operator chooses it"},
             "base": {"type": "string", "description": "prepare: the base branch as the remote names it, like main. Never a guess: leave out what you don't know, here and below, and the operator fills it in"},
+            "check_command": {"type":"string","description":"prepare: optional separate command a validator must pass on the pull request head. Up to 160 printable ASCII characters, no outer spaces or secrets."},
             "local_build": {"type": "string", "description": "prepare: how the project is built and tested locally, in at most 50 characters"},
             "ci_environment": {"type": "string", "description": "prepare: the environment its CI deploys to, or none, in at most 50 characters"},
+            "choices": {"type":"object","description":"Optional model and effort for this run by member. An explicit model has no fallback.","additionalProperties":false,
+                "properties":(["supervisor","engineer","validator"].into_iter().map(|name| (name.to_owned(), json!({"type":"object","additionalProperties":false,"properties":{"model":{"type":"string"},"effort":{"type":"string","enum":adapter("claude").expresses().efforts}}}))).collect::<serde_json::Map<_,_>>())},
             "scope_in": {"type": "array", "items": {"type": "string"}, "description": "prepare: 1 to 10 plain lines on what the unit does. Each line of at most 300 characters, without secrets"},
             "scope_out": {"type": "array", "items": {"type": "string"}, "description": "prepare: up to 10 such lines on what it leaves alone"},
             "criteria": {"type": "array", "items": {"type": "string"}, "description": "prepare: 1 to 20 such lines, each an acceptance criterion that can be checked before the merge. They are numbered from 1 in this order"},

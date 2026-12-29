@@ -2998,7 +2998,7 @@ mod tests {
             }
             request
         };
-        let good = json!({"digest":digest,"optedIn":true,"approved":true,"blockers":[],"roles":"The roles","rights":"The rights","autoMode":"Whether a root covers the folder","autoBrief":"Whether a root covers the folder","covered":"f".repeat(64),"standing":"5".repeat(64),"loses":[],"regains":[],"start":{},"remote":"https://github.com/acme/app"});
+        let good = json!({"runModels":"Model / effort: lead opus / high","digest":digest,"optedIn":true,"approved":true,"blockers":[],"roles":"The roles","rights":"The rights","autoMode":"Whether a root covers the folder","autoBrief":"Whether a root covers the folder","covered":"f".repeat(64),"standing":"5".repeat(64),"loses":[],"regains":[],"start":{},"remote":"https://github.com/acme/app"});
         let asked = std::cell::RefCell::new(Vec::new());
         let question = |action: &str, ground: Result<Option<UnitGround>, String>, status: &Value| {
             let mut request = of_a_run(request(action));
@@ -3130,7 +3130,7 @@ mod tests {
         let service = |op: Value| {
             sent.borrow_mut().push(op["request"].clone());
             let origin = crate::git::origin(op["request"]["repository"].as_str().unwrap()).map(|origin| origin.to_string());
-            Ok(json!({"digest":digest,"optedIn":approved,"approved":approved,"blockers":[],"roles":"The roles","covered":"f".repeat(64),"autoBrief":"Auto mode: no.","standing":"5".repeat(64),"loses":[],"regains":[],"start":{},"remote":origin.as_ref().ok(),
+            Ok(json!({"runModels":"Model / effort: lead opus / high","digest":digest,"optedIn":approved,"approved":approved,"blockers":[],"roles":"The roles","covered":"f".repeat(64),"autoBrief":"Auto mode: no.","standing":"5".repeat(64),"loses":[],"regains":[],"start":{},"remote":origin.as_ref().ok(),
                 "manifest":harness::unit_runtime::sample_manifest(&op["request"], &remote.tracked("main"), &origin.clone().unwrap_or_default())}))
         };
         request.as_object_mut().unwrap().remove("revoked");

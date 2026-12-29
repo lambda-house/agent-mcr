@@ -317,12 +317,16 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
           {d && <div className="units-delivery">
             <p>Run {d.runId.slice(0, 8)} · {binding.local ? 'Local review' : d.pullRequest === null ? 'No pull request recorded' : `Pull request #${d.pullRequest}`}
               {d.merged ? ` · Merged as ${d.merged.slice(0, 12)}` : d.checked ? ` · Merge allowed for ${d.checked.slice(0, 12)}` : ''} · the members' own word, not verified</p>
+            {d.checkCommand && <p>Check command <code className="units-whole">{d.checkCommand}</code></p>}
+            {d.baseMoved && <p className="units-gap">The base changed. A validator must run the check command again.</p>}
+            {d.mergeCheck && <p>Merge check · {d.mergeCheck}</p>}
             <ItemState item={d.item} merged={!!d.merged} checked={!!d.checked || !!d.merged}/>
             <Criteria plan={d.plan}/>
             {inFolder ? !!d.ready?.length && <p>Recorded as built and tested in the folder: {d.ready.length === 1 ? 'once' : `${d.ready.length} times`}</p>
               : binding.local && d.ready?.map(({ branch, head }) => <p key={branch + head}>Tested <code>{branch}</code> · <code>{head}</code></p>)}
             {d.rounds.map(round => <div key={round.round}>
               <p>Round {round.round} · {round.verdict} · {inFolder ? 'the folder as it was' : round.head.slice(0, 12)} · validator {round.validator}</p>
+              {round.command && <p>Check command {round.command.passed ? 'passed' : 'failed'} on <code>{round.head}</code> · base <code>{round.command.base}</code></p>}
               <Judged round={round}/>
               {round.findings.map(f => <p key={f.id}>{f.id} · {f.severity} · {f.title} · {f.where}</p>)}
               {round.resolved.length > 0 && <p>Resolved: {round.resolved.join(', ')}</p>}
@@ -334,6 +338,7 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
             {runs.map(run => <li key={run.session}>
               <Button size="xs" disabled={!run.confirmed || !isLive(run.session)} title={!run.confirmed ? 'This launch was not confirmed' : isLive(run.session) ? 'Show this session in Live' : 'This session has ended and left the list'}
                 onClick={() => onOpenSession(run.session)}>{seat(run.member)} · {run.session}</Button>
+              {run.inference && <span> · {run.inference.model ?? 'default model'} · {run.inference.effort ?? 'default'} effort</span>}
               {run.head && !inFolder && <code title={run.head}>{run.head.slice(0, 12)}</code>}
               {run.replaces && <span> · Replaces {run.replaces}</span>}
               {run.digest !== status.charter && <span> · Earlier charter</span>}

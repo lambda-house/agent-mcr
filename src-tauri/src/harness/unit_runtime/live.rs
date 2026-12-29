@@ -93,7 +93,7 @@ mod tests {
         assert_eq!(view["rounds"], json!([{"round":1,"validator":validator,"head":&head[..7],"verdict":"approve","counts":[0,0,1]}]));
         assert!(!view.to_string().contains("private words"));
         rig.unit(lead, json!({"action":"followup","finding":"1.1","issue":"jira:MCR-1235"})).unwrap();
-        rig.unit(lead, json!({"action":"check","head":head,"pr":7})).unwrap();
+        rig.unit(lead, json!({"action":"check","head":head,"pr":7,"ci":"passed"})).unwrap();
         assert_eq!(tile()["phase"], "checks passed");
         rig.unit(lead, json!({"action":"merged","commit":"e".repeat(40)})).unwrap();
         assert_eq!(tile()["phase"], "merged");

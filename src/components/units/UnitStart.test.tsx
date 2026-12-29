@@ -150,6 +150,53 @@ it('offers no form for an item that is done', async () => {
   expect(button('Start unit…')).toBeUndefined();
 });
 
+it('offers the three roles for a single run and omits unchanged choices', async () => {
+  const role = { defaults: { model: 'opus', effort: 'high' }, model: true, models: ['opus', 'sonnet'], efforts: ['medium', 'high'] };
+  result = { ...checked, offers: { supervisor: role, engineer: role, validator: { ...role, defaults: { effort: 'medium' } } } };
+  await filled();
+  await click('Continue');
+  for (const seat of ['Lead', 'Engineer', 'Validator']) {
+    expect(field(seat + ' model').value).toBe('');
+    expect(field(seat + ' effort').value).toBe('');
+    expect(field(seat + ' model').list?.options.length).toBe(2);
+  }
+  expect(field('Validator effort').textContent).toContain('Role (medium)');
+  await click('Continue');
+  await click('Approve and start…');
+  expect(asked().every(r => r.choices === undefined)).toBe(true);
+});
+
+it('distinguishes draft choices, rechecks edits and starts with only this run’s choices', async () => {
+  const choices = { supervisor: { model: 'sonnet', effort: 'medium' } };
+  const offers = { supervisor: { defaults: { model: 'opus', effort: 'high' }, model: true, models: ['opus', 'sonnet'], efforts: ['medium', 'high'] } };
+  draft = () => drafted({ choices });
+  result = { ...checked, offers, manifest: manifest({ members: { supervisor: { role: 'lead', agent: 'claude', ...choices.supervisor } } }) };
+  await openDraft();
+  await settle(TYPING);
+  await click('Continue');
+  expect(asked()[asked().length - 1]?.choices).toEqual(choices);
+  expect(text()).toContain('Draft differs from the role');
+  expect(field('Lead model').value).toBe('sonnet');
+  expect(field('Lead effort').value).toBe('medium');
+  await type('Lead model', 'bad id');
+  result = () => { throw new Error('supervisor: bad model'); };
+  await click('Check choices');
+  expect(text()).toContain('supervisor: bad model');
+  expect(head('Start').disabled).toBe(true);
+  await type('Lead model', 'opus[1m]');
+  await act(async () => {
+    const effort = field('Lead effort');
+    effort.value = '';
+    effort.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  result = { ...checked, offers, manifest: manifest({ members: { supervisor: { role: 'lead', agent: 'claude', model: 'opus[1m]', effort: 'high' } } }) };
+  await click('Check choices');
+  expect(asked()[asked().length - 1]?.choices).toEqual({ supervisor: { model: 'opus[1m]' } });
+  await click('Continue');
+  await click('Approve and start…');
+  expect(asked()[asked().length - 1]).toMatchObject({ action: 'start', choices: { supervisor: { model: 'opus[1m]' } } });
+});
+
 it('goes through three steps, one open at a time, with one request for the approval and the start', async () => {
   await filled();
   // The check that runs by itself asks no network, and names no commit
@@ -196,6 +243,14 @@ it('sends the sign-in the row was read under with a check, and the check’s own
   await atStart();
   await click('Approve and start…');
   expect(asked().map(r => [r.action, r.readUnder])).toEqual([['status', 'run-a:1'], ['status', 'run-a:1'], ['start', 'run-b:1']]);
+});
+
+it('shows the effective fallback beside the member model and effort', async () => {
+  const members = { engineer: { role: 'dev', agent: 'claude', model: 'opus', effort: 'low', fallbackModel: 'sonnet' } };
+  result = { ...checked, manifest: manifest({ members }) };
+  await filled();
+  await click('Continue');
+  expect(text()).toContain('engineer: role dev, claude, opus, low effort, fallback sonnet');
 });
 
 it('shows auto as the members’ mode under an auto-mode root, and the role’s own without one', async () => {
@@ -440,7 +495,7 @@ it('stays open after a no in the app’s question, and starts again only from a 
 });
 
 it.each([
-  [{ found: 'none' } as const, 'No workflow found for pull requests. None in .github/workflows at this commit names pull_request or pull_request_target as a trigger. A workflow that runs on a push, or another CI system, may still check a pull request: nobody looked. If none does, there is no CI: the merge stands on the unit’s own tests and the validator’s approval alone. Approving accepts that.'],
+  [{ found: 'none' } as const, 'No workflow found for pull requests. Only workflow files in .github/workflows at this commit were checked for pull_request or pull_request_target. Recent pull requests, branch rules and other CI systems were not checked. Without CI or a check command, the merge relies on the unit’s tests and the validator’s approval alone. Approving accepts that.'],
   [{ found: 'unread' } as const, 'Not every workflow at this commit could be read. Those that were name no pull request as a trigger. Whether one runs on a pull request is not known.'],
   [{ found: 'named', files: ['.github/workflows/ci.yml'], complete: true } as const, 'Pull request checks named in .github/workflows/ci.yml. Whether one runs for this base, is required or passes was not checked.'],
   [{ found: 'named', files: ['.github/workflows/ci.yml'], complete: false } as const, 'was not checked. Other workflows there were not read or could not be, so there may be more.'],
@@ -936,6 +991,22 @@ it('takes the Jira issue of an item from its label where the draft names none, s
     expect(open()).toEqual(['What it may do']);
     await click('Cancel');
   }
+});
+
+it('keeps the draft check command separate, editable and literal', async () => {
+  draft = () => drafted({ checkCommand: 'make check' });
+  await openDraft();
+  expect(area('Check command').value).toBe('make check');
+  const checkCommand = 'npm  test && echo <b>test</b>';
+  await write('Check command', checkCommand);
+  result = { ...checked, manifest: manifest({ checks: { ...manifest().approved.checks, checkCommand, pullRequestCi: { found: 'none' } } }) };
+  await settle(TYPING);
+  await click('Continue');
+  expect(asked()[asked().length - 1]).toMatchObject({ localBuild: 'npm test', checkCommand });
+  expect(fact('Check command')!.textContent).toBe(checkCommand);
+  expect(fact('Check command')!.querySelector('b')).toBeNull();
+  await click('Continue');
+  expect(text()).toContain('A validator must pass the check command before merge.');
 });
 
 it('opens a draft in the same form, filled in and named after its session, and starts nothing by itself', async () => {

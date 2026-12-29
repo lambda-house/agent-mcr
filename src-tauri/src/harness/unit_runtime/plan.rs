@@ -238,9 +238,14 @@ impl Book {
         (judged != now).then_some((judged, now))
     }
 
-    /// Whether two validators judged one head by the same version of the criteria
+    /// Whether two validators judged one head with no change of criteria or base between them
     pub(super) fn judged_twice(&self, run: &str) -> bool {
-        let judged: Vec<_> = self.facts(run).filter_map(|f| if let What::Verdict { head, plan, .. } = &f.what { Some((head, plan, &f.session)) } else { None }).collect();
+        let mut generation = 0;
+        let judged: Vec<_> = self.facts(run).filter_map(|f| match &f.what {
+            What::BaseMoved { .. } => { generation += 1; None }
+            What::Verdict { head, plan, .. } => Some((head, (plan, generation), &f.session)),
+            _ => None,
+        }).collect();
         judged.iter().any(|a| judged.iter().any(|b| (a.0, a.1) == (b.0, b.1) && a.2 != b.2))
     }
 
@@ -604,7 +609,7 @@ mod tests {
     fn a_second_validator_of_a_head_is_one_for_corrected_criteria() {
         let mut book = Book::default();
         let mut judge = |who: &str, head: &str, plan: Option<u32>| {
-            book.note("run", who, What::Verdict { head: head.repeat(40), verdict: Verdict::Approve, findings: vec![], resolved: vec![], plan, results: vec![], omits: vec![] });
+            book.note("run", who, What::Verdict { head: head.repeat(40), verdict: Verdict::Approve, command: None, findings: vec![], resolved: vec![], plan, results: vec![], omits: vec![] });
             book.judged_twice("run")
         };
         assert!(!judge("v1", "a", None));
@@ -638,7 +643,7 @@ mod tests {
     /// The blockers of a check, or none
     #[cfg(unix)]
     fn check(rig: &Rig, head: &str) -> Vec<String> {
-        let out = step(rig, &rig.lead, json!({"action":"check","head":head,"pr":7}));
+        let out = step(rig, &rig.lead, json!({"action":"check","head":head,"pr":7,"ci":"none"}));
         assert_eq!(out["allowed"] == true, out["blockers"].is_null());
         serde_json::from_value(out["blockers"].clone()).unwrap_or_default()
     }
@@ -1032,7 +1037,7 @@ mod tests {
         let (mut rig, head) = approved("planfailed");
         rig.memory.answer("work_show", json!({"content":[],"isError":true}));
         let why = json!(NotRead::Failed.why());
-        let out = step(&rig, &rig.lead, json!({"action":"check","head":head,"pr":7}));
+        let out = step(&rig, &rig.lead, json!({"action":"check","head":head,"pr":7,"ci":"none"}));
         assert_eq!((&out["allowed"], &out["item"]["notLooked"], &out["item"]["unchecked"]), (&json!(true), &why, &why));
         assert_eq!(rig.operator("status")["delivery"][0]["item"]["notLooked"], why);
         rig.stop();

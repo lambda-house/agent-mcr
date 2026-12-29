@@ -57,6 +57,13 @@ beforeEach(() => {
 });
 afterEach(async () => { await act(async () => root.unmount()); host.remove(); });
 
+it('shows each launch model and effort and reads older rows', async () => {
+  result = { ...status, runs: [lead, { ...lead, session: 'second', member: 'engineer', inference: { model: 'sonnet', effort: 'low' } }] };
+  await show();
+  expect(host.querySelector('.units-run-members')?.textContent).toContain('second · sonnet · low effort');
+  expect(host.textContent).toContain('previous');
+});
+
 it('reads a project without a task, and offers each recovery only where the records allow it', async () => {
   await show();
   // Opening is the request to see the runs: one check, which asks the person nothing
@@ -125,13 +132,14 @@ it('keeps manual validation under Recovery, for a full commit the person chooses
   await type(commit, 'abc123');
   expect(button('Start validator…')!.disabled).toBe(true);
   await type(commit, 'c'.repeat(40));
-  result = { ...status, optedIn: true, approved: true, runs: [{ ...lead, digest: status.charter }], started: { runId: 'old', member: 'validator', session: 'review-2', willAsk: ['trust'] } };
+  result = { ...status, optedIn: true, approved: true, runs: [{ ...lead, digest: status.charter }], started: { runId: 'old', member: 'validator', session: 'review-2', willAsk: ['trust', 'no_root', 'operator_reviews', 'sandbox_plain'] } };
   await click('Start validator…');
   expect(last()).toEqual(expect.objectContaining({ action: 'validate', runId: 'old', head: 'c'.repeat(40), digest: 'abc' }));
   // The list is read again; the dialog stays and no focus moves
   expect(onLaunched).toHaveBeenCalledTimes(1);
   expect(onOpenSession).not.toHaveBeenCalled();
   expect(host.textContent).toContain('Started the validator as review-2. Folder trust was not recorded.');
+  for (const phrase of ['No auto-mode root', 'Codex sends approvals to you', 'plain sandbox']) expect(host.textContent).toContain(phrase);
   await click('Start engineer…');
   expect(last()).toEqual(expect.objectContaining({ action: 'engineer', runId: 'old' }));
   // A member the list holds can be shown
@@ -147,6 +155,22 @@ it('starts no member while none can start, and still closes, checks and revokes'
   for (const label of ['Check unconfirmed launch…', 'Close missing launch…', 'Revoke opt-in…', 'Check project']) expect(button(label)!.disabled).toBe(false);
   // The latest run first
   expect([...host.querySelectorAll('.units-run')].map(run => run.getAttribute('aria-label'))).toEqual(['Run lost', 'Run old']);
+});
+
+it.each(['CI', 'Check command', 'Neither CI nor check command'])('shows the merge check recorded by members · %s', async mergeCheck => {
+  const head = 'a'.repeat(40);
+  const base = 'b'.repeat(40);
+  const command = mergeCheck === 'Check command' ? { passed: true, base } : undefined;
+  const delivery: Delivery = { runId: lead.runId, pullRequest: 7, head, checked: head, merged: null, mergeCheck,
+    checkCommand: command && 'make  test', open: {}, followUps: {},
+    rounds: [{ round: 1, validator: 'v1', head, verdict: 'approve', resolved: [], findings: [], command }] };
+  result = { ...status, runs: [lead], delivery: [delivery] };
+  await show();
+  expect(host.textContent).toContain('Merge check · ' + mergeCheck);
+  if (command) {
+    expect(host.textContent).toContain('make  test');
+    expect(host.textContent).toContain(`Check command passed on ${head} · base ${base}`);
+  }
 });
 
 it('shows what a run recorded: the pull request, each verdict with its findings, and the merge', async () => {
