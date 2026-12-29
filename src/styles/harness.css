@@ -998,3 +998,16 @@ textarea.roles-input { resize: vertical; line-height: 1.4; }
 .hs-update { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 6px 8px; font-size: 12px; line-height: 1.4; border-left: 3px solid var(--accent); background: var(--accent-bg); border-radius: 4px; }
 .hs-update > span:first-child { flex: 1 1 200px; min-width: 0; }
 .hs-update-go { display: inline-flex; gap: 6px; }
+
+/* Live unit runs share one two-line heading and a menu column. */
+.hs-list li.hs-unit { margin-block: var(--sp-1); background: var(--surface-1); border: 1px solid var(--line); }
+.hs-list .hs-unit > ul { flex: 0 0 100%; padding: 0; overflow: hidden; }
+.session-cockpit .hs-unit-fold { padding: var(--sp-1); background: transparent; border: 0; color: var(--text-muted); }
+.session-cockpit .hs-unit-head { padding-inline: 0; }
+.hs-unit.needs-you .hs-unit-head small { color: var(--warn); font-weight: 600; }
+.session-cockpit .hs-unit-member > .hs-item, .hs-list li.hs-unit-history { align-items: center; padding: 0 var(--sp-2); font-size: 11px; color: var(--text); }
+.hs-list li.hs-unit-history { padding-left: 23px; line-height: 22px; color: var(--text-muted); }
+.hs-unit-member .hs-dot { margin: 0; }
+.hs-unit-text { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.hs-unit-note { flex: none; color: var(--text-muted); }
+.hs-unit-context { margin-left: auto; font-variant-numeric: tabular-nums; color: var(--text-muted); }

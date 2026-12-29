@@ -2042,6 +2042,9 @@ pub struct Tracked {
     /// Immutable seat from launch. The visible role can change via set_status.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_foreign")]
     unit_member: Option<String>,
+    /// Work item title at launch, for Live only. Jira supplies no title.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_foreign")]
+    unit_title: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     unit_waiting: bool,
     /// The history of its run: where the `unit` tool finds the run's records (MCR-666). An earlier build has a Work project here
@@ -14559,6 +14562,7 @@ impl Harness {
                 let mut rows = self.session_rows(false)?;
                 self.live_sections(&mut rows);
                 self.mark_review_steps(&mut rows);
+                lock(&self.store).mark_unit_runs(&mut rows);
                 Ok(json!({ "sessions": rows, "earlierRevision": self.live_trees.revision() }))
             }
             "create" => self.create(req, Origin::Operator, under),
@@ -16221,7 +16225,7 @@ pub fn serve(dir: &Path) -> Result<(), String> {
     let Started { _owner, listener, harness } = start(dir)?;
     // Before any thread or client can change the store, unless the journal is slow
     let journal = dir.to_path_buf();
-    harness.start_tracking(move || crate::tracker::Tracker::open(&journal), tracks::START);
+    let mut unread = harness.start_tracking(move || crate::tracker::Tracker::open(&journal), tracks::START);
 
     let watching = harness.clone();
     std::thread::spawn(move || watching.watch_runner());
@@ -16230,7 +16234,6 @@ pub fn serve(dir: &Path) -> Result<(), String> {
 
     // Checkout inspection can take seconds. Keep it off the notice and task timer.
     let units = harness.clone();
-    let mut unread = None;
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(5));
         units.close_finished_units();

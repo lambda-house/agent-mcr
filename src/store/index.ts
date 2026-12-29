@@ -101,6 +101,7 @@ export function normalizeLiveList(stored: unknown): LiveListPrefs {
   const v = (stored ?? {}) as Partial<Record<keyof LiveListPrefs, unknown>>;
   const strings = (x: unknown) => Array.isArray(x) ? x.filter((s): s is string => typeof s === 'string') : [];
   return {
+    ...(Array.isArray(v.expandedRuns) ? { expandedRuns: strings(v.expandedRuns).slice(-100) } : {}),
     hiddenFolders: strings(v.hiddenFolders), shownFolders: strings(v.shownFolders), hiddenSessions: strings(v.hiddenSessions),
     hideNoise: typeof v.hideNoise === 'boolean' ? v.hideNoise : DEFAULT_LIVE_LIST.hideNoise,
     memoryCardDismissed: typeof v.memoryCardDismissed === 'boolean' ? v.memoryCardDismissed : DEFAULT_LIVE_LIST.memoryCardDismissed,

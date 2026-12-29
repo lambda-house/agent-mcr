@@ -18,6 +18,8 @@ const AGAIN: Duration = Duration::from_secs(60);
 #[derive(Clone, Debug)]
 pub(in crate::harness) struct Shown {
     record: Record,
+    /// For Live only, never part of a tracker fact.
+    pub(super) tile: Value,
     /// The track that was told this
     track: Option<String>,
     /// The last check its gate refused, until the record has something new
@@ -149,14 +151,16 @@ impl Harness {
     /// had refused. The same refusal again is told once.
     pub(super) fn tell_run(&self, book: &Book, run: &str, refused: Option<(&str, Step)>) {
         let record = book.shown(run);
+        let tile = book.tile(&record);
         let same = lock(&self.store).runs.get(run).is_some_and(|shown| {
-            !shown.stale && shown.record == record && refused.as_ref().is_none_or(|(_, step)| shown.refused.as_ref() == Some(step))
+            !shown.stale && shown.tile == tile && shown.record == record && refused.as_ref().is_none_or(|(_, step)| shown.refused.as_ref() == Some(step))
         });
         if same {
             return;
         }
         self.update(|s| {
-            let shown = s.runs.entry(run.to_owned()).or_insert_with(|| Shown { record: record.clone(), track: None, refused: None, stale: false });
+            let shown = s.runs.entry(run.to_owned()).or_insert_with(|| Shown { tile: Value::Null, record: record.clone(), track: None, refused: None, stale: false });
+            shown.tile = tile;
             shown.stale = false;
             if shown.record != record {
                 (shown.record, shown.track, shown.refused) = (record, None, None);
@@ -186,8 +190,8 @@ impl Harness {
     }
 
     /// Reads the runs the tracker was shown nothing of: after a start of the
-    /// service, which can have stopped between a record and its fact. From the
-    /// units' timer. A launch under way leaves it for the next call.
+    /// service, which can have stopped between a record and its fact. Called at
+    /// tracker startup and on the units' timer. A launch leaves it for the next call.
     pub(in crate::harness) fn read_runs(&self, failed: &mut Option<Instant>) {
         if self.frozen || self.tracker.get().is_none() || failed.is_some_and(|at| at.elapsed() < AGAIN) {
             return;
@@ -417,7 +421,10 @@ pub(super) mod tests {
         assert_eq!(rig.unit(lead, json!({"action":"check","head":head,"pr":7,"ci":"passed","baseCommit":base})).unwrap()["mergeCheck"], "CI and check command");
         let next = rig.commit();
         super::super::tests::fetched(&rig.repo, &next);
+        let phase = || lock(&rig.h.store).runs[&rig.run].tile["phase"].clone();
+        assert_eq!(phase(), "checks passed");
         let stale = check(&next);
+        assert_eq!(phase(), "new review needed");
         assert_eq!(stale["allowed"], false);
         assert_eq!(stale["baseMoved"], true);
         assert!(stale["blockers"].to_string().contains("Call review again"));
@@ -425,6 +432,7 @@ pub(super) mod tests {
         let second = rig.review(&head);
         assert_ne!(first, second);
         rig.unit(&second, pass(&head, &next, true)).unwrap();
+        assert_eq!(phase(), "waiting for checks");
         assert_eq!(check(&next)["allowed"], true);
         for round in 2..=4 {
             let moved = rig.commit();
@@ -432,6 +440,7 @@ pub(super) mod tests {
             let blocked = check(&moved);
             assert_eq!(blocked["allowed"], false);
             if round == 4 {
+                assert_eq!(phase(), "round limit reached");
                 let why = blocked["blockers"].to_string();
                 assert!(why.contains("end this run's sessions") && why.contains("start a further attempt"), "{why}");
                 let refused = rig.unit(lead, json!({"action":"review","head":head,"pr":7})).unwrap_err();
@@ -564,7 +573,12 @@ pub(super) mod tests {
         rig.h.update(|s| s.runs.clear());
         rig.h.track(Tracker::open(&rig.dir));
         assert_eq!(rig.steps(), [""; 0]);
+        let mut rows = [json!({"id":rig.lead,"meta":{"unitRun":rig.run}}), json!({"id":engineer,"meta":{"unitRun":rig.run}})];
+        lock(&rig.h.store).mark_unit_runs(&mut rows);
+        assert!(rows.iter().all(|row| row["unit"]["phase"] == "Run details unavailable"));
         rig.look();
+        lock(&rig.h.store).mark_unit_runs(&mut rows);
+        assert!(rows.iter().all(|row| row["unit"]["phase"] == "building"));
         let told = ["started", "manifestApproved", "launched", "criteriaRecorded", "launched", "ready"];
         assert_eq!(rig.steps(), told);
         // As a new start of the service reads it again

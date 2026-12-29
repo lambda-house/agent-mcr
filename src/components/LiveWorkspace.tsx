@@ -1,6 +1,6 @@
 import { incident, useIncidentState, useVisibleIncident } from '../utils/incidents';
 import { basename as base, isAbsolutePath } from '../utils/paths';
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
+import { type DragEvent, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
 import { ArrowLeft, ArrowRight, Brain, Check, ChevronDown, ChevronRight, Copy, CornerDownRight, Eraser, Eye, EyeOff, Folder, FolderOpen, FolderPlus, GitCompare, History, IdCard, Link2, ListChecks, ListTree, MoreHorizontal, Network, Palette, Play, Plus, Radar, RotateCw, Search, Settings, ShieldQuestion, ShieldCheck, ShieldOff, SquareDashed, Terminal, Unlink, Users, X } from 'lucide-react';
 import { Button, Dialog, Menu, keepSame, type MenuItem } from '@lambda-house/ui';
 import { LayoutView, Pane, PaneMenu, PaneTitle, ShellTools, closeLeaf, findLeaf, leaves as leavesOf, splitLeaf, usePaneTypes, type Layout, type LayoutNode, type PaneContext, type PaneRef, type PaneType } from '@lambda-house/workbench';
@@ -27,6 +27,7 @@ import { cacheClass, indexedSession, useSessionMetrics } from './SessionMetrics'
 import { EarlierRow, HostedRow, hostedDetail, needsYou, ProgramLine } from './SessionRow';
 import { RowReferences } from './RowReferences';
 import UpdateBar from './UpdateBar';
+import { LiveUnitTile, MemberLine, memberNotes, unitFolders, unitGroups, unitSeat } from './units/LiveUnit';
 import UnitRuns from './units/UnitRuns';
 import { useDrafts } from './units/UnitDrafts';
 import { UnitDraftHost } from './units/UnitStart';
@@ -192,6 +193,7 @@ type RowHandlers = {
 };
 
 interface LiveSessionRowProps {
+  memberLine?: string;
   h: Hosted;
   depth: number;
   executors: number;
@@ -224,16 +226,28 @@ const LEAD_WAIT_MS = 10_000;
 type UnitDialog = { view: 'runs'; binding: Binding; run?: string; bases?: string[]; fresh?: number; unread?: string } | { view: 'wait' };
 /** What a unit's lead does first, for the menus: a start asks nothing more (MCR-676) */
 const UNIT_START = 'Starts the lead for this folder at once. It says how the unit works and asks you for the task. Local only: nothing is pushed or merged.';
-/** A unit member's seat as a row says it: the member that leads is the lead */
-const unitSeat = (member: string | undefined) => !member ? 'member' : member === 'supervisor' ? 'lead' : member;
-
 /** Row props describe one session so a selection only changes the old and new rows. */
 const LiveSessionRow = memo(function LiveSessionRow({
-  h, depth, executors, section, elsewhereCwd, elsewhereLabel, home, label, selected, copied,
+  h, memberLine, depth, executors, section, elsewhereCwd, elsewhereLabel, home, label, selected, copied,
   peerNames, supervisorName, session, boardEntries, boardNeeds, choices, colour, ownColour, colouring, handlers,
 }: LiveSessionRowProps) {
   const now = Date.now();
   const choice = ([id, text]: [string, string]) => <option key={id} value={id}>{text}</option>;
+  const drag = (e: DragEvent<HTMLButtonElement>) => {
+    e.dataTransfer.setData(SESSION_DRAG_TYPE, h.id);
+    e.dataTransfer.setData('text/plain', handlers.reference(h));
+    e.dataTransfer.effectAllowed = 'copy';
+  };
+  if (memberLine && !choices && !colouring) {
+    const notes = memberNotes(h);
+    return <li className={`hs-unit-member${selected ? ' selected' : ''}${colour ? ' tagged' : ''}`} style={tileStyle(colour)}>
+      <button type="button" className="hs-item" onClick={() => handlers.select(h.id)} title={[`${label} · ${memberLine}`, notes].filter(Boolean).join('\n')}
+        draggable={!h.exit} onDragStart={drag}>
+        <MemberLine h={h} session={session} line={memberLine} notes={notes}/>
+      </button>
+      <RowMenu label={`Actions for ${label}`} actions={() => handlers.actions(h)}/>
+    </li>;
+  }
   const sub = subfolderTag(section, h.cwd, sessionTree(h));
   const state = hostedState(h);
   const role = executors ? 'is-supervisor' : '';
@@ -245,7 +259,7 @@ const LiveSessionRow = memo(function LiveSessionRow({
   return <li key={h.id} style={depth || colour ? { ...(depth ? { ['--level' as string]: Math.min(depth, 4) } : {}), ...tileStyle(colour) } : undefined} data-depth={depth || undefined}
     className={['hs-row', selected ? 'selected' : '', colour ? 'tagged' : '', needsYou(h) ? 'needs-you' : '', !needsYou(h) && (state === 'idle' || h.exit) && !shells.length ? 'idle' : '', cacheClass(h, session, now), role, works, depth ? 'hs-nested' : ''].filter(Boolean).join(' ')}>
     <button className="hs-item" onClick={() => handlers.select(h.id)}
-      draggable={!h.exit} onDragStart={e => { e.dataTransfer.setData(SESSION_DRAG_TYPE, h.id); e.dataTransfer.setData('text/plain', handlers.reference(h)); e.dataTransfer.effectAllowed = 'copy'; }}
+      draggable={!h.exit} onDragStart={drag}
       title={`${STATE_LABEL[state]} · pid ${h.pid ?? '?'}\n${h.argv.join(' ')}\n${h.cwd}${h.peers?.length ? `\nIn contact with: ${peerNames}` : ''}${h.exit ? '' : '\nDrag into a terminal to point its agent at this session'}`}>
       <HostedRow workOutside hosted={h} label={label} session={session} detail={detail} board={boardEntries ? { entries: boardEntries, needs: boardNeeds } : undefined}
         before={works && <span className="hs-rel executor" title={`Executor of ${supervisorName}${depth > 4 ? ` · level ${depth}` : ''}`} aria-label="Executor"><CornerDownRight size={11}/>{depth > 4 ? depth : ''}</span>}
@@ -1106,7 +1120,10 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
   }, [listed]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { if (focus?.id) select(focus.id); }, [focus]); // eslint-disable-line react-hooks/exhaustive-deps
   const suggestions = useMemo(() => [...new Set([status?.home ?? '', ...recentDirectories].filter(Boolean))].slice(0, 40), [status, recentDirectories]);
-  const sectionBySession = useMemo(() => sectionFolders(hosted, pinned), [hosted, pinned]);
+  const sectionBySession = useMemo(() => {
+    const folders = sectionFolders(hosted, pinned);
+    return unitsOn ? unitFolders(hosted, folders, pinned) : folders;
+  }, [hosted, pinned, unitsOn]);
   const ordered = useMemo(() => hosted.filter(h => h.exit || !isSupervisor(h))
     .sort((a, b) => a.started - b.started || a.id.localeCompare(b.id)), [hosted]);
   const shownHosted = useMemo(() => ordered.filter(h => showHostedRow(h, listNow)), [ordered, listNow]);
@@ -1582,15 +1599,33 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
   }, [active, hasTimedRows]);
 
   /** The section supplies the relative folder for an executor listed below its supervisor. */
-  const row = ({ session: h, depth, executors, elsewhere }: RelationRow, section = h.cwd) => {
+  const row = ({ session: h, depth, executors, elsewhere }: RelationRow, section = h.cwd, memberLine?: string) => {
     const session = indexedSession(h, metrics);
-    return <LiveSessionRow key={h.id} h={h} depth={depth} executors={executors} section={section}
+    return <LiveSessionRow memberLine={memberLine} key={h.id} h={h} depth={depth} executors={executors} section={section}
       elsewhereCwd={elsewhere?.cwd} elsewhereLabel={elsewhere ? sessionLabel(elsewhere) : ''} home={home}
       label={sessionLabel(h)} selected={h.id === selected} copied={h.id === referenced}
       peerNames={h.peers?.map(id => names.get(id) ?? id).join(', ') ?? ''}
       supervisorName={names.get(h.harness?.supervisor ?? '') ?? 'a session'}
       session={session} boardEntries={boards.get(h.id)?.entries ?? 0} boardNeeds={boards.get(h.id)?.needs ?? 0} clock={rowUsesClock(h, session) ? rowClock : 0}
       choices={binding === h.id ? bindingChoices : null} colour={shownColour(h, hostedById, liveList.colours)} ownColour={ownColour(h, liveList.colours)} colouring={colouring === h.id} handlers={rowHandlers}/>;
+  };
+
+  const sectionRows = (path: string) => {
+    const rows = rowsInSection(path);
+    if (!unitsOn) return rows.map(r => row(r, path));
+    return unitGroups(rows).map(group => {
+      if (!Array.isArray(group)) return row(group, path);
+      const first = group[0].session;
+      const run = first.meta.unitRun;
+      const expanded = !!liveList.expandedRuns?.includes(run);
+      const toggle = () => setLiveList(p => {
+        const others = (p.expandedRuns ?? []).filter(id => id !== run);
+        return { ...p, expandedRuns: expanded ? others : [...others.slice(-99), run] };
+      });
+      return <LiveUnitTile key={run} members={group} expanded={expanded} toggle={toggle} select={select}
+        menu={<RowMenu label={`Actions for unit run ${run.slice(0, 8)}`} actions={[{ label: 'Unit runs…', icon: <ListChecks size={13}/>, run: () => void viewUnitRun(first) }]}/>}
+        row={(r, line) => row(r, path, line)}/>;
+    });
   };
 
   const sidebarOverride = pluginRegistry.getOverride('live:sidebar');
@@ -1828,7 +1863,7 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
               {d.pinned && !d.sessions.length && <button type="button" className="hs-dir-start" title="Remove this folder from the list" aria-label={`Remove folder ${d.path}`} onClick={() => pin(pinned.filter(x => x !== d.path))}><X size={12}/></button>}
               {!d.sessions.some(h => !h.exit || needsYou(h)) && <button type="button" className="hs-dir-start" title={`Hide ${name}: it goes to Hidden folders at the end of the list. Nothing is deleted`} aria-label={`Hide folder ${d.path}`} onClick={() => hideFolder(d.path)}><EyeOff size={12}/></button>}
             </header>
-            {d.sessions.length > 0 && <ul aria-label={`Sessions in ${d.path}`}>{rowsInSection(d.path).map(r => row(r, d.path))}</ul>}
+            {d.sessions.length > 0 && <ul aria-label={`Sessions in ${d.path}`}>{sectionRows(d.path)}</ul>}
             {d.earlier.length > 0 && <div className="hs-earlier">
               <button type="button" className="hs-earlier-toggle" aria-expanded={open} onClick={() => setEarlierOpen(old => { const next = new Set(old); if (next.has(d.path)) next.delete(d.path); else next.add(d.path); return next; })}>
                 {open ? <ChevronDown size={12}/> : <ChevronRight size={12}/>}<History size={11}/> Earlier · {d.earlier.length} · last {formatAge(d.earlier[0].modified)}

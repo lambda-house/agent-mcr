@@ -12,7 +12,7 @@ import { resetMemoryConnection } from '../memoryConnection';
 import { pickDirectory } from '../utils/tauri';
 import { createPlugin, pluginRegistry, type LiveControllerContext } from '../plugins';
 import { useSessionsView } from '../sessionsView';
-import { sessionApi } from '../utils/sessions';
+import { sessionApi, type Session } from '../utils/sessions';
 import { useStore } from '../store';
 import { useFeatures } from '../utils/features';
 import { DEFAULT_LIVE_LIST } from '../utils/harness';
@@ -4018,6 +4018,132 @@ describe('a unit from + (MCR-670, MCR-676)', () => {
     await act(async () => wait.give(started)); await flush(); await flush();
     expect(shown()).toEqual(['lead-1', 'r1']);
     expect(useSessionsLayout.getState().focused.live).toBe(first.id);
+  });
+
+  const unit: NonNullable<Hosted['unit']> = {
+    repository: '/work/repo', issue: 'demo/w-3', local: false, pr: 7, phase: 'building', max: 4, reviewing: 'v2',
+    rounds: [{ round: 1, validator: 'v1', head: 'c372e85', verdict: 'request-changes', counts: [0, 1, 2] }],
+  };
+  const member = (id: string, seat: string, started: number): Hosted => ({
+    ...lead, unit, started, id, title: id, cwd: '/scratch/' + id, meta: { ...lead.meta, name: id, unitMember: seat },
+    harness: { name: id, profile: 'claude', state: 'working', since: 1, precise: true, agentSession: null, lastMessage: null, attention: null,
+      unitTitle: seat === 'supervisor' ? 'Export <b>items</b>' : undefined },
+  });
+  const team = [member('lead', 'supervisor', 1), member('eng', 'engineer', 3),
+    withReport(member('v1', 'validator', 4), 'done', '<b>long report</b>'.repeat(500)), member('v2', 'validator', 5)];
+  const lines = () => [...host.querySelectorAll('.hs-unit-head strong, .hs-unit-head small, .hs-unit-text')].map(e => e.textContent);
+  const review = ['demo/w-3 · Export <b>items</b>', 'In review (round 2 of 4) · PR #7',
+    'lead · working', 'engineer · working', 'Round 1: changes requested c372e85, 1 P2, 2 P3', 'validator 2 · working'];
+
+  it('renders one compact unit in start order, with keyboard buttons, member menus and remembered full rows', async () => {
+    vi.mocked(harnessApi.list).mockResolvedValue([running, ...team.slice().reverse()]);
+    await show();
+    expect(folders().map(f => f.getAttribute('aria-label'))).toEqual(['Folder /work/repo']);
+    expect(rows()).toHaveLength(2);
+    expect(rows()[0].classList.contains('hs-unit')).toBe(true);
+    expect(lines()).toEqual(review);
+    expect(rows()[0].querySelector('b, .needs-you')).toBeNull();
+    expect(rows()[0].classList.contains('needs-you')).toBe(false);
+    expect(rows()[0].textContent).not.toContain('long report');
+    const buttons = host.querySelectorAll<HTMLButtonElement>('.hs-unit-member > button');
+    expect(buttons).toHaveLength(4);
+    await act(async () => buttons[2].focus());
+    expect(document.activeElement).toBe(buttons[2]);
+    await act(async () => buttons[2].click());
+    expect(shown()).toEqual(['v1']);
+    await act(async () => button('Actions for v1').click());
+    expect(item('View unit run')).toBeDefined();
+    await act(async () => button('Actions for v1').click());
+    await act(async () => button('Expand unit sessions').click());
+    expect(host.querySelectorAll('.hs-unit .hs-row')).toHaveLength(4);
+    expect(host.querySelector('.hs-unit .hs-needs')?.textContent).toBe(team[2].harness!.attention!.text.slice(0, 160));
+    expect(host.querySelector('.hs-unit b')).toBeNull();
+    expect(useStore.getState().liveList.expandedRuns).toEqual([lead.meta.unitRun]);
+    await act(async () => root.render(<></>));
+    await show();
+    expect(button('Collapse unit sessions').getAttribute('aria-expanded')).toBe('true');
+    await act(async () => button('Collapse unit sessions').click());
+    expect(lines()).toEqual(review);
+    expect(requests()).toEqual([]);
+    await act(async () => button('Actions for unit run run-abcd').click());
+    await act(async () => item('Unit runs')!.click());
+    expect(sent.find(([command]) => command === 'unit_context')?.[1]).toEqual({ session: 'lead' });
+  });
+
+  it('shows indexed context on the member line and keeps different runs of one item separate', async () => {
+    const pick = vi.spyOn(sessionApi, 'pick').mockResolvedValue([{ id: 's1', provider: 'claude', context: { now: 850 } } as Session]);
+    const eng = { ...team[1], harness: { ...team[1].harness!, agentSession: 's1' } };
+    const other = { ...team[0], id: 'other', meta: { ...lead.meta, unitRun: 'another-run' } };
+    vi.mocked(harnessApi.list).mockResolvedValue([team[0], eng, other]);
+    try {
+      await show({ sessionAccess: true });
+      expect(host.querySelectorAll('.hs-unit')).toHaveLength(2);
+      expect(host.querySelector('.hs-unit-context')?.textContent).toBe('850');
+      expect(pick).toHaveBeenCalledWith(['claude:s1']);
+    } finally { pick.mockRestore(); }
+  });
+
+  it('keeps earlier rounds after validators leave and shows local runs without a pull request', async () => {
+    const local: NonNullable<Hosted['unit']> = { ...unit, local: true, issue: 'Local task', reviewing: null, phase: 'approved',
+      rounds: [...unit.rounds, { round: 2, validator: 'v2', head: 'dab1234', verdict: 'approve', counts: [0, 0, 2] }] };
+    vi.mocked(harnessApi.list).mockResolvedValue([{ ...team[1], unit: local }, { ...team[3], unit: local }, { ...lead, unit: undefined }]);
+    await show();
+    expect(lines()).toEqual(['Local task', 'approved', 'engineer · working',
+      'Round 1: changes requested c372e85, 1 P2, 2 P3', 'Round 2: approved dab1234, 2 P3']);
+    expect(rows()).toHaveLength(2);
+    expect(host.querySelectorAll('.hs-unit-member, .hs-row')).toHaveLength(3);
+  });
+
+  it('keeps the tile and its member buttons in place when run details arrive after startup', async () => {
+    const pending = { ...unit, issue: 'Unit run run-abcd', phase: 'Run details unavailable', reviewing: null, rounds: [], pr: null };
+    vi.mocked(harnessApi.list).mockResolvedValue([running, ...team.map(h => ({ ...h, unit: pending }))]);
+    await show();
+    const tile = rows()[0];
+    const member = tile.querySelectorAll('.hs-unit-member > button')[2];
+    expect(lines()[1]).toBe('Run details unavailable');
+    vi.mocked(harnessApi.list).mockResolvedValue([...team, running]);
+    await act(async () => { window.dispatchEvent(new Event('focus')); }); await flush();
+    expect(rows()[0]).toBe(tile);
+    expect(tile.querySelectorAll('.hs-unit-member > button')[2]).toBe(member);
+    expect(lines()).toEqual(review);
+  });
+
+  it('keeps watchdog flags, queued work and overdue waits on folded lines without asking the operator', async () => {
+    const engineer = { ...team[1], harness: { ...team[1].harness!, unitWaiting: true } };
+    const done = team[2];
+    const validator: Hosted = { ...done, flags: ['May be stuck', 'Turn end missing'],
+      harness: { ...done.harness!, attention: { ...done.harness!.attention!, waitingWork: 'A message waits' } },
+      waits: [{ id: 'w', kind: 'pipeline', on: 'Build', ref: 'CI 5', since: 1, expectBy: 2, overdue: true, escalated: 'supervisor' }] };
+    vi.mocked(harnessApi.list).mockResolvedValue([team[0], engineer, validator, team[3]]);
+    await show();
+    expect(lines()).toEqual(review.map(line => line === 'engineer · working' ? 'engineer · waiting for first task' : line));
+    expect(rows()[0].classList.contains('needs-you')).toBe(false);
+    const button = rows()[0].querySelectorAll<HTMLButtonElement>('.hs-unit-member > button')[2];
+    const mark = button.querySelector('[role="img"]')!;
+    for (const text of ['May be stuck', 'Turn end missing', 'A message waits', 'Overdue wait for Build', 'pipeline · CI 5', 'its supervisor was told']) {
+      expect(button.title).toContain(text);
+      expect(mark.getAttribute('aria-label')).toContain(text);
+    }
+    expect(mark.getAttribute('aria-hidden')).not.toBe('true');
+    expect(button.title).not.toContain('long report');
+  });
+
+  it('shows both a permission and a question on folded validators without moving the tile', async () => {
+    vi.mocked(harnessApi.list).mockResolvedValue([...team, running]);
+    await show();
+    const tile = rows()[0];
+    const permission = { ...team[2], harness: { ...team[2].harness!, attention: { kind: 'permission' as const, text: 'Allow?', since: 1 } } };
+    const question = withReport(team[3], 'needs_human', 'Which one?');
+    vi.mocked(harnessApi.list).mockResolvedValue([running, ...team.slice(0, 2), permission, question]);
+    await act(async () => { window.dispatchEvent(new Event('focus')); }); await flush();
+    expect(rows()[0]).toBe(tile);
+    expect(tile.classList.contains('needs-you')).toBe(true);
+    expect(lines()).toEqual([review[0], 'Needs you · validator 1 · PR #7', 'lead · working', 'engineer · working',
+      'validator 1 · permission', 'validator 2 · needs you']);
+    await act(async () => tile.querySelector<HTMLButtonElement>('.hs-unit-head')!.click());
+    expect(shown()).toEqual(['v1']);
+    await act(async () => tile.querySelectorAll<HTMLButtonElement>('.hs-unit-member > button')[3].click());
+    expect(shown()).toEqual(['v2']);
   });
 
   it('marks a unit\'s member in its row and opens its run with the binding the service holds, never the row\'s folder', async () => {
