@@ -5411,6 +5411,95 @@ mod tests {
         }
     }
 
+    fn live_book() -> Book {
+        let mut book = Book::default();
+        let mut lead = launched("run", "charter", "supervisor");
+        lead.closed = false;
+        book.records.push(lead);
+        book.pins.insert("charter".into(), json!({"definition":{"spec":{"delivery":{"max_rounds":1}}}}));
+        book.ready("run", "eng", "a".repeat(40));
+        book.note("run", "lead", What::Opened { head: "a".repeat(40), pr: 7 });
+        book
+    }
+
+    fn live_phase(h: &Harness, book: &Book) -> Value {
+        h.tell_run(book, "run", None);
+        super::super::lock(&h.store).runs["run"].tile["phase"].clone()
+    }
+
+    #[test]
+    fn only_a_different_ready_head_supersedes_the_checks_on_the_tile() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = Harness::open(dir.path());
+        let mut book = live_book();
+        let head = "a".repeat(40);
+        book.verdict("run", "validator", &head, &json!({"verdict":"approve"}), dir.path()).unwrap();
+        book.note("run", "lead", What::Checked { head: head.clone(), pr: 7, ci: Some(true), item: None });
+        assert_eq!(live_phase(&h, &book), "checks passed");
+        // Another engineer records a fresh ready fact even for the same commit.
+        book.ready("run", "other", head.clone());
+        assert_eq!(live_phase(&h, &book), "checks passed");
+        book.ready("run", "eng", "b".repeat(40));
+        assert_eq!(live_phase(&h, &book), "building");
+        assert_eq!(book.checked("run"), Some((head, 7)));
+    }
+
+    #[test]
+    fn neither_ready_nor_corrected_criteria_give_a_spent_round_back_on_the_tile() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = Harness::open(dir.path());
+        let mut book = live_book();
+        planned(&mut book, "run");
+        book.verdict("run", "validator", &"a".repeat(40), &verdict_of("request-changes", json!({})), dir.path()).unwrap();
+        assert_eq!(live_phase(&h, &book), "round limit reached");
+        book.ready("run", "eng", "b".repeat(40));
+        assert_eq!(live_phase(&h, &book), "round limit reached");
+        book.note("run", "lead", What::Criteria { version: 2, lines: vec!["Include zero".into()], reason: Some("Missing case".into()) });
+        assert_eq!(live_phase(&h, &book), "round limit reached");
+    }
+
+    #[test]
+    fn tracking_start_recovers_the_tile_from_a_reopened_service_without_a_timer_tick() {
+        use crate::harness::{lock, Tracked};
+        use std::{sync::Arc, time::{Duration, Instant}};
+
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Arc::new(crate::vault::Held::default());
+        let mut h = Harness::open(dir.path());
+        h.roles_known = Box::new(vault.clone());
+        let book = live_book();
+        let lead = &book.records[0].session;
+        h.unit_journal("project").unwrap().save(&book).unwrap();
+        h.update(|s| {
+            s.sessions.insert(lead.clone(), Tracked {
+                profile: "claude".into(), state: "working".into(), unit_member: Some("supervisor".into()),
+                unit_project: Some("project".into()), unit_run: Some("run".into()), ..Tracked::default()
+            });
+        });
+        drop(h);
+
+        // Startup signals completion after read_runs, which can defer to another
+        // test's launch. Retry only through startup, without ticking the timer.
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            let mut reopened = Harness::open(dir.path());
+            reopened.roles_known = Box::new(vault.clone());
+            let reopened = Arc::new(reopened);
+            assert!(lock(&reopened.store).runs.is_empty());
+            drop(lock(&SERIAL));
+            let left = deadline.checked_duration_since(Instant::now()).expect("startup did not restore the run");
+            assert!(reopened.start_tracking(crate::tracker::Tracker::memory, left).is_none());
+            let mut rows = [json!({"id":lead,"meta":{"unitRun":"run"}})];
+            let store = lock(&reopened.store);
+            if store.runs.contains_key("run") {
+                store.mark_unit_runs(&mut rows);
+                assert_eq!(rows[0]["unit"]["issue"], "jira:MCR-1234");
+                assert_eq!(rows[0]["unit"]["pr"], 7);
+                break;
+            }
+        }
+    }
+
     /// The three kinds of unit, each with its request on `base`
     fn kinds(dir: &Path) -> [(&'static str, Request); 3] {
         let work = |repository: &str| {

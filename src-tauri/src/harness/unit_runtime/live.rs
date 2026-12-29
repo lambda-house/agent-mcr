@@ -16,29 +16,34 @@ impl Book {
         let mut rounds = Vec::new();
         let mut pr = None;
         let mut phase = "building";
+        let mut exhausted = false;
+        let checked = self.checked(&record.run).map(|(head, _)| head);
         for fact in &record.facts {
             match &fact.step {
                 Step::PullRequest { pr: number, .. } => pr = Some(*number),
                 Step::Verdict { round, verdict, p1, p2, p3 } if rounds.len() < 4 => {
                     let head = record.launches.iter().find(|l| l.session == fact.session).and_then(|l| l.head.as_ref()).map(|h| h.chars().take(7).collect::<String>());
                     rounds.push(json!({"round":round,"validator":line(&fact.session),"head":head,"verdict":line(verdict),"counts":[p1,p2,p3]}));
+                    exhausted = Some(*round) == record.max && verdict != "approve";
                     phase = match verdict.as_str() {
                         "approve" if record.local => "approved",
                         "approve" => "waiting for checks",
-                        _ if Some(*round) == record.max => "round limit reached",
                         _ => "building",
                     };
                 }
+                // The gate still allows the checked PR head while a different one is being built.
+                Step::CheckAllowed { head, .. } if checked.as_ref() == Some(head) => phase = "checks passed",
+                Step::Ready { head: Some(head) } if checked.as_ref() == Some(head) => {}
                 Step::Ready { .. } | Step::CriteriaRecorded { .. } => phase = "building",
                 _ => {}
             }
         }
         if self.merged(&record.run) {
             phase = "merged";
+        } else if exhausted {
+            phase = "round limit reached";
         } else if self.base_moved(&record.run).is_some() {
             phase = if record.max == Some(rounds.len() as u64) { "round limit reached" } else { "new review needed" };
-        } else if self.checked(&record.run).is_some() {
-            phase = "checks passed";
         }
         // A lost validator consumes no round. Only the last launch can still be reviewing.
         let reviewing = record.launches.iter().rev().find(|l| l.seat == "validator")
