@@ -18,16 +18,17 @@ Related: [tools.md](tools.md) (callers, messages), [profiles.md](profiles.md) (w
 - `Store::drop_dangling`, at every update, makes executors independent when their supervisor is gone. Nothing restores a relation by itself.
 - The task tools ask `Harness::mine` / `Store::under` first: a session reaches its executors and theirs, nobody else. It has no `terminal_write`; D6 holds.
 - `Task.by` comes from the caller's process, never from a tool argument: it decides whose inbox gets the outcome.
-- `executor_end` reaches executors and theirs, children first, and tells the direct supervisor, except of a quiet one. When a supervisor ends, its worker is independent: nobody above may review, hand over or end it (`Store::supervises`). All three need a fresh runner list.
-- It takes a `supervision_status` review under 5 minutes old, rechecked under the writer lock; a changed task, result or wait needs a new one, a draft while it stands. A key in the last 3 s refuses the end, later only a known draft.
-- `session_handover` moves unfinished work to the supervisor. An agent's end then keeps the checkout until a task given later completes with nothing open; `session_end` and Close session don't.
-- A unit lead may ask to end a reviewed engineer; unit cleanup decides. After a charter change the harness saves a member's open work to the new lead's inbox before the hangup; a failed save keeps it running.
-- `canBeEnded` is a hint (MCR-702), no need, and ends nothing.
+- `executor_end` reaches descendants, children first, and tells the direct supervisor unless quiet. Review, handover and end require a fresh runner list and live supervision chain (`Store::supervises`).
+- Recheck the `supervision_status` review under writer lock. It expires in 5 min or on task, result or wait changes. Drafts or a key in the last 3 s block ending.
+- `session_handover` transfers unfinished work and preserves the checkout until a later task finishes with nothing open, except on `session_end` or Close session.
+- Outside units, `executor_end` with `check_lost_stop` needs a fresh transcript end, Claude's title at rest for 15 s, an empty box and a readable process tree with no shells except active Git watcher wrappers. A working task needs handover and a matching last prompt before that end, then fails.
+- Unit cleanup decides a lead's request to end a reviewed engineer. After a charter change it must save open work to the new lead's inbox before hangup.
+- `canBeEnded` is advisory (MCR-702).
 - A late wait goes to the supervisor or the root Supervisor, and after as long again to the operator (`escalate_waits`). `wait_resolve` is for a supervisor above the session; the root Supervisor may end any.
 
 **To know**
-- An interrupted turn can leave a task open, and `may_end` refuses. A finished turn closes the task; the operator's close in Live fails it.
-- An ended executor's `done` report stays, its mark goes.
+- Open tasks block `may_end` after interruption. Turn end closes them. Live close fails them.
+- Exit clears the `done` mark and keeps the report.
 
 ### Making a worktree
 

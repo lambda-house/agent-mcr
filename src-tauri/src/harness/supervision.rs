@@ -191,7 +191,8 @@ impl Store {
         Ok(status)
     }
 
-    fn reviewed(&self, me: &str, id: &str, args: &Value) -> Result<bool, String> {
+    /// Whether a current review leaves unfinished work that nobody took over
+    pub(super) fn reviewed(&self, me: &str, id: &str, args: &Value) -> Result<bool, String> {
         let review = args["review"].as_str().ok_or(REVIEW)?;
         let receipt = self
             .supervision
@@ -226,7 +227,12 @@ impl Harness {
     pub(super) fn supervision_status(&self, me: &str, args: &Value) -> Result<Value, String> {
         let id = target(args)?;
         let review = runner::random_id();
-        lock(&self.store).issue_review(me, id, review, false)
+        let mut status = lock(&self.store).issue_review(me, id, review, false)?;
+        // Outside the review's digest: what runs below it changes without its work
+        if let Some(cause) = self.unit_kept_open_by(id) {
+            status["keptOpenBy"] = json!(cause);
+        }
+        Ok(status)
     }
 
     pub(super) fn session_handover(&self, me: &str, args: &Value) -> Result<Value, String> {
