@@ -85,7 +85,7 @@
 ### The Live list
 
 **Rules**
-- The order never depends on state: a session that waits is marked, never moved, and rows in a folder stay in start order (`directorySections`). A start from a section uses the section's own folder, not an executor's subfolder.
+- State changes never move rows or sections. Rows stay in start order (`directorySections`). Only pinned sections and those with hosted rows offer +. It starts in the section's folder.
 - What the person hides is kept in the app's settings (`LiveListPrefs`), never in the harness store. `folderVisibility` is the one rule for folders.
 - Forgetting an ended session (`forget_ended`) keeps its reports in Reports and its notices in the recipients' inboxes.
 - A search is the list filtered, with the same rows (`SessionRow.tsx`), never a second layout (MCR-84).

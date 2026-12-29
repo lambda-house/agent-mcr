@@ -703,7 +703,18 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
       earlierReads.current++;
       const current = () => mounted.current && request === resumableRequest.current;
       harnessApi.resumable()
-        .then(r => { if (!current()) return; setResumable(held => keepSame(held, r)); setResumableRefused(false); setEarlierError(''); })
+        .then(rows => {
+          if (!current()) return;
+          setResumable(held => keepSame(held, rows.map(row => {
+            if (!row.folderPending) return row;
+            const prior = held.find(r => r.id === row.id && r.agent === row.agent && r.cwd === row.cwd);
+            return prior && !prior.folderPending
+              ? { ...row, folderPending: false, liveTree: prior.liveTree, gone: prior.gone }
+              : row;
+          })));
+          setResumableRefused(false);
+          setEarlierError('');
+        })
         .catch(async e => {
           const granted = await sessionApi.access().catch(() => true);
           if (!current()) return;
@@ -1795,7 +1806,7 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
             <header className="hs-dir-head">
               <span className="hs-dir-path" title={d.path}>{shortPath(name)}</span>
               <span className="hs-dir-rule"/>
-              <RowMenu className="hs-dir-tools" label={`Start a session in ${d.path}`} title={`Start a session in ${name}`} icon={<Plus size={13}/>} disabled={(!startable.length && !unitsOn) || starting}
+              {(d.pinned || d.sessions.length > 0) && <RowMenu className="hs-dir-tools" label={`Start a session in ${d.path}`} title={`Start a session in ${name}`} icon={<Plus size={13}/>} disabled={(!startable.length && !unitsOn) || starting}
                 onOpen={() => askForMenu(d.path, [...startable, ...(status?.agentProfiles ?? []).filter(p => startable.some(s => s.id === p.adapter))].map(p => p.id))}
                 actions={[
                   ...startable.map(p => ({ label: withChannel(p.id === 'shell' ? 'Terminal' : p.label, status?.agentChannels?.[p.id]), title: askedTitle(d.path, p.id), icon: <AgentMark profile={p.id} size={13}/>, run: () => void start(p.id, d.path, undefined, 'app', true, quickPlan(p.id)) })),
@@ -1811,7 +1822,7 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
                   // Last, so an answer that comes after the menu opened moves nothing under the pointer
                   ...(menuAsks?.folder === d.path && Object.values(menuAsks.asks).some(a => a?.willAsk.includes('no_root'))
                     ? [{ apart: true, label: 'No auto-mode root covers this folder', detail: 'Its sessions ask you more often', title: 'Hold the pointer over an agent to see what it will ask', icon: <ShieldQuestion size={13}/>, run: () => {}, disabled: true }] : []),
-                ]}/>
+                ]}/>}
               {onSearch && <button type="button" className="hs-dir-start" title={`Search the history of ${name}`} aria-label={`Search the history of ${d.path}`} onClick={() => onSearch(d.path)}><Search size={12}/></button>}
               {d.pinned && !d.sessions.length && <button type="button" className="hs-dir-start" title="Remove this folder from the list" aria-label={`Remove folder ${d.path}`} onClick={() => pin(pinned.filter(x => x !== d.path))}><X size={12}/></button>}
               {!d.sessions.some(h => !h.exit || needsYou(h)) && <button type="button" className="hs-dir-start" title={`Hide ${name}: it goes to Hidden folders at the end of the list. Nothing is deleted`} aria-label={`Hide folder ${d.path}`} onClick={() => hideFolder(d.path)}><EyeOff size={12}/></button>}

@@ -1708,7 +1708,7 @@ describe('Live workspace', () => {
       vi.mocked(harnessApi.resumable).mockResolvedValue([{ agent: 'claude', id: 'old', cwd: liveTree.path, modified: 1, title: 'Earlier worker', gone: true, liveTree }]);
       await show([executor('a', 'Lane A', { cwd: liveTree.path }, { supervisor: null, worktree: liveTree, liveTree })]);
       expect(folders().map(f => f.getAttribute('aria-label'))).toEqual(['Folder /work/repo']);
-      expect(button('Start a session in /work/repo')).not.toBeNull();
+      expect(button('Start a session in /work/repo')).toBeNull();
       await act(async () => folders()[0].querySelector<HTMLButtonElement>('.hs-earlier-toggle')!.click());
       const tag = folders()[0].querySelector('.hs-rel.subdir');
       expect(tag?.textContent).toBe('feature/one');
@@ -2458,15 +2458,34 @@ describe('Live workspace', () => {
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
     try {
       const earlier = { agent: 'claude', id: 'old', cwd: '/side', modified: 5 };
-      vi.mocked(harnessApi.resumable).mockResolvedValue([earlier]);
+      vi.mocked(harnessApi.resumable).mockResolvedValue([{ ...earlier, folderPending: true }]);
       vi.mocked(harnessApi.list).mockResolvedValue([]);
       await act(async () => root.render(<LiveWorkspace active sessionAccess recentDirectories={[]}/>)); await flush();
-      expect(folders()[0].getAttribute('aria-label')).toBe('Folder /side');
+      expect(folders()).toHaveLength(0);
       vi.mocked(harnessApi.resumable).mockResolvedValue([{ ...earlier, liveTree: { path: '/side', repo: '/repo', branch: 'fix' } }]);
       vi.mocked(harnessApi.listSince).mockResolvedValueOnce({ stamp: '[]', sessions: null, earlierRevision: 1 });
       await act(async () => { vi.advanceTimersByTime(2000); }); await flush();
       expect(folders()[0].getAttribute('aria-label')).toBe('Folder /repo');
     } finally { vi.useRealTimers(); }
+  });
+
+  it('keeps known history in place through unread answers and never lists a new temporary folder', async () => {
+    const linked = { agent: 'claude', id: 'linked', cwd: '/side', modified: 5 };
+    const gone = { agent: 'claude', id: 'gone', cwd: '/wt/gone', modified: 4 };
+    const plain = { agent: 'claude', id: 'plain', cwd: '/plain', modified: 3 };
+    vi.mocked(harnessApi.list).mockResolvedValue([]);
+    vi.mocked(harnessApi.resumable).mockResolvedValue([
+      { ...linked, liveTree: { path: linked.cwd, repo: '/repo', branch: 'fix' } }, { ...gone, gone: true }, plain,
+    ]);
+    await act(async () => root.render(<LiveWorkspace active sessionAccess recentDirectories={[]}/>)); await flush();
+    const paths = () => folders().map(f => f.getAttribute('aria-label'));
+    expect(paths()).toEqual(['Folder /plain', 'Folder /repo']);
+    vi.mocked(harnessApi.resumable).mockResolvedValue([linked, gone, plain, { ...gone, id: 'other', cwd: '/wt/other' }]
+      .map(row => ({ ...row, folderPending: true })));
+    for (let i = 0; i < 2; i++) {
+      await act(async () => window.dispatchEvent(new Event('focus'))); await flush();
+      expect(paths()).toEqual(['Folder /plain', 'Folder /repo']);
+    }
   });
 
   it('starts no second poll of the list while one has no answer', async () => {
@@ -3467,6 +3486,19 @@ describe('a unit from + (MCR-670, MCR-676)', () => {
     units(true);
   });
   afterEach(() => clearMocks());
+
+  it('offers no session or unit start for a section with only Earlier conversations', async () => {
+    vi.mocked(harnessApi.list).mockResolvedValue([]);
+    vi.mocked(harnessApi.resumable).mockResolvedValue([{
+      agent: 'claude', id: 'old', cwd: '/side', modified: 5, liveTree: { path: '/side', repo: '/repo', branch: 'topic' },
+    }]);
+    await show();
+    expect(folders()[0].getAttribute('aria-label')).toBe('Folder /repo');
+    expect(button('Start a session in /repo')).toBeNull();
+    expect(item('Feature delivery')).toBeUndefined();
+    expect(host.textContent).toContain('Earlier · 1');
+    expect(starts()).toEqual([]);
+  });
 
   it('a folder\'s + offers the saved unit below the agents, and one click starts its lead there: no form, no task, nothing to opt in or approve', async () => {
     const emitted = vi.spyOn(pluginRegistry, 'emitEvent');

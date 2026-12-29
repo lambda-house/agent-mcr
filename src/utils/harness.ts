@@ -329,6 +329,8 @@ export interface SessionWait {
 }
 /** An earlier session of an agent whose conversations the harness reads, that can continue in the harness. */
 export interface Resumable {
+  /** No folder answer yet. Never treat this as evidence of a plain folder. */
+  folderPending?: boolean;
   liveTree?: LiveTree;
   /** The agent's id (`agents[]`) */
   agent: string;
@@ -1641,6 +1643,7 @@ export function directorySections(sessions: Hosted[], resumable: Resumable[], pi
   for (const r of resumable) {
     const tree = r.liveTree;
     const pin = pinned.find(path => path === r.cwd || path === tree?.path);
+    if (r.folderPending && !tree && !pin) continue;
     const d = at(pin ?? tree?.repo ?? into(r.cwd));
     d.earlier.push(r);
     d.latest = Math.max(d.latest, r.modified);
