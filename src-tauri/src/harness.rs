@@ -2041,7 +2041,7 @@ pub struct Tracked {
     /// Immutable seat from launch. The visible role can change via set_status.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_foreign")]
     unit_member: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     unit_waiting: bool,
     /// The history of its run: where the `unit` tool finds the run's records (MCR-666). An earlier build has a Work project here
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_foreign")]
