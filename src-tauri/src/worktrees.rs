@@ -355,7 +355,12 @@ impl Managed {
             Checkout::Branch { branch, .. } => Some(branch.clone()),
             Checkout::Scratch { .. } => None,
         };
-        LiveTree { path: self.path.clone(), repo: self.repo.clone(), branch }
+        // create verified admin as <common>/worktrees/<id>. The source repo
+        // may itself be linked. Keep it unchanged for ownership and removal.
+        let repo = self.admin.parent().and_then(Path::parent)
+            .filter(|common| common.file_name() == Some(OsStr::new(".git")))
+            .and_then(Path::parent).unwrap_or(&self.repo);
+        LiveTree { path: self.path.clone(), repo: repo.to_owned(), branch }
     }
 }
 
@@ -377,6 +382,15 @@ pub fn live_tree(dir: &Path) -> Option<LiveTree> {
         _ => return None,
     };
     Some(LiveTree { path, repo, branch })
+}
+
+/// Recheck the runner's folder on a start. Display metadata alone grants nothing.
+pub fn registered_main(cwd: &Path) -> Option<PathBuf> {
+    let cwd = canonical(cwd).ok()?;
+    let MainCheckout::At(main) = main_checkout(&cwd).ok()? else { return None };
+    let top = git_path(&cwd, "--show-toplevel", Instant::now() + Duration::from_secs(8)).ok()?;
+    let common = main.join(".git");
+    (top != main && cwd.starts_with(&top) && crate::changes::registered(&common, &top)).then_some(main)
 }
 
 /// What Git says of the main checkout around a folder
@@ -1243,6 +1257,16 @@ pub mod tests {
             "test",
         )
         .unwrap()
+    }
+
+    #[test]
+    fn live_sections_use_the_main_checkout_even_for_an_existing_nested_record() {
+        let (_root, repo) = fixture();
+        let lead = make(&repo, json!({"repo": repo, "branch": "lead", "base": "main"})).keep();
+        let nested = make(&repo, json!({"repo": lead.path, "branch": "feature/b", "base": "HEAD"})).keep();
+        let saved: Managed = serde_json::from_value(json!(nested)).unwrap();
+        assert_eq!(saved.repo, lead.path);
+        assert_eq!(saved.live_tree().repo, repo);
     }
 
     #[test]

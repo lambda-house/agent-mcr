@@ -1064,7 +1064,7 @@ export const harnessApi = {
   askNotifications: () => invoke<void>('harness_notifications_ask'),
   list: () => invoke<{ sessions: Hosted[] }>('harness_list').then(r => r.sessions),
   /** `banner`: the app's banner hold after the rows were read, and in `rowsAfter` the stamp it had before (MCR-180) */
-  listSince: (stamp: string) => invoke<{ stamp: string; sessions: Hosted[] | null; banner?: { at: number; held: boolean; session: string | null; rowsAfter: number } }>('harness_list_since', { stamp: stamp || null }),
+  listSince: (stamp: string) => invoke<{ stamp: string; sessions: Hosted[] | null; earlierRevision?: number; banner?: { at: number; held: boolean; session: string | null; rowsAfter: number } }>('harness_list_since', { stamp: stamp || null }),
   /** The app's banner hold as it is now (MCR-180, utils/bannerHold.ts) */
   banner: () => invoke<{ at: number; held: boolean; session: string | null }>('harness_banner'),
   /** `supervisor`: the session the new one works for, as its executor */
@@ -1634,12 +1634,14 @@ export function directorySections(sessions: Hosted[], resumable: Resumable[], pi
   // Only a section that something else lists takes in the history of the folders below it, the nearest first:
   // a folder with nothing but history never gathers another's
   const listed = [...by.keys()].sort((a, b) => b.length - a.length);
-  const into = (cwd: string) => by.has(cwd) ? cwd : listed.find(path => pathBelow(cwd, path)) ?? cwd;
-  const homes = new Map(sessions.filter(h => sessionTree(h)).map(h => [h.cwd, folders.get(h.id)]));
+  // A checkout named by history keeps its own conversations even when
+  // a parent folder is listed. Never depend on which conversation came first.
+  const repos = new Set(resumable.map(r => r.liveTree?.repo));
+  const into = (cwd: string) => repos.has(cwd) || listed.includes(cwd) ? cwd : listed.find(path => pathBelow(cwd, path)) ?? cwd;
   for (const r of resumable) {
     const tree = r.liveTree;
     const pin = pinned.find(path => path === r.cwd || path === tree?.path);
-    const d = at(pin ?? homes.get(r.cwd) ?? tree?.repo ?? into(r.cwd));
+    const d = at(pin ?? tree?.repo ?? into(r.cwd));
     d.earlier.push(r);
     d.latest = Math.max(d.latest, r.modified);
   }

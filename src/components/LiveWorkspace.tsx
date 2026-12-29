@@ -594,6 +594,7 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
   useVisibleIncident('live.store.failed', !!status?.storeNotice);
   const [listError, setListError] = useIncidentState('live.list.service', '');
   const listStamp = useRef('');
+  const [earlierRevision, setEarlierRevision] = useState(0);
   const listRequest = useRef(0);
   const listShown = useRef(0);
   const [listNow, setListNow] = useState(Date.now);
@@ -643,6 +644,7 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
       listShown.current = request;
       // An overlapping read replaced the base for this unchanged reply.
       if (!answer.sessions && stamp !== listStamp.current) return refreshList();
+      setEarlierRevision(answer.earlierRevision ?? 0);
       listRead.current = true;
       setListed(true);
       setListError('');
@@ -722,7 +724,7 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
   earlierFailed.current = earlierError !== '';
   useEffect(() => { if (!error && earlierFailed.current) loadResumable(); }, [error, loadResumable]);
   // Also when the Sessions grant changes, wherever it was given
-  useEffect(() => { if (active && status) loadResumable(); }, [active, status, newAgentOpen, sessionAccess, loadResumable]);
+  useEffect(() => { if (active && status) loadResumable(); }, [active, status, newAgentOpen, sessionAccess, earlierRevision, loadResumable]);
   const previouslyRunning = useRef(new Set<string>());
   useEffect(() => {
     if (hosted.some(h => h.exit && previouslyRunning.current.has(h.id))) loadResumable(true);

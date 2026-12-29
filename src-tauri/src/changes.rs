@@ -438,7 +438,7 @@ pub fn trees(common: &Path, shown: &Path) -> Vec<Tree> {
 /// Whether the repository whose common directory is `common` registers
 /// `top` as one of its work trees (both canonical): its main tree, or a
 /// linked tree whose admin folder below `<common>/worktrees` names it back.
-fn registered(common: &Path, top: &Path) -> bool {
+pub(crate) fn registered(common: &Path, top: &Path) -> bool {
     let Some(admin) = admin_of(top) else { return false };
     if admin == common {
         return common.file_name().is_some_and(|n| n == ".git") && common.parent() == Some(top);

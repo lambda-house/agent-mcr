@@ -2454,6 +2454,21 @@ describe('Live workspace', () => {
     expect(host.textContent).not.toContain('Earlier · 1');
   });
 
+  it('refreshes Earlier on the existing list tick when a background folder answer arrives', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    try {
+      const earlier = { agent: 'claude', id: 'old', cwd: '/side', modified: 5 };
+      vi.mocked(harnessApi.resumable).mockResolvedValue([earlier]);
+      vi.mocked(harnessApi.list).mockResolvedValue([]);
+      await act(async () => root.render(<LiveWorkspace active sessionAccess recentDirectories={[]}/>)); await flush();
+      expect(folders()[0].getAttribute('aria-label')).toBe('Folder /side');
+      vi.mocked(harnessApi.resumable).mockResolvedValue([{ ...earlier, liveTree: { path: '/side', repo: '/repo', branch: 'fix' } }]);
+      vi.mocked(harnessApi.listSince).mockResolvedValueOnce({ stamp: '[]', sessions: null, earlierRevision: 1 });
+      await act(async () => { vi.advanceTimersByTime(2000); }); await flush();
+      expect(folders()[0].getAttribute('aria-label')).toBe('Folder /repo');
+    } finally { vi.useRealTimers(); }
+  });
+
   it('starts no second poll of the list while one has no answer', async () => {
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
     try {

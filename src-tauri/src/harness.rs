@@ -35,6 +35,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+mod live_sections;
 mod supervision;
 mod unit_handover;
 pub(crate) mod unit_runtime;
@@ -7746,15 +7747,13 @@ type BindStep = Arc<dyn Fn(&Harness, &str) + Send + Sync>;
 #[cfg(test)]
 type BindConnect = Arc<dyn Fn(&Harness, &Path, Instant) -> Result<Stream, String> + Send + Sync>;
 
-type TreeLookup = Arc<std::sync::OnceLock<Option<crate::worktrees::LiveTree>>>;
-
 pub struct Harness {
     /// Serialize launches, restarts and managed cleanup so a hosted session
     /// cannot take over a checkout while it is being removed.
     worktree_lifecycle: Mutex<()>,
     /// Whether session folders are still there, and when that was asked (`Harness::folder_there`)
     folders: Mutex<BTreeMap<String, (Instant, bool)>>,
-    live_trees: Mutex<BTreeMap<String, TreeLookup>>,
+    live_trees: Arc<live_sections::Folders>,
     /// One writer at a time per session (MCR-97): held by `submit` from the
     /// text to its Enter, and by a line placed for the operator. Without it
     /// a placed line could land between a task's text and the harness's own
@@ -10721,67 +10720,6 @@ impl Harness {
             lock(&self.own_text).insert(session.to_string(), OwnText { text, keys, typed });
         }
         Ok(())
-    }
-
-    fn live_tree(&self, cwd: &str) -> Option<crate::worktrees::LiveTree> {
-        let slot = lock(&self.live_trees).entry(cwd.to_owned()).or_default().clone();
-        slot.get_or_init(|| crate::worktrees::live_tree(Path::new(cwd))).clone()
-    }
-
-    fn earlier_rows(&self, list: &[Resumable], live: bool) -> Vec<Value> {
-        // The last conversation is not always known. Earlier ones can share its checkout.
-        let mut ids = BTreeMap::new();
-        let mut folders = BTreeMap::new();
-        if live {
-            let store = lock(&self.store);
-            for e in store.ended.values() {
-                if let Some(tree) = &e.live_tree {
-                    for id in &e.conversations {
-                        ids.insert(id.clone(), tree.clone());
-                    }
-                    if !e.cwd.is_empty() && folders.get(&e.cwd).is_none_or(|(at, _)| *at < e.at) {
-                        folders.insert(e.cwd.clone(), (e.at, tree.clone()));
-                    }
-                }
-            }
-            for t in store.sessions.values() {
-                if let Some(tree) = t.section_tree() {
-                    folders.insert(t.cwd.clone(), (t.launched, tree));
-                }
-            }
-        }
-        list.iter().map(|r| {
-            let mut out = json!(r);
-            if !self.folder_there(&r.cwd) { out["gone"] = json!(true); }
-            if !live { return out; }
-            let tree = ids.get(&r.id).or_else(|| folders.get(&r.cwd).map(|(_, tree)| tree)).cloned().or_else(|| self.live_tree(&r.cwd));
-            if let Some(tree) = tree { out["liveTree"] = json!(tree); }
-            out
-        }).collect()
-    }
-
-    fn live_sections(&self, rows: &mut [Value]) {
-        let mut found = Vec::new();
-        for row in rows {
-            if !row["harness"]["liveTree"].is_null() { continue; }
-            let Some(cwd) = row["cwd"].as_str() else { continue };
-            if let Some(tree) = self.live_tree(cwd) {
-                row["harness"]["liveTree"] = json!(tree);
-                if let Some(id) = row["id"].as_str() {
-                    found.push((id.to_owned(), tree));
-                }
-            }
-        }
-        // Keep a positive answer when the checkout goes away, including across service restarts.
-        if !found.is_empty() {
-            self.update(|s| {
-                for (id, tree) in found {
-                    if let Some(t) = s.sessions.get_mut(&id) {
-                        t.live_tree = Some(tree);
-                    }
-                }
-            });
-        }
     }
 
     /// `folder_there`, remembered per folder for `FOLDER_CHECK_MS`: the list is
@@ -14452,10 +14390,10 @@ impl Harness {
                 )
             }
             "sessions" => {
-                let mut rows = self.sessions()?;
+                let mut rows = self.session_rows(false)?;
                 self.live_sections(&mut rows);
                 self.mark_review_steps(&mut rows);
-                Ok(json!({ "sessions": rows }))
+                Ok(json!({ "sessions": rows, "earlierRevision": self.live_trees.revision() }))
             }
             "create" => self.create(req, Origin::Operator, under),
             // The operator connects a session to a supervising one, or detaches it
@@ -14811,7 +14749,7 @@ impl Harness {
             "resumable" => {
                 let home = dirs::home_dir().ok_or("Home directory unavailable")?;
                 let days = req["days"].as_u64().unwrap_or(3).clamp(1, 90);
-                let listed = self.sessions()?;
+                let listed = self.session_rows(false)?;
                 let running = lock(&self.store).taken_conversations(&listed);
                 let allowed = has_session_workspace(&self.dir);
                 let list: Vec<Resumable> = resumable(&home, now_ms().saturating_sub(days * 86_400_000), 200)
@@ -26265,6 +26203,45 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn live_sections_do_not_wait_for_a_slow_folder_or_block_another_lookup() {
+        let (dir, work, runner, h) = folder_rig();
+        let slow = work.display().to_string();
+        let other = work.join("sub").display().to_string();
+        lock(&runner.spawned).push(json!({"id":"other", "cwd":other,"meta":{"profile":"claude"}}));
+        let (entered, waiting) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        let held = Mutex::new(held);
+        let path = slow.clone();
+        h.live_trees.probe(Arc::new(move |cwd| {
+            if cwd == path {
+                entered.send(()).unwrap();
+                let _ = lock(&held).recv_timeout(Duration::from_secs(15));
+            }
+            true
+        }));
+        let list = || {
+            let service = h.clone();
+            let (send, receive) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = send.send(service.control(&json!({"op":"sessions"})));
+            });
+            receive.recv_timeout(Duration::from_secs(4)).expect("list blocked").unwrap()
+        };
+        assert_eq!(list()["sessions"].as_array().unwrap().len(), 2);
+        waiting.recv_timeout(Duration::from_secs(4)).unwrap();
+        assert!(h.store.try_lock().is_ok());
+        assert_eq!(list()["sessions"].as_array().unwrap().len(), 2);
+        h.live_trees.wait(&other);
+        let past = Resumable { agent: "claude", id: "past".into(), cwd: slow.clone(), modified: 1, title: None, role: None, tags: vec![] };
+        assert!(h.earlier_rows(&[past], true)[0]["liveTree"].is_null());
+        release.send(()).unwrap();
+        h.live_trees.wait(&slow);
+        drop(runner);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn live_sections_remember_an_unmanaged_worktree_after_removal() {
         let temp = tempfile::tempdir().unwrap();
         let dir = dunce::canonicalize(temp.path()).unwrap();
@@ -26281,21 +26258,25 @@ mod tests {
         });
         let mut rows = [json!({"id":"one","cwd":cwd,"harness":{}})];
         h.live_sections(&mut rows);
+        h.live_trees.wait(&cwd);
+        h.live_sections(&mut rows);
         let expected = json!({"repo": repo, "path": path, "branch": "feature/one"});
         assert_eq!(rows[0]["harness"]["liveTree"], expected);
         assert!(lock(&h.store).sessions["one"].worktree.is_none());
         git(&repo, &["worktree", "remove", "--force", path.to_str().unwrap()]);
-        assert_eq!(json!(h.live_tree(&cwd)), expected);
+        assert_eq!(json!(h.live_trees.wait(&cwd)), expected);
         h.update(|s| {
             s.remember_ended("one", now_ms());
             s.sessions.remove("one");
         });
         let history = Resumable { agent: "claude", id: "past".into(), cwd, modified: 1, title: None, role: None, tags: vec![] };
         let reopened = Harness::open(&dir);
+        reopened.earlier_rows(std::slice::from_ref(&history), true);
+        reopened.live_trees.wait(&history.cwd);
         let earlier = reopened.earlier_rows(&[history], true);
         assert_eq!(earlier[0]["gone"], true);
         assert_eq!(earlier[0]["liveTree"], expected);
-        assert!(reopened.live_tree(repo.to_str().unwrap()).is_none());
+        assert!(crate::worktrees::live_tree(&repo).is_none());
     }
 
     #[test]
