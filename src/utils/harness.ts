@@ -184,6 +184,7 @@ export interface ReportedMode { mode: string; unrestricted: boolean | null; repo
 
 /** What the harness service knows about a session (`harness::Tracked`). */
 export interface Tracked {
+  unitTitle?: string;
   name: string; profile: string; state: 'starting' | 'working' | 'idle' | 'waiting' | 'unknown' | 'exited';
   since: number; precise: boolean; agentSession: string | null;
   /** Another conversation is open in this terminal (MCR-179), even under a permission notice. */
@@ -259,7 +260,17 @@ export interface ProgramStatus {
   progress?: { state: 'normal' | 'error' | 'indeterminate' | 'paused'; value?: number; at: number };
 }
 /** A terminal the runner hosts (`runner::Info`), with the service's view of it. */
+/** Recorded by the members, never inferred from their report text. */
+export interface LiveRound {
+  round: number; validator: string; head: string | null;
+  verdict: 'approve' | 'request-changes' | 'reject'; counts: [number, number, number];
+}
+export interface LiveUnit {
+  repository: string | null; issue: string; local: boolean; pr: number | null;
+  phase: string; reviewing: string | null; max: number | null; rounds: LiveRound[];
+}
 export interface Hosted {
+  unit?: LiveUnit;
   id: string; pid: number | null; argv: string[]; cwd: string; started: number;
   cols: number; rows: number; title: string; lastOutput?: number;
   exit: HostedExit | null; meta: Record<string, string>;
@@ -1657,6 +1668,7 @@ export function directorySections(sessions: Hosted[], resumable: Resumable[], pi
 
 /** What the person chose to see of the Live list (MCR-107). Kept in the app's settings, not in the harness. */
 export interface LiveListPrefs {
+  expandedRuns?: string[];
   /** Folders the person hid, by exact path */
   hiddenFolders: string[];
   /** Folders the automatic rule would leave out and the person showed again */

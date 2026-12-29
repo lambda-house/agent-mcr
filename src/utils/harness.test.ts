@@ -615,6 +615,7 @@ describe('folders the Live list leaves out (MCR-107)', () => {
 
 describe('the Live list choices as stored (MCR-107)', () => {
   it('keeps lists of strings and a switch, and drops anything else', () => {
+    expect(normalizeLiveList({ expandedRuns: ['run-a', 1] }).expandedRuns).toEqual(['run-a']);
     expect(normalizeLiveList(undefined)).toEqual(DEFAULT_LIVE_LIST);
     expect(normalizeLiveList('rubbish')).toEqual(DEFAULT_LIVE_LIST);
     expect(normalizeLiveList({ hiddenFolders: ['/a', 7, null, { x: 1 }], shownFolders: 'not a list', hiddenSessions: [['nested']], hideNoise: 'yes' }))

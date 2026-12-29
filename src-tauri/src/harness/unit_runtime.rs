@@ -9,6 +9,7 @@
 use super::{agent_found, Facts, Harness, Origin, UnitLaunch, ENDED};
 mod cleanup;
 mod draft;
+mod live;
 mod manifest;
 mod plan;
 pub(crate) mod question;
@@ -3320,6 +3321,13 @@ impl Harness {
                     .rfind(|e| e.session == session && e.confirmed)
                     .map(|e| json!({"runId":e.run_id,"member":e.member,"session":e.session}));
                 if let Some(run) = started.as_ref().and_then(|started| started["runId"].as_str()) {
+                    if let Some(title) = says["title"].as_str().map(live::line) {
+                        self.update(|store| {
+                            if let Some(lead) = store.sessions.get_mut(&session) {
+                                lead.unit_title = Some(title);
+                            }
+                        });
+                    }
                     self.draft_used(&r, run);
                 }
             }

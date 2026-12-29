@@ -2042,6 +2042,9 @@ pub struct Tracked {
     /// Immutable seat from launch. The visible role can change via set_status.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_foreign")]
     unit_member: Option<String>,
+    /// Work item title at launch, for Live only. Jira supplies no title.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_foreign")]
+    unit_title: Option<String>,
     /// The history of its run: where the `unit` tool finds the run's records (MCR-666). An earlier build has a Work project here
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_foreign")]
     unit_project: Option<String>,
@@ -14393,6 +14396,7 @@ impl Harness {
                 let mut rows = self.session_rows(false)?;
                 self.live_sections(&mut rows);
                 self.mark_review_steps(&mut rows);
+                lock(&self.store).mark_unit_runs(&mut rows);
                 Ok(json!({ "sessions": rows, "earlierRevision": self.live_trees.revision() }))
             }
             "create" => self.create(req, Origin::Operator, under),

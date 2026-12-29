@@ -18,6 +18,8 @@ const AGAIN: Duration = Duration::from_secs(60);
 #[derive(Clone, Debug)]
 pub(in crate::harness) struct Shown {
     record: Record,
+    /// For Live only, never part of a tracker fact.
+    pub(super) tile: Value,
     /// The track that was told this
     track: Option<String>,
     /// The last check its gate refused, until the record has something new
@@ -149,14 +151,16 @@ impl Harness {
     /// had refused. The same refusal again is told once.
     pub(super) fn tell_run(&self, book: &Book, run: &str, refused: Option<(&str, Step)>) {
         let record = book.shown(run);
+        let tile = book.tile(&record);
         let same = lock(&self.store).runs.get(run).is_some_and(|shown| {
-            !shown.stale && shown.record == record && refused.as_ref().is_none_or(|(_, step)| shown.refused.as_ref() == Some(step))
+            !shown.stale && shown.tile == tile && shown.record == record && refused.as_ref().is_none_or(|(_, step)| shown.refused.as_ref() == Some(step))
         });
         if same {
             return;
         }
         self.update(|s| {
-            let shown = s.runs.entry(run.to_owned()).or_insert_with(|| Shown { record: record.clone(), track: None, refused: None, stale: false });
+            let shown = s.runs.entry(run.to_owned()).or_insert_with(|| Shown { tile: Value::Null, record: record.clone(), track: None, refused: None, stale: false });
+            shown.tile = tile;
             shown.stale = false;
             if shown.record != record {
                 (shown.record, shown.track, shown.refused) = (record, None, None);

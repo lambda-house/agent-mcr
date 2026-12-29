@@ -78,6 +78,7 @@ export function HostedRow({ hosted: h, label, tooltip = label, session, detail =
   const now = Date.now();
   const state = hostedState(h);
   const mark = stateMark(h, now);
+  const attention = h.harness?.attention;
   const summary = sessionSummary(h, now);
   const mode = !h.exit && h.harness?.effectiveMode && agentInfo(h.harness.profile)?.guard === 'sandbox'
     ? h.harness.effectiveMode : undefined;
@@ -87,7 +88,7 @@ export function HostedRow({ hosted: h, label, tooltip = label, session, detail =
       {under}
       {mode && <small className="hs-permission-detail" aria-hidden="true">Permissions at launch · {mode}</small>}
       {detail && <small>{detail}</small>}
-      {needsYou(h) && <small className="hs-needs">{h.harness?.attention?.text}</small>}
+      {needsYou(h) && <small className="hs-needs">{h.meta.unitRun && attention?.report ? attention.text.slice(0, 160) : attention?.text}</small>}
       {h.harness?.attention?.waitingWork && <small className="hs-needs">{h.harness.attention.waitingWork}</small>}
       {!h.exit && (h.flags ?? []).map(f => <small key={f} className="hs-needs">{f}</small>)}
       {!h.exit && (h.waits ?? []).map(w => <small key={w.id} className={`hs-wait${w.overdue ? ' overdue' : ''}`}
