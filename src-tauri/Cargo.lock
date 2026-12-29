@@ -21,7 +21,7 @@ dependencies = [
 
 [[package]]
 name = "agent-mcr"
-version = "202612.26.1"
+version = "202612.30.1"
 dependencies = [
  "aes",
  "block2",
