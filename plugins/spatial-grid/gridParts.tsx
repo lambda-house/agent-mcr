@@ -559,7 +559,7 @@ export function GridCard({
             </span>
           </span>
           {s.branch && (
-            <span className="sg-branch-row" title={`Worktree / branch: ${s.branch}`}>
+            <span className="sg-branch-row" title={(h.harness?.liveTree?.path ?? h.cwd)}>
               <GitBranch size={10} aria-hidden="true" />
               <span className="sg-branch-tag">{s.branch}</span>
             </span>
@@ -580,7 +580,7 @@ export function GridCard({
           </span>
           {/* Under the text, on the figures' line: a short card has no line to spare for it */}
           <span className="sg-grid-compact-foot">
-            <ShortFigures m={sessionMetrics(h, s.indexed, now)} branch={s.branch} />
+            <ShortFigures m={sessionMetrics(h, s.indexed, now)} branch={s.branch} branchPath={h.harness?.liveTree?.path ?? h.cwd} />
             <Unrestricted hosted={h} />
             <CanBeEnded hosted={h} />
             {peekable && <PeekButton label={s.label} open={!!peeking} onClick={() => onPeek?.(h.id)} />}
@@ -624,7 +624,7 @@ export function GridCard({
           </div>
           {!low && <RunningLists hosted={h} label={s.label} limit={limit} now={now} />}
           {(s.branch || counted) && (
-            <span className="sg-branch-row" title={s.branch && `Worktree / branch: ${s.branch}`}>
+            <span className="sg-branch-row" title={s.branch && (h.harness?.liveTree?.path ?? h.cwd)}>
               {s.branch && (
                 <>
                   <GitBranch size={10} aria-hidden="true" />

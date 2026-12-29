@@ -223,7 +223,8 @@ export interface Tracked {
   /** The session that started it with `executor_create` (id), kept when that one is gone; null for a session the person started, also one connected to a supervisor later */
   createdBy?: string | null;
   /** The worktree the harness made for it and still holds (MCR-204, MCR-233); absent when it has none */
-  worktree?: { path: string };
+  worktree?: { path: string; repo?: string; checkout?: { Branch?: { branch: string }; Scratch?: { commit: string } } };
+  liveTree?: LiveTree;
   /** What it works on, as whoever assigned its work named it, at its creation or with a task (MCR-427) */
   refs?: string[];
   /** Independent declarations by this session. Sign-in checks belong to the service. */
@@ -328,6 +329,11 @@ export interface SessionWait {
 }
 /** An earlier session of an agent whose conversations the harness reads, that can continue in the harness. */
 export interface Resumable {
+  /** No folder answer yet. Never treat this as evidence of a plain folder. */
+  folderPending?: boolean;
+  /** A completed lookup could not establish the checkout. */
+  folderUnknown?: boolean;
+  liveTree?: LiveTree;
   /** The agent's id (`agents[]`) */
   agent: string;
   id: string;
@@ -1062,7 +1068,7 @@ export const harnessApi = {
   askNotifications: () => invoke<void>('harness_notifications_ask'),
   list: () => invoke<{ sessions: Hosted[] }>('harness_list').then(r => r.sessions),
   /** `banner`: the app's banner hold after the rows were read, and in `rowsAfter` the stamp it had before (MCR-180) */
-  listSince: (stamp: string) => invoke<{ stamp: string; sessions: Hosted[] | null; banner?: { at: number; held: boolean; session: string | null; rowsAfter: number } }>('harness_list_since', { stamp: stamp || null }),
+  listSince: (stamp: string) => invoke<{ stamp: string; sessions: Hosted[] | null; earlierRevision?: number; banner?: { at: number; held: boolean; session: string | null; rowsAfter: number } }>('harness_list_since', { stamp: stamp || null }),
   /** The app's banner hold as it is now (MCR-180, utils/bannerHold.ts) */
   banner: () => invoke<{ at: number; held: boolean; session: string | null }>('harness_banner'),
   /** `supervisor`: the session the new one works for, as its executor */
@@ -1578,26 +1584,23 @@ export function pathBelow(path: string, folder: string): string {
   return f && p !== f && p.startsWith(base) ? p.slice(base.length).replace(/^\/+/, '') : '';
 }
 
-/**
- * The tag of a row listed in a section above its own folder (MCR-133): the last
- * folder of the rest of its path, and the whole path for the tooltip. Null when
- * the row is in the section's own folder.
- */
-export function subfolderTag(sectionPath: string, cwd: string): { tag: string; path: string } | null {
+interface LiveTree { path: string; repo: string; branch?: string | null }
+
+export function sessionTree(h: Hosted): LiveTree | undefined {
+  const tree = h.harness?.worktree;
+  return h.harness?.liveTree ?? (tree?.repo ? { path: tree.path, repo: tree.repo, branch: tree.checkout?.Branch?.branch } : undefined);
+}
+
+export function subfolderTag(sectionPath: string, cwd: string, tree?: LiveTree): { tag: string; path: string } | null {
+  if (tree) return { tag: tree.branch || 'scratch', path: tree.path };
   const rest = pathBelow(cwd, sectionPath);
   if (!rest) return null;
   const parts = rest.split('/').filter(Boolean);
   return { tag: parts[parts.length - 1] ?? rest, path: cwd };
 }
 
-/**
- * The folder whose section lists each session (MCR-133). A session that works
- * for another one and whose folder lies inside that one's folder (an executor
- * in a worktree below its lead) is listed in its supervisor's section, at any
- * depth; every other session in its own folder. The root Supervisor's
- * executors are never moved: it has no section.
- */
-export function sectionFolders(sessions: Hosted[]): Map<string, string> {
+/** Pins win, then the supervisor of a nested executor, then the main checkout (MCR-133, MCR-837). */
+export function sectionFolders(sessions: Hosted[], pinned: string[] = []): Map<string, string> {
   const byId = new Map(sessions.map(h => [h.id, h]));
   const out = new Map<string, string>();
   // In its supervisor's folder or below it: it goes where its supervisor is listed
@@ -1607,7 +1610,10 @@ export function sectionFolders(sessions: Hosted[]): Map<string, string> {
     if (known !== undefined) return known;
     const up = byId.get(h.harness?.supervisor || '');
     // A circle of relations keeps every session in its own folder
-    const folder = up && !isSupervisor(up) && !seen.has(up.id) && within(h.cwd, up.cwd) ? home(up, new Set(seen).add(h.id)) : h.cwd;
+    const tree = sessionTree(h);
+    const pin = pinned.find(path => path === h.cwd || path === tree?.path);
+    const folder = pin ?? (up && !isSupervisor(up) && !seen.has(up.id) && within(h.cwd, up.cwd)
+      ? home(up, new Set(seen).add(h.id)) : tree?.repo ?? h.cwd);
     out.set(h.id, folder);
     return folder;
   };
@@ -1619,13 +1625,8 @@ export function sectionFolders(sessions: Hosted[]): Map<string, string> {
  * The Live list by folder, in an order that does not move while work goes on:
  * folders with at least one running session first, then the rest, each group
  * sorted by path. A session that starts waiting changes its row, not its place.
- * An executor inside its supervisor's folder is listed in that one's section
- * (`sectionFolders`), and an earlier conversation from a folder inside a
- * section that lists sessions or was added by the person goes to the nearest
- * such section: a worktree gets a section only for a session that is not such
- * an executor (MCR-133).
  */
-export function directorySections(sessions: Hosted[], resumable: Resumable[], pinned: string[], folders = sectionFolders(sessions)): DirSection[] {
+export function directorySections(sessions: Hosted[], resumable: Resumable[], pinned: string[], folders = sectionFolders(sessions, pinned)): DirSection[] {
   const by = new Map<string, DirSection>();
   const at = (path: string) => {
     let section = by.get(path);
@@ -1637,8 +1638,18 @@ export function directorySections(sessions: Hosted[], resumable: Resumable[], pi
   // Only a section that something else lists takes in the history of the folders below it, the nearest first:
   // a folder with nothing but history never gathers another's
   const listed = [...by.keys()].sort((a, b) => b.length - a.length);
-  const into = (cwd: string) => by.has(cwd) ? cwd : listed.find(path => pathBelow(cwd, path)) ?? cwd;
-  for (const r of resumable) { const d = at(into(r.cwd)); d.earlier.push(r); d.latest = Math.max(d.latest, r.modified); }
+  // A checkout named by history keeps its own conversations even when
+  // a parent folder is listed. Never depend on which conversation came first.
+  const repos = new Set(resumable.map(r => r.liveTree?.repo));
+  const into = (cwd: string) => repos.has(cwd) || listed.includes(cwd) ? cwd : listed.find(path => pathBelow(cwd, path)) ?? cwd;
+  for (const r of resumable) {
+    const tree = r.liveTree;
+    const pin = pinned.find(path => path === r.cwd || path === tree?.path);
+    if (r.folderPending && !tree && !pin) continue;
+    const d = at(pin ?? tree?.repo ?? (r.folderUnknown ? r.cwd : into(r.cwd)));
+    d.earlier.push(r);
+    d.latest = Math.max(d.latest, r.modified);
+  }
   const active = (d: DirSection) => d.sessions.some(h => !h.exit);
   return [...by.values()].map(d => ({ ...d, earlier: [...d.earlier].sort((a, b) => b.modified - a.modified) }))
     .sort((a, b) => Number(active(b)) - Number(active(a)) || a.path.localeCompare(b.path, undefined, { sensitivity: 'base' }));

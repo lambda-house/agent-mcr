@@ -1640,7 +1640,11 @@ fn list_since_sized(mut list: Value, held: Option<&str>) -> Result<(Value, Optio
     let bytes = serde_json::to_vec(&sessions).map_err(|e| e.to_string())?;
     let stamp: String = Sha256::digest(&bytes).iter().take(16).map(|b| format!("{b:02x}")).collect();
     let full = (held != Some(stamp.as_str())).then_some(bytes.len());
-    Ok((json!({ "sessions": full.is_some().then_some(sessions), "stamp": stamp }), full))
+    let mut answer = json!({ "sessions": full.is_some().then_some(sessions), "stamp": stamp });
+    if let Some(revision) = list.get("earlierRevision") {
+        answer["earlierRevision"] = revision.clone();
+    }
+    Ok((answer, full))
 }
 
 /// The app's count of a line the service has since ended by itself
@@ -1682,7 +1686,7 @@ pub async fn harness_resumable(access: State<'_, AccessState>) -> Result<Value, 
     if !access.access.lock().map(|a| a.session_workspace).unwrap_or(false) {
         return Err("Turn on the Sessions workspace to resume earlier sessions".into());
     }
-    blocking(|| service(json!({"op": "resumable", "days": 14}))).await
+    blocking(|| service(json!({"op": "resumable", "days": 14, "live": true}))).await
 }
 
 /// What sessions reported to the person, and the live notes of the bulletin board.
@@ -2002,6 +2006,18 @@ fn acknowledge(id: &str, since: Option<u64>) -> Result<(), String> {
     service(json!({"op": "ack", "id": id, "since": since})).map(drop)
 }
 
+/// A Live section can name a checkout that has never hosted an agent.
+fn section_start(dir: &std::path::Path, listed: &Value) -> Result<(), String> {
+    let known = listed["sessions"].as_array().into_iter().flatten()
+        .filter(|row| row["harness"]["liveTree"]["repo"].as_str() == dir.to_str())
+        .filter_map(|row| row["cwd"].as_str().map(std::path::Path::new))
+        .filter(|cwd| cwd.is_absolute())
+        .any(|cwd| crate::worktrees::registered_main(cwd).as_deref() == Some(dir));
+    if known { Ok(()) } else {
+        Err(format!("Open {} with the folder picker before starting a session there. No listed session verifies it as its main checkout.", dir.display()))
+    }
+}
+
 // One argument per field the page sends: Tauri passes them by name
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
@@ -2062,7 +2078,11 @@ pub async fn harness_spawn(
         return Err(format!("Not a folder: {cwd}"));
     }
     if !starts_sessions(&access, &sessions, &dir) {
-        return Err("Start sessions in a folder you opened, your home folder, or a folder an agent worked in".into());
+        if install.is_some() || branch.is_some() || supervisor.is_some() {
+            return Err("Choose this folder with the folder picker before starting a session there".into());
+        }
+        let requested = dir.clone();
+        blocking(move || section_start(&requested, &service(json!({"op": "sessions"}))?)).await?;
     }
     let mut create = json!({"op": "create", "profile": profile, "cwd": dir.display().to_string(), "cols": cols, "rows": rows, "supervisor": supervisor, "role": if supervisor.is_some() { "executor" } else { "" }, "install": install});
     // The operator's choice in the New agent dialog (MCR-318); left out, the service decides
@@ -3601,12 +3621,40 @@ mod tests {
     }
 
     #[test]
+    fn live_sections_start_only_in_a_verified_main_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        let repo = root.join("repo");
+        let other = root.join("other");
+        crate::worktrees::tests::init(&repo);
+        crate::worktrees::tests::init(&other);
+        let tree = root.join("side");
+        crate::worktrees::tests::git(&repo, &["worktree", "add", "-q", "--no-checkout", "--detach", tree.to_str().unwrap()]);
+        let listed = |cwd: &std::path::Path, hint: &std::path::Path| json!({"sessions": [{"cwd": cwd, "harness": {"liveTree": {"repo": hint}}}]});
+        section_start(&repo, &listed(&tree, &repo)).unwrap();
+        assert!(section_start(&other, &listed(&tree, &other)).is_err());
+        assert!(section_start(&repo, &json!({})).unwrap_err().contains("folder picker"));
+        let fake = root.join("fake");
+        std::fs::create_dir(&fake).unwrap();
+        std::fs::copy(tree.join(".git"), fake.join(".git")).unwrap();
+        assert!(section_start(&repo, &listed(&fake, &repo)).is_err());
+    }
+
+    #[test]
     fn the_changes_folder_is_the_runners_record_of_the_session() {
         let one = if cfg!(windows) { r"C:\work\one" } else { "/work/one" };
         let list = json!({"sessions": [{"id": "a1", "cwd": one}, {"id": "b2", "cwd": "relative"}, {"id": "c3"}]});
         assert_eq!(session_folder(&list, "a1").unwrap(), PathBuf::from(one));
         assert!(session_folder(&list, "zz").unwrap_err().contains("No such session"));
         assert!(session_folder(&list, "b2").is_err() && session_folder(&list, "c3").is_err());
+    }
+
+    #[test]
+    fn live_sections_pass_earlier_changes_even_when_the_hosted_list_is_unchanged() {
+        let first = list_since(json!({"sessions": []}), None).unwrap();
+        let reply = list_since(json!({"sessions": [], "earlierRevision": 3}), first["stamp"].as_str()).unwrap();
+        assert!(reply["sessions"].is_null());
+        assert_eq!(reply["earlierRevision"], 3);
     }
 
     #[test]

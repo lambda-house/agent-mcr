@@ -21,6 +21,7 @@ export const {
   pathBelow,
   runningFor,
   sectionFolders,
+  sessionTree,
   sessionSummary,
   shortPath,
   STATE_LABEL,

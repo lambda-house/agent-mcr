@@ -33,7 +33,7 @@ import { UnitDraftHost } from './units/UnitStart';
 import { refreshWork } from './WorkPane';
 import { loadSavedUnit, localBinding, repositoryContexts, roleGaps, sessionContext, trustNotice, unitRuntime, whoRuns, type Binding, type SavedUnit } from './units/runtime';
 import { UpdateRun } from './UpdateRun';
-import { isUpdateInstall, sessionResolver, branchRequest, keptWorktreeNote, heldCheckoutNote, agentProfileLabel, agentProfileTitle, startAsksText, type StartAsks, canRestart, clearableHold, directorySections, ENDED_ROW_GRACE_MS, endedExecutor, FILE_WATCHERS_TITLE, fileWatchersText, folderVisibility, HIDDEN_REASON, type HiddenReason, executorsBelow, HARNESS_PREFERENCES_CHANGED, AGENTS_CHECKED, harnessApi, LEGACY_SERVICE_HINT, SESSIONS_MOVED, hostedState, isSupervisor, liveSessionLabel, type NeedLinks, maybeOpenElsewhere, notAllowed, relationRows, runningFor, sectionFolders, SESSION_DRAG_TYPE, sessionReference, sessionSummary, shellHealth, shortPath, showHostedRow, STATE_LABEL, storeNoticeLines, subagentActive, subfolderTag, supervisorChoices, tildePath, type AgentCheck, type HarnessStatus, type OnBranch, type RelationRow, type Hosted, type Resumable } from '../utils/harness';
+import { isUpdateInstall, sessionResolver, branchRequest, keptWorktreeNote, heldCheckoutNote, agentProfileLabel, agentProfileTitle, startAsksText, type StartAsks, canRestart, clearableHold, directorySections, ENDED_ROW_GRACE_MS, endedExecutor, FILE_WATCHERS_TITLE, fileWatchersText, folderVisibility, HIDDEN_REASON, type HiddenReason, executorsBelow, HARNESS_PREFERENCES_CHANGED, AGENTS_CHECKED, harnessApi, LEGACY_SERVICE_HINT, SESSIONS_MOVED, hostedState, isSupervisor, liveSessionLabel, type NeedLinks, maybeOpenElsewhere, notAllowed, relationRows, runningFor, sectionFolders, sessionTree, SESSION_DRAG_TYPE, sessionReference, sessionSummary, shellHealth, shortPath, showHostedRow, STATE_LABEL, storeNoticeLines, subagentActive, subfolderTag, supervisorChoices, tildePath, type AgentCheck, type HarnessStatus, type OnBranch, type RelationRow, type Hosted, type Resumable } from '../utils/harness';
 import { useStore } from '../store';
 import { adoptColour, colourSession, ownColour, shownColour, TILE_COLOUR_LABEL, TILE_COLOURS, type TileColour } from '../utils/tileColours';
 import { EMPTY_HISTORY, renamed, step, visit } from '../utils/liveHistory';
@@ -234,7 +234,7 @@ const LiveSessionRow = memo(function LiveSessionRow({
 }: LiveSessionRowProps) {
   const now = Date.now();
   const choice = ([id, text]: [string, string]) => <option key={id} value={id}>{text}</option>;
-  const sub = subfolderTag(section, h.cwd);
+  const sub = subfolderTag(section, h.cwd, sessionTree(h));
   const state = hostedState(h);
   const role = executors ? 'is-supervisor' : '';
   const works = h.harness?.supervisor ? 'is-executor' : '';
@@ -254,9 +254,11 @@ const LiveSessionRow = memo(function LiveSessionRow({
           {/* What the launch wrote on the session: a mark to read, and no right to anything (MCR-670) */}
           {h.meta.unitRun && <span className="hs-rel unit" title={`Unit run ${h.meta.unitRun.slice(0, 8)} · ${unitSeat(h.meta.unitMember)}, as its launch recorded it`} aria-label={`Unit ${unitSeat(h.meta.unitMember)}`}><Users size={11}/>{unitSeat(h.meta.unitMember)}</span>}
         </>}
-        // Its folder below the section's on a line of its own: in the name it would be the first thing the ellipsis cuts (MCR-133)
-      under={elsewhereCwd !== undefined ? <small className="hs-under" title={elsewhereCwd}>under {elsewhereLabel} · {shortPath(tildePath(elsewhereCwd, home))}</small>
-          : sub && <small className="hs-under"><span className="hs-rel subdir" title={`Works in ${sub.path}`}>{sub.tag}</span></small>}/>
+        // A separate line keeps the name's ellipsis from cutting the tag (MCR-133).
+        under={<>
+          {elsewhereCwd !== undefined && <small className="hs-under" title={elsewhereCwd}>under {elsewhereLabel} · {shortPath(tildePath(elsewhereCwd, home))}</small>}
+          {sub && <small className="hs-under"><span className="hs-rel subdir" title={`Works in ${sub.path}`}>{sub.tag}</span></small>}
+        </>}/>
     </button>
     {/* Out of sight until the row is pointed at or the button has the keyboard: the meters stand where it stood */}
     <RowMenu label={`Actions for ${label}`} actions={() => handlers.actions(h)}/>
@@ -592,6 +594,7 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
   useVisibleIncident('live.store.failed', !!status?.storeNotice);
   const [listError, setListError] = useIncidentState('live.list.service', '');
   const listStamp = useRef('');
+  const [earlierRevision, setEarlierRevision] = useState(0);
   const listRequest = useRef(0);
   const listShown = useRef(0);
   const [listNow, setListNow] = useState(Date.now);
@@ -641,6 +644,7 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
       listShown.current = request;
       // An overlapping read replaced the base for this unchanged reply.
       if (!answer.sessions && stamp !== listStamp.current) return refreshList();
+      setEarlierRevision(answer.earlierRevision ?? 0);
       listRead.current = true;
       setListed(true);
       setListError('');
@@ -699,7 +703,18 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
       earlierReads.current++;
       const current = () => mounted.current && request === resumableRequest.current;
       harnessApi.resumable()
-        .then(r => { if (!current()) return; setResumable(held => keepSame(held, r)); setResumableRefused(false); setEarlierError(''); })
+        .then(rows => {
+          if (!current()) return;
+          setResumable(held => keepSame(held, rows.map(row => {
+            if (!row.folderPending) return row;
+            const prior = held.find(r => r.id === row.id && r.agent === row.agent && r.cwd === row.cwd);
+            return prior && !prior.folderPending
+              ? { ...row, folderPending: false, folderUnknown: prior.folderUnknown, liveTree: prior.liveTree, gone: prior.gone }
+              : row;
+          })));
+          setResumableRefused(false);
+          setEarlierError('');
+        })
         .catch(async e => {
           const granted = await sessionApi.access().catch(() => true);
           if (!current()) return;
@@ -720,7 +735,7 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
   earlierFailed.current = earlierError !== '';
   useEffect(() => { if (!error && earlierFailed.current) loadResumable(); }, [error, loadResumable]);
   // Also when the Sessions grant changes, wherever it was given
-  useEffect(() => { if (active && status) loadResumable(); }, [active, status, newAgentOpen, sessionAccess, loadResumable]);
+  useEffect(() => { if (active && status) loadResumable(); }, [active, status, newAgentOpen, sessionAccess, earlierRevision, loadResumable]);
   const previouslyRunning = useRef(new Set<string>());
   useEffect(() => {
     if (hosted.some(h => h.exit && previouslyRunning.current.has(h.id))) loadResumable(true);
@@ -1091,7 +1106,7 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
   }, [listed]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { if (focus?.id) select(focus.id); }, [focus]); // eslint-disable-line react-hooks/exhaustive-deps
   const suggestions = useMemo(() => [...new Set([status?.home ?? '', ...recentDirectories].filter(Boolean))].slice(0, 40), [status, recentDirectories]);
-  const sectionBySession = useMemo(() => sectionFolders(hosted), [hosted]);
+  const sectionBySession = useMemo(() => sectionFolders(hosted, pinned), [hosted, pinned]);
   const ordered = useMemo(() => hosted.filter(h => h.exit || !isSupervisor(h))
     .sort((a, b) => a.started - b.started || a.id.localeCompare(b.id)), [hosted]);
   const shownHosted = useMemo(() => ordered.filter(h => showHostedRow(h, listNow)), [ordered, listNow]);
@@ -1792,7 +1807,7 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
             <header className="hs-dir-head">
               <span className="hs-dir-path" title={d.path}>{shortPath(name)}</span>
               <span className="hs-dir-rule"/>
-              <RowMenu className="hs-dir-tools" label={`Start a session in ${d.path}`} title={`Start a session in ${name}`} icon={<Plus size={13}/>} disabled={(!startable.length && !unitsOn) || starting}
+              {(d.pinned || d.sessions.length > 0) && <RowMenu className="hs-dir-tools" label={`Start a session in ${d.path}`} title={`Start a session in ${name}`} icon={<Plus size={13}/>} disabled={(!startable.length && !unitsOn) || starting}
                 onOpen={() => askForMenu(d.path, [...startable, ...(status?.agentProfiles ?? []).filter(p => startable.some(s => s.id === p.adapter))].map(p => p.id))}
                 actions={[
                   ...startable.map(p => ({ label: withChannel(p.id === 'shell' ? 'Terminal' : p.label, status?.agentChannels?.[p.id]), title: askedTitle(d.path, p.id), icon: <AgentMark profile={p.id} size={13}/>, run: () => void start(p.id, d.path, undefined, 'app', true, quickPlan(p.id)) })),
@@ -1808,7 +1823,7 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
                   // Last, so an answer that comes after the menu opened moves nothing under the pointer
                   ...(menuAsks?.folder === d.path && Object.values(menuAsks.asks).some(a => a?.willAsk.includes('no_root'))
                     ? [{ apart: true, label: 'No auto-mode root covers this folder', detail: 'Its sessions ask you more often', title: 'Hold the pointer over an agent to see what it will ask', icon: <ShieldQuestion size={13}/>, run: () => {}, disabled: true }] : []),
-                ]}/>
+                ]}/>}
               {onSearch && <button type="button" className="hs-dir-start" title={`Search the history of ${name}`} aria-label={`Search the history of ${d.path}`} onClick={() => onSearch(d.path)}><Search size={12}/></button>}
               {d.pinned && !d.sessions.length && <button type="button" className="hs-dir-start" title="Remove this folder from the list" aria-label={`Remove folder ${d.path}`} onClick={() => pin(pinned.filter(x => x !== d.path))}><X size={12}/></button>}
               {!d.sessions.some(h => !h.exit || needsYou(h)) && <button type="button" className="hs-dir-start" title={`Hide ${name}: it goes to Hidden folders at the end of the list. Nothing is deleted`} aria-label={`Hide folder ${d.path}`} onClick={() => hideFolder(d.path)}><EyeOff size={12}/></button>}
@@ -1819,7 +1834,7 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
                 {open ? <ChevronDown size={12}/> : <ChevronRight size={12}/>}<History size={11}/> Earlier · {d.earlier.length} · last {formatAge(d.earlier[0].modified)}
               </button>
               {open && <ul aria-label={`Earlier sessions in ${d.path}`}>
-                {d.earlier.slice(0, 12).map(r => { const sub = subfolderTag(d.path, r.cwd); return <li key={r.id} className={`hs-earlier-row${liveList.colours[r.id] ? ' tagged' : ''}`} style={tileStyle(liveList.colours[r.id])}>
+                {d.earlier.slice(0, 12).map(r => { const sub = subfolderTag(d.path, r.cwd, r.liveTree); return <li key={r.id} className={`hs-earlier-row${liveList.colours[r.id] ? ' tagged' : ''}`} style={tileStyle(liveList.colours[r.id])}>
                   <button type="button" className="hs-item hs-resume" disabled={!status || starting || lookingForAgents} title={`${lookingForAgents ? 'Looking for agents…\n' : ''}Continue this ${agentShort(r.agent)} session ${sub ? `in ${r.cwd}` : 'here'}${maybeOpenElsewhere(r, Date.now()) ? '. It changed minutes ago: close it in its other terminal first' : ''}\n${r.id}`} onClick={() => void start(undefined, r.cwd, r.id)}>
                     <EarlierRow agent={r.agent} title={titles[r.id] || r.title || `${agentShort(r.agent)} session`} modified={r.modified} note={maybeOpenElsewhere(r, Date.now()) ? ' · open elsewhere?' : ''}/>
                     {sub && <small className="hs-subdir-line"><span className="hs-rel subdir" title={`In ${sub.path}`}>{sub.tag}</span></small>}
@@ -1861,7 +1876,9 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
           <ul>{d.sessions.map(h => row({ session: h, depth: 0, executors: 0 }, d.path))}</ul>
         </section>)}</div>}
       </div>}
-      {!sections.length && status && liveList.welcome !== 'shown' && <p className="hs-empty">No sessions. Add a project with the folder button above, then start an agent from its +. Sessions keep running when you close the window.</p>}
+      {!sections.length && status && liveList.welcome !== 'shown' && <p className="hs-empty">
+        {resumable.some(r => r.folderPending) ? 'Checking session folders…' : 'No sessions. Add a project with the folder button above, then start an agent from its +. Sessions keep running when you close the window.'}
+      </p>}
       </div>
     </Pane>
   );

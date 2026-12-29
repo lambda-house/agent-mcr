@@ -433,6 +433,19 @@ describe('executors in a worktree below their lead (MCR-133)', () => {
   const wt = '/work/teob-ai/.claude/worktrees/agent-mcr-129';
   const worker: Hosted = { ...running, id: 'w1', cwd: wt, started: 2, harness: { profile: 'claude', state: 'working', name: 'Worker', supervisor: 'lead' } as Hosted['harness'] };
 
+  it('starts from the repository when the only row is a worktree beside it', async () => {
+    const path = '/work/beside';
+    vi.mocked(harnessApi.list).mockResolvedValue([{ ...worker, cwd: path, harness: { ...worker.harness!, supervisor: null,
+      worktree: { path, repo: '/work/repo', checkout: { Branch: { branch: 'feature/new' } } } } }]);
+    vi.mocked(harnessApi.spawn).mockResolvedValue(running);
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+    expect(rows()[0].querySelector('.hs-rel.subdir')?.textContent).toBe('feature/new');
+    await act(async () => button('Start a session in /work/repo').click()); await flush();
+    const start = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find(item => item.textContent?.startsWith('Claude'));
+    await act(async () => start!.click()); await flush();
+    expect(vi.mocked(harnessApi.spawn).mock.lastCall?.slice(0, 2)).toEqual(['claude', '/work/repo']);
+  });
+
   it('lists the executor in its lead\'s section with a tag, and its folder\'s earlier conversations there too', async () => {
     vi.mocked(harnessApi.list).mockResolvedValue([lead, worker]);
     vi.mocked(harnessApi.resumable).mockResolvedValue([{ agent: 'claude', id: 'old', cwd: '/work/teob-ai/.claude/worktrees/agent-mcr-120', modified: 1, title: 'Earlier worker' }]);
@@ -1690,8 +1703,23 @@ describe('Live workspace', () => {
       expect(harnessApi.signal).not.toHaveBeenCalled();
     });
 
+    it('keeps Earlier under the repository after the lead and checkout are gone (MCR-605)', async () => {
+      const liveTree = { repo: '/work/repo', path: '/other/lane', branch: 'feature/one' };
+      vi.mocked(harnessApi.resumable).mockResolvedValue([{ agent: 'claude', id: 'old', cwd: liveTree.path, modified: 1, title: 'Earlier worker', gone: true, liveTree }]);
+      await show([executor('a', 'Lane A', { cwd: liveTree.path }, { supervisor: null, worktree: liveTree, liveTree })]);
+      expect(folders().map(f => f.getAttribute('aria-label'))).toEqual(['Folder /work/repo']);
+      expect(button('Start a session in /work/repo')).toBeNull();
+      await act(async () => folders()[0].querySelector<HTMLButtonElement>('.hs-earlier-toggle')!.click());
+      const tag = folders()[0].querySelector('.hs-rel.subdir');
+      expect(tag?.textContent).toBe('feature/one');
+      expect(tag?.getAttribute('title')).toBe('In /other/lane');
+      await act(async () => toggle()!.click());
+      expect(entry()!.querySelector('section')?.getAttribute('aria-label')).toBe('Ended executors in /work/repo');
+      expect(entry()!.querySelector('.hs-rel.subdir')?.getAttribute('title')).toBe('Works in /other/lane');
+    });
+
     it('keeps no folder in the list for them, and shows no entry without one', async () => {
-      // The lead is gone, so each worktree is a folder of its own
+      // An older service gave no repository and the lead is gone.
       await show([{ ...running, cwd: '/work/other' }, executor('a', 'Lane A', {}, { supervisor: null }), executor('b', 'Lane B', {}, { supervisor: null })]);
       expect(folders().map(f => f.getAttribute('aria-label'))).toEqual(['Folder /work/other']);
       await act(async () => toggle()!.click());
@@ -2424,6 +2452,63 @@ describe('Live workspace', () => {
     refuse();
     await act(async () => root.render(<LiveWorkspace active sessionAccess recentDirectories={[]}/>)); await flush();
     expect(host.textContent).not.toContain('Earlier · 1');
+  });
+
+  it('refreshes Earlier on the existing list tick when a background folder answer arrives', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    try {
+      const earlier = { agent: 'claude', id: 'old', cwd: '/side', modified: 5 };
+      vi.mocked(harnessApi.resumable).mockResolvedValue([{ ...earlier, folderPending: true }]);
+      vi.mocked(harnessApi.list).mockResolvedValue([]);
+      await act(async () => root.render(<LiveWorkspace active sessionAccess recentDirectories={[]}/>)); await flush();
+      expect(folders()).toHaveLength(0);
+      expect(host.textContent).toContain('Checking session folders…');
+      expect(host.textContent).not.toContain('No sessions.');
+      vi.mocked(harnessApi.resumable).mockResolvedValue([{ ...earlier, folderUnknown: true, title: 'Broken checkout' }]);
+      vi.mocked(harnessApi.listSince).mockResolvedValueOnce({ stamp: '[]', sessions: null, earlierRevision: 1 });
+      await act(async () => { vi.advanceTimersByTime(2000); }); await flush();
+      expect(folders()[0].getAttribute('aria-label')).toBe('Folder /side');
+      await act(async () => folders()[0].querySelector<HTMLButtonElement>('.hs-earlier-toggle')!.click());
+      expect(folders()[0].textContent).toContain('Broken checkout');
+      expect(host.textContent).not.toContain('Checking session folders…');
+      vi.mocked(harnessApi.resumable).mockResolvedValue([{ ...earlier, liveTree: { path: '/side', repo: '/repo', branch: 'fix' } }]);
+      vi.mocked(harnessApi.listSince).mockResolvedValueOnce({ stamp: '[]', sessions: null, earlierRevision: 2 });
+      await act(async () => { vi.advanceTimersByTime(2000); }); await flush();
+      expect(folders()[0].getAttribute('aria-label')).toBe('Folder /repo');
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('keeps a failed lookup visible in its own folder, including below another section', async () => {
+    vi.mocked(harnessApi.list).mockResolvedValue([running]);
+    const old = { agent: 'claude', modified: 5, folderUnknown: true };
+    vi.mocked(harnessApi.resumable).mockResolvedValue([
+      { ...old, id: 'existing', cwd: running.cwd },
+      { ...old, id: 'nested', cwd: running.cwd + '/side' },
+      { ...old, id: 'saved', cwd: '/side', liveTree: { path: '/side', repo: running.cwd, branch: 'fix' } },
+    ]);
+    await act(async () => root.render(<LiveWorkspace active sessionAccess recentDirectories={[]}/>)); await flush();
+    expect(folders().map(f => f.getAttribute('aria-label'))).toEqual(['Folder /work/repo', 'Folder /work/repo/side']);
+    expect(folders()[0].textContent).toContain('Earlier · 2');
+    expect(folders()[1].textContent).toContain('Earlier · 1');
+  });
+
+  it('keeps known history in place through unread answers and never lists a new temporary folder', async () => {
+    const linked = { agent: 'claude', id: 'linked', cwd: '/side', modified: 5 };
+    const gone = { agent: 'claude', id: 'gone', cwd: '/wt/gone', modified: 4 };
+    const plain = { agent: 'claude', id: 'plain', cwd: '/plain', modified: 3 };
+    vi.mocked(harnessApi.list).mockResolvedValue([]);
+    vi.mocked(harnessApi.resumable).mockResolvedValue([
+      { ...linked, liveTree: { path: linked.cwd, repo: '/repo', branch: 'fix' } }, { ...gone, gone: true }, plain,
+    ]);
+    await act(async () => root.render(<LiveWorkspace active sessionAccess recentDirectories={[]}/>)); await flush();
+    const paths = () => folders().map(f => f.getAttribute('aria-label'));
+    expect(paths()).toEqual(['Folder /plain', 'Folder /repo']);
+    vi.mocked(harnessApi.resumable).mockResolvedValue([linked, gone, plain, { ...gone, id: 'other', cwd: '/wt/other' }]
+      .map(row => ({ ...row, folderPending: true })));
+    for (let i = 0; i < 2; i++) {
+      await act(async () => window.dispatchEvent(new Event('focus'))); await flush();
+      expect(paths()).toEqual(['Folder /plain', 'Folder /repo']);
+    }
   });
 
   it('starts no second poll of the list while one has no answer', async () => {
@@ -3424,6 +3509,19 @@ describe('a unit from + (MCR-670, MCR-676)', () => {
     units(true);
   });
   afterEach(() => clearMocks());
+
+  it('offers no session or unit start for a section with only Earlier conversations', async () => {
+    vi.mocked(harnessApi.list).mockResolvedValue([]);
+    vi.mocked(harnessApi.resumable).mockResolvedValue([{
+      agent: 'claude', id: 'old', cwd: '/side', modified: 5, liveTree: { path: '/side', repo: '/repo', branch: 'topic' },
+    }]);
+    await show();
+    expect(folders()[0].getAttribute('aria-label')).toBe('Folder /repo');
+    expect(button('Start a session in /repo')).toBeNull();
+    expect(item('Feature delivery')).toBeUndefined();
+    expect(host.textContent).toContain('Earlier · 1');
+    expect(starts()).toEqual([]);
+  });
 
   it('a folder\'s + offers the saved unit below the agents, and one click starts its lead there: no form, no task, nothing to opt in or approve', async () => {
     const emitted = vi.spyOn(pluginRegistry, 'emitEvent');

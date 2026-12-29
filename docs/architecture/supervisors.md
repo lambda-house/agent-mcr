@@ -55,7 +55,7 @@ Related: [tools.md](tools.md) (callers, messages), [profiles.md](profiles.md) (w
 - The page sends only the branch and the base, as text. The repository is the folder `harness_spawn` checked, never a path the page names (`on_branch`, `operator_request`).
 - Only Live's Close session sends `close` with the forget. Every other forget (Settings, an exit typed in the terminal) removes nothing, drops no record and answers `checkout`.
 - `close_worktree` asks `may_forget` first, so a refused forget checks nothing. It connects to the runner before it takes the launches' lock.
-- An ended session that holds a checkout stays in the Live list (`showHostedRow`), its folder too (`folderVisibility`): its Close session is the only way to close it. An agent's executor that ended without a failure or an open report (`endedExecutor`, MCR-600) is under Ended executors instead and keeps no folder listed. Never leave one out of both.
+- Keep an ended session that holds a checkout in Live for Close session. An executor without a failure or open report goes under Ended executors (`endedExecutor`, MCR-600). Known worktree history stays under the main checkout or pinned worktree, even while a lead groups the live row. Never leave it out of both lists.
 - A hangup that failed is no close: a later exit of that session removes nothing (`closedHere`). Plugins hear `session:closed` only after the forget went through.
 
 **Decisions** (owner, 11 Dec 2026)

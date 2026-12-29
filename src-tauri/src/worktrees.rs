@@ -337,6 +337,86 @@ pub fn checkouts(repo: &Path) -> Result<PathBuf, String> {
     Ok(beside(&repo, &common)?.join("wt"))
 }
 
+/// Display only. Unlike Managed this never gives the harness a checkout to remove.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct LiveTree {
+    path: PathBuf,
+    repo: PathBuf,
+    branch: Option<String>,
+}
+
+pub fn saved_tree<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<LiveTree>, D::Error> {
+    Ok(serde_json::from_value(serde_json::Value::deserialize(d)?).ok())
+}
+
+impl Managed {
+    pub fn live_tree(&self) -> LiveTree {
+        let branch = match &self.checkout {
+            Checkout::Branch { branch, .. } => Some(branch.clone()),
+            Checkout::Scratch { .. } => None,
+        };
+        // create verified admin as <common>/worktrees/<id>. The source repo
+        // may itself be linked. Keep it unchanged for ownership and removal.
+        let repo = self.admin.parent().and_then(Path::parent)
+            .filter(|common| common.file_name() == Some(OsStr::new(".git")))
+            .and_then(Path::parent).unwrap_or(&self.repo);
+        LiveTree { path: self.path.clone(), repo: repo.to_owned(), branch }
+    }
+}
+
+/// Missing metadata can be all that remains of a removed worktree. Only
+/// positive evidence of a different checkout supersedes the saved location.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LiveFolder {
+    NoGit,
+    Checkout(Option<LiveTree>),
+}
+
+pub fn live_tree(dir: &Path) -> Result<LiveFolder, String> {
+    if !dir.is_absolute() {
+        return Ok(LiveFolder::NoGit);
+    }
+    let mut linked = false;
+    for folder in dir.ancestors() {
+        match fs::metadata(folder.join(".git")) {
+            Ok(meta) => {
+                if folder == dir && meta.is_dir() {
+                    return Ok(LiveFolder::Checkout(None));
+                }
+                linked = meta.is_file();
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    if !linked {
+        return Ok(LiveFolder::NoGit);
+    }
+    let MainCheckout::At(repo) = main_checkout(dir)? else { return Ok(LiveFolder::Checkout(None)) };
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let path = git_path(dir, "--show-toplevel", deadline)?;
+    if path == repo {
+        return Ok(LiveFolder::Checkout(None));
+    }
+    let head = run(dir, &["symbolic-ref", "-q", "HEAD"], deadline)?;
+    let branch = match head.status.code() {
+        Some(0) => Some(line(&head.stdout)?.strip_prefix("refs/heads/").ok_or("Unexpected HEAD")?.to_owned()),
+        Some(1) => None,
+        _ => return Err("Cannot read the worktree branch".into()),
+    };
+    Ok(LiveFolder::Checkout(Some(LiveTree { path, repo, branch })))
+}
+
+/// Recheck the runner's folder on a start. Display metadata alone grants nothing.
+pub fn registered_main(cwd: &Path) -> Option<PathBuf> {
+    let cwd = canonical(cwd).ok()?;
+    let MainCheckout::At(main) = main_checkout(&cwd).ok()? else { return None };
+    let top = git_path(&cwd, "--show-toplevel", Instant::now() + Duration::from_secs(8)).ok()?;
+    let common = main.join(".git");
+    (top != main && cwd.starts_with(&top) && crate::changes::registered(&common, &top)).then_some(main)
+}
+
 /// What Git says of the main checkout around a folder
 #[derive(Debug, PartialEq, Eq)]
 pub enum MainCheckout {
@@ -1119,6 +1199,8 @@ pub mod tests {
         for dir in [&repo, &repo.join("inside"), &tree] {
             assert_eq!(main_checkout(dir).unwrap(), MainCheckout::At(repo.clone()), "{}", dir.display());
         }
+        assert_eq!(live_tree(&repo.join("inside")).unwrap(), LiveFolder::NoGit);
+        assert_eq!(live_tree(&tree).unwrap(), LiveFolder::Checkout(Some(LiveTree { path: tree, repo: repo.clone(), branch: None })));
         // Bare, also under the name of a checkout's own metadata
         for name in ["bare.git", "bare/.git"] {
             let bare = top.join(name);
@@ -1203,6 +1285,16 @@ pub mod tests {
             "test",
         )
         .unwrap()
+    }
+
+    #[test]
+    fn live_sections_use_the_main_checkout_even_for_an_existing_nested_record() {
+        let (_root, repo) = fixture();
+        let lead = make(&repo, json!({"repo": repo, "branch": "lead", "base": "main"})).keep();
+        let nested = make(&repo, json!({"repo": lead.path, "branch": "feature/b", "base": "HEAD"})).keep();
+        let saved: Managed = serde_json::from_value(json!(nested)).unwrap();
+        assert_eq!(saved.repo, lead.path);
+        assert_eq!(saved.live_tree().repo, repo);
     }
 
     #[test]

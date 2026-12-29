@@ -241,6 +241,58 @@ describe('executors in a folder below their supervisor (MCR-133)', () => {
     expect(subfolderTag(lead, lead)).toBeNull();
   });
 
+  it('groups a lead, engineer and two validators by checkout regardless of location or state', () => {
+    const repo = '/work/repo';
+    const tree = (id: string, path: string, branch: string | null, up?: string) => {
+      const h = session(id, path, up);
+      h.harness!.liveTree = { repo, path, branch };
+      return h;
+    };
+    const all = [tree('lead', '/work/lead', 'main-task'), tree('dev', '/work/code', 'dev', 'lead'),
+      tree('one', '/work/repo/check', null, 'lead'), tree('two', '/tmp/other', null, 'lead')];
+    const sections = () => directorySections(all, [], []);
+    expect(sections().map(d => [d.path, d.sessions.map(h => h.id)])).toEqual([[repo, ['lead', 'dev', 'one', 'two']]]);
+    all[1].harness!.state = 'working';
+    expect(folderVisibility(sections(), DEFAULT_LIVE_LIST).shown.map(d => d.path)).toEqual([repo]);
+    expect(subfolderTag(repo, all[3].cwd, all[3].harness!.liveTree)).toEqual({ tag: 'scratch', path: '/tmp/other' });
+  });
+
+  it('keeps checkout history together in either conversation order below a listed parent', () => {
+    const repo = '/work/repo', path = '/side';
+    const own = past('own', repo, 4);
+    const tree = { ...past('tree', path, 5), liveTree: { path, repo, branch: 'fix' } };
+    for (const history of [[own, tree], [tree, own]]) {
+      const sections = directorySections([session('lead', '/work')], history, []);
+      expect(sections.map(d => [d.path, d.earlier.map(r => r.id)])).toEqual([['/work', []], [repo, ['tree', 'own']]]);
+    }
+  });
+
+  it('keeps worktree history under the repository when its executor leaves the lead', () => {
+    const repo = '/repo', path = '/work/lane';
+    const executor = session('dev', path, 'lead');
+    const liveTree = { path, repo, branch: 'fix' };
+    executor.harness!.liveTree = liveTree;
+    const history = [{ ...past('old', path), liveTree }];
+    const lead = session('lead', '/work');
+    for (const all of [[lead, executor], [lead], []]) {
+      const sections = directorySections(all, history, []);
+      expect(sections.find(d => d.earlier.length)?.path).toBe(repo);
+      if (all.includes(executor)) expect(sections.find(d => d.sessions.includes(executor))?.path).toBe('/work');
+    }
+  });
+
+  it('keeps a pinned worktree and its history together even below its supervisor', () => {
+    const path = '/work/repo/long';
+    const h = session('dev', path, 'lead');
+    const liveTree = { path, repo: '/work/repo', branch: 'long-lived' };
+    h.harness!.liveTree = liveTree;
+    const history = [{ ...past('old', path), liveTree }];
+    const all = [session('lead', '/work/repo'), h];
+    expect(directorySections(all, history, [path]).find(d => d.pinned)).toMatchObject({ path, sessions: [h], earlier: history });
+    expect(directorySections(all, history, []).map(d => d.path)).toEqual(['/work/repo']);
+    expect(directorySections([session('plain', '/work/repo/wt/unknown')], [], [])[0].path).toBe('/work/repo/wt/unknown');
+  });
+
   it('lists a two-level executor in tree order under its supervisor', () => {
     const inner = wt('helper', wt('x'));
     const all = [session('lead', lead), session('x', wt('x'), 'lead'), session('solo', lead), session('helper', inner, 'x')];

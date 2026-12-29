@@ -570,6 +570,20 @@ describe('Spatial Grid Mode plugin', () => {
       expect(harnessApi.spawn).toHaveBeenCalledWith('claude', '/Users/dev/new', 120, 32, undefined);
     });
 
+    it('does not default to or offer a pending folder in the empty grid or Control Panel', async () => {
+      const pending = past({ cwd: '/pending', title: 'Checking', agent: 'codex', folderPending: true });
+      const ready = past({ id: 'ready', cwd: '/ready', title: 'Available' });
+      expect(usualFolder([], [pending], '/fallback')).toBe('/fallback');
+      await show([], [pending, ready]);
+      expect(folder().value).toBe('/ready');
+      expect([...folder().options].map(option => option.value)).not.toContain('/pending');
+      expect(card()!.textContent).toContain('Available');
+      expect(card()!.textContent).not.toContain('Checking');
+      await openPalette();
+      expect(paletteText()).toContain('Resume: Available');
+      expect(paletteText()).not.toContain('Resume: Checking');
+    });
+
     it('resumes one of the last three past sessions that still have their folder', async () => {
       await show(['/Users/dev/app'], [past({ id: 'lost', title: 'Lost', gone: true }), past(), past({ id: 'c2' }), past({ id: 'c3' }), past({ id: 'c4' })]);
       const rows = [...card()!.querySelectorAll<HTMLButtonElement>('.sg-empty-past-row')];
@@ -1224,6 +1238,16 @@ describe('Spatial Grid Mode plugin', () => {
     expect(flat.map((s) => s.session.id)).toEqual(['s-wt1', 's-main', 's-wt2']);
     expect(flat.every((s) => s.projectRoot === '/Users/dev/my-app')).toBe(true);
     expect(flat.map((s) => s.branchTag)).toEqual(['feat-oauth', undefined, 'ui-polish']);
+  });
+
+  it('marks a worktree outside the project with its Live branch tag, also when pinned', () => {
+    const path = '/x/mytree', repo = '/work/repo';
+    const h = makeSession({ id: 'outside', cwd: path, name: 'Outside', state: 'working' });
+    h.harness!.liveTree = { path, repo, branch: 'fix/new' };
+    expect(flattenActiveSessions([h], [])[0]).toMatchObject({ projectRoot: repo, branchTag: 'fix/new' });
+    expect(flattenActiveSessions([h], [path])[0]).toMatchObject({ projectRoot: path, branchTag: 'fix/new' });
+    h.harness!.liveTree.branch = null;
+    expect(flattenActiveSessions([h], [])[0].branchTag).toBe('scratch');
   });
 
   it('resolves wt/<branch> worktrees, percent-encoded branches, and harness.worktree.path fallback', () => {
