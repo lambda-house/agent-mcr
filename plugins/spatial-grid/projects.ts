@@ -2,7 +2,9 @@ import { hostedState, pathBelow, sectionFolders, sessionTree, subfolderTag, type
 import { asksOperator } from './liveRow';
 
 /** A past session to pick up (`Resumable` of the harness), newest first in every list here. */
-export type PastSession = Pick<Resumable, 'agent' | 'id' | 'cwd' | 'modified' | 'title' | 'gone'>;
+export type PastSession = Pick<Resumable, 'agent' | 'id' | 'cwd' | 'modified' | 'title' | 'gone' | 'folderPending'>;
+
+export const usablePast = (r: PastSession) => !r.gone && !r.folderPending;
 
 const isIn = (cwd: string, folder: string) => cwd === folder || pathBelow(cwd, folder) !== '';
 
@@ -12,7 +14,7 @@ const isIn = (cwd: string, folder: string) => cwd === folder || pathBelow(cwd, f
  */
 export function usualFolder(pinned: string[], past: PastSession[], fallback: string): string {
   const innerFirst = [...pinned].sort((a, b) => b.length - a.length);
-  const usable = past.filter((r) => !r.gone);
+  const usable = past.filter(usablePast);
   for (const r of usable) {
     const pin = innerFirst.find((f) => isIn(r.cwd, f));
     if (pin) return pin;
@@ -24,7 +26,7 @@ export function usualFolder(pinned: string[], past: PastSession[], fallback: str
 export function usualAgent<P extends { id: string }>(profiles: P[], past: PastSession[], folder: string): P {
   const agents = profiles.filter((p) => p.id !== 'shell');
   const of = (r?: PastSession) => agents.find((p) => p.id === r?.agent);
-  const ran = past.filter(of);
+  const ran = past.filter(usablePast).filter(of);
   return of(ran.find((r) => isIn(r.cwd, folder)) ?? ran[0]) ?? agents[0] ?? profiles[0];
 }
 

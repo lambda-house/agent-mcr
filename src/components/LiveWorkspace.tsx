@@ -709,7 +709,7 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
             if (!row.folderPending) return row;
             const prior = held.find(r => r.id === row.id && r.agent === row.agent && r.cwd === row.cwd);
             return prior && !prior.folderPending
-              ? { ...row, folderPending: false, liveTree: prior.liveTree, gone: prior.gone }
+              ? { ...row, folderPending: false, folderUnknown: prior.folderUnknown, liveTree: prior.liveTree, gone: prior.gone }
               : row;
           })));
           setResumableRefused(false);
@@ -1875,7 +1875,9 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
           <ul>{d.sessions.map(h => row({ session: h, depth: 0, executors: 0 }, d.path))}</ul>
         </section>)}</div>}
       </div>}
-      {!sections.length && status && liveList.welcome !== 'shown' && <p className="hs-empty">No sessions. Add a project with the folder button above, then start an agent from its +. Sessions keep running when you close the window.</p>}
+      {!sections.length && status && liveList.welcome !== 'shown' && <p className="hs-empty">
+        {resumable.some(r => r.folderPending) ? 'Checking session folders…' : 'No sessions. Add a project with the folder button above, then start an agent from its +. Sessions keep running when you close the window.'}
+      </p>}
       </div>
     </Pane>
   );

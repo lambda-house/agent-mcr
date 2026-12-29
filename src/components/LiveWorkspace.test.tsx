@@ -2462,11 +2462,34 @@ describe('Live workspace', () => {
       vi.mocked(harnessApi.list).mockResolvedValue([]);
       await act(async () => root.render(<LiveWorkspace active sessionAccess recentDirectories={[]}/>)); await flush();
       expect(folders()).toHaveLength(0);
-      vi.mocked(harnessApi.resumable).mockResolvedValue([{ ...earlier, liveTree: { path: '/side', repo: '/repo', branch: 'fix' } }]);
+      expect(host.textContent).toContain('Checking session folders…');
+      expect(host.textContent).not.toContain('No sessions.');
+      vi.mocked(harnessApi.resumable).mockResolvedValue([{ ...earlier, folderUnknown: true, title: 'Broken checkout' }]);
       vi.mocked(harnessApi.listSince).mockResolvedValueOnce({ stamp: '[]', sessions: null, earlierRevision: 1 });
+      await act(async () => { vi.advanceTimersByTime(2000); }); await flush();
+      expect(folders()[0].getAttribute('aria-label')).toBe('Folder /side');
+      await act(async () => folders()[0].querySelector<HTMLButtonElement>('.hs-earlier-toggle')!.click());
+      expect(folders()[0].textContent).toContain('Broken checkout');
+      expect(host.textContent).not.toContain('Checking session folders…');
+      vi.mocked(harnessApi.resumable).mockResolvedValue([{ ...earlier, liveTree: { path: '/side', repo: '/repo', branch: 'fix' } }]);
+      vi.mocked(harnessApi.listSince).mockResolvedValueOnce({ stamp: '[]', sessions: null, earlierRevision: 2 });
       await act(async () => { vi.advanceTimersByTime(2000); }); await flush();
       expect(folders()[0].getAttribute('aria-label')).toBe('Folder /repo');
     } finally { vi.useRealTimers(); }
+  });
+
+  it('keeps a failed lookup visible in its own folder, including below another section', async () => {
+    vi.mocked(harnessApi.list).mockResolvedValue([running]);
+    const old = { agent: 'claude', modified: 5, folderUnknown: true };
+    vi.mocked(harnessApi.resumable).mockResolvedValue([
+      { ...old, id: 'existing', cwd: running.cwd },
+      { ...old, id: 'nested', cwd: running.cwd + '/side' },
+      { ...old, id: 'saved', cwd: '/side', liveTree: { path: '/side', repo: running.cwd, branch: 'fix' } },
+    ]);
+    await act(async () => root.render(<LiveWorkspace active sessionAccess recentDirectories={[]}/>)); await flush();
+    expect(folders().map(f => f.getAttribute('aria-label'))).toEqual(['Folder /work/repo', 'Folder /work/repo/side']);
+    expect(folders()[0].textContent).toContain('Earlier · 2');
+    expect(folders()[1].textContent).toContain('Earlier · 1');
   });
 
   it('keeps known history in place through unread answers and never lists a new temporary folder', async () => {

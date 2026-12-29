@@ -108,7 +108,7 @@ import { Toaster, toast } from 'sonner';
 import { isHidden, useCloseSessions } from './closing';
 import { aloneKey } from './gridModel';
 import { Results, useResults } from './result';
-import { flattenActiveSessions } from './projects';
+import { flattenActiveSessions, usablePast } from './projects';
 import { HeaderFigures, asksOperator, canMarkSeen, sessionMetrics } from './liveRow';
 import { StateBadge } from './gridParts';
 
@@ -892,7 +892,7 @@ export default function GridWorkspace({ titleBar }: GridWorkspaceProps) {
     });
 
     // 3. Resume recent sessions
-    for (const r of resumable.slice(0, 8)) {
+    for (const r of resumable.filter(usablePast).slice(0, 8)) {
       items.push({
         id: `resume:${r.id}`,
         group: 'Resume',
@@ -1080,7 +1080,7 @@ export default function GridWorkspace({ titleBar }: GridWorkspaceProps) {
       defaultCwd,
       ...pinned,
       ...activeSessions.map((a) => a.projectRoot),
-      ...resumable.filter((r) => !r.gone).map((r) => r.cwd),
+      ...resumable.filter(usablePast).map((r) => r.cwd),
     ].filter(Boolean);
     return [...new Set(all)].slice(0, 12);
   }, [defaultCwd, pinned, activeSessions, resumable]);

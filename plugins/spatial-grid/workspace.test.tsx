@@ -570,6 +570,20 @@ describe('Spatial Grid Mode plugin', () => {
       expect(harnessApi.spawn).toHaveBeenCalledWith('claude', '/Users/dev/new', 120, 32, undefined);
     });
 
+    it('does not default to or offer a pending folder in the empty grid or Control Panel', async () => {
+      const pending = past({ cwd: '/pending', title: 'Checking', agent: 'codex', folderPending: true });
+      const ready = past({ id: 'ready', cwd: '/ready', title: 'Available' });
+      expect(usualFolder([], [pending], '/fallback')).toBe('/fallback');
+      await show([], [pending, ready]);
+      expect(folder().value).toBe('/ready');
+      expect([...folder().options].map(option => option.value)).not.toContain('/pending');
+      expect(card()!.textContent).toContain('Available');
+      expect(card()!.textContent).not.toContain('Checking');
+      await openPalette();
+      expect(paletteText()).toContain('Resume: Available');
+      expect(paletteText()).not.toContain('Resume: Checking');
+    });
+
     it('resumes one of the last three past sessions that still have their folder', async () => {
       await show(['/Users/dev/app'], [past({ id: 'lost', title: 'Lost', gone: true }), past(), past({ id: 'c2' }), past({ id: 'c3' }), past({ id: 'c4' })]);
       const rows = [...card()!.querySelectorAll<HTMLButtonElement>('.sg-empty-past-row')];

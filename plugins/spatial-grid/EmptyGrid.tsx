@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { ChevronDown, ChevronsUpDown, Folder } from 'lucide-react';
 import { Menu, formatAge } from '@lambda-house/ui';
 import { AgentMark } from '@agent-mcr/host';
-import { usualAgent, usualFolder, type PastSession } from './projects';
+import { usablePast, usualAgent, usualFolder, type PastSession } from './projects';
 
 export interface EmptyGridProps {
   /** The folder the person chose here; without one, the usual folder */
@@ -97,7 +97,7 @@ export default function EmptyGrid(props: EmptyGridProps) {
   const usual = usualAgent(profiles, past, cwd);
   const others = profiles.filter((p) => p.id !== usual.id);
   // One whose folder or agent is gone cannot be resumed: it stays in All past sessions
-  const recent = past.filter((r) => !r.gone && profiles.some((p) => p.id === r.agent)).slice(0, 3);
+  const recent = past.filter((r) => usablePast(r) && profiles.some((p) => p.id === r.agent)).slice(0, 3);
 
   return card(
     'No agents running',

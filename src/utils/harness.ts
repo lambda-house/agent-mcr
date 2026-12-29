@@ -331,6 +331,8 @@ export interface SessionWait {
 export interface Resumable {
   /** No folder answer yet. Never treat this as evidence of a plain folder. */
   folderPending?: boolean;
+  /** A completed lookup could not establish the checkout. */
+  folderUnknown?: boolean;
   liveTree?: LiveTree;
   /** The agent's id (`agents[]`) */
   agent: string;
@@ -1644,7 +1646,7 @@ export function directorySections(sessions: Hosted[], resumable: Resumable[], pi
     const tree = r.liveTree;
     const pin = pinned.find(path => path === r.cwd || path === tree?.path);
     if (r.folderPending && !tree && !pin) continue;
-    const d = at(pin ?? tree?.repo ?? into(r.cwd));
+    const d = at(pin ?? tree?.repo ?? (r.folderUnknown ? r.cwd : into(r.cwd)));
     d.earlier.push(r);
     d.latest = Math.max(d.latest, r.modified);
   }
