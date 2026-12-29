@@ -487,7 +487,7 @@ it('stays open after a no in the app’s question, and starts again only from a 
 });
 
 it.each([
-  [{ found: 'none' } as const, 'No workflow found for pull requests. None in .github/workflows at this commit names pull_request or pull_request_target as a trigger. A workflow that runs on a push, or another CI system, may still check a pull request: nobody looked. If none does, there is no CI: the merge stands on the unit’s own tests and the validator’s approval alone. Approving accepts that.'],
+  [{ found: 'none' } as const, 'No workflow found for pull requests. Only workflow files in .github/workflows at this commit were checked for pull_request or pull_request_target. Recent pull requests, branch rules and other CI systems were not checked. Without CI or a check command, the merge relies on the unit’s tests and the validator’s approval alone. Approving accepts that.'],
   [{ found: 'unread' } as const, 'Not every workflow at this commit could be read. Those that were name no pull request as a trigger. Whether one runs on a pull request is not known.'],
   [{ found: 'named', files: ['.github/workflows/ci.yml'], complete: true } as const, 'Pull request checks named in .github/workflows/ci.yml. Whether one runs for this base, is required or passes was not checked.'],
   [{ found: 'named', files: ['.github/workflows/ci.yml'], complete: false } as const, 'was not checked. Other workflows there were not read or could not be, so there may be more.'],
@@ -983,6 +983,22 @@ it('takes the Jira issue of an item from its label where the draft names none, s
     expect(open()).toEqual(['What it may do']);
     await click('Cancel');
   }
+});
+
+it('keeps the draft check command separate, editable and literal', async () => {
+  draft = () => drafted({ checkCommand: 'make check' });
+  await openDraft();
+  expect(area('Check command').value).toBe('make check');
+  const checkCommand = 'npm  test && echo <b>test</b>';
+  await write('Check command', checkCommand);
+  result = { ...checked, manifest: manifest({ checks: { ...manifest().approved.checks, checkCommand, pullRequestCi: { found: 'none' } } }) };
+  await settle(TYPING);
+  await click('Continue');
+  expect(asked()[asked().length - 1]).toMatchObject({ localBuild: 'npm test', checkCommand });
+  expect(fact('Check command')!.textContent).toBe(checkCommand);
+  expect(fact('Check command')!.querySelector('b')).toBeNull();
+  await click('Continue');
+  expect(text()).toContain('A validator must pass the check command before merge.');
 });
 
 it('opens a draft in the same form, filled in and named after its session, and starts nothing by itself', async () => {

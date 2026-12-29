@@ -238,9 +238,14 @@ impl Book {
         (judged != now).then_some((judged, now))
     }
 
-    /// Whether two validators judged one head by the same version of the criteria
+    /// Whether two validators judged one head with no change of criteria or base between them
     pub(super) fn judged_twice(&self, run: &str) -> bool {
-        let judged: Vec<_> = self.facts(run).filter_map(|f| if let What::Verdict { head, plan, .. } = &f.what { Some((head, plan, &f.session)) } else { None }).collect();
+        let mut generation = 0;
+        let judged: Vec<_> = self.facts(run).filter_map(|f| match &f.what {
+            What::BaseMoved { .. } => { generation += 1; None }
+            What::Verdict { head, plan, .. } => Some((head, (plan, generation), &f.session)),
+            _ => None,
+        }).collect();
         judged.iter().any(|a| judged.iter().any(|b| (a.0, a.1) == (b.0, b.1) && a.2 != b.2))
     }
 
@@ -604,7 +609,7 @@ mod tests {
     fn a_second_validator_of_a_head_is_one_for_corrected_criteria() {
         let mut book = Book::default();
         let mut judge = |who: &str, head: &str, plan: Option<u32>| {
-            book.note("run", who, What::Verdict { head: head.repeat(40), verdict: Verdict::Approve, findings: vec![], resolved: vec![], plan, results: vec![], omits: vec![] });
+            book.note("run", who, What::Verdict { head: head.repeat(40), verdict: Verdict::Approve, command: None, findings: vec![], resolved: vec![], plan, results: vec![], omits: vec![] });
             book.judged_twice("run")
         };
         assert!(!judge("v1", "a", None));

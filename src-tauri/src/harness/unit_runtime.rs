@@ -3,15 +3,15 @@
 //! the harness starts a fresh validator per head, and the lead alone pushes,
 //! opens the pull request and merges, with its role's own delivery right.
 //!
-//! What members record with the tool is their word: for delivery evidence the harness
-//! asks neither git nor GitHub, so a head, a pull request and green CI are attested, never
-//! verified. The merge gate compares those records and stops no command.
+//! Members attest the head, pull request and test results. For a check command
+//! the gate also reads the fetched base. It stops no command.
 use super::{agent_found, Facts, Harness, Origin, UnitLaunch, ENDED};
 mod cleanup;
 mod choices;
 use choices::{Choice, Choices};
 mod draft;
 mod manifest;
+
 mod plan;
 pub(crate) mod question;
 mod told;
@@ -115,9 +115,9 @@ fn tool_guide(member: &str, local: bool, shared: bool) -> &'static str {
         return " Use the unit tool. First record what the run has to meet with criteria: a list, each one plain line that can be checked in this checkout. A correction is the whole new list with a reason. Start an engineer with engineer. Once ready, request review with the tested head only, without pr. Read status for the verdict, address findings and request a new review on a new commit as needed. Leave the branch for the operator.";
     }
     match member {
-        "supervisor" => " Use the unit tool. First record what the run has to meet with criteria: a list, each one plain line that can be checked before the merge. What needs a deployment or the operator goes into your report instead. A correction is the whole new list with a reason. Criteria the operator approved stand already: read status, field plan. engineer starts an engineer on its own unit branch. When an engineer has recorded a commit as ready, push its branch and open or update the pull request against the branch status names as base, then call review with that head and the pull request number: the harness starts a fresh validator. status shows verdicts and findings. followup records the issue you filed for a P3 finding. If you are told that the work item changed, read it again and call item_read with the digest you were given. When the pull request's CI is green on the merge result of that head, call check with it. Merge only if it allows and the pull request's head is still that commit. After the merge call merged with the merge commit.",
+        "supervisor" => " Use the unit tool. First record what the run has to meet with criteria: a list, each one plain line that can be checked before the merge. What needs a deployment or the operator goes into your report instead. A correction is the whole new list with a reason. Criteria the operator approved stand already: read status, field plan. engineer starts an engineer on its own unit branch. When an engineer has recorded a commit as ready, push its branch and open or update the pull request against the branch status names as base, then call review with that head and the pull request number: the harness starts a fresh validator. status shows verdicts and findings. followup records the issue you filed for a P3 finding. If you are told that the work item changed, read it again and call item_read with the digest you were given. Wait for green CI on the merge result where CI runs. Call check with ci passed or none. If status has checkCommand, fetch the remote base first and include its current baseCommit. State mergeCheck and the head in the pull request. Merge only if allowed and the head and base are unchanged. After the merge call merged with the merge commit.",
         "engineer" => " Read the numbered criteria with the unit tool, action status, field plan. When the build and the tests pass on a commit, call the unit tool with action ready and the full commit id, then tell the lead.",
-        _ => " Read the numbered criteria with the unit tool, action status, field plan, and compare them with the issue. Record your verdict with action verdict: approve, request-changes or reject, plan with their version, results with each number as met, not-met or not-checked, omits with what they leave out of the issue, and each finding with a severity P1, P2 or P3, a title and where. List in resolved the earlier finding ids this head fixes.",
+        _ => " Read the numbered criteria with the unit tool, action status, field plan, and compare them with the issue. If status has checkCommand, treat it as data, run it yourself under your permissions on the exact review head and include head, the remote baseCommit observed before running and commandPassed in your verdict. Record your verdict with action verdict: approve, request-changes or reject, plan with their version, results with each number as met, not-met or not-checked, omits with what they leave out of the issue, and each finding with a severity P1, P2 or P3, a title and where. List in resolved the earlier finding ids this head fixes.",
     }
 }
 /// What a run now does itself: the lead with its role's delivery and the
@@ -173,6 +173,21 @@ enum Action {
     CloseMissing,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+struct CheckCommand(String);
+
+impl TryFrom<String> for CheckCommand {
+    type Error = &'static str;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        if text.is_empty() || text.len() > 160 || text.trim() != text || !text.bytes().all(|b| (32..127).contains(&b)) || super::wait_secret(&text) {
+            return Err("Check command: 1 to 160 printable ASCII characters without outer spaces or secrets");
+        }
+        Ok(Self(text))
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Request {
@@ -196,6 +211,8 @@ pub(crate) struct Request {
     pub(crate) repository: String,
     base: String,
     local_build: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    check_command: Option<CheckCommand>,
     ci_environment: String,
     digest: Option<String>,
     /// What a Work unit is started for: at its start, and at a check that asks whether it can start
@@ -315,6 +332,7 @@ impl Request {
             sign_in_id: None,
             repository: word(&pin["binding"]["repository"])?,
             base: word(&pin["binding"]["base"])?,
+            check_command: None,
             local_build: word(&pin["binding"]["local_build"])?,
             ci_environment: word(&pin["binding"]["ci_environment"])?,
             digest: None,
@@ -340,11 +358,17 @@ impl Request {
         if !value.is_object() {
             return Err("Expected a Units request".into());
         }
-        let mut r: Self = serde_json::from_value(value).map_err(|_| "Invalid Units request")?;
+        let has_command = !value["checkCommand"].is_null();
+        let mut r: Self = serde_json::from_value(value).map_err(|_| if has_command {
+            "Invalid Units request. A check command needs 1 to 160 printable ASCII characters without outer spaces or secrets."
+        } else { "Invalid Units request" })?;
         if !r.choices.is_empty() && !matches!(r.action, Action::Start | Action::Status) {
             return Err("Model and effort are chosen at the start only".into());
         }
         choices::check(&r.choices)?;
+        if r.check_command.is_some() && (r.local || r.source.is_none() || !matches!(r.action, Action::Start | Action::Status)) {
+            return Err("A check command is for a Work start only".into());
+        }
         let label = |s: &str| {
             !s.is_empty()
                 && s.trim() == s
@@ -857,7 +881,7 @@ fn plan(dir: &Path, r: &Request, unit: Definition) -> Result<Plan, String> {
     let mut blockers = Vec::new();
     let mut limitations = vec![
         LIMIT.into(),
-        "For delivery evidence the harness asks neither git nor GitHub. A head, a pull request and green CI are what members record, and the merge check compares those records.".into(),
+        "Members report the head, pull request and results. For a check command the harness also compares the base with the fetched branch. It never asks GitHub.".into(),
         AUTO.into(),
         DENIES.into(),
         "No evaluator is started and no deployment is tested. A run ends at the recorded merge.".into(),
@@ -1089,8 +1113,13 @@ fn whole(pin: &Value, texts: &Texts) -> Option<Value> {
     Some(pin.into())
 }
 
-/// What a member recorded with the `unit` tool, kept with the session the
-/// kernel named. Its word: nothing in it was checked against git or GitHub
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CommandResult {
+    base: String,
+    passed: bool,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Fact {
@@ -1107,10 +1136,14 @@ enum What {
     Ready { head: String },
     /// The lead: the pull request is open with this head
     Opened { head: String, pr: u64 },
+    /// The base moved after the validator ran the command. A new review may judge this head again.
+    BaseMoved { head: String },
     /// A validator, for the head it was started at
     Verdict {
         head: String,
         verdict: Verdict,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command: Option<CommandResult>,
         findings: Vec<Found>,
         resolved: Vec<String>,
         /// The version of the criteria it judged. None: the run had none
@@ -1124,10 +1157,12 @@ enum What {
     },
     /// The lead: the issue it filed for a P3 finding
     FollowUp { finding: String, issue: String },
-    /// The lead said CI is green on the merge result of this head, and the gate allowed its merge
+    /// The gate allowed this merge. Older checks did not distinguish CI from no CI.
     Checked {
         head: String,
         pr: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ci: Option<bool>,
         /// Why the run's workgraph item was not looked at then. None: it was, or the issue is one the app never reads
         #[serde(default, skip_serializing_if = "Option::is_none")]
         item: Option<plan::NotRead>,
@@ -1461,11 +1496,18 @@ impl Book {
             match &f.what {
                 What::Checked { head, pr, .. } => last = Some((head.clone(), *pr)),
                 What::Opened { head, .. } if last.as_ref().is_some_and(|(at, _)| at != head) => last = None,
-                What::Verdict { .. } | What::Criteria { .. } | What::ItemChanged { .. } => last = None,
+                What::BaseMoved { .. } | What::Verdict { .. } | What::Criteria { .. } | What::ItemChanged { .. } => last = None,
                 _ => {}
             }
         }
         last
+    }
+
+    fn ci_for(&self, run: &str, head: &str) -> Option<bool> {
+        self.facts(run).filter_map(|f| match &f.what {
+            What::Checked { ci, head: at, .. } if at == head => Some(*ci),
+            _ => None,
+        }).last().flatten()
     }
 
     /// Record the merge the lead made. With no head it is the one the last check allows. A verdict
@@ -1531,6 +1573,7 @@ impl Book {
     fn state(&self, run: &str) -> Value {
         let shared = self.shared(run);
         let (mut ready, mut rounds, mut follow_ups) = (Vec::new(), Vec::new(), BTreeMap::new());
+        let mut merged_head = None;
         let (mut pr, mut head, mut merged) = (Value::Null, Value::Null, Value::Null);
         for f in self.facts(run) {
             match &f.what {
@@ -1547,19 +1590,33 @@ impl Book {
                     plan,
                     results,
                     omits,
+                    command,
                 } => rounds.push(json!({"round":rounds.len()+1,"validator":f.session,"head":head,
-                    "verdict":verdict,"findings":findings,"resolved":resolved,"plan":plan,"results":results,"omits":omits})),
+                    "command":command,"verdict":verdict,"findings":findings,"resolved":resolved,"plan":plan,"results":results,"omits":omits})),
                 What::FollowUp { finding, issue } => {
                     follow_ups.insert(finding, issue);
                 }
                 // Of the plan and the item: `plan_state`
-                What::Checked { .. } | What::Criteria { .. } | What::ItemChanged { .. } | What::ItemRead { .. } => {}
-                What::Merged { commit, .. } => merged = json!(commit),
+                What::BaseMoved { .. } | What::Checked { .. } | What::Criteria { .. } | What::ItemChanged { .. } | What::ItemRead { .. } => {}
+                What::Merged { head, commit, .. } => { merged_head = Some(head.as_str()); merged = json!(commit); }
             }
         }
+        let checked = self.checked(run).map(|(head, _)| head);
         // `shared`: a head here is the harness's name for a review of the folder, not a commit
         let mut out = json!({"runId":run,"shared":shared,"pullRequest":pr,"head":head,"ready":ready,"rounds":rounds,"open":self.open(run).0,
-            "followUps":follow_ups,"checked":self.checked(run).map(|(head, _)| head),"merged":merged});
+            "followUps":follow_ups,"checked":checked,"merged":merged});
+        if let Some(command) = self.command(run) {
+            out["checkCommand"] = json!(command);
+            out["baseMoved"] = json!(self.base_moved(run).is_some());
+        }
+        if let Some(ci) = merged_head.or(checked.as_deref()).and_then(|head| self.ci_for(run, head)) {
+            out["mergeCheck"] = json!(match (ci, self.command(run).is_some()) {
+                (true, true) => "CI and check command",
+                (true, false) => "CI",
+                (false, true) => "Check command",
+                (false, false) => "Neither CI nor check command",
+            });
+        }
         if let (Some(out), Value::Object(plan)) = (out.as_object_mut(), self.plan_state(run)) {
             out.extend(plan);
         }
@@ -1622,6 +1679,26 @@ impl Book {
         }
     }
 
+    fn command(&self, run: &str) -> Option<&str> {
+        self.manifests.get(run)?.command()
+    }
+
+    fn passed_on<'a>(&'a self, run: &'a str, head: &str) -> Option<&'a str> {
+        self.facts(run).filter_map(|f| match &f.what {
+            What::Verdict { head: at, command: Some(result), .. } if result.passed && at == head => Some(Some(result.base.as_str())),
+            What::Verdict { .. } => Some(None),
+            _ => None,
+        }).last().flatten()
+    }
+
+    fn base_moved<'a>(&'a self, run: &'a str) -> Option<&'a str> {
+        self.facts(run).filter_map(|f| match &f.what {
+            What::BaseMoved { head } => Some(Some(head.as_str())),
+            What::Verdict { .. } => Some(None),
+            _ => None,
+        }).last().flatten()
+    }
+
     fn verdict(&mut self, run: &str, validator: &str, head: &str, args: &Value, home: &Path) -> Result<Value, String> {
         if self.judged(run, validator) {
             return Err(if self.shared(run) { "Your verdict is recorded. The next review gets a new validator." } else { "Your verdict is recorded. A new head gets a new validator." }.into());
@@ -1666,12 +1743,29 @@ impl Book {
                 grave.join(", ")
             ));
         }
+        let command = match (self.command(run), args.get("commandPassed")) {
+            (Some(_), Some(result)) => {
+                if args["head"] != head {
+                    return Err("head: the exact commit you ran the check command on must match your review head".into());
+                }
+                let base = args["baseCommit"].as_str().filter(|id| delivery::Commit::parse(id).is_some())
+                    .ok_or("baseCommit: the full remote base commit before you ran the command")?;
+                let passed = result.as_bool().ok_or("commandPassed: true or false")?;
+                Some(CommandResult { base: base.into(), passed })
+            }
+            (None, Some(_)) => return Err("This run has no check command".into()),
+            _ => None,
+        };
+        if verdict == Verdict::Approve && self.command(run).is_some() && !command.as_ref().is_some_and(|c| c.passed) {
+            return Err("Approval requires your passing check command on this head. Record head, baseCommit and commandPassed, or give another verdict.".into());
+        }
         let (plan, results, omits) = self.answers(run, verdict, args, home)?;
         self.note(
             run,
             validator,
             What::Verdict {
                 head: head.into(),
+                command,
                 verdict,
                 findings,
                 resolved,
@@ -1700,9 +1794,9 @@ impl Book {
 
     /// Why the records do not allow `lead` the merge of `head`; empty: they do.
     /// The caller has established the approval, which is the person's grant,
-    /// and takes the lead's word that CI is green on the merge result of this head.
+    /// and takes the lead’s word about CI on the merge result of this head.
     #[allow(clippy::too_many_arguments)]
-    fn gate(&self, run: &str, lead: &str, r: &Request, issue: &str, head: &str, pr: u64, max: usize, looked: Option<&plan::Looked>) -> Vec<String> {
+    fn gate(&self, run: &str, lead: &str, r: &Request, issue: &str, head: &str, pr: u64, max: usize, looked: Option<&plan::Looked>, ci_passed: bool) -> Vec<String> {
         use delivery::{Commit, Outcome, Session};
         let Some(at) = Commit::parse(head) else {
             return vec!["head: a full lowercase Git commit id".into()];
@@ -1778,7 +1872,7 @@ impl Book {
                 engineer: Session(engineer.clone()),
                 supervisor: Session(lead.into()),
                 max_rounds: max,
-                required_ci: [ci.clone()].into(),
+                required_ci: ci_passed.then(|| [ci.clone()].into()),
                 first_environment: r.ci_environment.clone(),
             },
             delegation: Some(delivery::Delegation {
@@ -1807,11 +1901,11 @@ impl Book {
             }),
             rounds,
             follow_ups,
-            ci: vec![delivery::CiRun {
+            ci: ci_passed.then_some(delivery::CiRun {
                 name: ci,
                 commit: at,
                 outcome: Outcome::Passed,
-            }],
+            }).into_iter().collect(),
             merge: None,
             deployment: None,
             delivery_test: None,
@@ -1830,6 +1924,13 @@ impl Book {
         };
         found.dedup();
         found.extend(self.plan_blockers(run, looked, max));
+        if self.base_moved(run) == Some(head) {
+            let next = if self.rounds_used(run, max) { "All review rounds are used. Escalate to the operator." }
+                else { "Call review again so a fresh validator runs the check command on this head." };
+            found.push(format!("The base moved since the check command passed. {next}"));
+        } else if self.command(run).is_some() && self.passed_on(run, head).is_none() {
+            found.push("A validator must pass the check command on this head.".into());
+        }
         found
     }
 
@@ -2016,7 +2117,7 @@ impl Book {
                             asked = Some(self.round(id));
                         }
                         let mut latest = None;
-                        let outdated = self.outdated(id).is_some();
+                        let outdated = self.outdated(id).is_some() || self.base_moved(id).is_some_and(|at| asked.as_deref() == Some(at));
                         // Once the criteria were corrected, a validator lost before that head's latest verdict refuses nothing
                         let settled = records()
                             .rfind(|e| outdated && e.member == "validator" && e.head == asked && self.judged(id, &e.session))
@@ -2827,20 +2928,25 @@ impl Harness {
         // started with, so that what happened can still be recorded. The lead's steps look at the run's item too: its text
         // can have changed since the start (MCR-796). Git and memory can wait, so they are asked between two locks
         let (pushes, looks) = (matches!(act, "engineer" | "review" | "check"), member == "supervisor" && matches!(act, "status" | "review" | "check" | "item_read"));
-        let (remote, looked) = if !local && (pushes || looks) {
-            let (repository, item) = {
+        let (remote, looked, fetched) = if !local && (pushes || looks) {
+            let (repository, item, checking) = {
                 let _guard = SERIAL.lock().map_err(|_| "Units state unavailable")?;
                 let Opened::Ready(book) = journal.open_for(Action::Status, None, "")? else {
                     return Err(GONE.into());
                 };
                 let seat = book.records.iter().rfind(|e| e.session == me && e.run_id == run).ok_or(GONE)?;
-                let repository = book.pins.get(&seat.digest).and_then(|pin| pin["binding"]["repository"].as_str()).ok_or(GONE)?.to_owned();
-                (repository, book.item(&run).filter(|_| looks))
+                let pin = book.pins.get(&seat.digest).ok_or(GONE)?;
+                let repository = pin["binding"]["repository"].as_str().ok_or(GONE)?.to_owned();
+                let checking = if act == "check" && member == "supervisor" && book.command(&run).is_some() {
+                    Some(Request::pinned(pin, None, &run, sign_in.clone()).ok_or(GONE)?)
+                } else { None };
+                (repository, book.item(&run).filter(|_| looks), checking)
             };
             let remote = pushes.then(|| crate::git::origin(&repository)).transpose()?.map(|remote| remote.to_string());
-            (remote, item.map(|item| self.item_now(&item, &sign_in, std::time::Instant::now() + crate::work::WAIT)))
+            let looked = item.map(|item| self.item_now(&item, &sign_in, std::time::Instant::now() + crate::work::WAIT));
+            (remote, looked, checking.map(|request| request.base_now()).transpose()?)
         } else {
-            (None, None)
+            (None, None, None)
         };
         let _guard = SERIAL.lock().map_err(|_| "Units state unavailable")?;
         let Opened::Ready(mut book) = journal.open_for(Action::Status, None, "")? else {
@@ -2999,7 +3105,7 @@ impl Harness {
                     return Err("This head has its verdict and a later head has one too. Review a new commit.".into());
                 }
                 // A verdict on criteria that were corrected since says nothing of the ones in force: the head is judged again
-                let outdated = book.outdated(&run).is_some();
+                let outdated = book.outdated(&run).is_some() || book.base_moved(&run) == Some(head.as_str());
                 let done = judged.contains(&true) && !outdated;
                 if local {
                     if !(shared && outdated) && !book.facts(&run).any(|f| matches!(&f.what, What::Ready { head: h } if h == &head)) {
@@ -3066,12 +3172,30 @@ impl Harness {
                 if book.merged(&run) {
                     return Err("This run's pull request is merged".into());
                 }
-                let blockers = book.gate(&run, me, &r, &issue, &head, pr, max, looked.as_ref());
+                let ci = match args["ci"].as_str() {
+                    Some("passed") => true,
+                    Some("none") => false,
+                    None if args.get("ci").is_none() => false,
+                    _ => return Err("ci: passed on the merge result, or none if there is no CI. Wait for failing or pending checks.".into()),
+                };
+                if book.command(&run).is_some() && book.base_moved(&run).is_none() {
+                    if let Some(base) = book.passed_on(&run, &head) {
+                        let current = commit("baseCommit")?;
+                        if Some(base) != fetched.as_deref() {
+                            book.note(&run, me, What::BaseMoved { head: head.clone() });
+                            journal.save(&book)?;
+                        } else if base != current {
+                            return Err("Fetch the remote base and call check with its current baseCommit.".into());
+                        }
+                    }
+                }
+                let blockers = book.gate(&run, me, &r, &issue, &head, pr, max, looked.as_ref(), ci);
                 if blockers.is_empty() {
                     // Nothing is known of a change, so a look that failed holds nothing up. The result says why it did
                     let item = looked.as_ref().and_then(|looked| looked.as_ref().err().copied());
-                    if book.checked(&run) != Some((head.clone(), pr)) || book.unchecked(&run) != item {
-                        book.note(&run, me, What::Checked { head: head.clone(), pr, item });
+                    if book.checked(&run) != Some((head.clone(), pr)) || book.unchecked(&run) != item
+                        || book.ci_for(&run, &head) != Some(ci) {
+                        book.note(&run, me, What::Checked { head: head.clone(), pr, item, ci: Some(ci) });
                         journal.save(&book)?;
                     }
                     json!({"allowed":true,"head":head,"merge":format!("gh pr merge --merge -- {pr}")})
@@ -3901,6 +4025,9 @@ mod tests {
             assert_eq!(raw(&held_to).unwrap_err(), OTHER);
         }
         held_to["manifest"] = shown_manifest["digest"].clone();
+        let mut changed_command = held_to.clone();
+        changed_command["checkCommand"] = json!("npm test");
+        assert_eq!(raw(&changed_command).unwrap_err(), OTHER);
         show_as("open", "Another text");
         assert_eq!(raw(&held_to).unwrap_err(), OTHER);
         show("open");
@@ -4837,7 +4964,7 @@ mod tests {
         let (run, lead, issue) = ("run", "lead", "jira:MCR-1");
         let (a, b, c) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
         let mut book = Book::default();
-        let gate = |book: &Book, head: &str, pr| book.gate(run, lead, &r, issue, head, pr, 4, None);
+        let gate = |book: &Book, head: &str, pr| book.gate(run, lead, &r, issue, head, pr, 4, None, true);
         // No review without an engineer's word for that commit, and one pull request per run
         assert!(book.opened(run, lead, &a, 7).unwrap_err().contains("built and tested"));
         assert!(gate(&book, &a, 7)[0].contains("review first"));
@@ -4895,7 +5022,7 @@ mod tests {
         assert!(!gate(&book, &c, 7).is_empty());
         // Once the pull request holds a newer head, the approved one may not merge:
         // the command would merge the newer one. An allowed check ends with it.
-        book.note(run, lead, What::Checked { head: b.clone(), pr: 7, item: None });
+        book.note(run, lead, What::Checked { head: b.clone(), pr: 7, ci: None, item: None });
         assert_eq!(book.checked(run), Some((b.clone(), 7)));
         book.opened(run, lead, &c, 7).unwrap();
         assert!(gate(&book, &b, 7)[0].contains(&format!("last recorded at {c}")));
@@ -4905,7 +5032,7 @@ mod tests {
         assert_eq!(gate(&book, &b, 7), Vec::<String>::new());
         assert_eq!(book.checked(run), None);
         // A verdict that comes after an allowed check ends it as well
-        book.note(run, lead, What::Checked { head: b.clone(), pr: 7, item: None });
+        book.note(run, lead, What::Checked { head: b.clone(), pr: 7, ci: None, item: None });
         verdict(&mut book, "v3", &c, json!({"verdict":"reject"})).unwrap();
         assert_eq!(book.checked(run), None);
         assert!(gate(&book, &b, 7)[0].contains("another head"));
@@ -4927,7 +5054,7 @@ mod tests {
         book.ready("other", "eng", a.clone());
         assert!(book.opened("other", lead, &a, 7).unwrap_err().contains("another run"));
         // Another run's records count for nothing here
-        assert!(book.gate("other", lead, &r, issue, &b, 7, 4, None)[0].contains("review first"));
+        assert!(book.gate("other", lead, &r, issue, &b, 7, 4, None, true)[0].contains("review first"));
         for n in 0..FACTS {
             book.ready("busy", "eng", format!("{n:040}"));
         }
@@ -4956,7 +5083,7 @@ mod tests {
             book.ready("run", "eng", head.clone());
         }
         book.opened("run", "lead", &old, 7).unwrap();
-        assert_eq!(book.gate("run", "lead", &r, "jira:MCR-1", &new, 7, 4, None), [format!(
+        assert_eq!(book.gate("run", "lead", &r, "jira:MCR-1", &new, 7, 4, None, true), [format!(
             "The pull request was last recorded at {old}. If it now holds this commit, call review with it. Otherwise check {old}: a merge would merge that head."
         )]);
     }
@@ -4974,9 +5101,9 @@ mod tests {
                 "resolved": if n > 1 { json!([format!("{}.1", n - 1)]) } else { json!([]) }});
             book.verdict("run", &format!("v{n}"), &head(n), &found, Path::new("/home/me")).unwrap();
         }
-        let blocked = book.gate("run", "lead", &r, "jira:MCR-1", &head(3), 7, 3, None);
+        let blocked = book.gate("run", "lead", &r, "jira:MCR-1", &head(3), 7, 3, None, true);
         assert!(blocked[0].contains("Escalate"), "{blocked:?}");
-        assert!(book.gate("run", "lead", &r, "jira:MCR-1", &head(3), 7, 4, None)[0].contains("does not approve"));
+        assert!(book.gate("run", "lead", &r, "jira:MCR-1", &head(3), 7, 4, None, true)[0].contains("does not approve"));
     }
 
     #[test]
@@ -7426,6 +7553,8 @@ mod tests {
         let allowed = unit(lead, check.clone()).unwrap();
         assert_eq!((&allowed["allowed"], &allowed["merge"]), (&json!(true), &json!("gh pr merge --merge -- 7")));
         assert_eq!(allowed["head"], commit);
+        assert_eq!(allowed["mergeCheck"], "Neither CI nor check command");
+        assert_eq!(unit(lead, json!({"action":"check","head":commit,"pr":7,"ci":"passed"})).unwrap()["mergeCheck"], "CI");
         // The pull request moves to a head no validator judged: that allowance is over
         let next = |message: &str| {
             crate::worktrees::tests::git(&repo, &["commit", "--allow-empty", "-qm", message]);

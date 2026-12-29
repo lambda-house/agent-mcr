@@ -162,6 +162,7 @@ function StartForm({ item, draft, away, onStarted }: { item?: WorkSource; draft?
   const [binding, setBinding] = useState<Binding>(() => draft ? bindingOf(draft) : (item && typed.get(item.project)) ?? EMPTY);
   const [choices, setChoices] = useState<Choices>(draft?.choices ?? {});
   const [edits, setEdits] = useState<Choices>();
+  const [checkCommand, setCheckCommand] = useState(draft?.checkCommand ?? '');
   const [planned, setPlanned] = useState<PlanText>(() => ({ scopeIn: draft?.scopeIn.join('\n') ?? '', scopeOut: draft?.scopeOut.join('\n') ?? '', criteria: draft?.criteria.join('\n') ?? '' }));
   const { offer, gap: baseGap } = useRemoteBase(binding, setBinding);
   /** The last answer for each set of values: values typed again fetch nothing again */
@@ -224,7 +225,7 @@ function StartForm({ item, draft, away, onStarted }: { item?: WorkSource; draft?
   const missing = missingOf(item, binding, key);
 
   const plan: PlanLines = { scopeIn: linesOf(planned.scopeIn), scopeOut: linesOf(planned.scopeOut), criteria: linesOf(planned.criteria) };
-  const valuesOf = (members: Choices) => JSON.stringify([binding, issueKey, plan, members]);
+  const valuesOf = (members: Choices) => JSON.stringify([binding, issueKey, plan, members, checkCommand]);
   const values = valuesOf(choices);
   const want = saved && !away && !gaps.length && !missing.length && bound(binding) ? JSON.stringify([saved.revision, values, again]) : '';
   // An answer for other values says nothing of these. While the same ones are checked again it stays on show
@@ -245,7 +246,7 @@ function StartForm({ item, draft, away, onStarted }: { item?: WorkSource; draft?
   // The same sentence is not said twice. The service joins several blockers into one reason
   const said = !!status && [start?.refused, status.blockers.join('. '), ...status.blockers].includes(refused);
   const ready = !!answer?.fetched && !!status?.base && !!manifest && !status.blockers.length && !start?.refused;
-  const rights = manifest && status ? JSON.stringify([status.digest, status.autoMode, choices, manifest.approved.members, manifest.approved.autoMode.applies, manifest.approved.limits, manifest.approved.may, manifest.approved.operatorOnly, manifest.approved.checks.localBuild, manifest.approved.checks.environment, manifest.approved.plan, manifest.approved.preparedBy, draft ? differs : '']) : '';
+  const rights = manifest && status ? JSON.stringify([status.digest, status.autoMode, choices, manifest.approved.members, manifest.approved.autoMode.applies, manifest.approved.limits, manifest.approved.may, manifest.approved.operatorOnly, manifest.approved.checks.checkCommand, manifest.approved.checks.localBuild, manifest.approved.checks.environment, manifest.approved.plan, manifest.approved.preparedBy, draft ? differs : '']) : '';
   const now: StepNumber = !ready ? 1 : step === 3 && read !== rights ? 2 : step;
   const isLive = useListed(runs || start?.held || done);
 
@@ -256,7 +257,7 @@ function StartForm({ item, draft, away, onStarted }: { item?: WorkSource; draft?
       setBusy('check');
       const said = (patch: Partial<Told>) => { if (mounted.current) setTold(all => [{ want, values, fetched: asking, ...patch }, ...all.filter(one => one.values !== values)]); };
       try {
-        const next = await unitRuntime({ action: 'status', binding, revision: saved!.revision, source, readUnder: item?.signIn, plan, choices, draft: draft?.id, fetch: asking });
+        const next = await unitRuntime({ action: 'status', binding, checkCommand, revision: saved!.revision, source, readUnder: item?.signIn, plan, choices, draft: draft?.id, fetch: asking });
         if ('recovery' in next) said({ recovery: next.recovery });
         else if ('digest' in next) said({ status: next });
         else said({ error: 'The service did not answer the check.' });
@@ -345,7 +346,7 @@ function StartForm({ item, draft, away, onStarted }: { item?: WorkSource; draft?
     change();
     setBusy('check');
     try {
-      const result = await unitRuntime({ action: 'status', binding, revision: saved.revision, source, readUnder: item?.signIn, plan, choices: next, draft: draft?.id, fetch: true });
+      const result = await unitRuntime({ action: 'status', binding, checkCommand, revision: saved.revision, source, readUnder: item?.signIn, plan, choices: next, draft: draft?.id, fetch: true });
       if (!mounted.current) return;
       if (!('digest' in result)) throw new Error('Check the project again in step 1.');
       if (result.manifest && 'refused' in result.manifest) throw new Error(result.manifest.refused);
@@ -368,7 +369,7 @@ function StartForm({ item, draft, away, onStarted }: { item?: WorkSource; draft?
     note({ issue, state: 'starting' });
     setBusy('start'); change();
     try {
-      const next = await unitRuntime({ action: 'start', binding, revision: saved.revision, digest: status.digest, covered: status.covered, source, readUnder: status.source?.signIn, earlier: start?.earlier, plan, choices, draft: draft?.id });
+      const next = await unitRuntime({ action: 'start', binding, checkCommand, revision: saved.revision, digest: status.digest, covered: status.covered, source, readUnder: status.source?.signIn, earlier: start?.earlier, plan, choices, draft: draft?.id });
       if (!('started' in next) || !next.started) throw new Error('The service did not name the run it started.');
       // Said whatever became of the form meanwhile
       note({ issue, state: 'started', run: next.started });
@@ -466,6 +467,12 @@ function StartForm({ item, draft, away, onStarted }: { item?: WorkSource; draft?
         : answer?.fetched && status?.base ? <span className="units-hint">Newest on the remote: <BaseCommit base={status.base} name={binding.base}/></span>
         : <span className="units-hint">Continue reads the newest commit of this branch from the remote.</span>)}
       {row('localBuild', 'Tests to pass', 'What must pass before a push')}
+      <label htmlFor={`${id}-checkCommand`}>Check command</label>
+      <span className="units-start-field">
+        <textarea id={`${id}-checkCommand`} rows={1} value={checkCommand} disabled={pending} spellCheck={false} placeholder="Optional, for example npm test"
+          onChange={e => { change(); quick.current = false; setCheckCommand(e.target.value); }}/>
+        <span className="units-hint">A validator must run this on the exact pull request head before merge, even if CI runs. Up to 160 printable ASCII characters without outer spaces or secrets.</span>
+      </span>
       {row('ciEnvironment', 'CI deploys to', 'An environment, or none')}
       {LISTS.map(([list, label, placeholder]) => <Fragment key={list}>
         <label htmlFor={`${id}-${list}`}>{label}</label>
@@ -527,6 +534,7 @@ function StartForm({ item, draft, away, onStarted }: { item?: WorkSource; draft?
       <dt>Starts from</dt>
       <dd><BaseCommit base={status.base!} name={binding.base}/></dd>
       {label('Tests to pass', approved.checks.localBuild)}
+      {approved.checks.checkCommand && <><dt>Check command</dt><dd><code className="units-whole">{approved.checks.checkCommand}</code></dd></>}
       {label('CI deploys to', approved.checks.environment)}
       <dt>Members</dt>
       <dd>1 lead, up to {count(approved.limits.engineersAtOnce, 'engineer')} at once, a new validator for each commit
@@ -553,7 +561,7 @@ function StartForm({ item, draft, away, onStarted }: { item?: WorkSource; draft?
 
   const last3 = approved && status && <>
     <p>The unit works on {issue} in {approved.repository.name}, from {approved.base.branch} at <code title={approved.base.commit}>{sha}</code>, and merges its own pull request.</p>
-    {ci?.found === 'none' && <p className="units-start-warn"><strong>No workflow found for pull requests.</strong> None in .github/workflows at this commit names pull_request or pull_request_target as a trigger. A workflow that runs on a push, or another CI system, may still check a pull request: nobody looked. If none does, there is no CI: the merge stands on the unit’s own tests and the validator’s approval alone. {status.approved ? 'Starting' : 'Approving'} accepts that.</p>}
+    {ci?.found === 'none' && <p className="units-start-warn"><strong>No workflow found for pull requests.</strong> Only workflow files in .github/workflows at this commit were checked for pull_request or pull_request_target. Recent pull requests, branch rules and other CI systems were not checked. {approved?.checks.checkCommand ? 'A validator must pass the check command before merge.' : 'Without CI or a check command, the merge relies on the unit’s tests and the validator’s approval alone.'} {status.approved ? 'Starting' : 'Approving'} accepts that.</p>}
     {ci?.found === 'unread' && <p className="units-start-warn"><strong>Not every workflow at this commit could be read.</strong> Those that were name no pull request as a trigger. Whether one runs on a pull request is not known.</p>}
     {ci?.found === 'named' && <p className="units-hint">Pull request checks named in {ci.files.join(', ')}. Whether one runs for this base, is required or passes was not checked.{!ci.complete && ' Other workflows there were not read or could not be, so there may be more.'}</p>}
     {start?.earlier && <p className="units-gap">This will be a further attempt: run {start.earlier.slice(0, 8)} for this issue ended with no merge recorded. If it opened a pull request, look at that first.</p>}

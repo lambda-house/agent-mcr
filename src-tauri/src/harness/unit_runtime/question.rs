@@ -143,7 +143,7 @@ impl Request {
             let base = base.ok_or("The base branch was not fetched. Check the project again")?;
             place.push_str(&format!("\n{} \u{b7} {}\n{}", base.commit, one_line(base.date.split('T').next().unwrap_or_default(), 10), label(&base.subject)));
             let asked = manifest::asked(self.source.as_ref().ok_or(STALE)?, status, &base.commit, remote)?;
-            if asked.choices != self.choices || asked.plan != self.plan || asked.prepared_by.is_some() != self.draft.is_some() {
+            if asked.check_command != self.check_command || asked.choices != self.choices || asked.plan != self.plan || asked.prepared_by.is_some() != self.draft.is_some() {
                 return Err(STALE.into());
             }
             rights.push_str(&format!("\n{}", asked.may));
@@ -230,6 +230,25 @@ mod tests {
     fn agreed(scope: usize, criteria: usize) -> Option<super::super::plan::Agreed> {
         let lines = |n| (0..n).map(|n| format!("Line {n} of the plan")).collect::<Vec<_>>();
         Some(serde_json::from_value(json!({"scopeIn":lines(scope),"scopeOut":lines(scope),"criteria":lines(criteria)})).unwrap())
+    }
+
+    #[test]
+    fn the_question_shows_the_exact_command_bound_to_this_start() {
+        let mut r = request("start");
+        let mut shown = status(&r);
+        let old = shown["manifest"]["digest"].clone();
+        assert!(shown["manifest"]["approved"]["checks"].get("checkCommand").is_none());
+        let command = "npm  test && echo 'a  b' > test.log";
+        r.check_command = Some(command.to_owned().try_into().unwrap());
+        assert_eq!(r.launch(&shown, REMOTE, Some(&base())).unwrap_err(), STALE);
+        shown["manifest"]["approved"]["checks"]["checkCommand"] = json!(command);
+        assert_eq!(r.launch(&shown, REMOTE, Some(&base())).unwrap_err(), STALE);
+        manifest::with_choices(&mut shown["manifest"], &r.choices);
+        assert_ne!(old, shown["manifest"]["digest"]);
+        let launch = r.launch(&shown, REMOTE, Some(&base())).unwrap();
+        assert!(launch.text.contains(command));
+        r.check_command = Some("npm test".to_owned().try_into().unwrap());
+        assert_eq!(r.launch(&shown, REMOTE, Some(&base())).unwrap_err(), STALE);
     }
 
     /// Their text has no room, so it is counted; a check of another plan is no check of this start

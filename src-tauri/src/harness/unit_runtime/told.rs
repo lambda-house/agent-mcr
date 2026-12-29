@@ -61,7 +61,7 @@ impl Book {
                 What::Checked { head, pr, .. } => Step::CheckAllowed { head: head.clone(), pr: *pr },
                 What::Merged { head, pr, commit } => Step::Merged { head: head.clone(), pr: *pr, commit: commit.clone() },
                 What::Criteria { version, lines, .. } => Step::CriteriaRecorded { version: u64::from(*version), count: lines.len() as u64 },
-                What::ItemChanged { .. } | What::ItemRead { .. } => return None,
+                What::BaseMoved { .. } | What::ItemChanged { .. } | What::ItemRead { .. } => return None,
             };
             Some(Noted { at: f.at, session: f.session.clone(), step })
         });
@@ -246,6 +246,10 @@ pub(super) mod tests {
 
         /// With the scope and the criteria the operator approves with the start
         pub(in crate::harness::unit_runtime) fn agreed(name: &str, source: Option<Value>, plan: Value, tracked: bool) -> Self {
+            Self::with_command(name, source, plan, tracked, None)
+        }
+
+        fn with_command(name: &str, source: Option<Value>, plan: Value, tracked: bool, command: Option<&str>) -> Self {
             let base = crate::ipc::test_socket_dir(name);
             std::fs::create_dir_all(&base).unwrap();
             let temp = tempfile::tempdir_in(base).unwrap();
@@ -276,6 +280,9 @@ pub(super) mod tests {
                         rig.says("The first text");
                         rig.request["readUnder"] = json!(rig.h.sign_in());
                     }
+                    if let Some(command) = command {
+                        rig.request["checkCommand"] = json!(command);
+                    }
                     (rig.request["source"], rig.request["plan"]) = (source, plan);
                 }
             }
@@ -303,7 +310,7 @@ pub(super) mod tests {
             let mut request = super::super::tests::confirmed(&self.h, &self.request);
             if action == "status" {
                 // Unit runs names no source: that is the start form's check
-                request.as_object_mut().unwrap().retain(|key, _| !["source", "readUnder", "plan"].contains(&key.as_str()));
+                request.as_object_mut().unwrap().retain(|key, _| !["source", "readUnder", "plan", "checkCommand"].contains(&key.as_str()));
             }
             self.h.control(&json!({"op":"unit_runtime","request":request})).unwrap()
         }
@@ -373,6 +380,43 @@ pub(super) mod tests {
         while now_ms() == now {
             std::thread::yield_now();
         }
+    }
+
+    #[test]
+    fn only_a_validator_pass_on_the_review_head_and_current_base_allows_the_merge() {
+        let command = "make  test && ./tests/run.sh";
+        let rig = Rig::with_command("command", Some(json!({"kind":"jira","key":"MCR-1"})), Value::Null, false, Some(command));
+        let lead = &rig.lead;
+        plan_for(&rig.h, lead);
+        let engineer = rig.engineer();
+        let base = git(&rig.repo, &["rev-parse", "refs/remotes/origin/main"]);
+        let head = rig.commit();
+        rig.unit(&engineer, json!({"action":"ready","head":head,"commandPassed":true})).unwrap();
+        let first = rig.review(&head);
+        let check = |base: &str| rig.unit(lead, json!({"action":"check","head":head,"pr":7,"ci":"none","baseCommit":base})).unwrap();
+        assert_eq!(check(&base)["allowed"], false);
+        let pass = |head: &str, base: &str, passed| verdict_of("approve", json!({"commandPassed":passed,"head":head,"baseCommit":base}));
+        assert!(rig.unit(&engineer, pass(&head, &base, true)).is_err());
+        assert!(rig.unit(&first, verdict_of("approve", json!({}))).is_err());
+        assert!(rig.unit(&first, pass(&base, &base, true)).is_err());
+        assert!(rig.unit(&first, pass(&head, &base, false)).is_err());
+        let approved = rig.unit(&first, pass(&head, &base, true)).unwrap();
+        assert_eq!(approved["checkCommand"], command);
+        assert_eq!(approved["rounds"][0]["command"], json!({"passed":true,"base":base}));
+        assert_eq!(check(&base)["mergeCheck"], "Check command");
+        assert_eq!(rig.unit(lead, json!({"action":"check","head":head,"pr":7,"ci":"passed","baseCommit":base})).unwrap()["mergeCheck"], "CI and check command");
+        let next = rig.commit();
+        super::super::tests::fetched(&rig.repo, &next);
+        let stale = check(&next);
+        assert_eq!(stale["allowed"], false);
+        assert_eq!(stale["baseMoved"], true);
+        assert!(stale["blockers"].to_string().contains("Call review again"));
+        assert!(stale["checked"].is_null());
+        let second = rig.review(&head);
+        assert_ne!(first, second);
+        rig.unit(&second, pass(&head, &next, true)).unwrap();
+        assert_eq!(check(&next)["allowed"], true);
+        rig.stop();
     }
 
     /// MCR-727: how long, where it waited, how many rounds, and what it ended with

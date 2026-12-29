@@ -501,7 +501,7 @@ mod tests {
             engineer: session("engineer"),
             supervisor: session("supervisor"),
             max_rounds: 4,
-            required_ci: ["check".to_owned()].into(),
+            required_ci: Some(["check".to_owned()].into()),
             first_environment: "dev".into(),
         }
     }

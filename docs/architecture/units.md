@@ -19,7 +19,7 @@ The lead adds missing criteria and starts engineers, then fresh validators after
 
 Unassigned engineers wait for task_assign. Across leads, ready refuses pending delivery and review refuses open lead tasks unless allowOpenTask is set.
 
-Members attest Git and CI. Work's `check` compares heads only. Protect the branch.
+Members attest Git and CI. For a check command, Work’s `check` also compares the validator’s base with the lead’s fetched base. Protect the branch.
 
 Revoke blocks damaged history. Restore only receipt-matching backups. History binds to the folder, issues and PRs across checkouts to the remote (SSH aliases differ). Before MCR-797 item names were global. New leads keep same-charter engineers and end others and unjudged validators unless held by unsent text or non-notification marks (any key without a record). At 8 MB change folders.
 

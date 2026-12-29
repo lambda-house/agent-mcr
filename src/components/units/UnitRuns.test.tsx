@@ -157,6 +157,22 @@ it('starts no member while none can start, and still closes, checks and revokes'
   expect([...host.querySelectorAll('.units-run')].map(run => run.getAttribute('aria-label'))).toEqual(['Run lost', 'Run old']);
 });
 
+it.each(['CI', 'Check command', 'Neither CI nor check command'])('shows the merge check recorded by members · %s', async mergeCheck => {
+  const head = 'a'.repeat(40);
+  const base = 'b'.repeat(40);
+  const command = mergeCheck === 'Check command' ? { passed: true, base } : undefined;
+  const delivery: Delivery = { runId: lead.runId, pullRequest: 7, head, checked: head, merged: null, mergeCheck,
+    checkCommand: command && 'make  test', open: {}, followUps: {},
+    rounds: [{ round: 1, validator: 'v1', head, verdict: 'approve', resolved: [], findings: [], command }] };
+  result = { ...status, runs: [lead], delivery: [delivery] };
+  await show();
+  expect(host.textContent).toContain('Merge check · ' + mergeCheck);
+  if (command) {
+    expect(host.textContent).toContain('make  test');
+    expect(host.textContent).toContain(`Check command passed on ${head} · base ${base}`);
+  }
+});
+
 it('shows what a run recorded: the pull request, each verdict with its findings, and the merge', async () => {
   const mine = { ...lead, runId: 'abcdef0123456789', digest: status.charter, session: 'lead' };
   const delivery = { runId: mine.runId, pullRequest: 7, head: 'b'.repeat(40), ready: [], checked: null as string | null, merged: null as string | null,

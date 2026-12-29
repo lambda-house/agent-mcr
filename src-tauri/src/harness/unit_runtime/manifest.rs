@@ -111,6 +111,8 @@ struct Base {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Checks {
     local_build: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    check_command: Option<super::CheckCommand>,
     /// The form's "CI environment": a name, and no check
     environment: String,
     pull_request_ci: PullRequestCi,
@@ -422,7 +424,7 @@ impl Manifest {
                 remote: r.remote.clone().ok_or(STALE)?,
             },
             base: Base { branch: r.base.clone(), commit: ground.commit.clone(), date: ground.date.clone() },
-            checks: Checks { local_build: r.local_build.clone(), environment: r.ci_environment.clone(), pull_request_ci: ground.ci.clone() },
+            checks: Checks { check_command: r.check_command.clone(), local_build: r.local_build.clone(), environment: r.ci_environment.clone(), pull_request_ci: ground.ci.clone() },
             choices: r.choices.clone(),
             members: p.for_run(&r.choices)?.iter().map(|(name, l)| {
                 let role = &l.profile;
@@ -446,11 +448,16 @@ impl Manifest {
         let mut words = vec![("local build's name", &approved.checks.local_build), ("CI environment's name", &approved.checks.environment)];
         words.extend(approved.auto_mode.servers.iter().map(|name| ("name of an MCP server your auto-mode root allows", name)));
         words.extend(approved.plan.iter().flat_map(Agreed::words));
+        words.extend(approved.checks.check_command.iter().map(|command| ("check command", &command.0)));
         words.extend(approved.prepared_by.iter().map(|name| ("name of the session that prepared the draft", name)));
         if let Some((what, _)) = words.iter().find(|(_, word)| home.len() > 1 && word.contains(&*home) || looks_secret(word)) {
             return Err(format!("The {what} holds the path of your home folder or looks like a secret, and the run's record keeps neither. Write it otherwise"));
         }
         Ok(Self { manifest: VERSION, digest: approved.digest()?, item_read_at, approved })
+    }
+
+    pub(super) fn command(&self) -> Option<&str> {
+        self.approved.checks.check_command.as_ref().map(|command| command.0.as_str())
     }
 
     pub(super) fn choices(&self) -> &super::Choices {
@@ -508,6 +515,7 @@ pub(crate) struct Asked {
     pub(crate) digest: String,
     /// What checks its pull request, and its limits
     pub(crate) may: String,
+    pub(super) check_command: Option<super::CheckCommand>,
     pub(super) choices: super::Choices,
     /// The scope and the criteria the check answered with. The question counts them, and those of the request have to be
     /// the same
@@ -540,9 +548,12 @@ pub(super) fn asked(source: &RunSource, status: &Value, commit: &str, remote: &s
     }).collect::<Vec<_>>().join(", ");
     let may = format!(
         "Model / effort: {members}\n{}\nAt most {engineers_at_once} engineers at once, {engineers} in all, {review_rounds} review rounds, {validators_without_verdict} validators without a verdict.",
-        kept.approved.checks.pull_request_ci.line()
+        match kept.command() {
+            Some(command) => format!("Validator must pass on the PR head: “{command}”"),
+            None => kept.approved.checks.pull_request_ci.line(),
+        }
     );
-    Ok(Asked { digest: kept.digest, may, choices: kept.approved.choices, plan: kept.approved.plan, prepared_by: kept.approved.prepared_by })
+    Ok(Asked { check_command: kept.approved.checks.check_command, digest: kept.digest, may, choices: kept.approved.choices, plan: kept.approved.plan, prepared_by: kept.approved.prepared_by })
 }
 
 #[cfg(test)]
@@ -568,7 +579,7 @@ pub(super) fn sample(source: &RunSource, plan: Option<Agreed>, prepared_by: Opti
         },
         repository: Repository { name: "repo".into(), remote: remote.into() },
         base: Base { branch: "main".into(), commit: commit.into(), date: "2026-12-27T10:00:00+01:00".into() },
-        checks: Checks { local_build: "local".into(), environment: "test".into(), pull_request_ci: PullRequestCi::None {} },
+        checks: Checks { check_command: None, local_build: "local".into(), environment: "test".into(), pull_request_ci: PullRequestCi::None {} },
         choices: super::Choices::new(),
         members: BTreeMap::from([("supervisor".into(), Member { role: "lead".into(), agent: "claude".into(), model: None, effort: None, mode: Some("auto".into()) })]),
         limits: Limits { engineers_at_once: 2, engineers: 12, review_rounds: 4, validators_without_verdict: 4 },

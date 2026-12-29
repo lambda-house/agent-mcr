@@ -6,7 +6,7 @@
 //! A draft never changes. Another one for the same source is a new one with a new id, so a start that names the draft its
 //! form was filled from is refused once a later one took its place. `SERIAL` holds a start from its check to its end, and a
 //! draft is stored or taken back under it too
-use super::{plan::{blank, unseen, Agreed}, question::LABEL, Harness, Request, RunSource, SERIAL};
+use super::{CheckCommand, plan::{blank, unseen, Agreed}, question::LABEL, Harness, Request, RunSource, SERIAL};
 use crate::harness::{current_of, label, registered, Message, Store, Tracked, ENDED};
 use crate::runner::{self, lock, now_ms};
 use crate::{refs, secret_shape::looks_secret};
@@ -37,7 +37,7 @@ pub(crate) struct Draft {
     /// The memory a Work item is of (`Harness::sign_in_id`): the same name in another memory can be another item
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sign_in_id: Option<String>,
-    /// None of these four has to be named: the operator fills in what is missing
+    /// None of these fields has to be named: the operator fills in what is missing
     #[serde(default, skip_serializing_if = "Option::is_none")]
     checkout: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -45,11 +45,15 @@ pub(crate) struct Draft {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     local_build: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    check_command: Option<CheckCommand>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     ci_environment: Option<String>,
     plan: Agreed,
     #[serde(default, skip_serializing_if = "super::Choices::is_empty")]
     choices: super::Choices,
 }
+
+type Proposal = (RunSource, [Option<String>; 4], Option<CheckCommand>, Agreed);
 
 impl Draft {
     fn stands(&self, now: u64) -> bool {
@@ -68,12 +72,12 @@ impl Draft {
     /// Every value, for the form and for the session it is of. No reader takes it for more than text
     fn shown(&self, id: &str) -> Value {
         json!({"id":id,"by":self.by,"at":self.at,"until":self.at + LIFE,"reference":self.source.reference(),"source":self.source,
-            "checkout":self.checkout,"base":self.base,"localBuild":self.local_build,"ciEnvironment":self.ci_environment,
+            "checkout":self.checkout,"base":self.base,"checkCommand":self.check_command,"localBuild":self.local_build,"ciEnvironment":self.ci_environment,
             "choices":self.choices,"scopeIn":self.plan.scope_in,"scopeOut":self.plan.scope_out,"criteria":self.plan.criteria})
     }
 
     /// The values of a call, each checked as one of the page: by the parse of the request the form would send
-    fn asked(args: &Value) -> Result<(RunSource, [Option<String>; 4], Agreed), String> {
+    fn asked(args: &Value) -> Result<Proposal, String> {
         let word = |name: &str| match &args[name] {
             Value::Null => Ok(None),
             Value::String(s) if !blank(s) && !s.chars().any(unseen) => Ok(Some(s.trim().to_owned())),
@@ -107,9 +111,9 @@ impl Draft {
         // What nobody named is checked as something plain, and stays unnamed
         let or = |n: usize, plain: &str| place[n].clone().unwrap_or_else(|| plain.to_owned());
         let checked = Request::parse(json!({"action":"status","revision":"draft","repository":or(0, if cfg!(windows) { r"C:\draft" } else { "/draft" }),
-            "base":or(1, "main"),"localBuild":or(2, "local"),"ciEnvironment":or(3, "none"),"source":source,"plan":plan}))?;
+            "base":or(1, "main"),"localBuild":or(2, "local"),"ciEnvironment":or(3, "none"),"source":source,"checkCommand":args["check_command"],"plan":plan}))?;
         checked.base_name()?;
-        Ok((source, place, checked.plan.ok_or("Name the scope and the criteria")?))
+        Ok((source, place, checked.check_command, checked.plan.ok_or("Name the scope and the criteria")?))
     }
 }
 
@@ -190,7 +194,7 @@ impl Store {
 impl Harness {
     /// The tool `unit_draft`. `me` is the caller as its process gave it
     pub(in crate::harness) fn unit_draft(&self, me: &str, args: &Value, under: &refs::Entered) -> Result<Value, String> {
-        const FIELDS: [&str; 11] = ["choices", "jira_key", "work_item", "checkout", "base", "local_build", "ci_environment", "scope_in", "scope_out", "criteria", "action"];
+        const FIELDS: [&str; 12] = ["check_command", "choices", "jira_key", "work_item", "checkout", "base", "local_build", "ci_environment", "scope_in", "scope_out", "criteria", "action"];
         self.check_units_on()?;
         let root = Self::root_of(&self.runner_sessions()?);
         let allowed = |s: &Store| {
@@ -229,7 +233,7 @@ impl Harness {
                 })
             }
             _ => {
-                let (source, [checkout, base, local_build, ci_environment], plan) = Draft::asked(args)?;
+                let (source, [checkout, base, local_build, ci_environment], check_command, plan) = Draft::asked(args)?;
                 let choices: super::Choices = serde_json::from_value(args.get("choices").cloned().unwrap_or_else(|| json!({})))
                     .map_err(|_| "choices: model and effort by member")?;
                 super::choices::check(&choices)?;
@@ -244,7 +248,7 @@ impl Harness {
                 let (id, replaced) = self.update(|s| {
                     allowed(s)?;
                     let by = s.sessions.get(me).map(|t| named(t, me, &home)).unwrap_or_default();
-                    s.prepare(me, Draft { choices, session: me.to_owned(), by, at: now_ms(), source, sign_in_id, checkout, base, local_build, ci_environment, plan })
+                    s.prepare(me, Draft { choices, session: me.to_owned(), by, at: now_ms(), source, sign_in_id, checkout, base, local_build, ci_environment, check_command, plan })
                 })?;
                 Ok(json!({"draft":lock(&self.store).draft(&id, now_ms()).map(|d| d.shown(&id)),"replaced":replaced,"says":SAYS}))
             }
@@ -318,8 +322,8 @@ mod tests {
     }
 
     fn draft(me: &str, key: &str, at: u64) -> Draft {
-        let (source, [checkout, base, local_build, ci_environment], plan) = Draft::asked(&with(json!({"jira_key":key}))).unwrap();
-        Draft { choices: Default::default(), session: me.into(), by: "Backlog lead".into(), at, source, sign_in_id: None, checkout, base, local_build, ci_environment, plan }
+        let (source, [checkout, base, local_build, ci_environment], check_command, plan) = Draft::asked(&with(json!({"jira_key":key}))).unwrap();
+        Draft { choices: Default::default(), session: me.into(), by: "Backlog lead".into(), at, source, sign_in_id: None, checkout, base, local_build, ci_environment, check_command, plan }
     }
 
     fn row(role: Option<&str>) -> Tracked {
@@ -366,8 +370,9 @@ mod tests {
 
     #[test]
     fn every_value_of_a_draft_is_checked_as_one_of_the_page() {
-        let (source, place, plan) = Draft::asked(&with(json!({"base":" main ","work_item":"demo/w-12"}))).unwrap();
+        let (source, place, command, plan) = Draft::asked(&with(json!({"base":" main ","work_item":"demo/w-12"}))).unwrap();
         assert_eq!(source, RunSource::WorkItem { project: "demo".into(), id: "w-12".into(), jira_key: Some("MCR-1".into()) });
+        assert!(command.is_none());
         assert_eq!(place, [None, Some("main".to_owned()), None, None], "what nobody named stays unnamed");
         assert_eq!((plan.scope_in.len(), plan.scope_out.len(), plan.criteria.len()), (1, 1, 2));
 
@@ -378,7 +383,7 @@ mod tests {
                 let why = Draft::asked(&with(json!({list: ["fine", bad]}))).unwrap_err();
                 assert!(!why.contains("ghp_") && !why.contains('\u{202e}'), "{why}");
             }
-            for word in ["jira_key", "work_item", "checkout", "base", "local_build", "ci_environment"] {
+            for word in ["check_command", "jira_key", "work_item", "checkout", "base", "local_build", "ci_environment"] {
                 let refused = Draft::asked(&with(json!({word: bad})));
                 assert!(refused.is_err(), "{word}: {bad:?}");
             }
@@ -403,6 +408,10 @@ mod tests {
             (json!({"checkout":if cfg!(windows) { r"C:\opened\..\other" } else { "/opened/../other" }}), false),
             (json!({"base":"--upload-pack=x"}), false),
             (json!({"local_build":7}), false),
+            (json!({"check_command":"a".repeat(160)}), true),
+            (json!({"check_command":"a".repeat(161)}), false),
+            (json!({"check_command":" test"}), false),
+            (json!({"check_command":false}), false),
         ] {
             assert_eq!(Draft::asked(&with(change.clone())).is_ok(), taken, "{change}");
         }
@@ -605,7 +614,8 @@ mod tests {
         fn a_draft_outlives_the_service_and_the_session_and_a_bad_one_costs_itself() {
             let desk = Desk::new("mcr822r");
             let own = desk.live("claude");
-            let id = desk.prepared(&own, with(json!({"checkout":"/not/granted","base":"main"})));
+            let id = desk.prepared(&own, with(json!({"checkout":"/not/granted","base":"main","check_command":"make  test"})));
+            assert_eq!(desk.form(&id).unwrap()["checkCommand"], "make  test");
             // Nothing started, and the folder it names was not looked at
             assert_eq!(lock(&desk.spawned).len(), 1);
             let new = desk.h.tool("session_restart", &json!({"session":own,"force":true})).unwrap()["id"].as_str().unwrap().to_owned();
