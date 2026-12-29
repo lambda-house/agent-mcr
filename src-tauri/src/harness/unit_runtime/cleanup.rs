@@ -37,7 +37,7 @@ impl Store {
         let (Some(run), Some(member)) = (t.unit_run.as_deref().filter(|run| super::hex(run, 32)), t.unit_member.as_deref().filter(|m| matches!(*m, "engineer" | "validator" | "supervisor"))) else {
             return Err("It is no member of a unit run".into());
         };
-        let mut causes = self.end_blockers(id)?;
+        let mut causes = self.end_blockers(id, false)?;
         // Marks and reports for the operator that the sentences above did not name
         if causes.is_empty() && (self.open_report(id).is_some_and(|r| r.kind != "done") || t.attention.as_ref().is_some_and(|a| a.report.as_deref() != Some("done"))) {
             causes.push("A mark or a report of it still waits for the operator".into());
@@ -51,7 +51,7 @@ impl Store {
                 } else if handoff != Some(r.id.as_str()) {
                     causes.push("It got a prompt or more work after its final handoff and has to report done again".into());
                 } else if t.turn_ended < r.created {
-                    causes.push("The turn of its final handoff has not ended".into());
+                    causes.push("No end was recorded for the turn of its final handoff".into());
                 }
                 if self.tasks.values().any(|task| task.session == id && task.created > r.created) {
                     causes.push("It got a task after its final handoff".into());
@@ -167,7 +167,7 @@ fn shell_below(table: &[Process], root: i32) -> bool {
     root > 0 && work_below(table, root).iter().any(|p| is_shell(&p.command))
 }
 
-fn quiet_tree(table: &[Process], root: i32) -> Result<(), &'static str> {
+pub(in crate::harness) fn quiet_tree(table: &[Process], root: i32) -> Result<(), &'static str> {
     if root <= 0 || !table.iter().any(|p| p.pid == root && readable(&p.command)) {
         return Err(UNREADABLE);
     }
@@ -418,6 +418,27 @@ mod tests {
         // The same process twice, or below itself
         assert_eq!(quiet(&with(&file_watcher(20, 10))).0, Err(SHELL_RUNS));
         assert_eq!(quiet(&with(&[process(10, 22, "claude")])).0, Err(SHELL_RUNS));
+    }
+
+    #[test]
+    fn lost_stop_keeps_a_unit_open_without_claiming_the_turn_still_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = Harness::open(dir.path());
+        h.update(|s| {
+            handoff(s, "lead", "supervisor");
+            handoff(s, "ex", "engineer");
+            let t = s.sessions.get_mut("ex").unwrap();
+            t.supervisor = Some("lead".into());
+            t.state = "working".into();
+            t.turn_heard = true;
+            t.turn_ended = 0;
+            t.agent_session = Some("conversation".into());
+            t.possible_stop = Some(now_ms());
+        });
+        let review = h.supervision_status("lead", &json!({"session":"ex"})).unwrap();
+        let cause = review["keptOpenBy"].as_str().unwrap();
+        assert!(cause.contains("possible lost Stop") && cause.contains("No end was recorded"), "{cause}");
+        assert!(!cause.contains("running turn") && !cause.contains("has not ended"));
     }
 
     #[test]

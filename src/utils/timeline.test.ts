@@ -1,5 +1,6 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { duration, line, newest, runFigures, withOlder, type RunStats, type TimelinePage, type TrackEvent } from './timeline';
+import { duration, flagName, line, newest, runFigures, withOlder, type RunStats, type TimelinePage, type TrackEvent } from './timeline';
 
 const event = (seq: number, what: TrackEvent['what'] = { kind: 'ended' }): TrackEvent => ({ seq, at: seq * 1000, what });
 const page = (from: number, to: number, prev: number | null, track = 'trk-1'): TimelinePage =>
@@ -33,6 +34,17 @@ describe('the pages of a timeline', () => {
 });
 
 describe('the lines of a timeline', () => {
+  it('names every watchdog rule in plain words', () => {
+    const source = readFileSync(new URL('../../src-tauri/src/tracker/watchdog.rs', import.meta.url), 'utf8');
+    const rules = source.match(/pub enum Rule \{([^}]+)\}/)?.[1].split(',').map(s => s.trim()).filter(Boolean);
+    expect(rules).toContain('LostStop');
+    for (const name of rules ?? []) {
+      const rule = name.replace(/([a-z])([A-Z])/g, '$1-$2').toLowerCase();
+      expect(flagName(rule)).not.toBe(rule);
+    }
+    expect(said({ change: 'flagged', rule: 'lost-stop' })?.what).toBe('Flagged: the transcript suggests the turn ended without a Stop signal');
+  });
+
   it('says who did what, with the words that were said', () => {
     expect(line(event(1, { kind: 'state', member: 'b', from: 'working', to: 'waiting' }), 'root')).toEqual({ who: 'b', what: 'working → waiting for you' });
     expect(said({ change: 'reportFiled', report: { kind: 'needs_human', text: 'Merge?' } })).toEqual({ who: 'a', what: 'Asked you', text: 'Merge?', tone: 'ask' });

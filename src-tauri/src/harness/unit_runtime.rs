@@ -13,6 +13,7 @@ mod manifest;
 mod plan;
 pub(crate) mod question;
 mod told;
+pub(super) use cleanup::quiet_tree;
 pub(super) use draft::Draft;
 pub(super) use told::Shown;
 use crate::agents::envelope::Rung;

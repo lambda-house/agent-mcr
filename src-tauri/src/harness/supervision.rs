@@ -119,12 +119,14 @@ impl Store {
             })
             .collect();
         let unfinished = self.unfinished(id);
+        let lost_stop = t.lost_stop(now_ms());
         let status = json!({
             "session": id, "supervisor": t.supervisor, "createdBy": t.created_by,
             "state": t.state, "since": t.since, "role": t.role, "status": t.status,
             "attention": t.attention.as_ref().map(|a| &a.kind), "draft": t.draft,
             "refs": t.refs, "links": t.self_links.iter().map(|link| &link.key).collect::<Vec<_>>(),
             "children": self.executors(id), "cwd": t.cwd, "worktree": t.worktree.as_ref().map(|w| w.path.to_string_lossy()),
+            "possibleLostStopAt": lost_stop.map(|(_, at)| at),
             "openTasks": open, "waits": waits, "questions": questions, "unreadMessages": unread.len(),
             "lastResult": last, "lastMessage": t.last_message, "lastMessageAt": t.last_message_at,
             "reports": reports, "unfinished": unfinished,
@@ -138,6 +140,7 @@ impl Store {
             &t.numbers,
             t.launched,
             t.turn_ended,
+            lost_stop,
             t.status_since,
             t.operator_sent,
             &t.awaits,
@@ -272,7 +275,13 @@ impl Harness {
             });
             // A recorded end audit has its text removed by Item::told. File
             // the supervisor's own status so the journal keeps the handover.
-            let report = s.report(me, "status", &note(keeps))?;
+            let mut handover = note(keeps);
+            if s.sessions.get(id).and_then(|t| t.lost_stop(now_ms())).is_some() {
+                for task in s.tasks.values().filter(|t| t.session == id && t.state == "working") {
+                    handover.push_str(&format!("\nTaking over task {} whose turn end may be missing.", task.id));
+                }
+            }
+            let report = s.report(me, "status", &handover)?;
             // With the clock set back, a task taken over here can be of a later time than now
             let tasks = s.tasks.values().filter(|task| task.session == id);
             let newest = tasks.map(|task| task.created).max();
