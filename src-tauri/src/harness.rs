@@ -2191,6 +2191,10 @@ pub struct Tracked {
     /// single key or an Enter. Every key after it is a line (MCR-375)
     #[serde(skip)]
     answer_taken: Option<u64>,
+    /// The current line began after this prompt's answer. The mark and
+    /// the first key can share a millisecond (MCR-847).
+    #[serde(skip)]
+    draft_after_answer: bool,
     /// When the hold began that an Enter ended while the session was at work,
     /// and when that Enter was told. It may have answered a question whose
     /// mark is still under way (`keep_behind_prompt`, MCR-375)
@@ -6754,6 +6758,8 @@ fn drop_prompt(tracked: &mut Tracked, came: Option<u64>) {
 /// after one that went to a dialog, and for the others always, the hold stays
 /// until the next Enter or Clear hold.
 fn keep_behind_prompt(tracked: &mut Tracked) {
+    tracked.answer_taken = None;
+    tracked.draft_after_answer = false;
     if let Some((typed, _)) = tracked.entered.take().filter(|(_, at)| now_ms().saturating_sub(*at) <= ANSWER_LEAD_MS) {
         (tracked.draft, tracked.typed, tracked.held_told) = (true, typed, false);
         (tracked.draft_generation, tracked.draft_word) = (None, DraftWord::More);
@@ -6865,6 +6871,7 @@ const BOX_NOT_FOUND: &str = "the input box of that session was not found on its 
 /// the app is telling just now lands before anything is typed there.
 fn clear_draft(tracked: &mut Tracked, now: u64) {
     tracked.draft = false;
+    tracked.draft_after_answer = false;
     tracked.draft_generation = None;
     tracked.placed = None;
     tracked.unsent = None;
@@ -14716,7 +14723,7 @@ impl Harness {
                 // Ctrl+C went to that prompt and sent or emptied nothing in the box:
                 // it neither ends nor takes over a hold from before the mark, nor
                 // that of the harness's own unsent text (MCR-339, MCR-375)
-                let stays = |t: &Tracked| t.draft && t.attention.as_ref().is_some_and(|a| a.kind == "permission" && (t.unsent.is_some() || t.typed <= a.since));
+                let stays = |t: &Tracked| t.draft && t.attention.as_ref().is_some_and(|a| a.kind == "permission" && (t.unsent.is_some() || (t.typed <= a.since && !t.draft_after_answer)));
                 let may_clear = |t: &Tracked| !stays(t) && (enter || t.draft_generation == owner);
                 // An Enter at a prompt is the prompt's: it answers no report and tells no
                 // publisher that the operator typed there. Only one that sends a line begun
@@ -14770,6 +14777,7 @@ impl Harness {
                                     // share a millisecond. Don't let answered() take a second key
                                     // for the answer, or the line reported with an Enter (MCR-642).
                                     let after_answer = asks(t) && (enter || !at_prompt);
+                                    t.draft_after_answer = after_answer;
                                     let line = if after_answer && word == DraftWord::One { DraftWord::More } else { word };
                                     (t.draft_generation, t.draft_word) = (owner, line);
                                 } else if may_clear(t) {
@@ -22207,8 +22215,16 @@ mod tests {
         assert_eq!((open(&h), shown(&h)), (standing.clone(), listed.clone()));
         // A line begun before the prompt: no Enter while the mark stands is
         // known to send it, so the report stays open, also when it was sent
+        // Force the same timestamp in both orders. Only a new line after
+        // the answer can be sent while the permission mark still stands.
+        let tie_draft_to_prompt = || h.update(|s| {
+            let t = s.sessions.get_mut("lead").unwrap();
+            assert!(t.draft);
+            t.typed = t.attention.as_ref().unwrap().since;
+        });
         key("operator_draft", true, false);
         ask();
+        tie_draft_to_prompt();
         key("operator_input", false, false);
         key("operator_input", false, false);
         assert!(lock(&h.store).sessions["lead"].draft);
@@ -22224,6 +22240,7 @@ mod tests {
         key("operator_input", false, false);
         key("operator_draft", true, true);
         assert_eq!(open(&h).1, Some(rid.clone()));
+        tie_draft_to_prompt();
         key("operator_input", false, false);
         {
             let s = lock(&h.store);
