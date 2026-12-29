@@ -28167,13 +28167,15 @@ Esc to cancel";
         let at = now_ms() - 31 * 60_000;
         let stamp = chrono::DateTime::from_timestamp_millis(at as i64).unwrap().to_rfc3339();
         let row = json!({"type":"system","subtype":"turn_duration","timestamp":stamp,"sessionId":PROMPTED});
-        let prompt = json!({"type":"user","timestamp":chrono::DateTime::from_timestamp_millis(at as i64 - 1000).unwrap().to_rfc3339(),"message":{"content":"Build it"}});
+        let task = format!("Prepare the sample report.\n{}List missing dates.", "Check the source of each record.\n".repeat(40));
+        let pasted = format!("\n\n<pasted_content id=\"A7\">\n{task}\n</pasted_content id=\"A7\">\n");
+        let prompt = json!({"type":"user","timestamp":chrono::DateTime::from_timestamp_millis(at as i64 - 1000).unwrap().to_rfc3339(),"message":{"content":pasted}});
         let body = format!("{prompt}\n{row}\n");
         std::fs::write(&file, &body).unwrap();
         h.hook("p", "UserPromptSubmit", &json!({"session_id": PROMPTED}));
         let heard = h.update(|s| {
             if working {
-                s.tasks.insert("t123".into(), Task { id:"t123".into(), session:"p".into(), state:"working".into(), by:"up".into(), started:at-2000, text:"Build it".into(), ..Task::default() });
+                s.tasks.insert("t123".into(), Task { id:"t123".into(), session:"p".into(), state:"working".into(), by:"up".into(), started:at-2000, text:task, ..Task::default() });
             }
             let t = s.sessions.get_mut("p").unwrap();
             (t.launched, t.since, t.heard_at) = (at - 3000, at - 2000, at);
