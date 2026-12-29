@@ -622,6 +622,9 @@ mod tests {
         assert_eq!(profiles::supervisor(dir.path()).unwrap().profile, of("supervisor@supervisor"));
         assert_eq!(of("supervisor@supervisor").context, Context { skills: vec!["main-line".into(), "discovered-work".into(), "close-out".into()], mcp: Mcp { require: vec!["atlassian".into()] }, inventory: Inventory::default() });
         assert_eq!(of("implementer@implementer").limits.reservations, ["mac-gate", "mermaid"]);
+        for id in ["validator@validator-claude", "backlog@backlog"] {
+            assert_eq!(of(id).tools.deny, ["Edit", "Write"]);
+        }
         let sre = of("sre@sre");
         assert_eq!((sre.role, sre.context.mcp.require, sre.contract.owner_words), (Role::Sre, vec!["kubernetes".to_string()], vec!["restart".to_string(), "scale".to_string()]));
         assert!(profiles::picker(dir.path()).iter().any(|p| p["id"] == "sre@sre"), "the start menu offers it");
@@ -650,7 +653,10 @@ mod tests {
         for (old, name) in OLD_IDS.into_iter().filter(|(_, name)| *name != "sre") {
             let file_name = format!("{}.toml", old.replace('@', "-"));
             let built_in = profiles::built_in_text(&file_name).unwrap_or_else(|| panic!("{file_name}"));
-            let was = profiles::parse(built_in, profiles::Origin::Builtin).unwrap();
+            let mut was = profiles::parse(built_in, profiles::Origin::Builtin).unwrap();
+            if matches!(name, "validator-claude" | "backlog") {
+                was.tools.deny.splice(..0, profiles::NO_DELIVERY_DENIES.map(String::from));
+            }
             let now = expand(name, &file.roles[name]).unwrap();
             // Everything but the id, version, label and definition is the same
             let strip = |p: &AgentProfile| AgentProfile { id: String::new(), version: 1, label: String::new(), definition: String::new(), ..p.clone() };

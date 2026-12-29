@@ -50,7 +50,7 @@ pub const DELIVERY_WORDS: [&str; 2] = ["merge", "push"];
 /// no ordinary branch push. Fewer safe rules over exhaustive ones (review
 /// 17009): a false deny of a normal push is worse than a missed exotic
 /// form, and the boundary that holds is the protection of main. Not caught:
-/// `git -C <dir> push`, `git -c ... push`, an alias, a script, bundled short
+/// `git -c ... push`, an alias, a script, bundled short
 /// flags (`-uf`), `--prune`, deleting main with `--delete`/`-d` before the
 /// remote or after another ref, `:main` without a remote,
 /// `:refs/heads/main`, and a ref update through `gh api`
@@ -80,7 +80,7 @@ pub const FORCE_PUSH_DENIES: [&str; 14] = [
 /// also of an older pinned profile, so no profile has to list them. They
 /// deny explicit tag pushes in the command text and nothing more: git also
 /// picks refs from its config (`push.followTags`, a `remote.<name>.push`
-/// refspec), and `git -C`, `git -c`, aliases and scripts fall outside the
+/// refspec), and `git -c`, aliases and scripts fall outside the
 /// pre-approved `git push origin *` (they prompt, or go to the classifier
 /// under an auto-mode root) and outside these rules.
 ///
@@ -122,6 +122,16 @@ pub fn tag_push_denies(cmd_exe: bool) -> Vec<String> {
         ]
         .map(String::from),
     );
+    rules
+}
+
+/// Add the directory form at launch so older pins get it too. The allow
+/// rules still require a bare command from the worktree.
+pub fn lead_push_denies(cmd_exe: bool) -> Vec<String> {
+    let mut rules = tag_push_denies(cmd_exe);
+    let with_dir = FORCE_PUSH_DENIES.iter().copied().chain(rules.iter().map(String::as_str))
+        .map(|rule| rule.replacen("git push ", "git -C * push ", 1)).collect::<Vec<_>>();
+    rules.extend(with_dir);
     rules
 }
 
@@ -1436,9 +1446,9 @@ You lead one track below the Supervisor, with executors of your own.
 - If your profile delivers (`push: delivery` in `whoami`, and merge and push are not in your `ownerWords`), you are in charge of your track's delivery. Merge only a commit that has all of these: an independent validator's APPROVE on that exact commit (the other lineage); green CI on the merge result; a hand-in comment on the issue.
 - Always push as `git push origin <branch>` and verify that `origin` points to the track's GitHub repository. For the pre-approved Claude Code merge, check that the PR head is the approved commit immediately before running `gh pr merge --merge -- <PR>`. The final `--` ends option parsing. Use the normal approval flow for `--match-head-commit`, which lets GitHub enforce the expected head itself. Run each as a bare command from the worktree, with no chaining, pipes or `git -C`. Deny rules take precedence. Never merge with `--admin`.
 - Codex keeps its `on-request` approvals. Its command-prefix allows run outside the sandbox and apply through shared config layers. The harness's approval hook reports the prompt for the operator to decide (D6).
-- Never force-push, and never rewrite main. Your deny rules catch the usual forms (`--force` and its kin, `-f`, `+ref`, `--mirror`, and deleting main as `:main`, `--delete main` or `-d main` after the remote) and not `git -C <dir> push`, `git -c ... push`, an alias, a script, bundled short flags such as `-uf`, `--prune`, other orders of deleting main, or a ref update through `gh api`; never use those to get around them. Main's protection is the guard.
+- Never force-push, and never rewrite main. Your deny rules catch the usual forms (`--force` and its kin, `-f`, `+ref`, `--mirror`, and deleting main as `:main`, `--delete main` or `-d main` after the remote) including with `git -C <dir>`, and miss `git -c ... push`, an alias, a script, bundled short flags such as `-uf`, `--prune`, other orders of deleting main, or a ref update through `gh api`; never use those to get around them. Main's protection is the guard.
 - A version tag is the owner's, like a release: never create or push one, never push tags (`--tags`, `--follow-tags`, `refs/tags/...`, `tag <name>`), and ask for it as a need with the word `release`. A pushed `v*` tag starts the release workflow. This holds on every adapter.
-- On Claude Code, your launch also denies those explicit forms and a name that starts with `v` and a digit, quoted or after a colon, and `tags/v...`: push a branch named that way as `HEAD:refs/heads/<branch>`. On Windows the rules for double-quoted names are left out, and whether Claude Code catches such a name there is not verified. The rules see only the command text: git can still push tags through its config (`push.followTags`, a `remote.<name>.push` refspec), and `git -C`, `git -c`, aliases and scripts are not caught; never use those to get around them. On Codex no such list exists: the rule above is yours to keep.
+- On Claude Code, your launch also denies those explicit forms and a name that starts with `v` and a digit, quoted or after a colon, and `tags/v...`: push a branch named that way as `HEAD:refs/heads/<branch>`. On Windows the rules for double-quoted names are left out, and whether Claude Code catches such a name there is not verified. The rules see only the command text: git can still push tags through its config (`push.followTags`, a `remote.<name>.push` refspec), and `git -c`, aliases and scripts are not caught; never use those to get around them. On Codex no such list exists: the rule above is yours to keep.
 - Comment the merge on the issue: commit, CI run, validator comment.
 - Rebuilds, restarts and deploys are still the owner's words. Ask for them as a need.
 - If your profile does not deliver (`push: none`), merge and push stay the owner's words: never merge.
@@ -1984,7 +1994,7 @@ mod tests {
         assert_eq!(claude.tools.deny, FORCE_PUSH_DENIES.map(String::from).to_vec());
         assert!(NO_DELIVERY_DENIES.iter().all(|r| !claude.tools.deny.contains(&r.to_string())), "the lead may push and merge");
         assert!(loaded.get("lead@codex").unwrap().profile.tools.deny.is_empty(), "Codex takes no tool lists");
-        // The others: no push, every core owner word, the push and merge denies where they were
+        // The others: no push, every core owner word, the push and merge denies for the Claude workers
         let others: Vec<&Entry> = loaded.profiles.iter().filter(|e| e.profile.role != Role::Lead).collect();
         assert_eq!(others.len(), BUILT_INS.len() - 2);
         for e in others {
@@ -1992,8 +2002,10 @@ mod tests {
             assert_eq!((p.permissions.push, p.version), (Push::None, 1), "{}", p.id);
             assert!(core.iter().all(|w| p.owner_words().contains(w)), "{}", p.id);
         }
-        let deny = &loaded.get("implementer@claude-opus").unwrap().profile.tools.deny;
-        assert!(NO_DELIVERY_DENIES.iter().all(|r| deny.contains(&r.to_string())), "the implementer still never pushes or merges");
+        for id in ["implementer@claude-opus", "validator@claude-opus", "backlog@claude-opus"] {
+            let deny = &loaded.get(id).unwrap().profile.tools.deny;
+            assert!(NO_DELIVERY_DENIES.iter().all(|r| deny.contains(&r.to_string())), "{id}");
+        }
         // The guide: the lead's part carries the delivery contract, the implementer still never merges
         let lead = role_part("lead");
         for clause in ["independent validator's APPROVE on that exact commit", "green CI on the merge result", "hand-in comment on the issue", "Never force-push, and never rewrite main", "Comment the merge on the issue", "Rebuilds, restarts and deploys are still the owner's words", "A version tag is the owner's, like a release", "ask for it as a need with the word `release`", "This holds on every adapter", "On Claude Code, your launch also denies", "whether Claude Code catches such a name there is not verified", "On Codex no such list exists"] {
@@ -2052,7 +2064,7 @@ mod tests {
         };
         let lead = choose(config, "lead@claude-opus").unwrap();
         let member = choose(config, "implementer@claude-opus").unwrap();
-        let watcher = choose(config, "backlog@claude-opus").unwrap();
+        let watcher = bare("claude").unwrap();
 
         // The profile holds the two alone, so a version pinned before MCR-799 is this one, and its launch has them all
         assert_eq!(member.profile.tools.deny, NO_DELIVERY_DENIES);
@@ -2321,14 +2333,30 @@ mod tests {
                 let start = words.iter().position(|word| word == flag).unwrap() + 1;
                 words[start..].iter().take_while(|word| !word.starts_with("--"))
             };
-            // What the launcher controls: the cmd.exe line carries no `"` rule, the other eleven (ten names, `refs/tags/`)
-            assert_eq!(rules("--disallowedTools").filter(|rule| rule.starts_with("Bash(")).filter(|rule| rule.contains('"')).count(), if cmd_exe { 0 } else { 11 }, "cmd.exe {cmd_exe}");
+            // What the launcher controls: the cmd.exe line carries no `"` rule, the other eleven per form (ten names, `refs/tags/`)
+            assert_eq!(rules("--disallowedTools").filter(|rule| rule.starts_with("Bash(")).filter(|rule| rule.contains('"')).count(), if cmd_exe { 0 } else { 22 }, "cmd.exe {cmd_exe}");
             for mid_empty in [false, true] {
                 let allowed = |cmd: &str| rules("--allowedTools").filter(|rule| rule.starts_with("Bash(")).any(|rule| bash_rule_matches(rule, cmd, mid_empty));
                 let denied = |cmd: &str| rules("--disallowedTools").filter(|rule| rule.starts_with("Bash(")).any(|rule| bash_rule_matches(rule, cmd, mid_empty));
                 let at = format!("(cmd.exe {cmd_exe}, mid_empty {mid_empty})");
                 if !cmd_exe {
                     assert!(allowed("git push origin \"refs/tags/v0.2.4\"") && denied("git push origin \"refs/tags/v0.2.4\""), "{at}");
+                }
+                for cmd in [
+                    "git -C repo push --force-with-lease origin main",
+                    "git -C repo push origin -f",
+                    "git -C repo push origin +HEAD:main",
+                    "git -C repo push --mirror",
+                    "git -C repo push origin :main",
+                    "git -C repo push origin --tags",
+                    "git -C repo push --follow-tags origin",
+                    "git -C repo push origin HEAD:refs/tags/release",
+                    "git -C 'my repo' push origin v2.0",
+                ] {
+                    assert!(denied(cmd) && !allowed(cmd), "{cmd} {at}");
+                }
+                for cmd in ["git -C repo push origin validator-fix", "git -C repo push origin HEAD:refs/heads/v2-test"] {
+                    assert!(!denied(cmd) && !allowed(cmd), "{cmd} {at}");
                 }
                 // Every digit on its own, so no digit's rule can stand in for another's
                 for d in 0..10 {
@@ -2925,7 +2953,7 @@ mod tests {
         let dir = temp("mcr-refresh-");
         let backlog = choose(&dir, "backlog@claude-opus").unwrap();
         pin(&dir, &backlog).unwrap();
-        let role = |mode: &str| format!("agent: claude\npermissions:\n  mode: {mode}\n  deny: [Edit, Write]\nlimits:\n  max_executors: 1\n");
+        let role = |mode: &str| format!("agent: claude\npermissions:\n  mode: {mode}\n  deny_sets: [push-and-merge]\n  deny: [Edit, Write]\nlimits:\n  max_executors: 1\n");
         set_roles(&dir, &[("mine", &role("manual"))]);
         // It fits the backlog creator: started as it is, with the ceiling recorded
         let (mut started, notes) = lower_of(&choose(&dir, "custom@mine").unwrap(), &backlog.profile).unwrap();
