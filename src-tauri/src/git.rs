@@ -332,6 +332,10 @@ pub fn run_from(
         }
         command.arg(operation);
         let operation = operation.as_ref();
+        // main_checkout distinguishes Git's "not a git repository" from an unreadable repository.
+        if operation == "rev-parse" && operands.iter().any(|arg| arg.as_ref() == "--git-common-dir") {
+            command.env("LC_ALL", "C");
+        }
         let shows_diff = ["diff", "show", "log"]
             .iter()
             .any(|name| operation == OsStr::new(name));
@@ -345,6 +349,8 @@ pub fn run_from(
         }
         command.args(operands);
     }
+    #[cfg(test)]
+    tests::C_LOCALE.with(|seen| seen.set(command.get_envs().any(|(key, value)| key == "LC_ALL" && value == Some(OsStr::new("C")))));
     #[cfg(test)]
     if let Some(mut hook) = tests::BEFORE_RUN.with(|hook| hook.borrow_mut().take()) {
         hook()
@@ -1028,6 +1034,7 @@ pub mod tests {
     use super::*;
 
     thread_local! {
+        pub static C_LOCALE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// The folder and arguments of each run on this thread.
         pub static RAN: std::cell::RefCell<Vec<(std::path::PathBuf, Vec<std::ffi::OsString>)>> = const { std::cell::RefCell::new(Vec::new()) };
     }

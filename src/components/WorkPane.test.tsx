@@ -492,8 +492,8 @@ describe('Work pane', () => {
       expect(entry().disabled).toBe(true);
       expect(rowOf('w-1').textContent).toContain('A start for main/w-1 is on its way');
       const reads = vi.mocked(harnessApi.work).mock.calls.length;
-      await act(async () => give({ ...checked, start: undefined, started: { runId: RUN, member: 'supervisor', session: '0123456789ab' } })); await flush();
-      expect(rowOf('w-1').textContent).toContain('Run cccccccc works on main/w-1. Its lead is session 0123456789ab.');
+      await act(async () => give({ ...checked, start: undefined, started: { runId: RUN, member: 'supervisor', session: '0123456789ab', willAsk: ['trust'] } })); await flush();
+      expect(rowOf('w-1').textContent).toContain('Run cccccccc works on main/w-1. Its lead is session 0123456789ab. Folder trust was not recorded.');
       // The start took the item, so the rows are read again
       expect(vi.mocked(harnessApi.work).mock.calls.length).toBeGreaterThan(reads);
       expect(asked()).toEqual(['status', 'status', 'start']);

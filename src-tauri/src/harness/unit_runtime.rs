@@ -1896,7 +1896,12 @@ impl Book {
         Ok(())
     }
 
+    #[cfg(test)]
     fn reserve(&mut self, r: &Request, p: &Plan, live: &[Value]) -> Result<Value, String> {
+        self.reserve_for(By::Operator, r, p, live)
+    }
+
+    fn reserve_for(&mut self, by: By<'_>, r: &Request, p: &Plan, live: &[Value]) -> Result<Value, String> {
         if !self.approved(p) || r.digest.as_ref() != Some(&p.digest) {
             return Err(STALE.into());
         }
@@ -2083,10 +2088,19 @@ impl Book {
         let first = if r.local { String::new() } else { read_first(reference, member, r.action == Action::Start, another) };
         // Then the text names the item to look up, and `check_unit_spawn` asks for the same sign-in once more
         let reads_item = !r.local && !another && refs::work_item(reference).is_some();
-        let mut task = format!(
-            "Feature Delivery run {run_id}, {member}, only {reference}.{first} Read the pinned role guide. {limit}{}",
+        let guide = if member == "engineer" && !matches!(by, By::Lead(Some(_))) {
+            " You have no assignment yet. Read the item and the numbered criteria with unit status, then end this turn. Do not build, change files or call ready until the lead's assignment arrives."
+        } else {
             tool_guide(member, r.local, r.shared())
-        );
+        };
+        let mut task = format!("Feature Delivery run {run_id}, {member}, only {reference}.{first} Read the pinned role guide. {limit}{guide}");
+        if member == "supervisor" {
+            task.push_str(" Give the engineer its assignment in the engineer call, field assignment. Without it the engineer waits for task_assign. Wait for its task to finish before review.");
+        } else if let ("engineer", By::Lead(Some(assignment))) = (member, by) {
+            super::plain_prompt(assignment)?;
+            task.push_str(" Your assignment from the lead: ");
+            task.push_str(assignment);
+        }
         let beside = jira_key.as_ref().filter(|_| refs::work_item(reference).is_some());
         if let Some(key) = beside {
             task.push_str(&format!(" Its Jira issue is {key}."));
@@ -2204,11 +2218,11 @@ enum Trust {
 /// Who asks for a member's launch. It is the entry the request came in by, which the service opens by the caller's own
 /// process: `unit_runtime` for the app alone, `unit_tool` for a session. No request names it
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum By {
+enum By<'a> {
     /// They answered a question: the launch is held to what that showed
     Operator,
     /// Nobody was asked: the run's grant alone holds
-    Lead,
+    Lead(Option<&'a str>),
 }
 
 impl Covered {
@@ -2585,14 +2599,14 @@ impl Harness {
     #[allow(clippy::too_many_arguments)]
     fn unit_launch(
         &self,
-        by: By,
+        by: By<'_>,
         r: &Request,
         value: Value,
         p: &Plan,
         book: &mut Book,
         journal: &Journal,
         under: &refs::Entered,
-    ) -> Result<String, String> {
+    ) -> Result<(String, Value), String> {
         let repo = Path::new(&r.repository);
         if self.resolve(repo).as_deref().ok() != Some(repo) || !agent_found("claude", repo) {
             return Err("Check the repository folder and Claude installation".into());
@@ -2617,7 +2631,7 @@ impl Harness {
         let Covered { matched: shown, trust, .. } = found;
         let main = if let Trust::Repository(main) = trust { Some(main) } else { None };
         let members = grant.as_ref().map(|g| g.members.clone());
-        let unit = UnitLaunch { sent: std::cell::Cell::new(false), shown, main, members };
+        let unit = UnitLaunch { assigned: matches!(by, By::Lead(Some(_))), sent: std::cell::Cell::new(false), shown, main, members };
         // Made here again, with the grant of this launch: a Work start gets the manifest whose digest its question showed, or nothing
         let manifest = match &grant {
             Some(grant) if r.work_start() => Some(manifest::Manifest::build(r, p, grant, &self.launch_home()?)?),
@@ -2637,7 +2651,7 @@ impl Harness {
             let approval = if gave { " The approval it gave stays." } else { "" };
             format!("{}. Unit launch unconfirmed. Check Live for {session} before proceeding.{approval}{trust}", error.trim_end_matches('.'))
         };
-        let mut req = book.reserve(r, p, &self.runner_sessions()?)?;
+        let mut req = book.reserve_for(by, r, p, &self.runner_sessions()?)?;
         if let Some(grant) = grant.filter(|_| r.action == Action::Start) {
             let run = book.records.last().ok_or("Missing reservation")?.run_id.clone();
             book.grants.insert(run.clone(), grant);
@@ -2691,7 +2705,7 @@ impl Harness {
         self.pause("launch confirmed");
         // The history on disk is the one from before the spawn: it has the launch, unconfirmed
         journal.save(book).map_err(|why| unconfirmed(&format!("The session started, but that could not be saved ({why})"), &record.session))?;
-        Ok(record.session.clone())
+        Ok((record.session.clone(), result["willAsk"].clone()))
     }
 
     fn unit_journal(&self, history: &str) -> Result<Journal<'_>, String> {
@@ -2844,13 +2858,31 @@ impl Harness {
             }
         };
         // The same request the operator's button sends, for the run of the caller
-        let launch = |r: &mut Request, book: &mut Book, action: Action| -> Result<String, String> {
+        let launch = |r: &mut Request, book: &mut Book, action: Action| -> Result<(String, Value), String> {
             r.action = action;
             let value = serde_json::to_value(&*r).map_err(|e| e.to_string())?;
             let (remote, sign_in, sign_in_id) = (r.remote.take(), std::mem::take(&mut r.sign_in), r.sign_in_id.take());
             *r = Request { remote, sign_in, sign_in_id, ..Request::parse(value.clone())? };
-            self.unit_launch(By::Lead, r, value, &p, book, &journal, under)
+            let assignment = match args.get("assignment") {
+                Some(value) if action == Action::Engineer => {
+                    let text = value.as_str().map(str::trim).filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+                        .ok_or("assignment: give the engineer one plain line")?;
+                    if super::wait_secret(text) {
+                        return Err(super::TASK_SECRET.into());
+                    }
+                    Some(text)
+                }
+                _ => None,
+            };
+            self.unit_launch(By::Lead(assignment), r, value, &p, book, &journal, under)
         };
+        if member == "engineer" && act == "ready" {
+            let store = runner::lock(&self.store);
+            let typing = store.sessions.get(me).is_some_and(|s| s.attempt.as_ref().is_some_and(|a| a.what == "task") || s.behind_turn.is_some());
+            if let Some(task) = store.tasks.values().find(|t| t.session == me && Some(&t.by) == lead.as_ref() && t.open() && (t.state == "queued" || typing)) {
+                return Err(format!("Your lead's task {} is waiting for delivery. End this turn and complete that assignment before ready.", task.id));
+            }
+        }
         if local && (matches!(act, "followup" | "check" | "merged") || args.get("pr").is_some()) {
             return Err("Local runs stop at review. No pull request or merge is permitted.".into());
         }
@@ -2899,11 +2931,11 @@ impl Harness {
                 json!({"recorded":true})
             }
             ("supervisor", "engineer") => {
-                let session = launch(&mut r, &mut book, Action::Engineer)?;
+                let (session, will_ask) = launch(&mut r, &mut book, Action::Engineer)?;
                 if shared {
-                    json!({"started":session,"folder":r.repository})
+                    json!({"started":session,"willAsk":will_ask,"folder":r.repository})
                 } else {
-                    json!({"started":session,"branch":format!("unit-{session}")})
+                    json!({"started":session,"willAsk":will_ask,"branch":format!("unit-{session}")})
                 }
             }
             ("engineer", "ready") if shared => {
@@ -2959,13 +2991,21 @@ impl Harness {
                 if done {
                     json!({"validator":null,"recorded":"This head has its verdict, and the pull request is recorded at it again. That is right only if this commit is the pull request's head: a merge merges whatever it holds."})
                 } else {
+                    if args["allowOpenTask"] != true {
+                        let store = runner::lock(&self.store);
+                        for fact in book.facts(&run).filter(|f| matches!(&f.what, What::Ready { head: h } if h == &head)) {
+                            if let Some(task) = store.tasks.values().find(|t| t.session == fact.session && t.by == me && t.open()) {
+                                return Err(format!("Engineer {} recorded this head but your task {} is still {}. Wait for it to finish or call review with allowOpenTask set to true.", fact.session, task.id, task.state));
+                            }
+                        }
+                    }
                     // A validator that ended without a verdict on this head is replaced
                     let lost = book.lost_at(&run, &head);
                     let action = if lost.is_some() { Action::ReplaceValidator } else { Action::Validate };
                     // In a shared folder the launch names the review itself, the same way
                     (r.head, r.target) = ((!shared).then_some(head), lost);
-                    let session = launch(&mut r, &mut book, action)?;
-                    json!({"validator":session})
+                    let (session, will_ask) = launch(&mut r, &mut book, action)?;
+                    json!({"validator":session,"willAsk":will_ask})
                 }
             }
             ("validator", "verdict") => {
@@ -3312,13 +3352,13 @@ impl Harness {
                         return Err(CONSENT.into());
                     }
                 }
-                let session = self.unit_launch(By::Operator, &r, value, &p, &mut book, &journal, under)?;
+                let (session, will_ask) = self.unit_launch(By::Operator, &r, value, &p, &mut book, &journal, under)?;
                 // The launch's own word for what it started: the page selects this session and guesses none
                 started = book
                     .records
                     .iter()
                     .rfind(|e| e.session == session && e.confirmed)
-                    .map(|e| json!({"runId":e.run_id,"member":e.member,"session":e.session}));
+                    .map(|e| json!({"runId":e.run_id,"member":e.member,"session":e.session,"willAsk":will_ask}));
                 if let Some(run) = started.as_ref().and_then(|started| started["runId"].as_str()) {
                     self.draft_used(&r, run);
                 }
@@ -5665,7 +5705,25 @@ mod tests {
         let engineer = made["started"].as_str().unwrap();
         let review = json!({"action":"review","head":commit});
         assert!(unit(lead, review.clone()).is_err());
-        unit(engineer, json!({"action":"ready","head":commit})).unwrap();
+        let prompt = lock(&spawned)[1]["argv"].to_string();
+        assert!(prompt.contains("end this turn") && prompt.contains("Do not build"), "{prompt}");
+        *lock(&h.typed) = Some(Vec::new());
+        lock(&h.shown).insert(engineer.into(), super::super::tests::claude_idle_screen());
+        let conv = lock(&h.store).sessions[engineer].agent_session.clone().unwrap();
+        let stop = || h.hook(engineer, "Stop", &json!({"session_id":conv,"last_assistant_message":"done"}));
+        let assignment = "Include the negative case";
+        let task = h.agent_tool(lead, "task_assign", &json!({"session":engineer,"text":assignment})).unwrap();
+        assert_eq!(task["state"], "queued");
+        let ready = json!({"action":"ready","head":commit});
+        assert!(unit(engineer, ready.clone()).unwrap_err().contains(task["id"].as_str().unwrap()));
+        assert_eq!(unit(lead, json!({"action":"status"})).unwrap()["ready"], json!([]));
+        stop();
+        assert_eq!(lock(&h.store).tasks[task["id"].as_str().unwrap()].state, "working");
+        h.hook(engineer, "UserPromptSubmit", &json!({"session_id":conv,"prompt":assignment}));
+        unit(engineer, ready).unwrap();
+        let why = unit(lead, review.clone()).unwrap_err();
+        assert!(why.contains(task["id"].as_str().unwrap()) && why.contains("allowOpenTask"), "{why}");
+        stop();
         assert!(unit(lead, json!({"action":"review","head":commit,"pr":1})).is_err());
         let validation = unit(lead, review).unwrap();
         let validator = validation["validator"].as_str().unwrap();
@@ -5866,7 +5924,11 @@ mod tests {
         assert_eq!((&small["folder"], &small["branch"], &small["task"]), (&json!("notes"), &Value::Null, &json!("Tidy the notes")));
         assert!(small["digest"].is_null() && small["says"].as_str().unwrap().contains("no approval") && !small.to_string().contains(dir.to_str().unwrap()), "{small}");
         plan_for(&h, &lead);
-        let made = unit(&lead, json!({"action":"engineer"})).unwrap();
+        for bad in ["!command", " /command", "#command", " ", "two\nlines"] {
+            assert!(unit(&lead, json!({"action":"engineer","assignment":bad})).is_err());
+        }
+        let made = unit(&lead, json!({"action":"engineer","assignment":"Sort the notes"})).unwrap();
+        assert!(typed(1).contains("Your assignment from the lead: Sort the notes"));
         let engineer = made["started"].as_str().unwrap().to_owned();
         assert_eq!((&made["folder"], made.get("branch")), (&json!(folder), None));
         assert!(here(&engineer));
@@ -5879,8 +5941,12 @@ mod tests {
         assert_eq!((&ready["shared"], ready["ready"][0].get("branch")), (&json!(true), None));
         assert!(unit(&lead, json!({"action":"review","head":"a".repeat(40)})).unwrap_err().contains("no commit to name"));
         assert!(unit(&lead, json!({"action":"review","pr":1})).is_err());
-        let first = unit(&lead, json!({"action":"review"})).unwrap()["validator"].as_str().unwrap().to_owned();
+        let why = unit(&lead, json!({"action":"review"})).unwrap_err();
+        assert!(why.contains(&engineer) && why.contains("allowOpenTask"), "{why}");
+        let first = unit(&lead, json!({"action":"review","allowOpenTask":true})).unwrap()["validator"].as_str().unwrap().to_owned();
         assert!(here(&first));
+        let conv = lock(&h.store).sessions[&engineer].agent_session.clone().unwrap();
+        h.hook(&engineer, "Stop", &json!({"session_id":conv,"last_assistant_message":"done"}));
         assert!(typed(2).contains("Review the work in this folder independently") && !typed(2).contains("Review the whole head"));
         // PR 197 review: in the operator's own folder, with no root over it, the validator starts in the mode that
         // asks, not in its role's acceptEdits, and only reads. Every deny of the role and the unit stays
@@ -6030,11 +6096,12 @@ mod tests {
             req["action"] = json!("status");
             call(&req).unwrap()
         };
-        let start = |req: &Value| {
+        let launch = |req: &Value| {
             let (mut req, state) = (req.clone(), status(req));
             (req["digest"], req["covered"], req["action"]) = (state["digest"].clone(), state["covered"].clone(), json!("start"));
-            call(&req).map(|out| out["started"]["session"].as_str().unwrap().to_owned())
+            call(&req).map(|out| out["started"].clone())
         };
+        let start = |req: &Value| launch(req).map(|out| out["session"].as_str().unwrap().to_owned());
         let unit = |who: &str, args: Value| h.agent_tool(who, "unit", &args);
         let line = |id: &str| lock(&spawned).iter().find(|row| row["id"] == id).unwrap()["argv"].to_string();
         // What Claude's own file held when the runner was asked for the session, not after it
@@ -6047,15 +6114,21 @@ mod tests {
         let mode = |id: &str| lock(&h.store).sessions[id].effective_mode.clone().unwrap();
         let trusted = |id: &str| recorded(id, row(id)["cwd"].as_str().unwrap());
         // One round: the lead, its engineer and the validator
-        let run = |req: &Value| {
-            let lead = start(req).unwrap();
+        let run = |req: &Value, expected: Value| {
+            let started = launch(req).unwrap();
+            assert_eq!(started["willAsk"], expected);
+            let lead = started["session"].as_str().unwrap().to_owned();
             unit(&lead, json!({"action":"task","task":format!("Task of {lead}")})).unwrap();
             plan_for(&h, &lead);
-            let engineer = unit(&lead, json!({"action":"engineer"})).unwrap()["started"].as_str().unwrap().to_owned();
+            let made = unit(&lead, json!({"action":"engineer"})).unwrap();
+            assert_eq!(made["willAsk"], expected);
+            let engineer = made["started"].as_str().unwrap().to_owned();
             let shared = req["base"] == "";
             let head = |action: &str| if shared { json!({"action":action}) } else { json!({"action":action,"head":crate::worktrees::tests::git(Path::new(req["repository"].as_str().unwrap()), &["rev-parse", "HEAD"])}) };
             unit(&engineer, head("ready")).unwrap();
-            let validator = unit(&lead, head("review")).unwrap()["validator"].as_str().unwrap().to_owned();
+            let review = unit(&lead, head("review")).unwrap();
+            assert_eq!(review["willAsk"], expected);
+            let validator = review["validator"].as_str().unwrap().to_owned();
             [lead, engineer, validator]
         };
         let replaced = |req: &Value, lead: &str| {
@@ -6117,7 +6190,7 @@ mod tests {
         assert_eq!(status(&req)["digest"], before);
         // The rung the role names is not what a root makes of it
         assert!(status(&req)["roles"].to_string().contains("role's mode acceptEdits"));
-        let mut members = run(&req).to_vec();
+        let mut members = run(&req, json!([])).to_vec();
         members.push(replaced(&req, &members[0]));
         // Claude Code's own servers are turned off for the validator in the operator's folder alone
         let own_off = |id: &str| {
@@ -6151,7 +6224,7 @@ mod tests {
         assert!(told.contains(&covered(&notes)) && told.contains("atlassian (not for validator). Every member except validator also loads"), "{told}");
         // Outside Git the folder stands for itself
         assert!(told.contains("tries to record this folder as trusted") && brings.iter().all(|part| told.contains(part)), "{told}");
-        let [lead, engineer, validator] = run(&shared);
+        let [lead, engineer, validator] = run(&shared, json!([]));
         assert!(own_off(&validator) && !own_off(&lead) && !own_off(&engineer));
         let argv = line(&validator);
         assert!(argv.contains("'--permission-mode' 'auto'") && argv.contains("'--tools' 'Read' 'Grep' 'Glob' '--"), "{argv}");
@@ -6174,7 +6247,7 @@ mod tests {
         // first, which makes that folder, no more than a later one, which finds the root over all of it
         roots(r#"{"roots":["~/track/wt/.."],"allowedMcpServers":["atlassian"]}"#);
         assert!(said(&req).contains(&format!("No auto-mode root is used for {}", wt.display())) && !wt.exists(), "{}", said(&req));
-        let members = run(&req);
+        let members = run(&req, json!(["no_root"]));
         for id in members.iter().chain([&replaced(&req, &members[0])]) {
             assert!(wt.is_dir() && !line(id).contains("'--permission-mode' 'auto'") && !line(id).contains("atlassian"), "{}", line(id));
             assert!(!trusted(id) && !recorded(id, first.to_str().unwrap()), "{}", row(id));
@@ -6201,7 +6274,7 @@ mod tests {
         assert!(told.contains(&format!("Your auto-mode root ~/second/wt covers {},", wt.display())) && told.contains("own MCP servers and atlassian") && !wt.exists(), "{told}");
         // The main checkout is outside that root: nothing is written for it, and the check says that Claude Code may ask
         assert!(told.contains("Each launch tries to record only the member's own folder, and Claude Code may ask") && told.contains(brings[1]), "{told}");
-        let id = start(&req).unwrap();
+        let [id, _, _] = run(&req, json!(["trust"]));
         assert!(line(&id).contains("'--permission-mode' 'auto'") && line(&id).contains("mcp__atlassian") && trusted(&id), "{}", line(&id));
         assert!(!recorded(&id, first.to_str().unwrap()));
         assert!(mode(&id).contains("Claude Code may ask"), "{}", mode(&id));
@@ -6220,6 +6293,15 @@ mod tests {
             plan_for(&h, &lead);
             lead
         };
+        let (_, busy) = under("busy");
+        roots(r#"{"roots":["~/busy"]}"#);
+        let busy_lock = home.join(".claude.json.lock");
+        std::fs::create_dir(&busy_lock).unwrap();
+        for id in run(&busy, json!(["trust"])) {
+            assert!(mode(&id).contains("Claude config lock was busy") && !trusted(&id));
+        }
+        std::fs::remove_dir(busy_lock).unwrap();
+
         let (first, req) = under("third");
         let main = first.to_str().unwrap();
         roots(r#"{"roots":["~/third"],"allowedMcpServers":["atlassian","linear"]}"#);
@@ -6459,7 +6541,7 @@ mod tests {
         let answer = call(&req).unwrap();
         let started = answer["started"].clone();
         let lead = started["session"].as_str().unwrap();
-        assert_eq!(started, json!({"runId":answer["runs"][0]["runId"],"member":"supervisor","session":answer["runs"][0]["session"]}));
+        assert_eq!(started, json!({"runId":answer["runs"][0]["runId"],"member":"supervisor","session":answer["runs"][0]["session"],"willAsk":["no_root"]}));
         assert_eq!(lock(&spawned)[0]["id"], lead);
         assert_eq!(lock(&spawned).len(), 1);
         req["action"] = json!("status");
@@ -7132,9 +7214,10 @@ mod tests {
         assert!(unit(lead, json!({})).is_err());
         // The lead starts its engineer, below itself and without delivery
         plan_for(&h, lead);
-        let made = unit(lead, json!({"action":"engineer"})).unwrap();
+        let made = unit(lead, json!({"action":"engineer","assignment":"Meet criterion 1"})).unwrap();
         let engineer = made["started"].as_str().unwrap();
         assert_eq!(made["branch"], format!("unit-{engineer}"));
+        assert!(told(engineer).contains("Your assignment from the lead: Meet criterion 1"));
         // Only the lead has to be able to read the issue
         assert!(told(engineer).contains("Read Jira issue MCR-666 with your own Jira tools. If you cannot, ask the lead") && !told(engineer).contains("Before anything else"), "{}", told(engineer));
         assert_eq!(lock(&h.store).sessions[engineer].supervisor.as_deref(), Some(lead));
@@ -7157,6 +7240,10 @@ mod tests {
         assert_eq!(unit(lead, json!({"action":"status"})).unwrap()["member"], "supervisor");
         unit(engineer, json!({"action":"ready","head":commit})).unwrap();
         crate::worktrees::tests::git(&repo, &["config", "remote.origin.url", &was]);
+        let why = unit(lead, json!({"action":"review","head":commit,"pr":7,"allowOpenTask":"true"})).unwrap_err();
+        assert!(why.contains("allowOpenTask") && why.contains(engineer), "{why}");
+        let conv = lock(&h.store).sessions[engineer].agent_session.clone().unwrap();
+        h.hook(engineer, "Stop", &json!({"session_id":conv,"last_assistant_message":"done"}));
         // The harness starts the validator: independent, at that head
         let review = unit(lead, json!({"action":"review","head":commit,"pr":7})).unwrap();
         let lost = review["validator"].as_str().unwrap().to_string();
