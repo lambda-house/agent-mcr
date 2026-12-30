@@ -2191,6 +2191,11 @@ pub struct Tracked {
     /// single key or an Enter. Every key after it is a line (MCR-375)
     #[serde(skip)]
     answer_taken: Option<u64>,
+    /// The question (its mark's `since`) after whose answer the current line
+    /// began. The mark and the first key can share a millisecond (MCR-847).
+    /// For any later mark the line is one from before it
+    #[serde(skip)]
+    draft_after_answer: Option<u64>,
     /// When the hold began that an Enter ended while the session was at work,
     /// and when that Enter was told. It may have answered a question whose
     /// mark is still under way (`keep_behind_prompt`, MCR-375)
@@ -6754,6 +6759,8 @@ fn drop_prompt(tracked: &mut Tracked, came: Option<u64>) {
 /// after one that went to a dialog, and for the others always, the hold stays
 /// until the next Enter or Clear hold.
 fn keep_behind_prompt(tracked: &mut Tracked) {
+    tracked.answer_taken = None;
+    tracked.draft_after_answer = None;
     if let Some((typed, _)) = tracked.entered.take().filter(|(_, at)| now_ms().saturating_sub(*at) <= ANSWER_LEAD_MS) {
         (tracked.draft, tracked.typed, tracked.held_told) = (true, typed, false);
         (tracked.draft_generation, tracked.draft_word) = (None, DraftWord::More);
@@ -6865,6 +6872,7 @@ const BOX_NOT_FOUND: &str = "the input box of that session was not found on its 
 /// the app is telling just now lands before anything is typed there.
 fn clear_draft(tracked: &mut Tracked, now: u64) {
     tracked.draft = false;
+    tracked.draft_after_answer = None;
     tracked.draft_generation = None;
     tracked.placed = None;
     tracked.unsent = None;
@@ -14721,7 +14729,7 @@ impl Harness {
                 // Ctrl+C went to that prompt and sent or emptied nothing in the box:
                 // it neither ends nor takes over a hold from before the mark, nor
                 // that of the harness's own unsent text (MCR-339, MCR-375)
-                let stays = |t: &Tracked| t.draft && t.attention.as_ref().is_some_and(|a| a.kind == "permission" && (t.unsent.is_some() || t.typed <= a.since));
+                let stays = |t: &Tracked| t.draft && t.attention.as_ref().is_some_and(|a| a.kind == "permission" && (t.unsent.is_some() || (t.typed <= a.since && t.draft_after_answer != Some(a.since))));
                 let may_clear = |t: &Tracked| !stays(t) && (enter || t.draft_generation == owner);
                 // An Enter at a prompt is the prompt's: it answers no report and tells no
                 // publisher that the operator typed there. Only one that sends a line begun
@@ -14775,6 +14783,7 @@ impl Harness {
                                     // share a millisecond. Don't let answered() take a second key
                                     // for the answer, or the line reported with an Enter (MCR-642).
                                     let after_answer = asks(t) && (enter || !at_prompt);
+                                    t.draft_after_answer = t.attention.as_ref().filter(|_| after_answer).map(|a| a.since);
                                     let line = if after_answer && word == DraftWord::One { DraftWord::More } else { word };
                                     (t.draft_generation, t.draft_word) = (owner, line);
                                 } else if may_clear(t) {
@@ -22241,8 +22250,16 @@ mod tests {
         assert_eq!((open(&h), shown(&h)), (standing.clone(), listed.clone()));
         // A line begun before the prompt: no Enter while the mark stands is
         // known to send it, so the report stays open, also when it was sent
+        // Force the same timestamp in both orders. Only a new line after
+        // the answer can be sent while the permission mark still stands.
+        let tie_draft_to_prompt = || h.update(|s| {
+            let t = s.sessions.get_mut("lead").unwrap();
+            assert!(t.draft);
+            t.typed = t.attention.as_ref().unwrap().since;
+        });
         key("operator_draft", true, false);
         ask();
+        tie_draft_to_prompt();
         key("operator_input", false, false);
         key("operator_input", false, false);
         assert!(lock(&h.store).sessions["lead"].draft);
@@ -22258,6 +22275,7 @@ mod tests {
         key("operator_input", false, false);
         key("operator_draft", true, true);
         assert_eq!(open(&h).1, Some(rid.clone()));
+        tie_draft_to_prompt();
         key("operator_input", false, false);
         {
             let s = lock(&h.store);
@@ -28502,6 +28520,42 @@ Esc to cancel";
             drop(runner);
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// MCR-847: a line begun after one question's answer is, for the next
+    /// question, a line from before it. The Enter there ends no hold, also
+    /// where only a guess marks that question (`stalled`)
+    #[cfg(unix)]
+    #[test]
+    fn an_enter_at_a_second_start_question_keeps_the_line_begun_after_the_first() {
+        let (dir, runner, h) = turn_rig("claude");
+        h.update(|s| {
+            let t = s.sessions.get_mut("p").unwrap();
+            (t.hooked, t.state, t.attention) = (false, "starting".into(), None);
+        });
+        let key = |op: &str, draft: bool| h.control(&json!({"op": op, "id": "p", "draft": draft, "one": false})).unwrap();
+        let since = || lock(&h.store).sessions["p"].attention.as_ref().map(|a| a.since);
+        lock(&h.shown).insert("p".into(), "Do you want to proceed?\n\u{276f} 1. Yes\n  2. No".into());
+        h.look("p", "", Some(now_ms()));
+        let first = since().expect("the first question is marked");
+        key("operator_input", false);
+        key("operator_draft", true);
+        assert_eq!(lock(&h.store).sessions["p"].draft_after_answer, Some(first));
+        // The question is gone, the line stands, and nothing known is on the screen
+        lock(&h.shown).insert("p".into(), String::new());
+        later(&h);
+        h.look("p", "", Some(now_ms()));
+        assert_eq!((since(), lock(&h.store).sessions["p"].draft), (None, true));
+        std::thread::sleep(Duration::from_millis(5));
+        let row = json!({"title": "", "started": 1, "lastOutput": 1});
+        runner.spawned.lock().unwrap()[0].as_object_mut().unwrap().extend(row.as_object().unwrap().clone());
+        h.stalled();
+        assert!(since().expect("the second question is guessed") > first);
+        key("operator_input", false);
+        assert!(lock(&h.store).sessions["p"].draft, "the Enter answered the second question and sent no line");
+        drop(h);
+        drop(runner);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The service restarted after the Esc: all it has is the state "working"

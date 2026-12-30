@@ -13,6 +13,9 @@ fn runtime() -> &'static tokio::runtime::Runtime {
 }
 pub struct Database {
     connection: Option<SqliteConnection>,
+    // Catch even a best-effort flush that ignores SQLITE_BUSY.
+    #[cfg(test)]
+    pub(crate) expect_reads_only: bool,
 }
 impl Drop for Database {
     fn drop(&mut self) {
@@ -38,16 +41,22 @@ impl Database {
             .block_on(SqliteConnection::connect_with(&options))
             .map(|connection| Self {
                 connection: Some(connection),
+                #[cfg(test)]
+                expect_reads_only: false,
             })
             .map_err(|e| e.to_string())
     }
     pub fn batch(&mut self, sql: impl SqlSafeStr) -> Result<(), String> {
+        #[cfg(test)]
+        assert!(!self.expect_reads_only, "unexpected database write during event read");
         runtime()
             .block_on(sqlx::raw_sql(sql).execute(self.conn()))
             .map(|_| ())
             .map_err(|e| e.to_string())
     }
     pub fn execute(&mut self, sql: impl SqlSafeStr, args: &[&str]) -> Result<(), String> {
+        #[cfg(test)]
+        assert!(!self.expect_reads_only, "unexpected database write during event read");
         let mut q = sqlx::query(sql);
         for arg in args {
             q = q.bind(*arg);

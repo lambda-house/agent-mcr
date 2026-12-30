@@ -3656,7 +3656,6 @@ mod tests {
         use crate::session_analysis::Grant;
         use crate::session_mcp::Service;
         use std::sync::{Arc, Mutex};
-        const BOUND: Duration = Duration::from_millis(250);
         let (home, path, cache) = persistent_fixture("writer");
         append(&path, json!({"type":"user","cwd":home.join("repo"),"sessionId":"s1","message":{"content":"start"}}));
         let mut index = Index::default();
@@ -3671,11 +3670,15 @@ mod tests {
         let count = index.files[&path].session.event_count;
         let mut other = Database::open(&cache, false, false).unwrap();
         other.batch("BEGIN IMMEDIATE").unwrap();
-        let began = Instant::now();
+        // Keep the writer locked through every read and revocation. A
+        // competing write must fail immediately, even on a paused runner.
+        let db = index.database.as_mut().unwrap();
+        db.batch("PRAGMA busy_timeout=0").unwrap();
+        assert!(db.batch("BEGIN IMMEDIATE").is_err());
+        db.expect_reads_only = true;
         let events = index.analysis_events("claude", "s1", 0, 100).unwrap();
         let recent = index.cached_events("claude", "s1", count).unwrap().unwrap();
         let memory = index.memory_events("claude", "s1").unwrap();
-        assert!(began.elapsed() < BOUND, "{:?}", began.elapsed());
         assert_eq!(events.iter().map(|e| e.seq).collect::<Vec<_>>(), (1..=count).collect::<Vec<_>>());
         assert_eq!(recent.iter().map(|e| e.seq).collect::<Vec<_>>(), (1..=count).collect::<Vec<_>>());
         assert_eq!(events.last().unwrap().text, "reply m3");
@@ -3684,9 +3687,7 @@ mod tests {
         let index = Arc::new(Mutex::new(index));
         let service = Arc::new(Service::default());
         *service.grant.lock().unwrap() = Grant { enabled: true, excerpts: true, ..Grant::default() };
-        let began = Instant::now();
         service.call(&index, "test", "get_session", json!({"session":"claude:s1"})).unwrap();
-        assert!(began.elapsed() < BOUND, "{:?}", began.elapsed());
         let (answering, answered_once) = std::sync::mpsc::channel();
         let reader = {
             let (service, index) = (service.clone(), index.clone());
@@ -3701,10 +3702,9 @@ mod tests {
         };
         // Revoked while the reader is answering
         answered_once.recv().unwrap();
-        let began = Instant::now();
         service.revoke();
-        assert!(began.elapsed() < BOUND, "{:?}", began.elapsed());
         assert!(reader.join().unwrap() > 0);
+        assert!(service.call(&index, "test", "get_session", json!({"session":"claude:s1"})).is_err());
         other.batch("ROLLBACK").unwrap();
         drop(other);
         drop(index);
