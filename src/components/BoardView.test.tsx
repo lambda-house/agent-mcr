@@ -2,7 +2,7 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { NotesPanel, ReportsPanel, useBoard } from './BoardView';
+import { NotesPanel, ReportsPanel, refreshBoard, useBoard } from './BoardView';
 import { useSessionsView } from '../sessionsView';
 import { formatUntil, harnessApi, openReports, type Board, type Hosted } from '../utils/harness';
 
@@ -42,6 +42,21 @@ beforeEach(() => {
 afterEach(async () => { await act(async () => root.unmount()); host.remove(); });
 
 describe('Board view', () => {
+  it('shows an idle Qwen decision only when it was reported', async () => {
+    const question = 'Resume the mail task or wait?';
+    const qwen = { ...session, argv: ['qwen'], meta: { label: 'Qwen Code', profile: 'qwen' }, harness: { ...session.harness!, profile: 'qwen', status: question, lastMessage: question, attention: null } };
+    vi.mocked(harnessApi.list).mockResolvedValue([qwen]);
+    vi.mocked(harnessApi.board).mockResolvedValue({ reports: [], notes: [] });
+    await act(async () => renderBoard()); await flush();
+    expect(host.querySelector('section[aria-label="Reports"] li')).toBeNull();
+
+    vi.mocked(harnessApi.board).mockResolvedValue({ reports: [{ id: 'r', session: qwen.id, name: qwen.title, cwd: qwen.cwd, kind: 'needs_human', text: question, created: 3 }], notes: [] });
+    await act(async () => { await refreshBoard(); });
+    const waiting = host.querySelector('section[aria-label="Reports"] li.open');
+    expect(waiting?.textContent).toContain(question);
+    expect(waiting?.textContent).toContain('waiting for you');
+  });
+
   it('lists reports newest first and marks the one still waiting', async () => {
     const onOpen = vi.fn();
     await act(async () => renderBoard(onOpen)); await flush();

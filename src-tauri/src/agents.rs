@@ -2624,6 +2624,8 @@ pub const QWEN_NESTED: &str = "QWEN_CODE";
 /// end is what releases the session's mark and hold
 pub const QWEN_HOOKS: [&str; 7] = ["SessionStart", "UserPromptSubmit", "PostToolUse", "Notification", "Stop", "PostToolUseFailure", "SubagentStop"];
 
+const QWEN_REPORTING: &str = "If you need an operator decision to continue, call the mcr report tool with kind needs_human before ending your turn. Put the question and options in text. Neither set_status nor your final answer puts a question in Reports.";
+
 /// Qwen Code's launch files, the defaults and the MCP servers. Each differs
 /// with memory (MCR-246, MCR-783), so each has a name of its own for it
 fn qwen_file_names(memory: bool) -> (&'static str, &'static str) {
@@ -2675,7 +2677,7 @@ impl Qwen {
             w.push(format!("--allowed-tools=mcp__{}", crate::memory::SERVER));
         }
         if l.note {
-            w.extend(["--append-system-prompt".into(), l.told()]);
+            w.extend(["--append-system-prompt".into(), format!("{} {QWEN_REPORTING}", l.told())]);
         }
         w.extend(conversation_words(l));
         Ok(w)
@@ -4422,7 +4424,7 @@ mod tests {
             line,
             format!(
                 "unset QWEN_CODE; export QWEN_CODE_SYSTEM_DEFAULTS_PATH='/cfg dir/qwen-hooks.json'; exec qwen '--approval-mode' 'auto-edit' '--exclude-tools=Edit(//cfg dir/**)' '--mcp-config' '/cfg dir/qwen-mcp.json' '--allowed-tools=mcp__mcr' '--allowed-tools=mcp__mcr-memory' '--append-system-prompt' {} '--session-id' '{QWEN_ID}'",
-                sh(&format!("{PEER_NOTE} {}", crate::memory::LAUNCH_NOTE))
+                sh(&format!("{PEER_NOTE} {} {QWEN_REPORTING}", crate::memory::LAUNCH_NOTE))
             )
         );
         // The bare line is what the profile shows as its command
@@ -4430,6 +4432,10 @@ mod tests {
         // Without memory its server is neither passed nor allowed (MCR-246)
         let off = command_line(&Launch { memory: false, ..qwen_launch() }).unwrap();
         assert!(off.contains("'--allowed-tools=mcp__mcr' '--append-system-prompt'") && !off.contains("mcr-memory"), "{off}");
+        for launch in [&line, &off] {
+            assert!(launch.contains("report tool with kind needs_human before ending your turn"));
+            assert!(launch.contains("Neither set_status nor your final answer puts a question in Reports"));
+        }
         // A resumed conversation is named by its id, never given a new one
         let resumed = shell_words(&command_line(&Launch { resume: Some(QWEN_ID), agent_session: None, ..qwen_launch() }).unwrap());
         assert_eq!(resumed[resumed.len() - 2..], ["--resume", QWEN_ID]);

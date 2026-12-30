@@ -2,19 +2,17 @@
 
 ## What it does
 
-Qwen Code (MCR-285) is an agent adapter (`Qwen`, `QWEN_ENVELOPE` in `agents.rs`). It takes Claude Code's hooks under the same names, an MCP file and a conversation id, so it reports from its first moment.
+Qwen Code (MCR-285) reports from launch through Claude Code's hook names. Sources include 0.29.2's bundle, screens and transcripts and 0.29.4's deny rules. A full live run is still due (MCR-286).
 
-Read from the bundle and `--help` of 0.29.2, its real screens and real transcripts; the deny rules from 0.29.4. A full live run with the real `qwen` is owed (MCR-286): do that before you rely on a fact here.
-
-Related: [agent-contract.md](agent-contract.md), [harness-service.md](harness-service.md) (hooks and marks), [typing-holds.md](typing-holds.md), [tools.md](tools.md) (waits over MCP).
+See [agent-contract.md](agent-contract.md), [harness-service.md](harness-service.md), [typing-holds.md](typing-holds.md) and [tools.md](tools.md).
 
 ## The launch
 
 **Rules**
-- The hooks come by environment, as there is no flag for a settings file: `QWEN_CODE_SYSTEM_DEFAULTS_PATH` names `qwen-hooks.json`, the lowest settings layer, which holds only `hooks`. With shared memory it is `qwen-hooks-memory.json`, which also pauses Qwen Code's own notes ([memory-guide.md](memory-guide.md)).
-- On Unix both variables stand in the session's own line, after the login shell's startup files, whose `export` could otherwise replace the hooks file. On Windows there is no shell line: they come with the spawn (`Adapter::env`).
-- The first task is one word with its flag (`--prompt-interactive=…`). A positional prompt would run and exit, and a task that starts with `-` would be an option.
-- A bare session starts in `auto-edit` (owner, 3 Dec 2026): edits pass, shell commands ask. Never `yolo`; `auto`, where a classifier approves commands, is its Auto rung and is refused (D18a).
+- Qwen has no settings file flag. `QWEN_CODE_SYSTEM_DEFAULTS_PATH` selects `qwen-hooks.json` (hooks only). With [shared memory](memory-guide.md), `qwen-hooks-memory.json` also defaults `enableManagedAutoMemory` and `enableManagedAutoDream` to false. The person's settings win.
+- Set both variables after Unix shell startup so the person's exports cannot replace them. On Windows set them at spawn (`Adapter::env`).
+- Use one word (`--prompt-interactive=…`). A positional task would run and exit or, with a leading `-`, become an option.
+- Bare launches use `auto-edit` (owner, 3 Dec 2026). Edits pass and shell commands ask. Never launch in `yolo` or classifier-approved `auto` (D18a).
 - No Supervisor seat, no auto-mode root, no effort, no only list, and no inference endpoint until Qwen Code can skip the person's home and the upward `.env` and settings files (MCR-428).
 
 **Known limits**
@@ -23,10 +21,13 @@ Related: [agent-contract.md](agent-contract.md), [harness-service.md](harness-se
 
 ## A nested `qwen`
 
-A `qwen` that the agent starts from its shell tool inherits the hooks file. Its start would be taken for the session's new conversation, and its Stop would end the session's task.
+A nested `qwen` inherits the hooks file and could rebind the conversation or end the task. Qwen sets `QWEN_CODE=1` for shell tools only. `nested_hook` suppresses hooks with that marker. Clear it at launch so an inherited value cannot mute the session.
 
-- Qwen Code sets `QWEN_CODE=1` for what its shell tool starts and not for its hooks. So `hook_request` says nothing where the adapter names that variable (`nested_marker`) and it is set and not empty (`nested_hook`).
-- The launch must empty an inherited one, or an app started from a Qwen Code shell would mute every session.
+## Late memory hooks (MCR-680)
+
+Qwen 0.30.6 can extract memories after Stop if shared memory was off at launch or the person's settings enable extraction. The extractor's `PostToolUse` has no `agent_id` and may inherit the parent's `prompt_id`. After a turn ends, idle or waiting sessions ignore such hooks with `permission_mode: "yolo"`, even at the next permission prompt. A manual switch to `yolo` can look identical. In untrusted folders extraction can use `default` and escape the guard.
+
+Check live that these hooks reach the bridge, Idle and prompts survive, and Qwen calls `report` with `needs_human` before stopping for a decision. Neither final text nor `set_status` creates a report.
 
 ## Subagents' hooks
 
