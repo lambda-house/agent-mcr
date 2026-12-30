@@ -38,6 +38,7 @@ fn short(text: String) -> String {
     text.replace(PEER_NOTE, "<PEER_NOTE>")
         .replace(&PEER_NOTE.replace('\'', "'\\''"), "<PEER_NOTE>")
         .replace(crate::memory::LAUNCH_NOTE, "<MEMORY_NOTE>")
+        .replace(QWEN_REPORTING, "<QWEN_REPORTING>")
         .replace(&crate::memory::GUIDE.replace('\n', " "), "<MEMORY_GUIDE>")
 }
 

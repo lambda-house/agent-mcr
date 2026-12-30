@@ -7490,6 +7490,19 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
         }
         return false;
     }
+    // Qwen 0.30.6 can extract memories after Stop when shared memory is
+    // off or the person's settings override our defaults (MCR-783). The
+    // extractor uses yolo without an agent_id and can inherit the prompt_id.
+    // Its tools must neither wake the session nor answer a permission prompt,
+    // even one in the next turn. We never launch Qwen in yolo (MCR-680).
+    if event == "PostToolUse"
+        && payload["permission_mode"] == "yolo"
+        && tracked.turn_ended != 0
+        && matches!(tracked.state.as_str(), "idle" | "waiting")
+        && adapter(&tracked.profile).id() == "qwen"
+    {
+        return false;
+    }
     // A subagent's failed tool and end are passed for the subagent's sake
     // (`CHILD_HOOKS`, MCR-310): one that ends after the operator refused its
     // dialog sends no other hook, and its end, above, ends its dialog. The
@@ -22748,6 +22761,76 @@ mod tests {
         s.requeue("a");
         apply_hook(&mut s, "a", "PostToolUse", &with("PostToolUse", json!({"agent_id": ""})));
         assert_eq!(s.sessions["a"].state, "working");
+    }
+
+    #[test]
+    fn qwen_memory_after_stop_leaves_the_decision_and_permissions_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = Harness::open(dir.path());
+        let id = "11111111-2222-4333-8444-555555555555";
+        h.update(|s| {
+            s.sessions.insert("q".into(), Tracked { profile: "qwen".into(), state: "working".into(), agent_session: Some(id.into()), ..Tracked::default() });
+        });
+        let question = "Resume the mail task or wait?";
+        let stop = json!({"session_id": id, "last_assistant_message": question});
+        h.agent_tool("q", "set_status", &json!({"text": question})).unwrap();
+        assert!(h.apply("q", "Stop", &stop));
+        assert_eq!(lock(&h.store).board()["reports"], json!([]));
+        assert!(lock(&h.store).sessions["q"].attention.is_none());
+
+        // Qwen 0.30.6 fork, after trim_hook. The hook can inherit the
+        // parent prompt id or have none, unlike the telemetry record.
+        let extract = || {
+            for tool in ["read_file", "write_file", "edit"] {
+                let mut post = json!({"session_id": id, "permission_mode": "yolo", "tool_name": tool, "transcript_path": "extractor.jsonl"});
+                if tool != "read_file" {
+                    post["prompt_id"] = json!(format!("{id}#1"));
+                }
+                assert!(!h.apply("q", "PostToolUse", &post));
+            }
+        };
+        extract();
+        assert_eq!(lock(&h.store).sessions["q"].state, "idle");
+        assert!(lock(&h.store).sessions["q"].transcript.is_none());
+
+        let submit = json!({"session_id": id, "permission_mode": "auto-edit"});
+        h.apply("q", "UserPromptSubmit", &submit);
+        h.agent_tool("q", "report", &json!({"kind": "needs_human", "text": question})).unwrap();
+        h.apply("q", "PostToolUse", &json!({"session_id": id, "tool_name": "mcp__mcr__report", "permission_mode": "auto-edit"}));
+        h.apply("q", "Stop", &stop);
+        extract();
+        {
+            let s = lock(&h.store);
+            let row = &s.board()["reports"][0];
+            assert_eq!(row["kind"], "needs_human");
+            assert_eq!(row["text"], question);
+            assert!(row["closed"].is_null());
+            assert_eq!(s.sessions["q"].state, "idle");
+            assert_eq!(s.sessions["q"].attention.as_ref().unwrap().report.as_deref(), Some("needs_human"));
+        }
+        let child = json!({"session_id": id, "notification_type": "permission_prompt", "agent_id": "explore-1"});
+        h.apply("q", "Notification", &child);
+        extract();
+        assert_eq!(lock(&h.store).sessions["q"].state, "waiting");
+        assert!(h.apply("q", "PostToolUse", &json!({"session_id": id, "agent_id": "explore-1", "permission_mode": "yolo"})));
+        assert_eq!(lock(&h.store).sessions["q"].state, "idle");
+
+        let asks = json!({"session_id": id, "notification_type": "permission_prompt", "message": "Allow edit?"});
+        h.apply("q", "Notification", &asks);
+        let mark = lock(&h.store).sessions["q"].attention.clone();
+        assert_eq!(mark.as_ref().unwrap().kind, "permission");
+        extract();
+        assert_eq!(lock(&h.store).sessions["q"].state, "waiting");
+        assert_eq!(lock(&h.store).sessions["q"].attention, mark);
+
+        h.apply("q", "UserPromptSubmit", &submit);
+        assert_eq!(lock(&h.store).sessions["q"].state, "working");
+        h.apply("q", "Notification", &asks);
+        extract(); // the fork can still be writing during the next turn
+        assert_eq!(lock(&h.store).sessions["q"].state, "waiting");
+        h.apply("q", "PostToolUse", &json!({"session_id": id, "tool_name": "edit", "permission_mode": "auto-edit"}));
+        assert_eq!(lock(&h.store).sessions["q"].state, "working");
+        assert!(lock(&h.store).sessions["q"].attention.is_none());
     }
 
     #[test]
