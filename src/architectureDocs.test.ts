@@ -92,6 +92,7 @@ const exists = (path: string): boolean =>
 const broken = (path: string, text: string) =>
   links(text).filter((link) => {
     if (/^[a-z][a-z\d+.-]*:/i.test(link)) return false;
+    if (link.startsWith('/')) return true;
     const [file, ...rest] = link.split('#');
     const anchor = rest.length ? rest.join('#') : undefined;
     const target = file ? posix.join(posix.dirname(path), file) : path;
@@ -136,9 +137,9 @@ describe('the architecture documents', () => {
       '## Twice',
       '## Twice',
       '[a](#a-brs-title-mcr-1-c) [b](#twice-1) [c](architecture/build.md#build-commands) [d](https://example.com/x#y)',
-      '[e](#twice-2) [f](architecture/Build.md) [g](architecture/none.md) [h](architecture/build.md#none) `[i](none.md)` [j](architecture/build.md#build-commands#none)',
+      '[e](#twice-2) [f](architecture/Build.md) [g](architecture/none.md) [h](architecture/build.md#none) `[i](none.md)` [j](architecture/build.md#build-commands#none) [k](/architecture/build.md#build-commands)',
     ].join('\n\n');
-    expect(broken(INDEX, text)).toEqual(['#twice-2', 'architecture/Build.md', 'architecture/none.md', 'architecture/build.md#none', 'architecture/build.md#build-commands#none']);
+    expect(broken(INDEX, text)).toEqual(['#twice-2', 'architecture/Build.md', 'architecture/none.md', 'architecture/build.md#none', 'architecture/build.md#build-commands#none', '/architecture/build.md#build-commands']);
   });
 });
 
@@ -216,9 +217,11 @@ function typescript(path: string, text: string) {
       // `it(…)` or `it.each(…)(…)`; what is in `it.skip(…)` or `describe.skip(…)` does not run
       const by = node.expression.getText(file);
       if (/^\w+\.skip$/.test(by)) return;
-      const [name] = node.arguments;
+      // Without a function Vitest counts the test as todo
+      const [name, ...rest] = node.arguments;
+      const runs = rest.some((arg) => ts.isArrowFunction(arg) || ts.isFunctionExpression(arg));
       const each = ts.isCallExpression(node.expression) && /^(?:it|test)\.each$/.test(node.expression.expression.getText(file));
-      if ((each || /^(?:it|test)$/.test(by)) && name && ts.isStringLiteralLike(name)) found.Tests.add(name.text);
+      if ((each || /^(?:it|test)$/.test(by)) && runs && ts.isStringLiteralLike(name)) found.Tests.add(name.text);
     }
     ts.forEachChild(node, visit);
   };
@@ -262,7 +265,7 @@ function unknown(part: 'Code' | 'Tests', text: string): string[] {
   const loose = tokens.some((token) => token.type !== 'code_inline' && /::|\.(?:rs|tsx?)\b|`/.test(token.content));
   const found = loose ? ['a name that is not in code marks'] : refs.length ? [] : ['no reference'];
   for (const ref of refs) {
-    const [, file, item] = /^([\w./-]+\.(?:rs|tsx?))::(.+)$/.exec(ref) ?? [];
+    const [, file, item] = /^([\w./-]+\.(?:rs|tsx?))::([^:].*)$/.exec(ref) ?? [];
     const path = file?.endsWith('.rs') ? `src-tauri/src/${file}` : file;
     if (!file) found.push(`no reference: ${ref}`);
     else if (!exists(path)) found.push(`no file ${path}`);
@@ -281,7 +284,7 @@ function wrong(text: string): string[] {
   return sections.flatMap(([title, ...lines]) => {
     if (title.startsWith('## ') && !lines.length) return [];
     const parts = PARTS.map((name, i) => (lines[i + 1]?.startsWith(`- ${name}: `) ? lines[i + 1].slice(name.length + 4) : ''));
-    if (!title.startsWith('### ') || lines.length !== 4 || parts.includes('')) return [`${title}: not one line of text, then one each for ${PARTS.join(', ')}`];
+    if (!/^### +\S/.test(title) || lines.length !== 4 || !lines[0].trim() || parts.includes('')) return [`${title}: not one line of text, then one each for ${PARTS.join(', ')}`];
     const found = [
       ...parts[0].split('; ').flatMap(unsourced).map((what) => `Source: ${what}`),
       ...unknown('Code', parts[1]).map((what) => `Code: ${what}`),
@@ -308,6 +311,8 @@ describe('the rules that cross modules', () => {
     ['no test', rule('[D16](../AGENT_HARNESS_DESIGN.md#decisions) (proposed)', code, 'no test'), []],
     ['no rule', '# Nothing', ['no rule found']],
     ['a missing part', '### A\nA sentence.\n- Source: x\n- Code: y\n', [`### A: ${form}`]],
+    ['an empty sentence', rule(link, code, 'no test').replace('A sentence.', ' '), [`### A: ${form}`]],
+    ['an empty heading', rule(link, code, 'no test').replace('### A', '### '), [`### : ${form}`]],
     ['a continued part', rule(link, `${code},\n  \`runner.rs::gone\``, 'no test'), [`### A: ${form}`]],
     ['text below a group', `## B\n- Code: ${code}\n\n${rule(link, code, 'no test')}`, [`## B: ${form}`]],
     ['an unknown decision', rule('[D99](../AGENT_HARNESS_DESIGN.md#decisions) (signed)', code, 'no test'), ['A: Source: no decision D99']],
@@ -315,6 +320,7 @@ describe('the rules that cross modules', () => {
     ['a decision linked elsewhere', rule('[D1](runner.md#the-protocol) (signed)', code, 'no test'), ['A: Source: D1 links to runner.md#the-protocol']],
     ['a source that is no section', rule('[runner.md](runner.md); D1 (signed)', code, 'no test'), ['A: Source: runner.md links to no section', 'A: Source: no link: D1 (signed)']],
     ['a malformed reference', rule(link, `${code}, \`runner.rs:gone\``, 'no test'), ['A: Code: no reference: runner.rs:gone']],
+    ['a reference with too many colons', rule(link, '`runner.rs::::serve`', 'no test'), ['A: Code: no reference: runner.rs::::serve']],
     ['a reference without marks', rule(link, `${code}, runner.rs gone`, 'by hand'), ['A: Code: a name that is not in code marks', 'A: Tests: no reference']],
     ['a wrong file', rule(link, '`Runner.rs::may_manage`', '`src/none.ts::x`'), ['A: Code: no file src-tauri/src/Runner.rs', 'A: Tests: no file src/none.ts']],
     ['a wrong symbol', rule(link, '`runner.rs::may_manag`, `src/utils/commands.ts::buildMen`', 'no test'), ['A: Code: runner.rs::may_manag is no symbol', 'A: Code: src/utils/commands.ts::buildMen is no symbol']],
@@ -335,7 +341,7 @@ describe('the rules that cross modules', () => {
     const names = ['gone', 'check', 'Other::check', 'there', 'Inventory::check'];
     expect(names.filter((name) => !undefinedIn(code, name))).toEqual(['there', 'Inventory::check']);
     expect(['gone_test', 'there', 'a_test'].filter((name) => proves(code, name))).toEqual(['a_test']);
-    const found = typescript('a.tsx', "/*\nconst gone = 1;\nit('gone', f);\n*/\nexport const there = 1;\nit.skip('off', f);\ndescribe.skip('off', () => it('in it', f));\nit('runs', f);\nit.each([1])('runs %i', f);");
+    const found = typescript('a.tsx', "/*\nconst gone = 1;\nit('gone', () => {});\n*/\nexport const there = 1;\nit.skip('off', () => {});\ndescribe.skip('off', () => it('in it', () => {}));\nit('runs', () => {});\nit.each([1])('runs %i', function () {});\nit('has none');\nit.each([1])('has none %i');\nit.todo('later');\nit.todo('later', () => {});");
     expect([[...found.Code], [...found.Tests]]).toEqual([['there'], ['runs', 'runs %i']]);
   });
 });

@@ -13,8 +13,8 @@ Related: [runner.md](runner.md) (the units, `may_manage`), [harness-service.md](
 ### Consent
 
 - A unit starts only while `background.state` in the config folder says `allowed` (`runner::consent`). Never start a unit around this gate.
-- The state is written only after a native dialog (`harness_background_allow`) or by the person's own stop (`stop_background`, also `--stop-background [--uninstall]`). Never set it from the page or from an agent's request.
-- Units installed before the question existed count as allowed, in the app's own folder only.
+- The state is written after a native dialog (`harness_background_allow`), by the person's own stop (`stop_background`, also `--stop-background [--uninstall]`) or by the fallback below. Never set it from the page or from an agent's request.
+- If the file is missing or unreadable, an installed runner file counts as allowed, in the app's own folder only, and `decision` records it without a dialog. Which version installed it is unknown.
 - A stop records the decision first, so that nothing starts a unit meanwhile. Then it ends the sessions, the service and the runner, in this order: the service would start the runner again.
 - `stop_unit` takes a label from launchd only when launchd runs this very process, or nothing, under it: another build shares the labels and may hold its own sessions. It removes a socket file only if that is still the one it saw before the stop (`socket_identity`).
 

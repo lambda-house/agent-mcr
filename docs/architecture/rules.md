@@ -23,7 +23,7 @@ Asking launchd about the units, writing or removing their files and starting the
 - Tests: partial: `runner.rs::another_folder_or_a_test_never_touches_the_background_units` (in a test build, which is refused for any folder), `upgrade.rs::another_copys_service_is_never_stopped` (the decision, from given facts)
 
 ### No unit without the person's consent
-The app starts a background unit only after consent: the person's answer in a native dialog, or a unit that a version which did not ask had installed for the app's own folder. No command sets it for the page or an agent without that dialog.
+The app starts a background unit only after the person consents in a native dialog. With no readable consent file, an installed runner file in the app's own folder counts as consent, recorded without a dialog.
 - Source: [AGENTS.md, Never](../../AGENTS.md#never); [consent.md, Consent](consent.md#consent)
 - Code: `runner.rs::decision`, `runner.rs::ensure_unit_by`, `harness_commands.rs::harness_background_allow`
 - Tests: partial: `runner.rs::units_start_only_after_the_person_allowed_them` (the decision and a refused start, not a real start nor who sets the consent)
@@ -44,7 +44,7 @@ The runner and the service take the calling process from the kernel's record of 
 The runner takes requests other than `hello`, and the service its control requests other than `hello` and `stats`, only from this program outside a hosted session. Hooks and the tools' bridges have checks of their own.
 - Source: [D5a](../AGENT_HARNESS_DESIGN.md#decisions) (signed); [runner.md, Socket callers](runner.md#socket-callers-peerrs)
 - Code: `runner.rs::Runner::handle`, `runner.rs::Runner::trusts`, `harness.rs::Harness::handle`
-- Tests: partial: `runner.rs::another_program_gets_hello_only` (the runner, a foreign program), `harness.rs::no_agent_reaches_the_grant` (the service, two requests); neither tries this program inside a session
+- Tests: partial: `runner.rs::another_program_gets_hello_only` (the runner, a foreign program only), `harness.rs::no_agent_reaches_the_grant` (the service, two requests)
 
 ### Outside agents need the operator's setting
 The service gives an agent outside Agent MCR the supervisor tools only while the operator's setting for outside agents is on.
@@ -106,7 +106,7 @@ A click places the stored line of an action or a need that is still current, wit
 After a click on a notification the app's gate refuses acknowledgements until the operator types or clicks, and a terminal's report of their presence until the hold ends.
 - Source: [AGENTS.md, Never](../../AGENTS.md#never); [banner-hold.md, The gate](banner-hold.md#the-gate)
 - Code: `banner.rs::gate`
-- Tests: `banner.rs::the_hold_follows_the_shared_cases`, `harness_commands.rs::every_exit_asks_the_gate`
+- Tests: partial: `banner.rs::the_hold_follows_the_shared_cases` (the hold's decisions), `harness_commands.rs::every_exit_asks_the_gate` (the callers ask); not the gate between
 
 ## State and history
 
@@ -117,7 +117,7 @@ When the state file can't be opened or parsed, or `read_store` reports a part as
 - Tests: `harness.rs::a_state_file_that_does_not_parse_is_moved_aside_and_never_written_over`, `harness.rs::a_state_file_that_cannot_be_opened_stays_in_place_and_the_run_writes_nothing`, `harness.rs::one_bad_entry_or_part_costs_itself_and_the_file_is_kept_first`, `harness.rs::a_file_that_cannot_be_kept_aside_is_never_written_over`
 
 ### Nothing slow under the store's lock
-Code that holds the store's lock must not ask the tracker (except `push`) or the file system, nor call `update`. The one exception is `update` itself, which writes the state file under it.
+Code that holds the store's lock must not ask the tracker (except `push`) or the file system, nor call `update`. The exception: writing the state file.
 - Source: [AGENTS.md, Never](../../AGENTS.md#never); [sequence-numbers.md, §5 Invariants](sequence-numbers.md#5-invariants)
 - Code: `harness.rs::Harness::update`, `harness_seq.rs::no_guard`
 - Tests: partial: `harness_seq.rs::publication_comes_before_the_wake_and_nothing_runs_under_the_guard` (only the calls that check for the lock in a test)
@@ -217,7 +217,7 @@ A profile's owner words are the shared list plus its own additions. A lead whose
 - Tests: partial: `profiles.rs::owner_words_are_the_shared_list_plus_additions_and_never_less`, `profiles.rs::the_lead_built_ins_deliver_and_the_others_are_unchanged`, `profiles.rs::who_does_not_deliver_is_denied_the_other_spellings_and_still_reads` (the words and the deny lists; none shows that an agent can't force a push)
 
 ### An executor is lowered to its creator
-An executor of a session that has a profile and is not the root Supervisor is lowered to what that profile allows, and does not deliver. A deny rule that can't be passed to Codex is named in a note, and the executor still starts.
+An executor of a session that has a profile and is not the root Supervisor is lowered to what that profile allows, and does not deliver. If Codex can't take deny rules, a general note says so and the executor still starts.
 - Source: [profiles.md, An executor is never wider than its creator](profiles.md#an-executor-is-never-wider-than-its-creator-lower_of)
 - Code: `harness.rs::Harness::executor_create`, `profiles.rs::lower_of`, `profiles.rs::below`
 - Tests: `profiles.rs::an_executor_is_lowered_to_its_creators_profile`, `profiles.rs::lowering_compares_rungs_across_adapters`, `profiles.rs::an_executor_below_a_lead_never_delivers`, `harness.rs::an_executor_never_delivers_whoever_starts_it`
@@ -232,7 +232,7 @@ A Local run needs no opt-in and no approval, has no unit remote binding, and giv
 A Work run needs the person's opt-in for this repository, remote, base, build and CI, and an approved charter. Of its members only the lead gets delivery rights. The consent to background units gives neither.
 - Source: [units.md, Consent](units.md#consent)
 - Code: `harness/unit_runtime.rs::covers`, `harness/unit_runtime.rs::Book::reserve_for`, `harness/unit_runtime.rs::Harness::unit_launch`, `harness/unit_runtime.rs::limited`
-- Tests: `harness/unit_runtime.rs::a_consent_outlives_memory_and_the_service_and_ends_with_what_it_was_given_for`, `harness/unit_runtime.rs::approval_depends_on_remote_binding_revision_roles_and_skills`, `harness/unit_runtime.rs::one_confirmation_gives_the_approval_with_the_start_or_neither`
+- Tests: partial: `harness/unit_runtime.rs::a_consent_outlives_memory_and_the_service_and_ends_with_what_it_was_given_for`, `harness/unit_runtime.rs::approval_depends_on_remote_binding_revision_roles_and_skills`, `harness/unit_runtime.rs::one_confirmation_gives_the_approval_with_the_start_or_neither`; not the native dialog
 
 ## Programs and plugins
 
@@ -243,10 +243,10 @@ The harness and the Changes pane run Git through `git.rs`, which on Unix keeps i
 - Tests: partial: `git.rs::the_runners_git_starts_no_program_except_to_remove_a_worktree`, `git.rs::a_git_the_user_can_replace_never_runs`, `git.rs::a_hook_registered_after_the_guard_looked_does_not_run`, `changes.rs::the_pane_calls_only_subcommands_the_runner_guards` (the runner; none looks for a Git started elsewhere)
 
 ### An external plugin runs only as approved
-The page gets the code of a plugin in the plugins folder only when the approved digest matches the bytes read. The person approves a digest, or trusts a linked source, in a native dialog. A build of a trusted source is approved when it is published, after feature, link and trust are checked again.
+The page gets the code of a plugin in the plugins folder only when the approved digest matches the bytes read. The person approves a digest, or trusts a linked source, in a native dialog. A build of a trusted source is approved when published, after feature, link and trust are rechecked.
 - Source: [runtime-plugins.md, Consent](runtime-plugins.md#consent); [shipped-plugins.md, Plugins Shipped with the App](shipped-plugins.md#plugins-shipped-with-the-app-mcr-686)
 - Code: `ui_plugins.rs::view`, `ui_plugins.rs::approve`, `ui_plugins.rs::trust`, `ui_plugins.rs::ui_plugin_trust`, `ui_plugins.rs::publish_trusted`
-- Tests: `ui_plugins.rs::no_code_leaves_before_the_feature_is_on_and_the_person_approved`, `ui_plugins.rs::a_change_to_any_file_takes_the_code_back_until_it_is_approved_again`, `ui_plugins.rs::what_a_trusted_build_wrote_is_approved_and_other_files_wait`; partial: `ui_plugins.rs::a_source_is_trusted_only_by_the_persons_answer_to_a_question_that_names_it` (the test answers in place of the native dialog)
+- Tests: partial: `ui_plugins.rs::no_code_leaves_before_the_feature_is_on_and_the_person_approved`, `ui_plugins.rs::a_change_to_any_file_takes_the_code_back_until_it_is_approved_again`, `ui_plugins.rs::what_a_trusted_build_wrote_is_approved_and_other_files_wait`, `ui_plugins.rs::a_trust_the_file_does_not_hold_whole_is_none`, `ui_plugins.rs::a_source_is_trusted_only_by_the_persons_answer_to_a_question_that_names_it`; neither native dialog
 
 ### A shipped plugin needs no approval
 A plugin that is part of the app runs once it is switched on. An approved external copy with its id runs in its place, and the shipped one comes back when that copy fails or goes. An unapproved copy gets nothing.
