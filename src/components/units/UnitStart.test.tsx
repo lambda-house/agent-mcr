@@ -676,6 +676,81 @@ it.each([[true, 'reads'], [false, 'cannot read']])('sends no click with the refu
   expect(asked().slice(2).map(r => [r.revision, !!r.fetch])).toEqual([['saved2', false]]);
 });
 
+// Both answers of the app's question that start nothing, with the unit saved anew while it was open
+const REFUSED = [STALE, `${STALE} Nothing is started twice: check the project again, it names a run that did start.`, 'alert'];
+const NO = ['Cancelled', 'Cancelled. No unit was started and nothing was approved.', 'status'];
+/** A start that ends so, up to the second call of the read after it, which the test answers */
+const startEnds = async (reason: string) => {
+  const preview = held<unknown>();
+  const answer = vi.mocked(invoke).getMockImplementation()!;
+  result = underSaved;
+  await atStart();
+  expect(asked().map(r => [r.revision, !!r.fetch])).toEqual([['saved1', false], ['saved1', true]]);
+  onStart = () => { revision = 'saved2'; throw reason; };
+  vi.mocked(invoke).mockImplementation((command, args) => command === 'units_preview' ? preview.promise : answer(command, args));
+  // No timer has run yet: what the form asks by itself is still to come
+  await act(async () => submit().click());
+  return { preview, readable: () => vi.mocked(invoke).mockImplementation(answer) };
+};
+/** What went out after the start */
+const after = () => asked().slice(3).map(r => [r.action, r.revision, !!r.fetch]);
+
+it.each([['refused', REFUSED], ['cancelled', NO]])('stays busy after a %s start until the saved unit is read again, and the next Continue goes through with it', async (_, [reason, said, role]) => {
+  const { preview } = await startEnds(reason);
+  await settle(TYPING * 5);
+  expect(after()).toEqual([]);
+  expect([...document.querySelectorAll(`[role=${role}]`)].map(line => line.textContent)).toContain(said);
+  // The app's question is closed, so nothing says that it waits for an answer
+  expect(text()).not.toContain('Waiting for your answer');
+  expect(text()).toContain('Checking the project…');
+  expect([open(), submit().disabled]).toEqual([['Start'], true]);
+  await act(async () => head('Work').click());
+  expect([button('Continue')!.disabled, button('Change…')!.disabled]).toEqual([true, false]);
+  await act(async () => preview.give({ definition, gaps }));
+  await settle(TYPING * 5);
+  // Its own check, without a fetch, is the first to go out
+  expect(after()).toEqual([['status', 'saved2', false]]);
+  expect(text()).toContain(said);
+  await click('Continue');
+  expect(after().slice(1)).toEqual([['status', 'saved2', true]]);
+  expect(open()).toEqual(['What it may do']);
+});
+
+it.each([
+  ['refused', true, STALE], ['cancelled', true, 'Cancelled'], ['refused', false, STALE], ['cancelled', false, 'Cancelled'],
+])('sends no click with the old revision after a %s start (the unit can be read: %s)', async (_, reads, reason) => {
+  const { preview, readable } = await startEnds(reason);
+  // Another value opens Continue, as nothing is known of it yet
+  await act(async () => head('Work').click());
+  await type('Tests to pass', 'npm run all');
+  await click('Continue');
+  await settle(TYPING * 5);
+  expect(after()).toEqual([]);
+  await act(async () => reads ? preview.give({ definition, gaps }) : preview.refuse('Cannot read the unit'));
+  await settle(TYPING * 5);
+  expect(after()).toEqual(reads ? [['status', 'saved2', true]] : []);
+  expect(open()).toEqual([reads ? 'What it may do' : 'Work']);
+  if (reads) return;
+  expect(text()).toContain('Cannot read the unit');
+  // The form is not left busy: read after all, it is checked
+  readable();
+  await click('Retry');
+  await settle(TYPING * 5);
+  expect(after()).toEqual([['status', 'saved2', false]]);
+  await click('Continue');
+  expect(open()).toEqual(['What it may do']);
+});
+
+it('asks nothing for a form that was closed while it read the unit after a refused start', async () => {
+  const { preview } = await startEnds(STALE);
+  await settle(TYPING * 5);
+  await click('Cancel');
+  expect(dialog()).toBeNull();
+  await act(async () => preview.give({ definition, gaps }));
+  await settle(TYPING * 5);
+  expect(after()).toEqual([]);
+});
+
 it.each([
   ['the saved unit is the same one', () => {}, STALE],
   ['the saved unit cannot be read', () => { gaps = undefined as never; }, 'Cannot read the unit'],

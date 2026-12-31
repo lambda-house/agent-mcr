@@ -369,7 +369,8 @@ function StartForm({ item, draft, away, onStarted }: { item?: WorkSource; draft?
     note({ issue, state: 'starting' });
     setBusy('start'); change();
     try {
-      const next = await unitRuntime({ action: 'start', binding, checkCommand, revision: saved.revision, digest: status.digest, covered: status.covered, source, readUnder: status.source?.signIn, earlier: start?.earlier, plan, choices, draft: draft?.id });
+      const next = await unitRuntime({ action: 'start', binding, checkCommand, revision: saved.revision, digest: status.digest, covered: status.covered, source, readUnder: status.source?.signIn, earlier: start?.earlier, plan, choices, draft: draft?.id })
+        .finally(() => { sending.current = false; });
       if (!('started' in next) || !next.started) throw new Error('The service did not name the run it started.');
       // Said whatever became of the form meanwhile
       note({ issue, state: 'started', run: next.started });
@@ -381,10 +382,13 @@ function StartForm({ item, draft, away, onStarted }: { item?: WorkSource; draft?
       note(no ? undefined : { issue, state: 'failed', said: incident('units.project.failed', `${why} Nothing is started twice: check the project again, it names a run that did start.`) });
       if (!mounted.current) return;
       if (no) setNotice('Cancelled. No unit was started and nothing was approved.');
+      // The app's question is answered: from here the form waits for a check
+      setBusy('check');
       // The question came after a fetch, which may have brought another commit or other rights than the check named
-      load(); recheck();
+      recheck();
+      // Busy until the unit is read, as after a refused check: that check and a click go out with the revision saved now
+      await load();
     } finally {
-      sending.current = false;
       if (mounted.current) setBusy('');
     }
   };
