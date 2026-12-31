@@ -6,7 +6,7 @@
 
 - `whoami`, `session_status` and every node of `overview` carry `context`: the session's context size, cache age, rounds and token use, from its transcript. `contextNote` goes with it. The guide's topic `context` (`CONTEXT_GUIDE`) explains each figure to agents.
 - The harness service reads the transcripts itself, with a parser for numbers only (`transcript_stats.rs`). It never uses the app's index or its parser, so a change here doesn't reset the app's history.
-- The record format is the adapter's (`Adapter::records`): Claude Code, Codex and Qwen Code ([qwen.md](qwen.md)). Sessions of other agents have no figures.
+- The record format is the adapter's (`Adapter::records`): Claude Code, Codex, [Qwen Code](qwen.md) and [Antigravity](antigravity.md). Other agents have no figures.
 
 ### What is kept
 
@@ -24,7 +24,7 @@
 
 - A response counts once, though it is recorded in several rows; a repeated row moves no time. Cached tokens are part of the input and reasoning is part of the output: never add them again.
 - `cacheTtlSeconds` is `assumed` (one hour) for Codex and Qwen Code, which record none, and `cacheLikelyWarm` is an estimate. `tokensEstimated` says that the size after a compaction is an estimate.
-- `inputEquivalent` uses the list-price ratios of the token study (`CLAUDE_EQ`, `CODEX_EQ`). It is null for Qwen Code, whose models were not studied.
+- `inputEquivalent` uses the list-price ratios of the token study (`CLAUDE_EQ`, `CODEX_EQ`). It is null for Qwen Code and Antigravity: not studied.
 - `unattributedTurns` are responses that belong to no round the harness knows. They are never merged into the first round.
 
 ### `freshRecommended`

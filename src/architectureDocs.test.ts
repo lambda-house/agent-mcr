@@ -34,6 +34,7 @@ const LIMITS: Record<string, number> = {
   'profiles.md': 9_728,
   'qwen.md': 10_240,
   'reference-links.md': 7_936,
+  'rules.md': 25_088,
   'runner.md': 10_496,
   'runtime-plugins.md': 5_120,
   'sequence-numbers.md': 13_568,
@@ -136,5 +137,114 @@ describe('the architecture documents', () => {
       '[e](#twice-2) [f](architecture/Build.md) [g](architecture/none.md) [h](architecture/build.md#none) `[i](none.md)`',
     ].join('\n\n');
     expect(broken(INDEX, text)).toEqual(['#twice-2', 'architecture/Build.md', 'architecture/none.md', 'architecture/build.md#none']);
+  });
+});
+
+// docs/architecture/rules.md names the code that enforces each rule and the
+// tests that prove it (MCR-861). This checks that what it names is there, not
+// that a test still proves its rule.
+const RULES = `${DIR}/rules.md`;
+const DECISIONS = 'docs/AGENT_HARNESS_DESIGN.md';
+const PARTS = ['Source', 'Code', 'Tests'] as const;
+
+const kept = new Map<string, string>();
+/** The text of a source file; '' when it is not there under this name */
+function source(path: string): string {
+  if (!kept.has(path)) kept.set(path, exists(path) ? read(path) : '');
+  return kept.get(path) as string;
+}
+
+const quoted = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+const defines = (path: string, name: string) =>
+  new RegExp(
+    path.endsWith('.rs')
+      ? `^[ \\t]*(?:pub(?:\\([^)]*\\))? +)?(?:(?:async|unsafe|const) +)*(?:fn|struct|enum|const|static|trait|type|mod) +${quoted(name)}\\b`
+      : `^(?:export +)?(?:default +)?(?:async +)?(?:const|let|function|class|interface|type|enum) +${quoted(name)}\\b`,
+    'm',
+  ).test(source(path));
+
+/** Whether `name` is a test that runs: one that is ignored or skipped proves nothing */
+function tests(path: string, name: string): boolean {
+  if (!path.endsWith('.rs')) return new RegExp(`^[ \\t]*(?:it|test)\\(\\s*(['"\`])${quoted(name)}\\1`, 'm').test(source(path));
+  const text = source(path);
+  const start = text.search(new RegExp(`^[ \\t]*(?:pub +)?(?:async +)?fn +${quoted(name)}\\b`, 'm'));
+  if (start < 0) return false;
+  const lines = text.slice(Math.max(0, start - 4_000), start).split('\n').slice(0, -1).reverse();
+  const end = lines.findIndex((line) => !/^\s*(?:#\[|\/\/)/.test(line));
+  const above = lines.slice(0, end < 0 ? undefined : end);
+  return above.some((line) => /^\s*#\[(?:tokio::)?test\b/.test(line)) && !above.some((line) => /^\s*#\[ignore\b/.test(line));
+}
+
+/** What is wrong with the rules in `text`: a missing part, or a name that is not there */
+function wrong(text: string): string[] {
+  const rules = text.split(/^### /m).slice(1).map((rule) => rule.split(/^## /m)[0]);
+  if (!rules.length) return ['no rule found'];
+  return rules.flatMap((rule) => {
+    const title = rule.split('\n')[0];
+    const part = (name: string) => new RegExp(`^- ${name}: (.+)$`, 'm').exec(rule)?.[1] ?? '';
+    const found: string[] = PARTS.filter((name) => !part(name)).map((name) => `no ${name}`);
+    if (part('Source') && !links(part('Source')).some((link) => link.includes('#'))) found.push('Source: no link to a section');
+    for (const [, id, status] of part('Source').matchAll(/\[(D\d+a?)\]\([^)]*\)(?: \((\w+)\))?/g)) {
+      const row = source(DECISIONS).split('\n').find((line) => line.startsWith(`| ${id} |`));
+      if (!row) found.push(`Source: no decision ${id}`);
+      else if (status !== (/\bProposed, awaits\b/.test(row) ? 'proposed' : 'signed')) found.push(`Source: ${id} is not ${status}`);
+    }
+    for (const name of ['Code', 'Tests'] as const) {
+      const refs = inline(part(name)).filter((token) => token.type === 'code_inline' && token.content.includes('::'));
+      if (part(name) && !refs.length && !(name === 'Tests' && part(name) === 'no test')) found.push(`${name}: no reference`);
+      for (const { content } of refs) {
+        const at = content.indexOf('::');
+        const [file, item] = [content.slice(0, at), content.slice(at + 2)];
+        const path = file.endsWith('.rs') ? `src-tauri/src/${file}` : file;
+        if (!source(path)) found.push(`${name}: no file ${path}`);
+        else if (!(name === 'Code' ? defines : tests)(path, item)) found.push(`${name}: no ${name === 'Code' ? 'symbol' : 'test'} ${content}`);
+      }
+    }
+    return found.map((what) => `${title}: ${what}`);
+  });
+}
+
+describe('the rules that cross modules', () => {
+  it('name code and tests that are there', () => {
+    expect(wrong(read(RULES)), `correct ${RULES}: find what enforces or proves the rule now, or write "no test"`).toEqual([]);
+  });
+
+  it('are checked by rules that see a wrong name', () => {
+    const rule = (title: string, from: string, code: string, proof: string) =>
+      `### ${title}\nA sentence.\n- Source: ${from}\n- Code: ${code}\n- Tests: ${proof}\n`;
+    const link = '[runner.md](runner.md#the-protocol)';
+    const code = '`runner.rs::may_manage`';
+    const text = [
+      rule('Good', `[D1](x.md#y) (signed); [D16](x.md#y) (proposed); ${link}`, code, 'partial: `memory.rs::no_test_listens_or_connects_over_tcp` (TCP)'),
+      rule('Untested', link, '`src/utils/commands.ts::buildMenu`', 'no test'),
+      rule('Vitest', link, code, '`packages/reader/src/markdown.test.ts::escapes raw HTML`'),
+      rule('Decision', '[D99](x.md#y) (signed); [D18](x.md#y) (signed); [D1](x.md#y)', code, 'no test'),
+      rule('Section', '[runner.md](runner.md)', code, 'no test'),
+      rule('File', link, '`Runner.rs::may_manage`, `src/none.ts::x`', '`none.rs::x`'),
+      rule('Symbol', link, '`runner.rs::may_manag`, `src/utils/commands.ts::buildMen`', 'no test'),
+      rule('Test', link, code, '`runner.rs::may_manage`, `packages/reader/src/markdown.test.ts::escapes raw`'),
+      rule('Words', link, 'the runner', 'by hand'),
+      '### Empty\nA sentence.\n## Next\n- Source: x\n',
+    ].join('\n');
+    expect(wrong(text)).toEqual([
+      'Decision: Source: no decision D99',
+      'Decision: Source: D18 is not signed',
+      'Decision: Source: D1 is not undefined',
+      'Section: Source: no link to a section',
+      'File: Code: no file src-tauri/src/Runner.rs',
+      'File: Code: no file src/none.ts',
+      'File: Tests: no file src-tauri/src/none.rs',
+      'Symbol: Code: no symbol runner.rs::may_manag',
+      'Symbol: Code: no symbol src/utils/commands.ts::buildMen',
+      'Test: Tests: no test runner.rs::may_manage',
+      'Test: Tests: no test packages/reader/src/markdown.test.ts::escapes raw',
+      'Words: Code: no reference',
+      'Words: Tests: no reference',
+      'Empty: no Source',
+      'Empty: no Code',
+      'Empty: no Tests',
+    ]);
+    expect(wrong('# Nothing')).toEqual(['no rule found']);
   });
 });
