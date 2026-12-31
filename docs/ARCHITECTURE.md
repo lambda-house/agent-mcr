@@ -6,6 +6,7 @@ How to use it: read the index, then only the file for the code you touch. A chan
 
 ## Architecture
 
+- [rules.md](architecture/rules.md): The rules that cross modules, each with its source, the code that enforces it and its tests (MCR-861)
 - [build.md](architecture/build.md): The commands; the signed, notarized and release builds; the profiling build
 - [frontend.md](architecture/frontend.md): Frontend (`src/`): stores, components, commands, Markdown processing; Shared packages (`packages/`)
 - [runtime-plugins.md](architecture/runtime-plugins.md): Runtime UI plugins & hot reload (`MCR-596`): consent and approval per plugin, import map shims, `@agent-mcr/host` v0, loader, watcher, dev workflow
