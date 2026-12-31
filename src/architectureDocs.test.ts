@@ -214,10 +214,11 @@ function typescript(path: string, text: string) {
   }
   const visit = (node: ts.Node) => {
     if (ts.isCallExpression(node)) {
-      // `it(…)` or `it.each(…)(…)`; what is in `it.skip(…)`, `describe.skip(…)` or a call with the option `skip` or `todo` does not run
+      // `it(…)` or `it.each(…)(…)`; what is in `it.skip(…)`, `describe.skip(…)` or a call with the option `skip` or `todo` does not run, unless that is `false`
       const by = node.expression.getText(file);
       const options = node.arguments.filter(ts.isObjectLiteralExpression).flatMap((arg) => [...arg.properties]);
-      if (/^\w+\.skip$/.test(by) || options.some(({ name }) => name && /^\W*(?:skip|todo)\W*$/.test(name.getText(file)))) return;
+      const on = options.filter((option) => !ts.isPropertyAssignment(option) || option.initializer.kind !== ts.SyntaxKind.FalseKeyword);
+      if (/^\w+\.skip$/.test(by) || on.some(({ name }) => name && /^\W*(?:skip|todo)\W*$/.test(name.getText(file)))) return;
       // Without a function Vitest counts the test as todo
       const [name, ...rest] = node.arguments;
       const runs = rest.some((arg) => ts.isArrowFunction(arg) || ts.isFunctionExpression(arg));
@@ -343,7 +344,7 @@ describe('the rules that cross modules', () => {
     const names = ['gone', 'check', 'Other::check', 'there', 'Inventory::check'];
     expect(names.filter((name) => !undefinedIn(code, name))).toEqual(['there', 'Inventory::check']);
     expect(['gone_test', 'there', 'a_test'].filter((name) => proves(code, name))).toEqual(['a_test']);
-    const found = typescript('a.tsx', "/*\nconst gone = 1;\nit('gone', () => {});\n*/\nexport const there = 1;\nit.skip('off', () => {});\ndescribe.skip('off', () => it('in it', () => {}));\nit('runs', () => {});\nit.each([1])('runs %i', function () {});\nit('has none');\nit.each([1])('has none %i');\nit.todo('later');\nit.todo('later', () => {});\nit('skipped', { skip: true }, () => {});\nit.each([1])('to do %i', { 'todo': true }, () => {});\ndescribe('off', { skip: true }, () => it('in it', () => {}));\ndescribe('later', { todo: true }, () => it('in it', () => {}));\nit('retried', { retry: 1 }, () => {});");
-    expect([[...found.Code], [...found.Tests]]).toEqual([['there'], ['runs', 'runs %i', 'retried']]);
+    const found = typescript('a.tsx', "/*\nconst gone = 1;\nit('gone', () => {});\n*/\nexport const there = 1;\nit.skip('off', () => {});\ndescribe.skip('off', () => it('in it', () => {}));\nit('runs', () => {});\nit.each([1])('runs %i', function () {});\nit('has none');\nit.each([1])('has none %i');\nit.todo('later');\nit.todo('later', () => {});\nit('skipped', { skip: true }, () => {});\nit.each([1])('to do %i', { 'todo': true }, () => {});\ndescribe('off', { skip: true }, () => it('in it', () => {}));\ndescribe('later', { todo: true }, () => it('in it', () => {}));\nit('retried', { retry: 1 }, () => {});\nit('not skipped', { skip: false }, () => {});\nit('not to do', { todo: false }, () => {});\ndescribe('on', { skip: false }, () => it('in one not skipped', () => {}));\ndescribe('on', { todo: false }, () => it('in one not to do', () => {}));\nit('either', { skip: false, todo: true }, () => {});\nit('unknown', { skip: off }, () => {});");
+    expect([[...found.Code], [...found.Tests]]).toEqual([['there'], ['runs', 'runs %i', 'retried', 'not skipped', 'not to do', 'in one not skipped', 'in one not to do']]);
   });
 });

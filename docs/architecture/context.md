@@ -6,7 +6,7 @@
 
 - `whoami`, `session_status` and every node of `overview` carry `context`: the session's context size, cache age, rounds and token use, from its transcript. `contextNote` goes with it. The guide's topic `context` (`CONTEXT_GUIDE`) explains each figure to agents.
 - The harness service reads the transcripts itself, with a parser for numbers only (`transcript_stats.rs`). It never uses the app's index or its parser, so a change here doesn't reset the app's history.
-- The record format is the adapter's (`Adapter::records`): Claude Code, Codex, [Qwen Code](qwen.md) and [Antigravity](antigravity.md). Other agents have no figures.
+- The record format is the adapter's (`Facts::records`): Claude Code, Codex, [Qwen Code](qwen.md) and [Antigravity](antigravity.md). Other agents have no figures.
 
 ### What is kept
 

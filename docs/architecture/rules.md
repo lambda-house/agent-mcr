@@ -23,7 +23,7 @@ Asking launchd about the units, writing or removing their files and starting the
 - Tests: partial: `runner.rs::another_folder_or_a_test_never_touches_the_background_units` (in a test build, which is refused for any folder), `upgrade.rs::another_copys_service_is_never_stopped` (the decision, from given facts)
 
 ### No unit without the person's consent
-Background units start only after consent in a native dialog. With no readable consent file, an installed runner file in the app's own folder counts as consent without one; the program then tries to record it.
+Background units start only after consent in a native dialog. If the app's own config folder has no readable consent file, an installed runner unit counts as consent; the program then tries to record it.
 - Source: [AGENTS.md, Never](../../AGENTS.md#never); [consent.md, Consent](consent.md#consent)
 - Code: `runner.rs::decision`, `runner.rs::ensure_unit_by`, `harness_commands.rs::harness_background_allow`
 - Tests: partial: `runner.rs::units_start_only_after_the_person_allowed_them` (the decision and a refused start, not a real start nor who sets the consent)
