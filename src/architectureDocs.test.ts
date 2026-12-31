@@ -1,6 +1,7 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { posix } from 'node:path';
 import MarkdownIt from 'markdown-it';
+import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
 
 // docs/ARCHITECTURE.md is the index; each module's decisions, rules and limits
@@ -34,7 +35,7 @@ const LIMITS: Record<string, number> = {
   'profiles.md': 9_728,
   'qwen.md': 10_240,
   'reference-links.md': 7_936,
-  'rules.md': 25_088,
+  'rules.md': 29_184,
   'runner.md': 10_496,
   'runtime-plugins.md': 5_120,
   'sequence-numbers.md': 13_568,
@@ -142,66 +143,116 @@ describe('the architecture documents', () => {
 
 // docs/architecture/rules.md names the code that enforces each rule and the
 // tests that prove it (MCR-861). This checks that what it names is there, not
-// that a test still proves its rule.
+// that a test still proves its rule. A form it does not know is an error: what
+// it can't read, it would not check.
 const RULES = `${DIR}/rules.md`;
 const DECISIONS = 'docs/AGENT_HARNESS_DESIGN.md';
 const PARTS = ['Source', 'Code', 'Tests'] as const;
 
-const kept = new Map<string, string>();
-/** The text of a source file; '' when it is not there under this name */
-function source(path: string): string {
-  if (!kept.has(path)) kept.set(path, exists(path) ? read(path) : '');
-  return kept.get(path) as string;
-}
-
 const quoted = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-const defines = (path: string, name: string) =>
-  new RegExp(
-    path.endsWith('.rs')
-      ? `^[ \\t]*(?:pub(?:\\([^)]*\\))? +)?(?:(?:async|unsafe|const) +)*(?:fn|struct|enum|const|static|trait|type|mod) +${quoted(name)}\\b`
-      : `^(?:export +)?(?:default +)?(?:async +)?(?:const|let|function|class|interface|type|enum) +${quoted(name)}\\b`,
-    'm',
-  ).test(source(path));
+/** The code of a Rust file: without comments, and with every string empty */
+const rust = (text: string) =>
+  text.replace(/\bb?r(#*)"[^]*?"\1|"(?:[^"\\]|\\[^])*"|'(?:[^'\\\n]|\\.[^'\n]*)'|\/\/.*|\/\*[^]*?\*\//g, (found) => (found.startsWith('/') ? '' : '""'));
 
-/** Whether `name` is a test that runs: one that is ignored or skipped proves nothing */
-function tests(path: string, name: string): boolean {
-  if (!path.endsWith('.rs')) return new RegExp(`^[ \\t]*(?:it|test)\\(\\s*(['"\`])${quoted(name)}\\1`, 'm').test(source(path));
-  const text = source(path);
-  const start = text.search(new RegExp(`^[ \\t]*(?:pub +)?(?:async +)?fn +${quoted(name)}\\b`, 'm'));
-  if (start < 0) return false;
-  const lines = text.slice(Math.max(0, start - 4_000), start).split('\n').slice(0, -1).reverse();
-  const end = lines.findIndex((line) => !/^\s*(?:#\[|\/\/)/.test(line));
-  const above = lines.slice(0, end < 0 ? undefined : end);
-  return above.some((line) => /^\s*#\[(?:tokio::)?test\b/.test(line)) && !above.some((line) => /^\s*#\[ignore\b/.test(line));
+/** Whether Rust code defines `name` at its top level, or `Type::name` in a block of that type or trait */
+function defines(code: string, name: string): boolean {
+  const [item, type] = name.split('::').reverse();
+  const definition = new RegExp(
+    `^${type ? ' {4}' : ''}(?:pub(?:\\([^)]*\\))? +)?(?:(?:async|unsafe|const) +)*(?:fn|struct|enum|const|static|trait|type|mod) +${quoted(item)}\\b`,
+    'm',
+  );
+  if (!type) return definition.test(code);
+  const block = new RegExp(`^(?:pub(?:\\([^)]*\\))? +)?(?:trait|impl(?:<[^{]*?>)?(?: +[^{]*? for)?) +${quoted(type)}\\b[^]*?^\\}`, 'gm');
+  return (code.match(block) ?? []).some((found) => definition.test(found));
 }
 
-/** What is wrong with the rules in `text`: a missing part, or a name that is not there */
+/** Whether Rust code has the test `name` and runs it: an ignored one proves nothing */
+function proves(code: string, name: string): boolean {
+  const start = code.search(new RegExp(`^[ \\t]*(?:async +)?fn +${quoted(name)}\\b`, 'm'));
+  const above = start < 0 ? '' : (/(?:[ \t]*(?:#\[.*)?\n)*$/.exec(code.slice(Math.max(0, start - 2_000), start))?.[0] ?? '');
+  return /#\[(?:tokio::)?test\b/.test(above) && !above.includes('#[ignore');
+}
+
+/** What a TypeScript file declares at its top level, and the names of the tests it runs */
+function typescript(path: string, text: string) {
+  const file = ts.createSourceFile(path, text, ts.ScriptTarget.Latest);
+  const found = { Code: new Set<string>(), Tests: new Set<string>() };
+  for (const node of file.statements) {
+    for (const { name } of ts.isVariableStatement(node) ? node.declarationList.declarations : [node as ts.DeclarationStatement]) {
+      if (name && ts.isIdentifier(name)) found.Code.add(name.text);
+    }
+  }
+  const visit = (node: ts.Node) => {
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && ['it', 'test'].includes(node.expression.text)) {
+      const [name] = node.arguments;
+      if (name && ts.isStringLiteralLike(name)) found.Tests.add(name.text);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(file);
+  return found;
+}
+
+const kept = new Map<string, (part: 'Code' | 'Tests', name: string) => boolean>();
+/** Whether the file at `path` has `name` as a symbol (Code) or a test (Tests) */
+function has(path: string, part: 'Code' | 'Tests', name: string): boolean {
+  if (!kept.has(path)) {
+    if (path.endsWith('.rs')) {
+      const code = rust(read(path));
+      kept.set(path, (of, item) => (of === 'Code' ? defines : proves)(code, item));
+    } else {
+      const found = typescript(path, read(path));
+      kept.set(path, (of, item) => found[of].has(item));
+    }
+  }
+  return kept.get(path)?.(part, name) ?? false;
+}
+
+/** What is wrong with one item of a rule's sources: `[label](file#section)`, a decision with its status */
+function unsourced(item: string): string[] {
+  const [, label, target, status] = /^\[([^\]]+)\]\(([^)\s]+)\)(?: \((\w+)\))?$/.exec(item) ?? [];
+  if (!label) return [`no link: ${item}`];
+  const decision = /^D\d+a?$/.test(label);
+  if (decision !== (target === '../AGENT_HARNESS_DESIGN.md#decisions')) return [`${label} links to ${target}`];
+  if (!target.includes('#')) return [`${label} links to no section`];
+  const row = decision ? read(DECISIONS).split('\n').find((line) => line.startsWith(`| ${label} |`)) : '';
+  if (row === undefined) return [`no decision ${label}`];
+  const is = !decision ? undefined : /\bProposed, awaits\b/.test(row) ? 'proposed' : 'signed';
+  return status === is ? [] : [`${label} is ${is}, not ${status}`];
+}
+
+/** What is wrong with the references in a rule's `part` */
+function unknown(part: 'Code' | 'Tests', text: string): string[] {
+  if (part === 'Tests' && text === 'no test') return [];
+  const tokens = inline(text);
+  const refs = tokens.filter((token) => token.type === 'code_inline').map((token) => token.content);
+  const loose = tokens.some((token) => token.type !== 'code_inline' && /::|\.(?:rs|tsx?)\b|`/.test(token.content));
+  const found = loose ? ['a name that is not in code marks'] : refs.length ? [] : ['no reference'];
+  for (const ref of refs) {
+    const [, file, item] = /^([\w./-]+\.(?:rs|tsx?))::(.+)$/.exec(ref) ?? [];
+    const path = file?.endsWith('.rs') ? `src-tauri/src/${file}` : file;
+    if (!file) found.push(`no reference: ${ref}`);
+    else if (!exists(path)) found.push(`no file ${path}`);
+    else if (!has(path, part, item)) found.push(`no ${part === 'Code' ? 'symbol' : 'test'} ${ref}`);
+  }
+  return found;
+}
+
+/** What is wrong with the rules in `text`: the form, or a name that is not there */
 function wrong(text: string): string[] {
-  const rules = text.split(/^### /m).slice(1).map((rule) => rule.split(/^## /m)[0]);
-  if (!rules.length) return ['no rule found'];
-  return rules.flatMap((rule) => {
-    const title = rule.split('\n')[0];
-    const part = (name: string) => new RegExp(`^- ${name}: (.+)$`, 'm').exec(rule)?.[1] ?? '';
-    const found: string[] = PARTS.filter((name) => !part(name)).map((name) => `no ${name}`);
-    if (part('Source') && !links(part('Source')).some((link) => link.includes('#'))) found.push('Source: no link to a section');
-    for (const [, id, status] of part('Source').matchAll(/\[(D\d+a?)\]\([^)]*\)(?: \((\w+)\))?/g)) {
-      const row = source(DECISIONS).split('\n').find((line) => line.startsWith(`| ${id} |`));
-      if (!row) found.push(`Source: no decision ${id}`);
-      else if (status !== (/\bProposed, awaits\b/.test(row) ? 'proposed' : 'signed')) found.push(`Source: ${id} is not ${status}`);
-    }
-    for (const name of ['Code', 'Tests'] as const) {
-      const refs = inline(part(name)).filter((token) => token.type === 'code_inline' && token.content.includes('::'));
-      if (part(name) && !refs.length && !(name === 'Tests' && part(name) === 'no test')) found.push(`${name}: no reference`);
-      for (const { content } of refs) {
-        const at = content.indexOf('::');
-        const [file, item] = [content.slice(0, at), content.slice(at + 2)];
-        const path = file.endsWith('.rs') ? `src-tauri/src/${file}` : file;
-        if (!source(path)) found.push(`${name}: no file ${path}`);
-        else if (!(name === 'Code' ? defines : tests)(path, item)) found.push(`${name}: no ${name === 'Code' ? 'symbol' : 'test'} ${content}`);
-      }
-    }
-    return found.map((what) => `${title}: ${what}`);
+  const sections = text.split(/^(?=##)/m).filter((section) => section.startsWith('##')).map((section) => section.trimEnd().split('\n'));
+  if (!sections.some(([title]) => title.startsWith('### '))) return ['no rule found'];
+  return sections.flatMap(([title, ...lines]) => {
+    if (title.startsWith('## ') && !lines.length) return [];
+    const parts = PARTS.map((name, i) => (lines[i + 1]?.startsWith(`- ${name}: `) ? lines[i + 1].slice(name.length + 4) : ''));
+    if (!title.startsWith('### ') || lines.length !== 4 || parts.includes('')) return [`${title}: not one line of text, then one each for ${PARTS.join(', ')}`];
+    const found = [
+      ...parts[0].split('; ').flatMap(unsourced).map((what) => `Source: ${what}`),
+      ...unknown('Code', parts[1]).map((what) => `Code: ${what}`),
+      ...unknown('Tests', parts[2]).map((what) => `Tests: ${what}`),
+    ];
+    return found.map((what) => `${title.slice(4)}: ${what}`);
   });
 }
 
@@ -210,41 +261,42 @@ describe('the rules that cross modules', () => {
     expect(wrong(read(RULES)), `correct ${RULES}: find what enforces or proves the rule now, or write "no test"`).toEqual([]);
   });
 
-  it('are checked by rules that see a wrong name', () => {
-    const rule = (title: string, from: string, code: string, proof: string) =>
-      `### ${title}\nA sentence.\n- Source: ${from}\n- Code: ${code}\n- Tests: ${proof}\n`;
-    const link = '[runner.md](runner.md#the-protocol)';
-    const code = '`runner.rs::may_manage`';
-    const text = [
-      rule('Good', `[D1](x.md#y) (signed); [D16](x.md#y) (proposed); ${link}`, code, 'partial: `memory.rs::no_test_listens_or_connects_over_tcp` (TCP)'),
-      rule('Untested', link, '`src/utils/commands.ts::buildMenu`', 'no test'),
-      rule('Vitest', link, code, '`packages/reader/src/markdown.test.ts::escapes raw HTML`'),
-      rule('Decision', '[D99](x.md#y) (signed); [D18](x.md#y) (signed); [D1](x.md#y)', code, 'no test'),
-      rule('Section', '[runner.md](runner.md)', code, 'no test'),
-      rule('File', link, '`Runner.rs::may_manage`, `src/none.ts::x`', '`none.rs::x`'),
-      rule('Symbol', link, '`runner.rs::may_manag`, `src/utils/commands.ts::buildMen`', 'no test'),
-      rule('Test', link, code, '`runner.rs::may_manage`, `packages/reader/src/markdown.test.ts::escapes raw`'),
-      rule('Words', link, 'the runner', 'by hand'),
-      '### Empty\nA sentence.\n## Next\n- Source: x\n',
-    ].join('\n');
-    expect(wrong(text)).toEqual([
-      'Decision: Source: no decision D99',
-      'Decision: Source: D18 is not signed',
-      'Decision: Source: D1 is not undefined',
-      'Section: Source: no link to a section',
-      'File: Code: no file src-tauri/src/Runner.rs',
-      'File: Code: no file src/none.ts',
-      'File: Tests: no file src-tauri/src/none.rs',
-      'Symbol: Code: no symbol runner.rs::may_manag',
-      'Symbol: Code: no symbol src/utils/commands.ts::buildMen',
-      'Test: Tests: no test runner.rs::may_manage',
-      'Test: Tests: no test packages/reader/src/markdown.test.ts::escapes raw',
-      'Words: Code: no reference',
-      'Words: Tests: no reference',
-      'Empty: no Source',
-      'Empty: no Code',
-      'Empty: no Tests',
-    ]);
-    expect(wrong('# Nothing')).toEqual(['no rule found']);
+  const link = '[runner.md](runner.md#the-protocol)';
+  const d1 = '[D1](../AGENT_HARNESS_DESIGN.md#decisions)';
+  const code = '`runner.rs::may_manage`';
+  const rule = (from: string, by: string, proof: string) => `### A\nA sentence.\n- Source: ${from}\n- Code: ${by}\n- Tests: ${proof}\n`;
+  const form = 'not one line of text, then one each for Source, Code, Tests';
+
+  it.each([
+    ['a good rule', rule(`${d1} (signed); ${link}`, `${code}, \`harness.rs::Harness::pump\``, 'partial: `memory.rs::no_test_listens_or_connects_over_tcp` (TCP)'), []],
+    ['TypeScript', rule(link, '`src/utils/commands.ts::buildMenu`', '`packages/reader/src/markdown.test.ts::escapes raw HTML`'), []],
+    ['no test', rule('[D16](../AGENT_HARNESS_DESIGN.md#decisions) (proposed)', code, 'no test'), []],
+    ['no rule', '# Nothing', ['no rule found']],
+    ['a missing part', '### A\nA sentence.\n- Source: x\n- Code: y\n', [`### A: ${form}`]],
+    ['a continued part', rule(link, `${code},\n  \`runner.rs::gone\``, 'no test'), [`### A: ${form}`]],
+    ['text below a group', `## B\n- Code: ${code}\n\n${rule(link, code, 'no test')}`, [`## B: ${form}`]],
+    ['an unknown decision', rule('[D99](../AGENT_HARNESS_DESIGN.md#decisions) (signed)', code, 'no test'), ['A: Source: no decision D99']],
+    ['a wrong status', rule(`[D18](../AGENT_HARNESS_DESIGN.md#decisions) (signed); ${d1}`, code, 'no test'), ['A: Source: D18 is proposed, not signed', 'A: Source: D1 is signed, not undefined']],
+    ['a decision linked elsewhere', rule('[D1](runner.md#the-protocol) (signed)', code, 'no test'), ['A: Source: D1 links to runner.md#the-protocol']],
+    ['a source that is no section', rule('[runner.md](runner.md); D1 (signed)', code, 'no test'), ['A: Source: runner.md links to no section', 'A: Source: no link: D1 (signed)']],
+    ['a malformed reference', rule(link, `${code}, \`runner.rs:gone\``, 'no test'), ['A: Code: no reference: runner.rs:gone']],
+    ['a reference without marks', rule(link, `${code}, runner.rs gone`, 'by hand'), ['A: Code: a name that is not in code marks', 'A: Tests: no reference']],
+    ['a wrong file', rule(link, '`Runner.rs::may_manage`', '`src/none.ts::x`'), ['A: Code: no file src-tauri/src/Runner.rs', 'A: Tests: no file src/none.ts']],
+    ['a wrong symbol', rule(link, '`runner.rs::may_manag`, `src/utils/commands.ts::buildMen`', 'no test'), ['A: Code: no symbol runner.rs::may_manag', 'A: Code: no symbol src/utils/commands.ts::buildMen']],
+    ['a member without its type', rule(link, '`harness.rs::pump`, `harness.rs::Store::pump`', 'no test'), ['A: Code: no symbol harness.rs::pump', 'A: Code: no symbol harness.rs::Store::pump']],
+    ['a wrong test', rule(link, code, '`runner.rs::may_manage`, `slack.rs::live_tls_reaches_slack`, `packages/reader/src/markdown.test.ts::escapes raw`'), ['A: Tests: no test runner.rs::may_manage', 'A: Tests: no test slack.rs::live_tls_reaches_slack', 'A: Tests: no test packages/reader/src/markdown.test.ts::escapes raw']],
+  ])('are checked by rules that see %s', (_, text, found) => {
+    expect(wrong(text)).toEqual(found);
+  });
+
+  it('take no name from a comment, a string or another type', () => {
+    const old = ['/*', 'fn gone() {}', '#[test]', 'fn gone_test() {}', '*/', 'const OLD: &[u8] = br#""', 'fn gone() {}', '"#;'];
+    const now = ['impl Inventory {', '    fn check() {}', '}', "const QUOTE: char = '\"';", 'fn there() {}', '#[test]', '// why', 'fn a_test() {}'];
+    const code = rust([...old, ...now].join('\n'));
+    const names = ['gone', 'check', 'Other::check', 'there', 'Inventory::check'];
+    expect(names.filter((name) => defines(code, name))).toEqual(['there', 'Inventory::check']);
+    expect(['gone_test', 'there', 'a_test'].filter((name) => proves(code, name))).toEqual(['a_test']);
+    const found = typescript('a.tsx', "/*\nconst gone = 1;\nit('gone', f);\n*/\nexport const there = 1;\nit.skip('off', f);\nit('runs', f);");
+    expect([[...found.Code], [...found.Tests]]).toEqual([['there'], ['runs']]);
   });
 });
