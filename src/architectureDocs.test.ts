@@ -214,9 +214,10 @@ function typescript(path: string, text: string) {
   }
   const visit = (node: ts.Node) => {
     if (ts.isCallExpression(node)) {
-      // `it(…)` or `it.each(…)(…)`; what is in `it.skip(…)` or `describe.skip(…)` does not run
+      // `it(…)` or `it.each(…)(…)`; what is in `it.skip(…)`, `describe.skip(…)` or a call with the option `skip` or `todo` does not run
       const by = node.expression.getText(file);
-      if (/^\w+\.skip$/.test(by)) return;
+      const options = node.arguments.filter(ts.isObjectLiteralExpression).flatMap((arg) => [...arg.properties]);
+      if (/^\w+\.skip$/.test(by) || options.some(({ name }) => name && /^\W*(?:skip|todo)\W*$/.test(name.getText(file)))) return;
       // Without a function Vitest counts the test as todo
       const [name, ...rest] = node.arguments;
       const runs = rest.some((arg) => ts.isArrowFunction(arg) || ts.isFunctionExpression(arg));
@@ -267,7 +268,7 @@ function unknown(part: 'Code' | 'Tests', text: string): string[] {
   for (const ref of refs) {
     const [, file, item] = /^([\w./-]+\.(?:rs|tsx?))::([^:].*)$/.exec(ref) ?? [];
     const path = file?.endsWith('.rs') ? `src-tauri/src/${file}` : file;
-    if (!file) found.push(`no reference: ${ref}`);
+    if (!file || ref.split('::').some((name) => !name.trim())) found.push(`no reference: ${ref}`);
     else if (!exists(path)) found.push(`no file ${path}`);
     else {
       const what = missing(path, part, item);
@@ -321,6 +322,7 @@ describe('the rules that cross modules', () => {
     ['a source that is no section', rule('[runner.md](runner.md); D1 (signed)', code, 'no test'), ['A: Source: runner.md links to no section', 'A: Source: no link: D1 (signed)']],
     ['a malformed reference', rule(link, `${code}, \`runner.rs:gone\``, 'no test'), ['A: Code: no reference: runner.rs:gone']],
     ['a reference with too many colons', rule(link, '`runner.rs::::serve`', 'no test'), ['A: Code: no reference: runner.rs::::serve']],
+    ['a reference with an empty part', rule(link, '`runner.rs::Runner::`, `runner.rs::::Runner`', '`runner.rs::tests::`'), ['A: Code: no reference: runner.rs::Runner::', 'A: Code: no reference: runner.rs::::Runner', 'A: Tests: no reference: runner.rs::tests::']],
     ['a reference without marks', rule(link, `${code}, runner.rs gone`, 'by hand'), ['A: Code: a name that is not in code marks', 'A: Tests: no reference']],
     ['a wrong file', rule(link, '`Runner.rs::may_manage`', '`src/none.ts::x`'), ['A: Code: no file src-tauri/src/Runner.rs', 'A: Tests: no file src/none.ts']],
     ['a wrong symbol', rule(link, '`runner.rs::may_manag`, `src/utils/commands.ts::buildMen`', 'no test'), ['A: Code: runner.rs::may_manag is no symbol', 'A: Code: src/utils/commands.ts::buildMen is no symbol']],
@@ -341,7 +343,7 @@ describe('the rules that cross modules', () => {
     const names = ['gone', 'check', 'Other::check', 'there', 'Inventory::check'];
     expect(names.filter((name) => !undefinedIn(code, name))).toEqual(['there', 'Inventory::check']);
     expect(['gone_test', 'there', 'a_test'].filter((name) => proves(code, name))).toEqual(['a_test']);
-    const found = typescript('a.tsx', "/*\nconst gone = 1;\nit('gone', () => {});\n*/\nexport const there = 1;\nit.skip('off', () => {});\ndescribe.skip('off', () => it('in it', () => {}));\nit('runs', () => {});\nit.each([1])('runs %i', function () {});\nit('has none');\nit.each([1])('has none %i');\nit.todo('later');\nit.todo('later', () => {});");
-    expect([[...found.Code], [...found.Tests]]).toEqual([['there'], ['runs', 'runs %i']]);
+    const found = typescript('a.tsx', "/*\nconst gone = 1;\nit('gone', () => {});\n*/\nexport const there = 1;\nit.skip('off', () => {});\ndescribe.skip('off', () => it('in it', () => {}));\nit('runs', () => {});\nit.each([1])('runs %i', function () {});\nit('has none');\nit.each([1])('has none %i');\nit.todo('later');\nit.todo('later', () => {});\nit('skipped', { skip: true }, () => {});\nit.each([1])('to do %i', { 'todo': true }, () => {});\ndescribe('off', { skip: true }, () => it('in it', () => {}));\ndescribe('later', { todo: true }, () => it('in it', () => {}));\nit('retried', { retry: 1 }, () => {});");
+    expect([[...found.Code], [...found.Tests]]).toEqual([['there'], ['runs', 'runs %i', 'retried']]);
   });
 });
