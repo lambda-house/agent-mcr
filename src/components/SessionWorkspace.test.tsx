@@ -231,6 +231,43 @@ describe('Sessions workspace', () => {
       expect(useSessionsView.getState().view).toBe('history');
       expect(useSessionsView.getState().focus).toBeUndefined();
     });
+    // Both views as the app mounts them: Live keeps its install panel while Past is shown (review of 7122d3ec)
+    describe('and Live still shows an install panel', () => {
+      const check = { checked: 'done' as const, shell: 'zsh', posix: true, agents: [] };
+      const panel = (name: string) => host.querySelector(`[aria-label="Install ${name}"]`);
+      const again = async () => {
+        showView('history'); await flush();
+        vi.mocked(harnessApi.status).mockResolvedValueOnce({ profiles: [{ id: 'codex' }] } as never);
+        await act(async () => button('resume in live').click()); await flush();
+      };
+      it.each([
+        ['already runs', () => { vi.mocked(harnessApi.list).mockResolvedValue([live]); }],
+        ['is started now', () => { vi.mocked(harnessApi.agentReady).mockResolvedValue({ ready: true, check }); vi.mocked(harnessApi.spawn).mockResolvedValue(live); }],
+      ] as const)('the panel of an earlier try goes when the conversation %s', async (_, then) => {
+        vi.mocked(harnessApi.agentReady).mockResolvedValue({ ready: false, check });
+        await resume();
+        expect(panel('Codex')).not.toBeNull();
+        then();
+        const selected = vi.spyOn(pluginRegistry, 'emitEvent');
+        try {
+          await again();
+          expect(selected).toHaveBeenCalledWith('session:selected', { id: 'live-1' });
+          expect(panel('Codex')).toBeNull();
+        } finally { selected.mockRestore(); }
+      });
+      it.each([['another conversation', 'other'], ['a new session', '']])('the panel for %s stays', async (_, of) => {
+        await act(async () => root.render(<SessionWorkspace/>)); await flush();
+        await act(async () => useSessionsView.getState().openMissing({ agent: 'claude', cwd: session.cwd, resume: of, check })); await flush();
+        expect(panel('Claude Code')).not.toBeNull();
+        vi.mocked(harnessApi.list).mockResolvedValue([live]);
+        const selected = vi.spyOn(pluginRegistry, 'emitEvent');
+        try {
+          await again();
+          expect(selected).toHaveBeenCalledWith('session:selected', { id: 'live-1' });
+          expect(panel('Claude Code')).not.toBeNull();
+        } finally { selected.mockRestore(); }
+      });
+    });
   });
   it('mounts the global overlays only while Sessions is shown, so their keys stay free over Documents', async () => {
     const onKey = vi.fn();

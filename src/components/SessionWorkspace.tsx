@@ -146,7 +146,7 @@ export default function SessionWorkspace({ active = true }: { active?: boolean }
     store,
     host: { ...journal.host, resume: async (s) => {
       const running = await runningSession(s.id);
-      if (running) { openLive(running.id); return; }
+      if (running) { openLive(running.id, s.id); return; }
       // What the running service starts, asked first, as Live asks (MCR-406 review r10): an older service that
       // outlived the update starts only the agents it lists, so a continue never reaches it with another
       const status = await harnessApi.status();
@@ -162,7 +162,7 @@ export default function SessionWorkspace({ active = true }: { active?: boolean }
         if (!started) throw e;
         return started;
       });
-      openLive(resumed.id);
+      openLive(resumed.id, s.id);
     } },
   }), [store, openLive, openMissing]);
 

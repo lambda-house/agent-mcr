@@ -399,7 +399,7 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
   active: boolean; recentDirectories: string[];
   sessionAccess?: boolean;
   /** A session to show, asked for from another view; `at` makes a repeated ask count */
-  focus?: { id: string; at: number };
+  focus?: { id: string; at: number; resumed?: string };
   /** Display titles by conversation id, when the Sessions index has them */
   titles?: Record<string, string>;
   /** Open the search view narrowed to a folder */
@@ -1214,6 +1214,11 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
     setMissing({ agent: missingAsked.agent, profile: '', cwd: missingAsked.cwd, resume: missingAsked.resume, check: missingAsked.check });
     useSessionsView.setState({ missing: undefined });
   }, [missingAsked]);
+  // Past opened a session for this conversation: the panel an earlier try of it left would cover it (MCR-865)
+  useEffect(() => {
+    const resumed = focus?.resumed;
+    if (resumed) setMissing(m => m?.resume === resumed ? null : m);
+  }, [focus]);
   // The start each install was for, by the install's session id; none for the welcome card's
   const [installFor, setInstallFor] = useState<Record<string, MissingStart | null>>({});
   const [installing, setInstalling] = useState(false);
