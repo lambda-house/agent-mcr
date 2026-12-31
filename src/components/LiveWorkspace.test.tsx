@@ -2281,6 +2281,82 @@ describe('Live workspace', () => {
     expect(harnessApi.spawn).toHaveBeenCalledWith('', '', 120, 32, 'aaaaaaaa-1111-4111-8111-111111111111');
   });
 
+  describe('resuming a conversation that already runs (MCR-865)', () => {
+    const past = { agent: 'claude', id: 'talk-1', cwd: '/work/repo', title: 'Fix the parser', modified: 5 };
+    const live: Hosted = { ...running, id: 'live-1', title: 'Live one', harness: { name: '', profile: 'claude', state: 'idle', since: 1, precise: true, agentSession: 'talk-1', lastMessage: null, attention: null } };
+    let controller: LiveControllerContext | undefined;
+    beforeEach(() => { pluginRegistry.register(createPlugin({ id: 'mcr-865-dialog', name: 'Dialog', setup(api) { api.overrideComponent('live:sidebar', ctx => { controller = ctx.controller; return ctx.defaultRender(); }); } })); });
+    afterEach(() => { pluginRegistry.unregister('mcr-865-dialog'); });
+    let emitted: ReturnType<typeof vi.spyOn>;
+    const names = () => emitted.mock.calls.map((c: unknown[]) => c[0]);
+    /** From the list of earlier sessions in the folder, or from the New agent dialog */
+    const ways = [
+      ['the list of earlier sessions', async () => {
+        await act(async () => host.querySelector<HTMLButtonElement>('.hs-earlier-toggle')!.click());
+        return host.querySelector<HTMLButtonElement>('.hs-earlier .hs-resume')!;
+      }],
+      ['the New agent dialog', async () => {
+        await act(async () => controller!.sidebarState!.openNewAgentInDir('/work/repo')); await flush();
+        await act(async () => [...document.querySelectorAll<HTMLButtonElement>('.hs-session-pick')].find(b => b.textContent?.includes('Fix the parser'))!.click());
+        expect(document.querySelector('[role="dialog"]')).not.toBeNull();
+        return [...document.querySelectorAll('button')].find(b => b.textContent?.trim().startsWith('Resume Claude'))!;
+      }],
+    ] as const;
+    /** Shown with nothing of the conversation running; `before` is what happens between that and the click */
+    const resume = async (way: () => Promise<HTMLButtonElement>, before: () => void) => {
+      vi.mocked(harnessApi.resumable).mockResolvedValue([past]);
+      await act(async () => root.render(<LiveWorkspace active recentDirectories={['/work/repo']}/>)); await flush();
+      const go = await way();
+      before();
+      emitted = vi.spyOn(pluginRegistry, 'emitEvent');
+      await act(async () => go.click()); await flush(); await flush();
+    };
+    const opened = () => {
+      expect(host.querySelector('[data-terminal="live-1"]')).not.toBeNull();
+      expect(document.querySelector('[role="dialog"]')).toBeNull();
+      expect(host.querySelector('[role="alert"]')).toBeNull();
+      expect(names()).toContain('session:selected');
+      expect(names()).not.toContain('session:started');
+    };
+
+    it.each(ways)('opens the running session from %s, started after the last read, with no check of its agent', async (_, way) => {
+      vi.mocked(harnessApi.spawn).mockRejectedValue('refused');
+      await resume(way, () => {
+        vi.mocked(harnessApi.list).mockResolvedValue([ended, running, live]);
+        vi.mocked(harnessApi.agentReady).mockClear().mockResolvedValue({ ready: false, check: { checked: 'done', shell: 'zsh', posix: true, agents: [] } });
+      });
+      opened();
+      expect(harnessApi.spawn).not.toHaveBeenCalled();
+      expect(harnessApi.agentReady).not.toHaveBeenCalled();
+    });
+
+    it.each(ways)('opens it from %s when it started between the check and the refusal', async (_, way) => {
+      vi.mocked(harnessApi.spawn).mockImplementation(async () => { vi.mocked(harnessApi.list).mockResolvedValue([ended, running, live]); throw 'refused'; });
+      await resume(way, () => {});
+      expect(harnessApi.spawn).toHaveBeenCalledTimes(1);
+      opened();
+    });
+
+    it.each(ways)('shows any other refusal from %s, and an ended session of it is not opened', async (_, way) => {
+      vi.mocked(harnessApi.spawn).mockRejectedValue('A Unit conversation cannot resume outside its run');
+      await resume(way, () => { vi.mocked(harnessApi.list).mockResolvedValue([running, { ...live, exit: { code: 0, signal: null, at: 3 } }]); });
+      expect(harnessApi.spawn).toHaveBeenCalledWith('', '', 120, 32, 'talk-1');
+      expect(document.body.textContent).toContain('A Unit conversation cannot resume outside its run');
+      expect(host.querySelector('[data-terminal="live-1"]')).toBeNull();
+      expect(names()).not.toContain('session:started');
+    });
+
+    it.each(ways)('resumes an ended one from %s after the check of its agent, and says it started', async (_, way) => {
+      const fresh: Hosted = { ...live, id: 'fresh-1' };
+      vi.mocked(harnessApi.spawn).mockImplementation(async () => { vi.mocked(harnessApi.list).mockResolvedValue([running, fresh]); return fresh; });
+      await resume(way, () => { vi.mocked(harnessApi.agentReady).mockClear(); });
+      expect(harnessApi.agentReady).toHaveBeenCalledWith('claude', '/work/repo');
+      expect(harnessApi.spawn).toHaveBeenCalledWith('', '', 120, 32, 'talk-1');
+      expect(host.querySelector('[data-terminal="fresh-1"]')).not.toBeNull();
+      expect(names()).toContain('session:started');
+    });
+  });
+
   it('opens the search for a folder and shows why a start was refused', async () => {
     const onSearch = vi.fn();
     vi.mocked(harnessApi.spawn).mockRejectedValue('Start sessions in a folder you opened');

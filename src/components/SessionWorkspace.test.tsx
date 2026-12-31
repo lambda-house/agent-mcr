@@ -15,7 +15,7 @@ vi.mock('../utils/sessions', async importOriginal => ({ ...await importOriginal<
 vi.mock('../utils/tauri', () => ({ isTauri: () => true, getAppVersion: vi.fn(async () => null), openExternal: vi.fn() }));
 vi.mock('../utils/agent', () => ({ formatAge: () => 'just now' }));
 // The Live view connects to the runner; these tests are about History.
-vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<object>(), harnessApi: { status: vi.fn(() => new Promise(() => {})), listSince: vi.fn(), spawn: vi.fn(), agentReady: vi.fn() }, slackApi: { waiting: vi.fn() } }));
+vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<object>(), harnessApi: { status: vi.fn(() => new Promise(() => {})), list: vi.fn(), listSince: vi.fn(), spawn: vi.fn(), agentReady: vi.fn() }, slackApi: { waiting: vi.fn() } }));
 const session: Session = { id:'a',provider:'codex',parentId:null,name:'root',cwd:'/work/demo',title:'Fix CORE-123',model:'model-a',effort:'high',started:'2026-01-01T00:00:00Z',updated:'2026-01-01T00:00:00Z',modified:Date.now(),status:'working',usage:{input:100,cached:70,cacheWrite:0,output:20,reasoning:5},usageKnown:true,models:{},tools:{shell:2},tickets:['CORE-123'],memoryRefs:[],events:[{seq:1,at:'2026-01-01T00:00:00Z',kind:'assistant',text:'<script>untrusted()</script>',tool:null}],eventCount:1,malformedLines:0,source:'/fake/session.jsonl',turnId:'turn'};
 // The journal's store is the app's one; each test starts from its first state
 const fresh = journal.store.getState();
@@ -29,6 +29,7 @@ beforeEach(() => { vi.resetAllMocks(); journal.store.setState(fresh, true); show
   // The stamped read answers with what `snapshot` gives, each time as changed
   let stamps = 0; vi.mocked(sessionApi.journalSince).mockImplementation(async () => ({ stamp: `s${++stamps}`, snapshot: await sessionApi.snapshot() }));
   vi.mocked(harnessApi.listSince).mockImplementation(async stamp => ({ stamp: 'live', sessions: stamp ? null : [] }));
+  vi.mocked(harnessApi.list).mockResolvedValue([]);
 });
 afterEach(async () => { await act(async () => root.unmount()); host.remove(); });
 describe('Sessions workspace', () => {
@@ -186,6 +187,50 @@ describe('Sessions workspace', () => {
       expect(openMissing).toHaveBeenCalledWith({ agent: session.provider, cwd: session.cwd, resume: session.id, check });
       expect(useSessionsView.getState().view).toBe('live');
     } finally { openMissing.mockRestore(); }
+  });
+  describe('a conversation that already runs in Live (MCR-865)', () => {
+    const live: Hosted = { id: 'live-1', pid: 42, argv: ['codex'], cwd: session.cwd, started: 1, cols: 120, rows: 32, title: '',
+      exit: null, meta: { profile: 'codex' }, harness: { profile: 'codex', agentSession: session.id } as Hosted['harness'] };
+    const over: Hosted = { ...live, id: 'old', exit: { code: 0, signal: null, at: 2 } };
+    const resume = async () => {
+      await act(async () => root.render(<SessionWorkspace/>)); await flush();
+      vi.mocked(harnessApi.status).mockResolvedValueOnce({ profiles: [{ id: 'codex' }] } as never);
+      await act(async () => button('resume in live').click()); await flush();
+    };
+    it('is opened there: no second session, no check of its agent, no error', async () => {
+      // The page's own list is older: only the read made for the resume names it
+      vi.mocked(harnessApi.list).mockResolvedValue([over, live]);
+      vi.mocked(harnessApi.agentReady).mockResolvedValue({ ready: false, check: { checked: 'done', shell: 'zsh', posix: true, agents: [] } });
+      vi.mocked(harnessApi.spawn).mockRejectedValue('refused');
+      const selected = vi.spyOn(pluginRegistry, 'emitEvent');
+      try {
+        await resume();
+        expect(useSessionsView.getState()).toMatchObject({ view: 'live', focus: { id: 'live-1' } });
+        expect(selected).toHaveBeenCalledWith('session:selected', { id: 'live-1' });
+        expect(selected.mock.calls.filter(([name]) => name === 'session:started')).toEqual([]);
+        expect(harnessApi.spawn).not.toHaveBeenCalled();
+        expect(harnessApi.agentReady).not.toHaveBeenCalled();
+        expect(host.textContent).not.toContain('refused');
+      } finally { selected.mockRestore(); }
+    });
+    it('is opened when it started between the check and the refusal', async () => {
+      vi.mocked(harnessApi.spawn).mockImplementation(async () => { vi.mocked(harnessApi.list).mockResolvedValue([live]); throw 'refused'; });
+      await resume();
+      expect(harnessApi.spawn).toHaveBeenCalledTimes(1);
+      expect(useSessionsView.getState()).toMatchObject({ view: 'live', focus: { id: 'live-1' } });
+      expect(host.textContent).not.toContain('refused');
+    });
+    it.each([['no session runs it', async () => [over, { ...live, harness: { ...live.harness!, agentSession: 'another' } }]], ['the list cannot be read', async () => { throw new Error('no list'); }]] as const)('a refusal keeps its own reason when %s', async (_, list) => {
+      useSessionsView.setState({ focus: undefined });
+      vi.mocked(harnessApi.list).mockImplementation(list);
+      vi.mocked(harnessApi.spawn).mockRejectedValue('A Unit conversation cannot resume outside its run');
+      await resume();
+      expect(harnessApi.spawn).toHaveBeenCalledTimes(1);
+      expect(host.textContent).toContain('A Unit conversation cannot resume outside its run');
+      expect(host.textContent).not.toContain('no list');
+      expect(useSessionsView.getState().view).toBe('history');
+      expect(useSessionsView.getState().focus).toBeUndefined();
+    });
   });
   it('mounts the global overlays only while Sessions is shown, so their keys stay free over Documents', async () => {
     const onKey = vi.fn();

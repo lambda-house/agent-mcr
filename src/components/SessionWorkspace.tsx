@@ -12,6 +12,7 @@ import { ShellViews, useViews, type WorkbenchView } from '@lambda-house/workbenc
 import { HostedByConversation, JournalRow, useHostedByConversation } from './SessionRow';
 import { agentLabel } from '../utils/agents';
 import { LEGACY_SERVICE_HINT, harnessApi, slackApi, type Hosted } from '../utils/harness';
+import { runningSession } from '../utils/runningSession';
 import { SESSIONS_VIEWS, useSessionsView } from '../sessionsView';
 import UnitsView from './units/UnitsView';
 import LiveWorkspace from './LiveWorkspace';
@@ -139,10 +140,13 @@ export default function SessionWorkspace({ active = true }: { active?: boolean }
    * Continue an earlier session in a hosted terminal, in its own folder, and
    * show that one in Live. Its agent is checked first, in that folder
    * (MCR-281): if it is missing, Live shows the install panel instead.
+   * One that runs already is shown as it is, with nothing checked (MCR-865).
    */
   const withResume = useMemo<Journal>(() => ({
     store,
     host: { ...journal.host, resume: async (s) => {
+      const running = await runningSession(s.id);
+      if (running) { openLive(running.id); return; }
       // What the running service starts, asked first, as Live asks (MCR-406 review r10): an older service that
       // outlived the update starts only the agents it lists, so a continue never reaches it with another
       const status = await harnessApi.status();
@@ -152,7 +156,13 @@ export default function SessionWorkspace({ active = true }: { active?: boolean }
       // A check that cannot be asked never stops a continue
       const asked = await Promise.resolve().then(() => harnessApi.agentReady(s.provider, s.cwd)).catch(() => null);
       if (asked && !asked.ready) { openMissing({ agent: s.provider, cwd: s.cwd, resume: s.id, check: asked.check }); return; }
-      const resumed = await harnessApi.spawn('', '', 120, 32, s.id); openLive(resumed.id);
+      const resumed = await harnessApi.spawn('', '', 120, 32, s.id).catch(async e => {
+        // It may have started since it was looked for
+        const started = await runningSession(s.id);
+        if (!started) throw e;
+        return started;
+      });
+      openLive(resumed.id);
     } },
   }), [store, openLive, openMissing]);
 

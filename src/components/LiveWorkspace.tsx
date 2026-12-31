@@ -35,6 +35,7 @@ import { refreshWork } from './WorkPane';
 import { loadSavedUnit, localBinding, repositoryContexts, roleGaps, sessionContext, trustNotice, unitRuntime, whoRuns, type Binding, type SavedUnit } from './units/runtime';
 import { UpdateRun } from './UpdateRun';
 import { isUpdateInstall, sessionResolver, branchRequest, keptWorktreeNote, heldCheckoutNote, agentProfileLabel, agentProfileTitle, startAsksText, type StartAsks, canRestart, clearableHold, directorySections, ENDED_ROW_GRACE_MS, endedExecutor, FILE_WATCHERS_TITLE, fileWatchersText, folderVisibility, HIDDEN_REASON, type HiddenReason, executorsBelow, HARNESS_PREFERENCES_CHANGED, AGENTS_CHECKED, harnessApi, LEGACY_SERVICE_HINT, SESSIONS_MOVED, hostedState, isSupervisor, liveSessionLabel, type NeedLinks, maybeOpenElsewhere, notAllowed, relationRows, runningFor, sectionFolders, sessionTree, SESSION_DRAG_TYPE, sessionReference, sessionSummary, shellHealth, shortPath, showHostedRow, STATE_LABEL, storeNoticeLines, subagentActive, subfolderTag, supervisorChoices, tildePath, type AgentCheck, type HarnessStatus, type OnBranch, type RelationRow, type Hosted, type Resumable } from '../utils/harness';
+import { runningSession } from '../utils/runningSession';
 import { useStore } from '../store';
 import { adoptColour, colourSession, ownColour, shownColour, TILE_COLOUR_LABEL, TILE_COLOURS, type TileColour } from '../utils/tileColours';
 import { EMPTY_HISTORY, renamed, step, visit } from '../utils/liveHistory';
@@ -1154,6 +1155,7 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
    * with 127. A plugin's start gets an error that names the agent instead.
    * The check runs in the folder the session is for; `check` false (Start
    * anyway) starts without it, and the backstop after the exit stays.
+   * A conversation to resume that runs already is shown as it is: nothing is checked or started (MCR-865).
    */
   const start = async (overrideProfile?: string, overrideCwd?: string, overrideResume?: string, from: 'app' | 'plugin' = 'app', check = true, plan?: boolean, resumeAgent?: string, expectAgent?: string, onto?: OnBranch) => {
     const p = overrideProfile ?? profile;
@@ -1161,7 +1163,10 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
     const res = overrideResume ?? resume;
     if (!status || (!dir && !res) || starting) return;
     setStarting(true); setError(''); setBranchError('');
+    const show = async (h: Hosted) => { setResume(''); setNewAgentOpen(false); setMissing(null); await refresh(); select(h.id); loadResumable(); };
     try {
+      const open = res ? await runningSession(res) : undefined;
+      if (open) { await show(open); return; }
       if (!offeredNow(p, res, resumeAgent)) throw new (from === 'plugin' ? AgentMissing : Error)(notOffered(resumeAgent ?? agentToCheck(p, res, status.agentProfiles ?? [], resumable) ?? p));
       // A resume's agent as the caller knows it (the Journal's, older than Live's list), so its install is checked (review r6, 3)
       const agent = check ? resumeAgent ?? agentToCheck(p, res, status.agentProfiles ?? [], resumable) : null;
@@ -1183,9 +1188,16 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
       if (!res && p.includes('@')) expectAgent ??= status.agentProfiles?.find(x => x.id === p)?.adapter;
       // The choice of the New agent dialog only: any other start leaves plan mode to the service (MCR-318)
       // On a branch (MCR-233): the backend takes the repository from the folder, and makes the worktree before the session starts
-      const h = res ? await harnessApi.spawn('', '', 120, 32, res) : onto ? await harnessApi.spawn(p, dir, 120, 32, undefined, undefined, plan, expectAgent, onto) : expectAgent ? await harnessApi.spawn(p, dir, 120, 32, undefined, undefined, plan, expectAgent) : plan === undefined ? await harnessApi.spawn(p, dir, 120, 32) : await harnessApi.spawn(p, dir, 120, 32, undefined, undefined, plan);
-      setResume(''); setNewAgentOpen(false); setMissing(null); await refresh(); select(h.id); loadResumable();
-      pluginRegistry.emitEvent('session:started', { id: h.id, profile: p, cwd: h.cwd });
+      let started = true;
+      const h = res ? await harnessApi.spawn('', '', 120, 32, res).catch(async e => {
+        // It may have started since it was looked for
+        const other = await runningSession(res);
+        if (!other) throw e;
+        started = false;
+        return other;
+      }) : onto ? await harnessApi.spawn(p, dir, 120, 32, undefined, undefined, plan, expectAgent, onto) : expectAgent ? await harnessApi.spawn(p, dir, 120, 32, undefined, undefined, plan, expectAgent) : plan === undefined ? await harnessApi.spawn(p, dir, 120, 32) : await harnessApi.spawn(p, dir, 120, 32, undefined, undefined, plan);
+      await show(h);
+      if (started) pluginRegistry.emitEvent('session:started', { id: h.id, profile: p, cwd: h.cwd });
     }
     catch (e) { if (onto) { showRecordedError(err(e)); setBranchError(err(e)); } else setError(err(e)); if (e instanceof AgentMissing) throw e; }
     finally { setStarting(false); }
